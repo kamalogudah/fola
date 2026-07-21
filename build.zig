@@ -1,5 +1,42 @@
 const std = @import("std");
 
+/// Prism C source files to compile and link.
+/// These include both hand-written and template-generated sources.
+const prism_sources: []const []const u8 = &.{
+    "vendor/prism/src/arena.c",
+    "vendor/prism/src/buffer.c",
+    "vendor/prism/src/char.c",
+    "vendor/prism/src/constant_pool.c",
+    "vendor/prism/src/diagnostic.c",
+    "vendor/prism/src/encoding.c",
+    "vendor/prism/src/integer.c",
+    "vendor/prism/src/json.c",
+    "vendor/prism/src/line_offset_list.c",
+    "vendor/prism/src/list.c",
+    "vendor/prism/src/memchr.c",
+    "vendor/prism/src/node.c",
+    "vendor/prism/src/options.c",
+    "vendor/prism/src/parser.c",
+    "vendor/prism/src/prettyprint.c",
+    "vendor/prism/src/prism.c",
+    "vendor/prism/src/regexp.c",
+    "vendor/prism/src/serialize.c",
+    "vendor/prism/src/source.c",
+    "vendor/prism/src/static_literals.c",
+    "vendor/prism/src/string_query.c",
+    "vendor/prism/src/stringy.c",
+    "vendor/prism/src/strncasecmp.c",
+    "vendor/prism/src/strpbrk.c",
+    "vendor/prism/src/tokens.c",
+};
+
+const prism_cflags: []const []const u8 = &.{
+    "-std=c99",
+    "-Wall",
+    "-Wextra",
+    "-DPRISM_EXPORT_SYMBOLS",
+};
+
 // Although this function looks imperative, it does not perform the build
 // directly and instead it mutates the build graph (`b`) that will be then
 // executed by an external runner. The functions in `std.Build` implement a DSL
@@ -39,7 +76,19 @@ pub fn build(b: *std.Build) void {
         // Later on we'll use this module as the root module of a test executable
         // which requires us to specify a target.
         .target = target,
+        // The module is also used as the root module of the static library
+        // artifact defined below, which requires an optimization mode.
+        .optimize = optimize,
+        // Prism is a C library; we need libc linked.
+        .link_libc = true,
     });
+
+    // Compile and link Prism parser sources into the library module.
+    mod.addCSourceFiles(.{
+        .files = prism_sources,
+        .flags = prism_cflags,
+    });
+    mod.addIncludePath(b.path("vendor/prism/include"));
 
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
@@ -70,6 +119,8 @@ pub fn build(b: *std.Build) void {
             // definition if desireable (e.g. firmware for embedded devices).
             .target = target,
             .optimize = optimize,
+            // Prism is a C library; we need libc linked.
+            .link_libc = true,
             // List of modules available for import in source files part of the
             // root module.
             .imports = &.{
@@ -88,6 +139,19 @@ pub fn build(b: *std.Build) void {
     // step). By default the install prefix is `zig-out/` but can be overridden
     // by passing `--prefix` or `-p`.
     b.installArtifact(exe);
+
+    // This builds the "fola" module as a static library, so that consumers
+    // who prefer native linkage over importing the Zig module can link the
+    // compiler/runtime directly (e.g. embedding Fola in a C application).
+    const lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "fola",
+        .root_module = mod,
+    });
+
+    // Like the executable, the library is installed into the prefix by the
+    // default step (e.g. `zig-out/lib/libfola.a`).
+    b.installArtifact(lib);
 
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).
@@ -135,12 +199,43 @@ pub fn build(b: *std.Build) void {
     // A run step that will run the second test executable.
     const run_exe_tests = b.addRunArtifact(exe_tests);
 
+    // --- Compiler sub-module tests ---
+    const prism_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/compiler/prism.zig"),
+        .target = target,
+        .link_libc = true,
+    });
+    prism_test_mod.addCSourceFiles(.{ .files = prism_sources, .flags = prism_cflags });
+    prism_test_mod.addIncludePath(b.path("vendor/prism/include"));
+    const prism_tests = b.addTest(.{ .root_module = prism_test_mod });
+    const run_prism_tests = b.addRunArtifact(prism_tests);
+
+    const ast_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/compiler/ast.zig"),
+        .target = target,
+    });
+    const ast_tests = b.addTest(.{ .root_module = ast_test_mod });
+    const run_ast_tests = b.addRunArtifact(ast_tests);
+
+    const translator_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/compiler/translator.zig"),
+        .target = target,
+        .link_libc = true,
+    });
+    translator_test_mod.addCSourceFiles(.{ .files = prism_sources, .flags = prism_cflags });
+    translator_test_mod.addIncludePath(b.path("vendor/prism/include"));
+    const translator_tests = b.addTest(.{ .root_module = translator_test_mod });
+    const run_translator_tests = b.addRunArtifact(translator_tests);
+
     // A top level step for running all tests. dependOn can be called multiple
-    // times and since the two run steps do not depend on one another, this will
-    // make the two of them run in parallel.
+    // times and since the run steps do not depend on one another, this will
+    // make them run in parallel.
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&run_prism_tests.step);
+    test_step.dependOn(&run_ast_tests.step);
+    test_step.dependOn(&run_translator_tests.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //

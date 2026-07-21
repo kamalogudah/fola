@@ -1,0 +1,586 @@
+//! Fola Abstract Syntax Tree (AST).
+//!
+//! The Fola AST is a simplified, typed representation of Ruby-like source code.
+//! Nodes are allocated in an arena (often the same arena as the Prism parser)
+//! so that the entire tree can be freed at once.
+
+const std = @import("std");
+
+//------------------------------------------------------------------------------
+// Arena allocator wrapper
+//------------------------------------------------------------------------------
+
+/// An arena that holds all AST nodes for a single compilation unit.
+/// This is typically backed by `std.heap.ArenaAllocator` or by Prism's own arena.
+pub const AstArena = struct {
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator) AstArena {
+        return .{ .allocator = allocator };
+    }
+
+    /// Allocate a new AST node in the arena.
+    pub fn create(self: AstArena, comptime T: type) *T {
+        return self.allocator.create(T) catch @panic("OOM allocating AST node");
+    }
+
+    /// Allocate a slice in the arena.
+    pub fn alloc(self: AstArena, comptime T: type, n: usize) []T {
+        return self.allocator.alloc(T, n) catch @panic("OOM allocating AST slice");
+    }
+};
+
+//------------------------------------------------------------------------------
+// Location tracking
+//------------------------------------------------------------------------------
+
+/// Source location for error reporting.
+pub const Location = struct {
+    /// Byte offset from the start of the source file.
+    offset: u32,
+    /// Byte length of the node.
+    length: u32,
+    /// Line number (1-based).
+    line: u32,
+    /// Column number (1-based).
+    column: u32,
+
+    pub fn none() Location {
+        return .{ .offset = 0, .length = 0, .line = 0, .column = 0 };
+    }
+};
+
+//------------------------------------------------------------------------------
+// AST Nodes
+//------------------------------------------------------------------------------
+
+pub const Node = union(enum) {
+    // --- Program structure ---
+    program: *ProgramNode,
+    statements: *StatementsNode,
+
+    // --- Literals ---
+    integer_literal: *IntegerLiteralNode,
+    float_literal: *FloatLiteralNode,
+    string_literal: *StringLiteralNode,
+    symbol_literal: *SymbolLiteralNode,
+    array_literal: *ArrayLiteralNode,
+    hash_literal: *HashLiteralNode,
+    true_literal: *TrueNode,
+    false_literal: *FalseNode,
+    nil_literal: *NilNode,
+
+    // --- Variables ---
+    local_variable_read: *LocalVariableReadNode,
+    local_variable_write: *LocalVariableWriteNode,
+    instance_variable_read: *InstanceVariableReadNode,
+    instance_variable_write: *InstanceVariableWriteNode,
+    class_variable_read: *ClassVariableReadNode,
+    global_variable_read: *GlobalVariableReadNode,
+    constant_read: *ConstantReadNode,
+    self: *SelfNode,
+
+    // --- Methods & Calls ---
+    method_def: *MethodDefNode,
+    class_def: *ClassDefNode,
+    module_def: *ModuleDefNode,
+    method_call: *MethodCallNode,
+    block: *BlockNode,
+    return_node: *ReturnNode,
+    yield_node: *YieldNode,
+
+    // --- Control flow ---
+    if_node: *IfNode,
+    unless_node: *UnlessNode,
+    while_node: *WhileNode,
+    for_node: *ForNode,
+    case_node: *CaseNode,
+    when_node: *WhenNode,
+    and_node: *AndNode,
+    or_node: *OrNode,
+
+    // --- Rescue / Ensure ---
+    begin: *BeginNode,
+    rescue: *RescueNode,
+    ensure: *EnsureNode,
+
+    // --- Assignment ---
+    assignment: *AssignmentNode,
+
+    // --- Other ---
+    no_op: *NoOpNode,
+};
+
+//------------------------------------------------------------------------------
+// Individual node structs
+//------------------------------------------------------------------------------
+
+pub const ProgramNode = struct {
+    loc: Location,
+    statements: []Node,
+};
+
+pub const StatementsNode = struct {
+    loc: Location,
+    statements: []Node,
+};
+
+// Literals
+pub const IntegerLiteralNode = struct {
+    loc: Location,
+    value: i64,
+};
+
+pub const FloatLiteralNode = struct {
+    loc: Location,
+    value: f64,
+};
+
+pub const StringLiteralNode = struct {
+    loc: Location,
+    value: []const u8,
+};
+
+pub const SymbolLiteralNode = struct {
+    loc: Location,
+    value: []const u8,
+};
+
+pub const ArrayLiteralNode = struct {
+    loc: Location,
+    elements: []Node,
+};
+
+pub const HashLiteralNode = struct {
+    loc: Location,
+    elements: []HashElement,
+};
+
+pub const HashElement = struct {
+    key: Node,
+    value: Node,
+};
+
+pub const TrueNode = struct {
+    loc: Location,
+};
+
+pub const FalseNode = struct {
+    loc: Location,
+};
+
+pub const NilNode = struct {
+    loc: Location,
+};
+
+// Variables
+pub const LocalVariableReadNode = struct {
+    loc: Location,
+    name: []const u8,
+};
+
+pub const LocalVariableWriteNode = struct {
+    loc: Location,
+    name: []const u8,
+    value: Node,
+};
+
+pub const InstanceVariableReadNode = struct {
+    loc: Location,
+    name: []const u8,
+};
+
+pub const InstanceVariableWriteNode = struct {
+    loc: Location,
+    name: []const u8,
+    value: Node,
+};
+
+pub const ClassVariableReadNode = struct {
+    loc: Location,
+    name: []const u8,
+};
+
+pub const GlobalVariableReadNode = struct {
+    loc: Location,
+    name: []const u8,
+};
+
+pub const ConstantReadNode = struct {
+    loc: Location,
+    name: []const u8,
+};
+
+pub const SelfNode = struct {
+    loc: Location,
+};
+
+// Methods & Classes
+pub const MethodDefNode = struct {
+    loc: Location,
+    name: []const u8,
+    params: []ParameterNode,
+    body: Node,
+};
+
+pub const ParameterNode = struct {
+    loc: Location,
+    name: []const u8,
+    default_value: ?Node,
+    kind: ParamKind,
+};
+
+pub const ParamKind = enum {
+    positional,
+    keyword,
+    rest,
+    keyword_rest,
+    block,
+};
+
+pub const ClassDefNode = struct {
+    loc: Location,
+    name: []const u8,
+    superclass: ?Node,
+    body: Node,
+};
+
+pub const ModuleDefNode = struct {
+    loc: Location,
+    name: []const u8,
+    body: Node,
+};
+
+pub const MethodCallNode = struct {
+    loc: Location,
+    receiver: ?Node,
+    method: []const u8,
+    args: []Node,
+    block: ?Node,
+};
+
+pub const BlockNode = struct {
+    loc: Location,
+    params: []ParameterNode,
+    body: Node,
+};
+
+pub const ReturnNode = struct {
+    loc: Location,
+    value: ?Node,
+};
+
+pub const YieldNode = struct {
+    loc: Location,
+    args: []Node,
+};
+
+// Control flow
+pub const IfNode = struct {
+    loc: Location,
+    condition: Node,
+    then_branch: Node,
+    else_branch: ?Node,
+};
+
+pub const UnlessNode = struct {
+    loc: Location,
+    condition: Node,
+    then_branch: Node,
+    else_branch: ?Node,
+};
+
+pub const WhileNode = struct {
+    loc: Location,
+    condition: Node,
+    body: Node,
+};
+
+pub const ForNode = struct {
+    loc: Location,
+    vars: []LocalVariableReadNode,
+    iterable: Node,
+    body: Node,
+};
+
+pub const CaseNode = struct {
+    loc: Location,
+    expression: ?Node,
+    whens: []WhenNode,
+    else_branch: ?Node,
+};
+
+pub const WhenNode = struct {
+    loc: Location,
+    conditions: []Node,
+    body: Node,
+};
+
+pub const AndNode = struct {
+    loc: Location,
+    left: Node,
+    right: Node,
+};
+
+pub const OrNode = struct {
+    loc: Location,
+    left: Node,
+    right: Node,
+};
+
+// Rescue / Ensure
+pub const BeginNode = struct {
+    loc: Location,
+    body: Node,
+    rescues: []RescueNode,
+    else_branch: ?Node,
+    ensure_branch: ?EnsureNode,
+};
+
+pub const RescueNode = struct {
+    loc: Location,
+    exceptions: []Node,
+    variable: ?LocalVariableReadNode,
+    body: Node,
+};
+
+pub const EnsureNode = struct {
+    loc: Location,
+    body: Node,
+};
+
+// Assignment
+pub const AssignmentNode = struct {
+    loc: Location,
+    target: Node,
+    value: Node,
+};
+
+pub const NoOpNode = struct {
+    loc: Location,
+};
+
+//------------------------------------------------------------------------------
+// Node constructors
+//------------------------------------------------------------------------------
+
+/// Build a `Node` wrapper around an arena-allocated concrete node.
+pub fn makeNode(arena: AstArena, n: anytype) Node {
+    const T = @TypeOf(n);
+    const ptr = arena.create(T);
+    ptr.* = n;
+
+    switch (T) {
+        ProgramNode => return .{ .program = ptr },
+        StatementsNode => return .{ .statements = ptr },
+        IntegerLiteralNode => return .{ .integer_literal = ptr },
+        FloatLiteralNode => return .{ .float_literal = ptr },
+        StringLiteralNode => return .{ .string_literal = ptr },
+        SymbolLiteralNode => return .{ .symbol_literal = ptr },
+        ArrayLiteralNode => return .{ .array_literal = ptr },
+        HashLiteralNode => return .{ .hash_literal = ptr },
+        TrueNode => return .{ .true_literal = ptr },
+        FalseNode => return .{ .false_literal = ptr },
+        NilNode => return .{ .nil_literal = ptr },
+        LocalVariableReadNode => return .{ .local_variable_read = ptr },
+        LocalVariableWriteNode => return .{ .local_variable_write = ptr },
+        InstanceVariableReadNode => return .{ .instance_variable_read = ptr },
+        InstanceVariableWriteNode => return .{ .instance_variable_write = ptr },
+        ClassVariableReadNode => return .{ .class_variable_read = ptr },
+        GlobalVariableReadNode => return .{ .global_variable_read = ptr },
+        ConstantReadNode => return .{ .constant_read = ptr },
+        SelfNode => return .{ .self = ptr },
+        MethodDefNode => return .{ .method_def = ptr },
+        ClassDefNode => return .{ .class_def = ptr },
+        ModuleDefNode => return .{ .module_def = ptr },
+        MethodCallNode => return .{ .method_call = ptr },
+        BlockNode => return .{ .block = ptr },
+        ReturnNode => return .{ .return_node = ptr },
+        YieldNode => return .{ .yield_node = ptr },
+        IfNode => return .{ .if_node = ptr },
+        UnlessNode => return .{ .unless_node = ptr },
+        WhileNode => return .{ .while_node = ptr },
+        ForNode => return .{ .for_node = ptr },
+        CaseNode => return .{ .case_node = ptr },
+        WhenNode => return .{ .when_node = ptr },
+        AndNode => return .{ .and_node = ptr },
+        OrNode => return .{ .or_node = ptr },
+        BeginNode => return .{ .begin = ptr },
+        RescueNode => return .{ .rescue = ptr },
+        EnsureNode => return .{ .ensure = ptr },
+        AssignmentNode => return .{ .assignment = ptr },
+        NoOpNode => return .{ .no_op = ptr },
+        else => @compileError("Unsupported AST node type: " ++ @typeName(T)),
+    }
+}
+
+//------------------------------------------------------------------------------
+// Pretty-print (for debugging)
+//------------------------------------------------------------------------------
+
+/// Write a human-readable representation of a node tree to a writer.
+pub fn print(node: Node, writer: anytype, indent: usize) !void {
+    const spaces = "  ";
+    for (0..indent) |_| try writer.writeAll(spaces);
+
+    switch (node) {
+        .program => |n| {
+            try writer.print("Program\n", .{});
+            for (n.statements) |stmt| try print(stmt, writer, indent + 1);
+        },
+        .statements => |n| {
+            try writer.print("Statements\n", .{});
+            for (n.statements) |stmt| try print(stmt, writer, indent + 1);
+        },
+        .integer_literal => |n| try writer.print("Integer({d})\n", .{n.value}),
+        .float_literal => |n| try writer.print("Float({d})\n", .{n.value}),
+        .string_literal => |n| try writer.print("String(\"{s}\")\n", .{n.value}),
+        .symbol_literal => |n| try writer.print(":{s}\n", .{n.value}),
+        .array_literal => |n| {
+            try writer.print("Array\n", .{});
+            for (n.elements) |el| try print(el, writer, indent + 1);
+        },
+        .hash_literal => |n| {
+            try writer.print("Hash\n", .{});
+            for (n.elements) |el| {
+                for (0..indent + 1) |_| try writer.writeAll(spaces);
+                try writer.print("=>\n", .{});
+                try print(el.key, writer, indent + 2);
+                try print(el.value, writer, indent + 2);
+            }
+        },
+        .true_literal => try writer.print("true\n", .{}),
+        .false_literal => try writer.print("false\n", .{}),
+        .nil_literal => try writer.print("nil\n", .{}),
+        .local_variable_read => |n| try writer.print("LocalVarRead({s})\n", .{n.name}),
+        .local_variable_write => |n| {
+            try writer.print("LocalVarWrite({s})\n", .{n.name});
+            try print(n.value, writer, indent + 1);
+        },
+        .instance_variable_read => |n| try writer.print("IVarRead({s})\n", .{n.name}),
+        .instance_variable_write => |n| {
+            try writer.print("IVarWrite({s})\n", .{n.name});
+            try print(n.value, writer, indent + 1);
+        },
+        .class_variable_read => |n| try writer.print("CVarRead({s})\n", .{n.name}),
+        .global_variable_read => |n| try writer.print("GVarRead({s})\n", .{n.name}),
+        .constant_read => |n| try writer.print("ConstRead({s})\n", .{n.name}),
+        .self => try writer.print("self\n", .{}),
+        .method_def => |n| {
+            try writer.print("MethodDef({s})\n", .{n.name});
+            for (n.params) |p| {
+                for (0..indent + 1) |_| try writer.writeAll(spaces);
+                try writer.print("Param({s})\n", .{p.name});
+            }
+            try print(n.body, writer, indent + 1);
+        },
+        .class_def => |n| {
+            try writer.print("ClassDef({s})\n", .{n.name});
+            if (n.superclass) |sc| try print(sc, writer, indent + 1);
+            try print(n.body, writer, indent + 1);
+        },
+        .module_def => |n| {
+            try writer.print("ModuleDef({s})\n", .{n.name});
+            try print(n.body, writer, indent + 1);
+        },
+        .method_call => |n| {
+            try writer.print("Call({s})\n", .{n.method});
+            if (n.receiver) |r| try print(r, writer, indent + 1);
+            for (n.args) |a| try print(a, writer, indent + 1);
+            if (n.block) |b| try print(b, writer, indent + 1);
+        },
+        .block => |n| {
+            try writer.print("Block\n", .{});
+            try print(n.body, writer, indent + 1);
+        },
+        .return_node => |n| {
+            try writer.print("Return\n", .{});
+            if (n.value) |v| try print(v, writer, indent + 1);
+        },
+        .yield_node => |n| {
+            try writer.print("Yield\n", .{});
+            for (n.args) |a| try print(a, writer, indent + 1);
+        },
+        .if_node => |n| {
+            try writer.print("If\n", .{});
+            try print(n.condition, writer, indent + 1);
+            try print(n.then_branch, writer, indent + 1);
+            if (n.else_branch) |e| try print(e, writer, indent + 1);
+        },
+        .unless_node => |n| {
+            try writer.print("Unless\n", .{});
+            try print(n.condition, writer, indent + 1);
+            try print(n.then_branch, writer, indent + 1);
+            if (n.else_branch) |e| try print(e, writer, indent + 1);
+        },
+        .while_node => |n| {
+            try writer.print("While\n", .{});
+            try print(n.condition, writer, indent + 1);
+            try print(n.body, writer, indent + 1);
+        },
+        .for_node => |n| {
+            try writer.print("For\n", .{});
+            try print(n.iterable, writer, indent + 1);
+            try print(n.body, writer, indent + 1);
+        },
+        .case_node => |n| {
+            try writer.print("Case\n", .{});
+            if (n.expression) |e| try print(e, writer, indent + 1);
+            for (n.whens) |*w| try print(.{ .when_node = w }, writer, indent + 1);
+            if (n.else_branch) |e| try print(e, writer, indent + 1);
+        },
+        .when_node => |n| {
+            try writer.print("When\n", .{});
+            for (n.conditions) |c| try print(c, writer, indent + 1);
+            try print(n.body, writer, indent + 1);
+        },
+        .and_node => |n| {
+            try writer.print("And\n", .{});
+            try print(n.left, writer, indent + 1);
+            try print(n.right, writer, indent + 1);
+        },
+        .or_node => |n| {
+            try writer.print("Or\n", .{});
+            try print(n.left, writer, indent + 1);
+            try print(n.right, writer, indent + 1);
+        },
+        .begin => |n| {
+            try writer.print("Begin\n", .{});
+            try print(n.body, writer, indent + 1);
+        },
+        .rescue => |n| {
+            try writer.print("Rescue\n", .{});
+            try print(n.body, writer, indent + 1);
+        },
+        .ensure => |n| {
+            try writer.print("Ensure\n", .{});
+            try print(n.body, writer, indent + 1);
+        },
+        .assignment => |n| {
+            try writer.print("Assign\n", .{});
+            try print(n.target, writer, indent + 1);
+            try print(n.value, writer, indent + 1);
+        },
+        .no_op => try writer.print("NoOp\n", .{}),
+    }
+}
+
+//------------------------------------------------------------------------------
+// Tests
+//------------------------------------------------------------------------------
+
+test "AST node creation" {
+    const gpa = std.testing.allocator;
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+
+    const arena = AstArena.init(arena_impl.allocator());
+
+    const forty_two = makeNode(arena, IntegerLiteralNode{
+        .loc = Location.none(),
+        .value = 42,
+    });
+
+    try std.testing.expect(std.meta.activeTag(forty_two) == .integer_literal);
+    try std.testing.expectEqual(@as(i64, 42), forty_two.integer_literal.value);
+}

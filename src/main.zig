@@ -1,42 +1,93 @@
 const std = @import("std");
-const Io = std.Io;
-
 const fola = @import("fola");
 
+const prism = fola.prism;
+const ast = fola.ast;
+const translator = fola.translator;
+
 pub fn main(init: std.process.Init) !void {
-    // Prints to stderr, unbuffered, ignoring potential errors.
-    std.debug.print("All your {s} are belong to us.\n", .{"codebase"});
-
-    // This is appropriate for anything that lives as long as the process.
-    const arena: std.mem.Allocator = init.arena.allocator();
-
-    // Accessing command line arguments:
-    const args = try init.minimal.args.toSlice(arena);
-    for (args) |arg| {
-        std.log.info("arg: {s}", .{arg});
-    }
-
-    // In order to do I/O operations need an `Io` instance.
+    const gpa = init.arena.allocator();
     const io = init.io;
 
-    // Stdout is for the actual output of your application, for example if you
-    // are implementing gzip, then only the compressed bytes should be sent to
-    // stdout, not any debugging messages.
-    var stdout_buffer: [1024]u8 = undefined;
-    var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const stdout_writer = &stdout_file_writer.interface;
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout = &stdout_file_writer.interface;
 
-    try fola.printAnotherMessage(stdout_writer);
+    var stderr_buffer: [4096]u8 = undefined;
+    var stderr_file_writer: std.Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+    const stderr = &stderr_file_writer.interface;
 
-    try stdout_writer.flush(); // Don't forget to flush!
+    const args = try init.minimal.args.toSlice(gpa);
+
+    if (args.len < 2) {
+        try stderr.print(
+            "Usage: fola <command> [args...]\n" ++
+                "Commands:\n" ++
+                "  run <file>       Parse and run a Fola source file\n" ++
+                "  parse <file>     Parse a Fola source file and print the AST\n" ++
+                "  --version        Show version information\n",
+            .{},
+        );
+        try stderr.flush();
+        return error.InvalidUsage;
+    }
+
+    const command = args[1];
+
+    if (std.mem.eql(u8, command, "--version")) {
+        try stdout.print("Fola compiler (using Prism {s})\n", .{prism.version()});
+        try stdout.flush();
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "parse") or std.mem.eql(u8, command, "run")) {
+        if (args.len < 3) {
+            try stderr.print("Error: {s} requires a file path\n", .{command});
+            try stderr.flush();
+            return error.InvalidUsage;
+        }
+
+        const file_path = args[2];
+        const cwd: std.Io.Dir = .cwd();
+        const source = cwd.readFileAlloc(io, file_path, gpa, .limited(10 * 1024 * 1024)) catch |err| {
+            try stderr.print("Error reading '{s}': {s}\n", .{ file_path, @errorName(err) });
+            try stderr.flush();
+            return err;
+        };
+        defer gpa.free(source);
+
+        // Parse with Prism
+        const prism_arena = prism.pm_arena_new();
+        defer prism.pm_arena_free(prism_arena);
+
+        const root = prism.parse(prism_arena, source);
+
+        // Translate to Fola AST
+        var fola_arena_impl = std.heap.ArenaAllocator.init(gpa);
+        defer fola_arena_impl.deinit();
+
+        var ctx = translator.Context.init(fola_arena_impl.allocator(), source);
+        const fola_ast = translator.translate(&ctx, root);
+
+        // Print AST
+        try stdout.print("--- Fola AST ---\n", .{});
+        try ast.print(fola_ast, stdout, 0);
+        try stdout.flush();
+        return;
+    }
+
+    try stderr.print("Unknown command: {s}\n", .{command});
+    try stderr.flush();
+    return error.InvalidUsage;
 }
 
-test "simple test" {
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(i32) = .empty;
-    defer list.deinit(gpa); // Try commenting this out and see if zig detects the memory leak!
-    try list.append(gpa, 42);
-    try std.testing.expectEqual(@as(i32, 42), list.pop());
+//------------------------------------------------------------------------------
+// Tests
+//------------------------------------------------------------------------------
+
+test "CLI argument parsing placeholder" {
+    // Real CLI tests would use std.process.Child; kept minimal for now.
+    try std.testing.expect(true);
 }
 
 test "fuzz example" {
@@ -45,8 +96,6 @@ test "fuzz example" {
 
 fn testOne(context: void, smith: *std.testing.Smith) !void {
     _ = context;
-    // Try passing `--fuzz` to `zig build test` and see if it manages to fail this test case!
-
     const gpa = std.testing.allocator;
     var list: std.ArrayList(u8) = .empty;
     defer list.deinit(gpa);
