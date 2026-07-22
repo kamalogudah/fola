@@ -14,6 +14,7 @@ Fola is a Ruby-like programming language implemented in [Zig](https://ziglang.or
 - [Architecture](#architecture)
 - [Current Status](#current-status)
 - [Prerequisites](#prerequisites)
+- [Vendored Dependencies](#vendored-dependencies)
 - [Building](#building)
 - [Testing](#testing)
 - [Project Roadmap](#project-roadmap)
@@ -100,6 +101,36 @@ Active work (see [GitHub Issues](https://github.com/kamalogudah/fola/issues)) is
 - [Zig](https://ziglang.org/download/) `0.16.0` or later
 - A C compiler toolchain (for building Prism)
 - `git` (for submodule management)
+
+---
+
+## Vendored Dependencies
+
+### Prism (`vendor/prism`)
+
+The [Prism](https://github.com/ruby/prism) Ruby parser is vendored as a **git submodule** at `vendor/prism`, pinned to the stable release **[v1.9.0](https://github.com/ruby/prism/releases/tag/v1.9.0)** (commit `c0e37816e`).
+
+After cloning, populate the submodule with:
+
+```bash
+git submodule update --init --recursive
+```
+
+Or clone and initialize submodules in a single step:
+
+```bash
+git clone --recurse-submodules https://github.com/kamalogudah/fola.git
+```
+
+To update the pinned Prism version in the future:
+
+```bash
+cd vendor/prism
+git fetch --tags
+git checkout vX.Y.Z      # choose a stable release tag
+cd ../..
+git add vendor/prism     # record the new pin
+```
 
 ---
 
