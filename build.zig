@@ -1,7 +1,9 @@
 const std = @import("std");
 
 /// Prism C source files to compile and link.
-/// These include both hand-written and template-generated sources.
+/// NOTE: diagnostic.c, json.c, node.c, prettyprint.c, serialize.c and tokens.c
+/// are ERB-template generated and do not exist in a fresh checkout. Generate
+/// them first with: `ruby vendor/prism/templates/template.rb` (see ci.yml).
 const prism_sources: []const []const u8 = &.{
     "vendor/prism/src/arena.c",
     "vendor/prism/src/buffer.c",

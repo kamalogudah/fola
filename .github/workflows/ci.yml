@@ -24,6 +24,13 @@ jobs:
         with:
           version: 0.16.0
 
+      - name: Generate Prism template sources
+        # Several prism sources (node.c, diagnostic.c, serialize.c, tokens.c,
+        # json.c, prettyprint.c, ast.h, ...) are ERB-template generated and are
+        # not committed to the prism repo. Ruby is preinstalled on GitHub runners.
+        working-directory: vendor/prism
+        run: ruby templates/template.rb
+
       - name: Build
         run: zig build
 

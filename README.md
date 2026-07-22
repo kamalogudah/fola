@@ -101,6 +101,7 @@ Active work (see [GitHub Issues](https://github.com/kamalogudah/fola/issues)) is
 - [Zig](https://ziglang.org/download/) `0.16.0` or later
 - A C compiler toolchain (for building Prism)
 - `git` (for submodule management)
+- [Ruby](https://www.ruby-lang.org/) (any recent version; only used to generate Prism's template-based C sources)
 
 ---
 
@@ -108,7 +109,12 @@ Active work (see [GitHub Issues](https://github.com/kamalogudah/fola/issues)) is
 
 ### Prism (`vendor/prism`)
 
-The [Prism](https://github.com/ruby/prism) Ruby parser is vendored as a **git submodule** at `vendor/prism`, pinned to the stable release **[v1.9.0](https://github.com/ruby/prism/releases/tag/v1.9.0)** (commit `c0e37816e`).
+The [Prism](https://github.com/ruby/prism) Ruby parser is vendored as a **git submodule** at `vendor/prism`, pinned to commit `70519ed7` on Prism's `main` branch.
+
+> **Why not a stable release tag?** Fola uses Prism's arena allocator API
+> (`pm_arena_new` / `pm_arena_free`), which only exists on Prism `main` and is
+> not part of any stable release yet (latest stable `v1.9.0` predates it).
+> Repin to a release tag once one ships with the arena API.
 
 After cloning, populate the submodule with:
 
@@ -132,6 +138,20 @@ cd ../..
 git add vendor/prism     # record the new pin
 ```
 
+### Generated Prism sources
+
+Several Prism C sources (`node.c`, `diagnostic.c`, `serialize.c`, `tokens.c`,
+`json.c`, `prettyprint.c`, `include/prism/ast.h`, ...) are **not committed** to
+the Prism repository — they are generated from ERB templates. After checking
+out (or updating) the submodule, generate them with:
+
+```bash
+ruby vendor/prism/templates/template.rb
+```
+
+This only needs a plain Ruby install (stdlib `erb`/`yaml`); CI runs the same
+command before `zig build`.
+
 ---
 
 ## Building
@@ -141,6 +161,9 @@ git add vendor/prism     # record the new pin
 git clone https://github.com/kamalogudah/fola.git
 cd fola
 git submodule update --init --recursive
+
+# Generate Prism's template-based C sources (required once per checkout)
+ruby vendor/prism/templates/template.rb
 
 # Build the fola executable
 zig build
