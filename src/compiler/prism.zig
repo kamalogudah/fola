@@ -4,6 +4,18 @@
 //! This module provides the minimal FFI surface needed to parse Ruby source
 //! into a Prism AST, inspect diagnostics, and clean up resources.
 //!
+//! The vendored Prism (see vendor/prism) uses an arena allocator: every AST
+//! node and diagnostic lives in the caller-owned `pm_arena_t` (or the parser's
+//! internal metadata arena), so there is no per-node free — all AST memory is
+//! released at once by `pm_arena_free()`. For reference, the historical C API
+//! names map onto this module as follows:
+//!
+//!   - `pm_parser_init()`        -> bound here (low-level); prefer `pm_parser_new()`
+//!   - `pm_parser_parse()`       -> `pm_parse()`
+//!   - `pm_node_destroy()`       -> removed in arena-based Prism; see `nodeDestroy()`
+//!   - `pm_diagnostic_id_human()` -> renamed upstream; see `pm_diagnostic_type()`
+//!   - `pm_node_id()`            -> struct field; see `nodeId()`
+//!
 //! References:
 //!   - https://github.com/ruby/prism
 //!   - vendor/prism/include/prism.h
@@ -22,6 +34,9 @@ pub const pm_parser_t = opaque {};
 
 /// Parsing options (encoding, command-line flags, etc.).
 pub const pm_options_t = opaque {};
+
+/// A diagnostic (error or warning) generated during parsing.
+pub const pm_diagnostic_t = opaque {};
 
 //------------------------------------------------------------------------------
 // Concrete C types
@@ -127,12 +142,41 @@ pub const pm_statements_node_t = extern struct {
     body: pm_node_list_t,
 };
 
+/// The levels of errors generated during parsing.
+pub const pm_error_level_t = enum(c_int) {
+    /// For errors that should raise a syntax error.
+    syntax = 0,
+    /// For errors that should raise an argument error.
+    argument = 1,
+    /// For errors that should raise a load error.
+    load = 2,
+};
+
+/// The levels of warnings generated during parsing.
+pub const pm_warning_level_t = enum(c_int) {
+    /// For warnings which should be emitted if $VERBOSE != nil.
+    default = 0,
+    /// For warnings which should be emitted if $VERBOSE == true.
+    verbose = 1,
+};
+
+/// Callback invoked by `pm_parser_errors_each` / `pm_parser_warnings_each`.
+pub const pm_diagnostic_callback_t = *const fn (
+    diagnostic: *const pm_diagnostic_t,
+    data: ?*anyopaque,
+) callconv(.c) void;
+
 //------------------------------------------------------------------------------
 // Version
 //------------------------------------------------------------------------------
 
 /// Returns the Prism version string (e.g. `"1.9.0"`).
 pub extern fn pm_version() [*:0]const u8;
+
+/// Return the Prism version as a Zig slice (null-terminated).
+pub fn version() [:0]const u8 {
+    return std.mem.sliceTo(pm_version(), 0);
+}
 
 //------------------------------------------------------------------------------
 // Arena
@@ -145,8 +189,38 @@ pub extern fn pm_arena_new() *pm_arena_t;
 pub extern fn pm_arena_free(arena: *pm_arena_t) void;
 
 //------------------------------------------------------------------------------
+// Options
+//------------------------------------------------------------------------------
+
+/// Allocate a new options struct with default values.
+/// Must be freed with `pm_options_free()`.
+pub extern fn pm_options_new() *pm_options_t;
+
+/// Free an options struct.
+pub extern fn pm_options_free(options: *pm_options_t) void;
+
+//------------------------------------------------------------------------------
 // Parser
 //------------------------------------------------------------------------------
+
+/// Initialize a parser in caller-provided storage.
+///
+/// LOW-LEVEL: this is Prism's internal entry point (prism/internal/parser.h).
+/// `parser` must point to storage of at least `sizeof(pm_parser_t)` bytes,
+/// a size only available from Prism's internal headers. Prefer
+/// `pm_parser_new()`, which allocates and initializes in one call.
+/// Pair with `pm_parser_cleanup()` (not `pm_parser_free()`).
+pub extern fn pm_parser_init(
+    arena: *pm_arena_t,
+    parser: *pm_parser_t,
+    source: [*]const u8,
+    size: usize,
+    options: ?*const pm_options_t,
+) void;
+
+/// Free the internal memory of a parser initialized with `pm_parser_init()`,
+/// without freeing the parser storage itself.
+pub extern fn pm_parser_cleanup(parser: *pm_parser_t) void;
 
 /// Allocate and initialize a new parser.
 /// `source` must live for the duration of the parse; `options` may be null.
@@ -157,30 +231,271 @@ pub extern fn pm_parser_new(
     options: ?*const pm_options_t,
 ) *pm_parser_t;
 
-/// Free the parser and its internal memory.
+/// Free the parser and its internal memory (including diagnostics).
+/// Does not free the arena or the AST.
 pub extern fn pm_parser_free(parser: *pm_parser_t) void;
 
-/// Parse the source and return the root node.
+/// Parse the source and return the root node. This is the function the C API
+/// historically called `pm_parser_parse()`; upstream it is simply `pm_parse()`.
+/// Prism always returns a `pm_program_node_t` root, even on syntax errors —
+/// use `success()` / `errors()` to check for parse failures.
 pub extern fn pm_parse(parser: *pm_parser_t) *pm_node_t;
 
 //------------------------------------------------------------------------------
 // Node introspection
 //------------------------------------------------------------------------------
 
-/// Return a human-readable name for a node type (e.g. `"IntegerNode"`).
+/// Return a human-readable name for a node type (the enum constant name,
+/// e.g. `"PM_INTEGER_NODE"`). Meant for debugging; not stable across
+/// Prism versions.
 pub extern fn pm_node_type(node_type: pm_node_type_t) [*:0]const u8;
+
+/// Return the human-readable type name of a node (e.g. `"PM_PROGRAM_NODE"`).
+pub fn nodeTypeName(node: *const pm_node_t) [:0]const u8 {
+    return std.mem.sliceTo(pm_node_type(node.type), 0);
+}
+
+/// Return the unique identifier of a node. This is the Zig equivalent of the
+/// historical `pm_node_id()` accessor: in the current C API the identifier is
+/// the public `node_id` field of `pm_node_t`, deterministic based on the
+/// source and unique across parses of the same source.
+pub fn nodeId(node: *const pm_node_t) u32 {
+    return node.node_id;
+}
+
+/// Destroy an individual AST node.
+///
+/// In arena-based Prism every node is owned by the `pm_arena_t` passed to the
+/// parser and cannot be freed individually, so this is a documented no-op
+/// kept for parity with the historical `pm_node_destroy()` C API. All AST
+/// memory is released at once by `pm_arena_free()`.
+pub fn nodeDestroy(node: *pm_node_t) void {
+    _ = node;
+}
+
+//------------------------------------------------------------------------------
+// Diagnostics (raw C API)
+//------------------------------------------------------------------------------
+
+/// Returns the number of errors recorded by the parser.
+pub extern fn pm_parser_errors_size(parser: *const pm_parser_t) usize;
+
+/// Returns the number of warnings recorded by the parser.
+pub extern fn pm_parser_warnings_size(parser: *const pm_parser_t) usize;
+
+/// Invoke `callback` once for each error recorded by the parser.
+pub extern fn pm_parser_errors_each(
+    parser: *const pm_parser_t,
+    callback: pm_diagnostic_callback_t,
+    data: ?*anyopaque,
+) void;
+
+/// Invoke `callback` once for each warning recorded by the parser.
+pub extern fn pm_parser_warnings_each(
+    parser: *const pm_parser_t,
+    callback: pm_diagnostic_callback_t,
+    data: ?*anyopaque,
+) void;
+
+/// Return the human-readable name of the diagnostic's ID (e.g.
+/// `"def_endless_setter"`). This supersedes the historical
+/// `pm_diagnostic_id_human()` C API, which upstream renamed and made
+/// internal. Meant for debugging and error reporting, not programmatic
+/// checks. Static storage; do not free.
+pub extern fn pm_diagnostic_type(diagnostic: *const pm_diagnostic_t) [*:0]const u8;
+
+/// Return the human-readable message of the diagnostic.
+pub extern fn pm_diagnostic_message(diagnostic: *const pm_diagnostic_t) [*:0]const u8;
+
+/// Return the source location of the diagnostic.
+pub extern fn pm_diagnostic_location(diagnostic: *const pm_diagnostic_t) pm_location_t;
+
+/// Return the error level of the diagnostic. Only meaningful for diagnostics
+/// obtained via `errors()` / `pm_parser_errors_each()`.
+pub extern fn pm_diagnostic_error_level(diagnostic: *const pm_diagnostic_t) pm_error_level_t;
+
+/// Return the warning level of the diagnostic. Only meaningful for
+/// diagnostics obtained via `warnings()` / `pm_parser_warnings_each()`.
+pub extern fn pm_diagnostic_warning_level(diagnostic: *const pm_diagnostic_t) pm_warning_level_t;
+
+//------------------------------------------------------------------------------
+// Error-handling wrappers
+//------------------------------------------------------------------------------
+
+/// A snapshot of a parser diagnostic, safe to use after the parser is freed.
+///
+/// `message` is owned by the allocator passed to `errors()` / `warnings()` /
+/// `parseChecked()`; free the whole list with `freeDiagnostics()`.
+pub const Diagnostic = struct {
+    /// Human-readable diagnostic ID (e.g. `"def_endless_setter"`).
+    /// Static C storage; always valid, do not free.
+    id: [:0]const u8,
+    /// Formatted human-readable message. Owned by the caller.
+    message: [:0]u8,
+    /// Byte range of the offending source.
+    location: pm_location_t,
+    /// Severity level (error or warning level, depending on origin).
+    level: Level,
+
+    pub const Level = union(enum) {
+        err: pm_error_level_t,
+        warn: pm_warning_level_t,
+    };
+};
+
+/// Return the number of errors recorded by the parser.
+pub fn errorCount(parser: *const pm_parser_t) usize {
+    return pm_parser_errors_size(parser);
+}
+
+/// Return the number of warnings recorded by the parser.
+pub fn warningCount(parser: *const pm_parser_t) usize {
+    return pm_parser_warnings_size(parser);
+}
+
+/// Return true if the parser recorded no errors.
+pub fn success(parser: *const pm_parser_t) bool {
+    return errorCount(parser) == 0;
+}
+
+/// Collect the parser's errors into an owned snapshot list.
+/// Free the result with `freeDiagnostics()`.
+pub fn errors(allocator: std.mem.Allocator, parser: *const pm_parser_t) std.mem.Allocator.Error![]Diagnostic {
+    return collectDiagnostics(allocator, parser, .err);
+}
+
+/// Collect the parser's warnings into an owned snapshot list.
+/// Free the result with `freeDiagnostics()`.
+pub fn warnings(allocator: std.mem.Allocator, parser: *const pm_parser_t) std.mem.Allocator.Error![]Diagnostic {
+    return collectDiagnostics(allocator, parser, .warn);
+}
+
+/// Free a diagnostic list returned by `errors()` / `warnings()` (including
+/// every owned message) plus the list storage itself.
+pub fn freeDiagnostics(allocator: std.mem.Allocator, diags: []Diagnostic) void {
+    for (diags) |diag| allocator.free(diag.message);
+    allocator.free(diags);
+}
+
+/// The result of `parseChecked()`: the AST root plus owned diagnostics.
+///
+/// `root` is owned by the Prism arena passed to `parseChecked()` and stays
+/// valid until `pm_arena_free()`. `errors` and `warnings` are owned by the
+/// caller; release them with `deinit()`.
+pub const ParseReport = struct {
+    root: *pm_node_t,
+    errors: []Diagnostic,
+    warnings: []Diagnostic,
+
+    /// True when the parse produced no errors.
+    pub fn success(self: ParseReport) bool {
+        return self.errors.len == 0;
+    }
+
+    /// Free the owned diagnostic lists.
+    pub fn deinit(self: *ParseReport, allocator: std.mem.Allocator) void {
+        freeDiagnostics(allocator, self.errors);
+        freeDiagnostics(allocator, self.warnings);
+        self.* = undefined;
+    }
+};
+
+/// Parse a Ruby source string and report diagnostics.
+///
+/// The AST is owned by `arena` (free with `pm_arena_free()`); `source` must
+/// outlive the parse. The returned diagnostics are snapshots owned by
+/// `allocator` and remain valid after the parser is freed — call
+/// `report.deinit(allocator)` when done.
+pub fn parseChecked(
+    arena: *pm_arena_t,
+    source: []const u8,
+    allocator: std.mem.Allocator,
+) std.mem.Allocator.Error!ParseReport {
+    const parser = pm_parser_new(arena, source.ptr, source.len, null);
+    defer pm_parser_free(parser);
+
+    const root = pm_parse(parser);
+
+    // Diagnostics live in the parser's internal metadata arena, so snapshot
+    // them before `pm_parser_free()` runs.
+    const errs = try errors(allocator, parser);
+    errdefer freeDiagnostics(allocator, errs);
+
+    const warns = try warnings(allocator, parser);
+
+    return .{ .root = root, .errors = errs, .warnings = warns };
+}
+
+const DiagnosticKind = enum { err, warn };
+
+const CollectContext = struct {
+    allocator: std.mem.Allocator,
+    kind: DiagnosticKind,
+    list: std.ArrayList(Diagnostic),
+    failed: bool,
+};
+
+fn collectDiagnostics(
+    allocator: std.mem.Allocator,
+    parser: *const pm_parser_t,
+    kind: DiagnosticKind,
+) std.mem.Allocator.Error![]Diagnostic {
+    var ctx: CollectContext = .{
+        .allocator = allocator,
+        .kind = kind,
+        .list = .empty,
+        .failed = false,
+    };
+
+    switch (kind) {
+        .err => pm_parser_errors_each(parser, collectOne, &ctx),
+        .warn => pm_parser_warnings_each(parser, collectOne, &ctx),
+    }
+
+    if (ctx.failed) {
+        for (ctx.list.items) |diag| allocator.free(diag.message);
+        ctx.list.deinit(allocator);
+        return error.OutOfMemory;
+    }
+
+    return ctx.list.toOwnedSlice(allocator);
+}
+
+fn collectOne(diagnostic: *const pm_diagnostic_t, data: ?*anyopaque) callconv(.c) void {
+    const ctx: *CollectContext = @ptrCast(@alignCast(data orelse return));
+    if (ctx.failed) return;
+
+    const message = std.mem.sliceTo(pm_diagnostic_message(diagnostic), 0);
+    const owned_message = ctx.allocator.dupeZ(u8, message) catch {
+        ctx.failed = true;
+        return;
+    };
+
+    const level: Diagnostic.Level = switch (ctx.kind) {
+        .err => .{ .err = pm_diagnostic_error_level(diagnostic) },
+        .warn => .{ .warn = pm_diagnostic_warning_level(diagnostic) },
+    };
+
+    ctx.list.append(ctx.allocator, .{
+        .id = std.mem.sliceTo(pm_diagnostic_type(diagnostic), 0),
+        .message = owned_message,
+        .location = pm_diagnostic_location(diagnostic),
+        .level = level,
+    }) catch {
+        ctx.allocator.free(owned_message);
+        ctx.failed = true;
+    };
+}
 
 //------------------------------------------------------------------------------
 // Convenience helpers
 //------------------------------------------------------------------------------
 
-/// Return the Prism version as a Zig slice (null-terminated).
-pub fn version() [:0]const u8 {
-    return std.mem.sliceTo(pm_version(), 0);
-}
-
 /// Parse a Ruby source string and return the root AST node.
 /// The caller owns the arena and must call `pm_arena_free()` when done.
+///
+/// Note: this discards diagnostics. Prefer `parseChecked()` when parse
+/// errors must be detected and reported.
 pub fn parse(arena: *pm_arena_t, source: []const u8) *pm_node_t {
     const parser = pm_parser_new(arena, source.ptr, source.len, null);
     defer pm_parser_free(parser);
@@ -211,3 +526,93 @@ test "parse simple integer literal" {
     try std.testing.expect(node_type_name.len > 0);
 }
 
+test "parseChecked succeeds on valid source" {
+    const arena = pm_arena_new();
+    defer pm_arena_free(arena);
+
+    // `puts 1` produces neither errors nor warnings.
+    var report = try parseChecked(arena, "puts 1", std.testing.allocator);
+    defer report.deinit(std.testing.allocator);
+
+    try std.testing.expect(report.success());
+    try std.testing.expectEqual(@as(usize, 0), report.errors.len);
+    try std.testing.expectEqual(@as(usize, 0), report.warnings.len);
+    try std.testing.expectEqual(PM_PROGRAM_NODE, report.root.type);
+    try std.testing.expectEqualStrings("PM_PROGRAM_NODE", nodeTypeName(report.root));
+}
+
+test "parseChecked collects syntax errors" {
+    const arena = pm_arena_new();
+    defer pm_arena_free(arena);
+
+    const source = "def foo";
+    var report = try parseChecked(arena, source, std.testing.allocator);
+    defer report.deinit(std.testing.allocator);
+
+    // Prism still produces a (partial) AST, but records errors.
+    try std.testing.expect(!report.success());
+    try std.testing.expect(report.errors.len > 0);
+
+    const diag = report.errors[0];
+    try std.testing.expect(diag.id.len > 0);
+    try std.testing.expect(diag.message.len > 0);
+    // EOF diagnostics point one past the last byte (start == source.len).
+    try std.testing.expect(diag.location.start <= source.len);
+    try std.testing.expect(diag.level == .err);
+}
+
+test "node ids are unique per node" {
+    const arena = pm_arena_new();
+    defer pm_arena_free(arena);
+
+    const root = parse(arena, "1; 2");
+    try std.testing.expectEqual(PM_PROGRAM_NODE, root.type);
+
+    const program: *pm_program_node_t = @ptrCast(@alignCast(root));
+    const statements = program.statements orelse return error.TestUnexpectedResult;
+    try std.testing.expect(statements.body.size >= 2);
+
+    const first = statements.body.nodes.?[0];
+    const second = statements.body.nodes.?[1];
+    try std.testing.expect(nodeId(first) != nodeId(second));
+}
+
+test "nodeDestroy is a safe no-op under arena allocation" {
+    const arena = pm_arena_new();
+    defer pm_arena_free(arena);
+
+    const root = parse(arena, "42");
+    nodeDestroy(root);
+
+    // The node remains fully usable: memory is owned by the arena.
+    try std.testing.expectEqual(PM_PROGRAM_NODE, root.type);
+    try std.testing.expectEqualStrings("PM_PROGRAM_NODE", nodeTypeName(root));
+}
+
+test "errors and warnings wrappers on a live parser" {
+    const arena = pm_arena_new();
+    defer pm_arena_free(arena);
+
+    const source = "1 +";
+    const parser = pm_parser_new(arena, source.ptr, source.len, null);
+    defer pm_parser_free(parser);
+
+    _ = pm_parse(parser);
+
+    try std.testing.expect(!success(parser));
+    try std.testing.expect(errorCount(parser) > 0);
+
+    const errs = try errors(std.testing.allocator, parser);
+    defer freeDiagnostics(std.testing.allocator, errs);
+    try std.testing.expect(errs.len == errorCount(parser));
+    try std.testing.expect(errs[0].message.len > 0);
+
+    const warns = try warnings(std.testing.allocator, parser);
+    defer freeDiagnostics(std.testing.allocator, warns);
+    try std.testing.expect(warns.len == warningCount(parser));
+}
+
+test "options lifecycle" {
+    const options = pm_options_new();
+    pm_options_free(options);
+}
