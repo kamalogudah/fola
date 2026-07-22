@@ -142,6 +142,61 @@ pub const pm_statements_node_t = extern struct {
     body: pm_node_list_t,
 };
 
+/// An arbitrary-sized integer (from prism/integer.h). If `length == 0`, the
+/// value fits in a `u32` and lives in `value`.
+pub const pm_integer_t = extern struct {
+    /// Number of allocated words; 0 when the value fits into `value`.
+    length: usize,
+    /// Heap words for big integers; null when `length == 0`.
+    values: ?[*]u32,
+    /// Embedded value for small integers.
+    value: u32,
+    /// Whether the integer is negative.
+    negative: bool,
+};
+
+/// IntegerNode — an integer literal.
+pub const pm_integer_node_t = extern struct {
+    base: pm_node_t,
+    value: pm_integer_t,
+};
+
+/// ArgumentsNode — the arguments of a method call.
+pub const pm_arguments_node_t = extern struct {
+    base: pm_node_t,
+    arguments: pm_node_list_t,
+};
+
+/// CallNode — a method call. Binary operators like `1 + 2` are represented
+/// as a call to `:+` on the receiver (the historical `PM_BINARY_NODE` was
+/// removed upstream in favor of this).
+pub const pm_call_node_t = extern struct {
+    base: pm_node_t,
+    receiver: ?*pm_node_t,
+    call_operator_loc: pm_location_t,
+    name: pm_constant_id_t,
+    message_loc: pm_location_t,
+    opening_loc: pm_location_t,
+    arguments: ?*pm_arguments_node_t,
+    closing_loc: pm_location_t,
+    equal_loc: pm_location_t,
+    block: ?*pm_node_t,
+};
+
+/// Return the value of an IntegerNode as a `u32`, or null if the node is not
+/// an integer or its value does not fit into a `u32`.
+pub fn integerValue(node: *const pm_node_t) ?u32 {
+    if (node.type != PM_INTEGER_NODE) return null;
+    const integer: *const pm_integer_node_t = @ptrCast(@alignCast(node));
+    if (integer.value.length != 0) return null; // Big integer.
+    return integer.value.value;
+}
+
+/// Return the source slice covered by a location.
+pub fn slice(source: []const u8, location: pm_location_t) []const u8 {
+    return source[location.start .. location.start + location.length];
+}
+
 /// The levels of errors generated during parsing.
 pub const pm_error_level_t = enum(c_int) {
     /// For errors that should raise a syntax error.
@@ -615,4 +670,51 @@ test "errors and warnings wrappers on a live parser" {
 test "options lifecycle" {
     const options = pm_options_new();
     pm_options_free(options);
+}
+
+test "end-to-end: parse and walk '1 + 2'" {
+    const arena = pm_arena_new();
+    defer pm_arena_free(arena);
+
+    const source = "1 + 2";
+    var report = try parseChecked(arena, source, std.testing.allocator);
+    defer report.deinit(std.testing.allocator);
+
+    // The parse succeeds with no syntax errors.
+    try std.testing.expect(report.success());
+
+    // The root is a ProgramNode.
+    const root = report.root;
+    try std.testing.expectEqual(PM_PROGRAM_NODE, root.type);
+
+    // ProgramNode -> StatementsNode with a single statement.
+    const program: *pm_program_node_t = @ptrCast(@alignCast(root));
+    const statements = program.statements orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(PM_STATEMENTS_NODE, statements.base.type);
+    try std.testing.expectEqual(@as(usize, 1), statements.body.size);
+
+    // The statement is the `+` operation. Vendored Prism (v1.x) represents
+    // binary operators as a CallNode (the historical PM_BINARY_NODE was
+    // removed upstream): receiver `1`, message `+`, arguments `[2]`.
+    const stmt = statements.body.nodes.?[0];
+    try std.testing.expectEqual(PM_CALL_NODE, stmt.type);
+
+    const call: *pm_call_node_t = @ptrCast(@alignCast(stmt));
+    try std.testing.expectEqualStrings("+", slice(source, call.message_loc));
+
+    // Left child: IntegerNode with value 1.
+    const receiver = call.receiver orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(PM_INTEGER_NODE, receiver.type);
+    try std.testing.expectEqual(@as(?u32, 1), integerValue(receiver));
+
+    // Right child: a single IntegerNode argument with value 2.
+    const arguments = call.arguments orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), arguments.arguments.size);
+    const argument = arguments.arguments.nodes.?[0];
+    try std.testing.expectEqual(PM_INTEGER_NODE, argument.type);
+    try std.testing.expectEqual(@as(?u32, 2), integerValue(argument));
+
+    // Cleanup is handled by the defers above: report.deinit() frees the
+    // diagnostic snapshots and pm_arena_free() frees the entire AST. The
+    // testing allocator reports any leak as a test failure.
 }
