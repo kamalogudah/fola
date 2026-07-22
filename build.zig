@@ -60,6 +60,27 @@ pub fn build(b: *std.Build) void {
     // target and optimize options) will be listed when running `zig build --help`
     // in this directory.
 
+    // Compile Prism's C sources exactly once into a reusable static library
+    // (zig-out/lib/libprism.a) that every consumer below links against,
+    // instead of recompiling the same sources into each module.
+    const prism_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        // Prism is a C library; we need libc linked.
+        .link_libc = true,
+    });
+    prism_mod.addCSourceFiles(.{
+        .files = prism_sources,
+        .flags = prism_cflags,
+    });
+    prism_mod.addIncludePath(b.path("vendor/prism/include"));
+    const prism_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "prism",
+        .root_module = prism_mod,
+    });
+    b.installArtifact(prism_lib);
+
     // This creates a module, which represents a collection of source files alongside
     // some compilation options, such as optimization mode and linked system libraries.
     // Zig modules are the preferred way of making Zig code available to consumers.
@@ -85,11 +106,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
-    // Compile and link Prism parser sources into the library module.
-    mod.addCSourceFiles(.{
-        .files = prism_sources,
-        .flags = prism_cflags,
-    });
+    // Link the shared Prism static library; the include path is needed here
+    // too so that `@cImport(@cInclude("prism.h"))` resolves in this module.
+    mod.linkLibrary(prism_lib);
     mod.addIncludePath(b.path("vendor/prism/include"));
 
     // Here we define an executable. An executable needs to have a root module
@@ -207,7 +226,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .link_libc = true,
     });
-    prism_test_mod.addCSourceFiles(.{ .files = prism_sources, .flags = prism_cflags });
+    prism_test_mod.linkLibrary(prism_lib);
     prism_test_mod.addIncludePath(b.path("vendor/prism/include"));
     const prism_tests = b.addTest(.{ .root_module = prism_test_mod });
     const run_prism_tests = b.addRunArtifact(prism_tests);
@@ -224,7 +243,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .link_libc = true,
     });
-    translator_test_mod.addCSourceFiles(.{ .files = prism_sources, .flags = prism_cflags });
+    translator_test_mod.linkLibrary(prism_lib);
     translator_test_mod.addIncludePath(b.path("vendor/prism/include"));
     const translator_tests = b.addTest(.{ .root_module = translator_test_mod });
     const run_translator_tests = b.addRunArtifact(translator_tests);
