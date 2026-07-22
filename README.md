@@ -1,5 +1,7 @@
 # Fola
 
+[![CI](https://github.com/kamalogudah/fola/actions/workflows/ci.yml/badge.svg)](https://github.com/kamalogudah/fola/actions/workflows/ci.yml)
+
 Fola is a Ruby-like programming language implemented in [Zig](https://ziglang.org/), leveraging [Prism](https://github.com/ruby/prism) (a Ruby parser written in C) for parsing via Zig's C interoperability.
 
 > **Status**: Early development. The project is currently a Zig scaffold. The compiler pipeline, AST, translator, and VM are being built incrementally over a 48-week roadmap.
