@@ -4,13 +4,14 @@
 
 Fola is a Ruby-like programming language implemented in [Zig](https://ziglang.org/), leveraging [Prism](https://github.com/ruby/prism) (a Ruby parser written in C) for parsing via Zig's C interoperability.
 
-> **Status**: Early development. The project is currently a Zig scaffold. The compiler pipeline, AST, translator, and VM are being built incrementally over a 48-week roadmap.
+> **Status**: Early development (Milestone 1: Foundation & Parsing). Source text parses through Prism into a printable Fola AST; the translator, type checker, bytecode compiler, and VM are being built incrementally over a 48-week roadmap.
 
 ---
 
 ## Table of Contents
 
 - [Overview](#overview)
+- [Getting Started](#getting-started)
 - [Architecture](#architecture)
 - [Current Status](#current-status)
 - [Prerequisites](#prerequisites)
@@ -41,7 +42,63 @@ Fola aims to combine the expressive, developer-friendly syntax of Ruby with the 
 
 ---
 
+## Getting Started
+
+From zero to a passing test suite in a few minutes. For the full guide with
+platform-specific notes and troubleshooting, see
+[docs/getting-started.md](docs/getting-started.md).
+
+### Prerequisites
+
+- [Zig](https://ziglang.org/download/) `0.16.0` or later
+- `git` (for submodule management)
+- [Ruby](https://www.ruby-lang.org/) — any recent version; used once to generate Prism's template-based C sources
+- No separate C toolchain needed — Zig's bundled clang compiles Prism's C sources
+
+### Clone, build, test
+
+```bash
+# 1. Clone with the Prism submodule
+git clone --recurse-submodules https://github.com/kamalogudah/fola.git
+cd fola
+
+# 2. Generate Prism's template-based C sources (once per checkout)
+ruby vendor/prism/templates/template.rb
+
+# 3. Build
+zig build
+
+# 4. Run the test suite
+zig build test
+
+# 5. Say hello
+zig build run -- --version    # => Fola compiler (using Prism 1.9.0)
+```
+
+### Your first parse
+
+```bash
+echo '42' > hello.fola
+zig build run -- parse hello.fola
+# => --- Fola AST ---
+# => Integer(42)
+```
+
+Or run the first parse test directly (it lives in `src/compiler/prism.zig`,
+reusing the `libprism.a` produced by `zig build`):
+
+```bash
+zig test src/compiler/prism.zig -I vendor/prism/include -L zig-out/lib -lprism -lc \
+  --test-filter "end-to-end: parse and walk '1 + 2'"
+```
+
+---
+
 ## Architecture
+
+> For the full architecture overview — compiler pipeline diagram with
+> per-stage status, memory model, module map, and build graph — see
+> [docs/architecture.md](docs/architecture.md).
 
 ```
 +-------------------------------------------------------------+
@@ -81,27 +138,28 @@ Fola aims to combine the expressive, developer-friendly syntax of Ruby with the 
 
 ## Current Status
 
-The project is in its earliest phase. `build.zig` produces a `fola` executable and library module, but the runtime does not yet parse or execute Ruby-like code. Current scaffolding includes:
+The project is in its first milestone (Foundation & Parsing). The pipeline runs from source text to a printed Fola AST, but does not yet execute code. What exists today:
 
-- `src/main.zig` — CLI entry point (placeholder)
-- `src/root.zig` — Library exports (placeholder)
-- `build.zig` — Zig build configuration
+- `src/compiler/prism.zig` — C bindings for the Prism core API: parsing, diagnostics, node introspection (see [docs/prism-bindings.md](docs/prism-bindings.md))
+- `src/compiler/ast.zig` — Fola AST node definitions (arena-allocated tagged unions) with a pretty-printer
+- `src/compiler/translator.zig` — Prism-to-Fola AST translator (**partial**: literals and simple structure translate; some node kinds are placeholders)
+- `src/main.zig` — CLI with `parse <file>` (prints the Fola AST) and `--version`
+- `build.zig` — compiles Prism once into `libprism.a`, plus the `fola` executable and `libfola.a`
 
 Active work (see [GitHub Issues](https://github.com/kamalogudah/fola/issues)) is focused on:
 
-1. Integrating Prism as a `vendor/prism` git submodule
-2. Writing Zig C bindings for the Prism core API
-3. Designing the Fola AST with arena allocation
-4. Building the Prism-to-Fola AST translator
+1. Completing the Prism-to-Fola AST translator
+2. Designing the optional type checker
+3. Defining the bytecode instruction set
 
 ---
 
 ## Prerequisites
 
-- [Zig](https://ziglang.org/download/) `0.16.0` or later
-- A C compiler toolchain (for building Prism)
-- `git` (for submodule management)
-- [Ruby](https://www.ruby-lang.org/) (any recent version; only used to generate Prism's template-based C sources)
+See [Getting Started](#getting-started) above for the short list, or
+[docs/getting-started.md](docs/getting-started.md) for platform-specific
+install instructions. In brief: Zig `0.16.0+`, `git`, and any recent Ruby —
+Zig's bundled clang compiles Prism, so no separate C toolchain is required.
 
 ---
 
@@ -156,16 +214,11 @@ command before `zig build`.
 
 ## Building
 
+After completing the [Getting Started](#getting-started) steps (clone,
+submodules, template generation):
+
 ```bash
-# Clone with Prism submodule
-git clone https://github.com/kamalogudah/fola.git
-cd fola
-git submodule update --init --recursive
-
-# Generate Prism's template-based C sources (required once per checkout)
-ruby vendor/prism/templates/template.rb
-
-# Build the fola executable
+# Build the fola executable (also libprism.a and libfola.a)
 zig build
 
 # Run the executable
@@ -192,14 +245,31 @@ zig build -Dtarget=aarch64-macos
 Fola uses Zig's built-in test runner. Tests are written inline within source files.
 
 ```bash
-# Run all tests
+# Run all tests (five test binaries: library, CLI, prism, ast, translator)
 zig build test
 
 # Run with leak detection
 zig build test -Doptimize=Debug
 
+# Verbose summary
+zig build test --summary all
+
 # Fuzz testing (experimental)
 zig build test --fuzz
+```
+
+### Running a single test file
+
+The parser tests in `src/compiler/prism.zig` can be run standalone, reusing
+the `libprism.a` produced by `zig build`:
+
+```bash
+# All Prism binding tests
+zig test src/compiler/prism.zig -I vendor/prism/include -L zig-out/lib -lprism -lc
+
+# One named test
+zig test src/compiler/prism.zig -I vendor/prism/include -L zig-out/lib -lprism -lc \
+  --test-filter "parse simple integer literal"
 ```
 
 ---
@@ -253,8 +323,8 @@ fola/
 │   │
 │   ├── compiler/                # Compiler pipeline
 │   │   ├── prism.zig            # Prism C bindings
-│   │   ├── ast.zig              # AST definitions (planned)
-│   │   ├── translator.zig       # Prism -> Fola AST (planned)
+│   │   ├── ast.zig              # AST definitions
+│   │   ├── translator.zig       # Prism -> Fola AST (partial)
 │   │   ├── type_checker.zig     # Optional type checking (planned)
 │   │   ├── bytecode.zig         # Bytecode definitions (planned)
 │   │   ├── compiler.zig         # AST -> Bytecode (planned)
@@ -281,6 +351,9 @@ fola/
 │
 ├── test/                        # Test suites
 ├── docs/                        # Documentation
+│   ├── getting-started.md       # Dev environment setup guide
+│   ├── architecture.md          # Compiler pipeline overview
+│   └── prism-bindings.md        # Prism binding layer design & API
 ├── tools/                       # Package manager (folagem)
 └── vendor/
     └── prism/                   # Prism parser submodule

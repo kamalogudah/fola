@@ -1,0 +1,214 @@
+# Fola Architecture Overview
+
+Fola is a Ruby-like language implemented in Zig. It does not write its own
+parser: it reuses [Prism](https://github.com/ruby/prism) — the Ruby parser
+maintained by the Ruby core team, written in C99 — through Zig's C
+interoperability, and builds its own compiler pipeline on top of Prism's AST.
+
+This document describes the target pipeline, what is implemented today, and
+how the pieces fit together.
+
+---
+
+## Compiler pipeline
+
+```
+            +-------------------+
+            |  Fola source file |
+            |    (*.fola)       |
+            +---------+---------+
+                      |
+                      v
++--------------------------------------------+
+| 1. Prism parser          (C, vendored)     |
+|    vendor/prism -> libprism.a              |
+|    Produces a Prism AST (pm_node_t tree)   |
+|    in a caller-owned arena, plus           |
+|    error/warning diagnostics.              |
++---------+----------------------------------+
+          |  src/compiler/prism.zig  (FFI bindings)
+          v
++--------------------------------------------+
+| 2. Fola translator       (Zig)             |
+|    src/compiler/translator.zig             |
+|    Walks the Prism AST and builds the      |
+|    Fola AST (tagged-union nodes).          |
++---------+----------------------------------+
+          |
+          v
++--------------------------------------------+
+| 3. Fola AST              (Zig)             |
+|    src/compiler/ast.zig                    |
+|    Simplified, typed tree; arena-allocated;|
+|    carries source locations for errors.    |
++---------+----------------------------------+
+          |
+          v
++--------------------------------------------+
+| 4. Type checker          (planned, opt-in) |
+|    Gradual typing: annotations where you   |
+|    want them, inference where you don't.   |
++---------+----------------------------------+
+          |
+          v
++--------------------------------------------+
+| 5. Bytecode compiler     (planned)         |
+|    Emits a custom stack-based instruction  |
+|    set (40+ opcodes), then optimizes it.   |
++---------+----------------------------------+
+          |
+          v
++--------------------------------------------+
+| 6. VM / runtime          (planned)         |
+|    Executes bytecode: mark-and-sweep GC,   |
+|    inline caches, FFI hooks, threading.    |
++--------------------------------------------+
+```
+
+### Stage status
+
+| Stage | Module | Status |
+|-------|--------|--------|
+| 1. Prism parser | `vendor/prism` (C) | **Implemented** — compiled once into `libprism.a` |
+| 1a. FFI bindings | `src/compiler/prism.zig` | **Implemented** — parse, diagnostics, node introspection; see [prism-bindings.md](prism-bindings.md) |
+| 2. Translator | `src/compiler/translator.zig` | **Partial** — literals, variables, and simple structure translate; some node kinds (e.g. call sites) still use placeholder offsets and fall back to `NoOp` when unknown |
+| 3. Fola AST | `src/compiler/ast.zig` | **Implemented** — full node set, arena wrapper, pretty-printer |
+| 4. Type checker | `src/compiler/type_checker.zig` | Planned |
+| 5. Bytecode compiler | `src/compiler/bytecode.zig`, `compiler.zig`, `optimizer.zig` | Planned |
+| 6. VM / runtime | `src/vm/*` | Planned |
+
+---
+
+## Why these design decisions
+
+| Decision | Rationale |
+|----------|-----------|
+| Ruby-like syntax | Familiar, expressive, optimized for developer happiness |
+| Zig as host | Zero-cost abstractions, explicit memory control, first-class C FFI, cross-compilation |
+| Prism for parsing | Battle-tested, tracks Ruby's evolving grammar, maintained by the Ruby core team — Fola inherits correct Ruby syntax handling for free |
+| Arena allocation for the AST | Parse trees are freed wholesale (`pm_arena_free` / `ArenaAllocator.deinit`); no per-node lifetime tracking, no GC pressure during compilation |
+| Bytecode VM | Balance between compilation speed and runtime performance; a stack-based instruction set keeps the compiler simple |
+| Optional gradual typing | Type annotations where you want them, inference where you don't |
+
+---
+
+## Memory model
+
+Two arenas, two lifetimes — no individual node is ever freed:
+
+```
+  pm_arena_t (Prism, C)                    std.heap.ArenaAllocator (Zig)
+  +------------------------------+         +------------------------------+
+  | Prism AST nodes              |         | Fola AST nodes               |
+  | (pm_node_t tree)             |  walk   | (ast.Node tagged unions)     |
+  | created by pm_parse()        | ------->| created by translator        |
+  +------------------------------+         +------------------------------+
+  freed at once by:                        freed at once by:
+  pm_arena_free(arena)                     arena_impl.deinit()
+```
+
+- The **Prism arena** owns every node of the Prism parse tree. It is created
+  with `pm_arena_new()` before parsing and released with `pm_arena_free()`
+  afterwards. There is intentionally no per-node destroy (the historical
+  `pm_node_destroy()` API is a documented no-op in the binding layer).
+- **Parser-internal memory** (including live diagnostics) is released by
+  `pm_parser_free()`. Because diagnostics die with the parser, the binding
+  layer *snapshots* them into caller-owned `Diagnostic` structs before the
+  parser is freed — those snapshots use a plain Zig allocator and are freed
+  with `freeDiagnostics()` / `ParseReport.deinit()`.
+- The **Fola arena** owns the translated AST. `ast.AstArena` is a thin
+  wrapper over `std.mem.Allocator` (usually an `ArenaAllocator`) that panics
+  on OOM, since a compiler that cannot allocate cannot proceed anyway.
+- The **source buffer** must outlive both arenas: Prism locations are byte
+  offsets into it, and the translator slices names/literals directly out of
+  it without copying.
+
+---
+
+## Module map
+
+```
+fola/
+├── build.zig                     # Build graph: libprism.a, fola module, CLI, tests
+├── src/
+│   ├── main.zig                  # CLI entry point: `fola parse`, `fola run`, `--version`
+│   ├── root.zig                  # Library root; re-exports prism / ast / translator
+│   └── compiler/
+│       ├── prism.zig             # C bindings for Prism (FFI layer)
+│       ├── ast.zig               # Fola AST node definitions + pretty-printer
+│       ├── translator.zig        # Prism AST -> Fola AST
+│       ├── type_checker.zig      # (planned)
+│       ├── bytecode.zig          # (planned)
+│       ├── compiler.zig          # (planned) AST -> bytecode
+│       └── optimizer.zig         # (planned)
+│   ├── vm/                       # (planned) VM core, values, objects, GC, frames
+│   ├── stdlib/                   # (planned) Zig-implemented stdlib pieces
+│   ├── tools/                    # (planned) REPL, debugger, profiler
+│   └── util/                     # (planned) string interner, error reporter
+├── stdlib/                       # (planned) Fola-source stdlib: folaspec, folaweb, foladb, folacli
+├── docs/                         # This documentation
+└── vendor/
+    └── prism/                    # Prism parser (git submodule, pinned)
+```
+
+### Planned bytecode instruction set (40+ opcodes)
+
+- **Stack**: `PUSH_CONST`, `PUSH_LOCAL`, `POP`, `DUP`, `SWAP`
+- **Arithmetic**: `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `POW`
+- **Comparison**: `EQ`, `NEQ`, `LT`, `GT`, `LEQ`, `GEQ`
+- **Control flow**: `JUMP`, `JUMP_IF_FALSE`, `RETURN`
+- **Calls**: `CALL`, `YIELD`, `RETURN_BLOCK`
+- **Variables**: `SET_LOCAL`, `GET_IVAR`, `SET_IVAR`
+
+---
+
+## Build graph
+
+`build.zig` compiles Prism's C sources **exactly once** into a static library
+that every Zig consumer links, instead of recompiling C per module:
+
+```
+vendor/prism/src/*.c
+        |
+        v
+  libprism.a  (static, C99, -DPRISM_EXPORT_SYMBOLS)
+        |
+        +-------------------+-------------------+
+        |                   |                   |
+        v                   v                   v
+  fola module         fola CLI            test binaries
+  (src/root.zig)      (src/main.zig)      (per-module: root, main,
+        |             zig-out/bin/fola     prism, ast, translator)
+        v
+  libfola.a (static, for native embedding)
+```
+
+- `zig build` — builds all three artifacts into `zig-out/`
+- `zig build run` — builds and runs the CLI (args after `--` are forwarded)
+- `zig build test` — runs five test binaries in parallel: the library module
+  tests, the CLI module tests, and one test binary each for `prism.zig`,
+  `ast.zig`, and `translator.zig`
+
+---
+
+## Toolchain layers (target state)
+
+```
++-------------------------------------------------------------+
+|                    Fola Toolchain                           |
++-------------------------------------------------------------+
+|  folac (compiler)  |  fola (interpreter/VM)  |  fola-test   |
++-------------------------------------------------------------+
+|                    Standard Library                         |
+|  Core | Collections | IO | Net | Crypto | JSON | Regex      |
++-------------------------------------------------------------+
+|                    Runtime / VM                             |
+|  GC | JIT | FFI | Threading | Error Handling                |
++-------------------------------------------------------------+
+|                    Compiler Pipeline                        |
+|  Prism Parser -> Fola AST -> Type Checker -> Bytecode -> VM |
++-------------------------------------------------------------+
+```
+
+See [`fola_plan.md`](../fola_plan.md) for the week-by-week roadmap to get
+there.
