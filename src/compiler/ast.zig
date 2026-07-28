@@ -3,6 +3,44 @@
 //! The Fola AST is a simplified, typed representation of Ruby-like source code.
 //! Nodes are allocated in an arena (often the same arena as the Prism parser)
 //! so that the entire tree can be freed at once.
+//!
+//! # Type Hierarchy
+//!
+//! The root type is `Node`, a tagged union (`union(enum)`) where each variant
+//! holds a pointer to a concrete node struct. All node structs embed a
+//! `Location` for source mapping.
+//!
+//! ## Categories
+//!
+//! **Literals** — leaf nodes representing constant values:
+//!   `IntegerLiteralNode`, `FloatLiteralNode`, `StringLiteralNode`,
+//!   `SymbolLiteralNode`, `TrueNode`, `FalseNode`, `NilNode`,
+//!   `ArrayLiteralNode`, `HashLiteralNode`
+//!
+//! **Expressions** — nodes that produce a value:
+//!   `BinaryNode`, `UnaryNode`, `CallNode`, `BlockNode`,
+//!   `AssignmentNode`, `IndexNode`, `RangeNode`,
+//!   `LocalVariableReadNode`, `InstanceVariableReadNode`,
+//!   `ClassVariableReadNode`, `GlobalVariableReadNode`,
+//!   `ConstantReadNode`, `SelfNode`, `AndNode`, `OrNode`,
+//!   `YieldNode`
+//!
+//! **Statements** — nodes representing control flow or declarations:
+//!   `IfNode`, `WhileNode`, `ForNode`, `ReturnNode`,
+//!   `DefNode`, `ClassDefNode`, `ModuleDefNode`,
+//!   `CaseNode`, `WhenNode`, `UnlessNode`,
+//!   `BeginNode`, `RescueNode`, `EnsureNode`,
+//!   `NoOpNode`
+//!
+//! **Assignment targets**:
+//!   `LocalVariableWriteNode`, `InstanceVariableWriteNode`
+//!
+//! ## Helper types
+//!
+//! - `BinOp` / `UnOp` — operator enums
+//! - `ParameterNode` + `ParamKind` — method parameter metadata
+//! - `ElsifBranch` — if/elsif chain member
+//! - `HashPair` — key-value pair in hash literals
 
 const std = @import("std");
 
@@ -51,6 +89,40 @@ pub const Location = struct {
 };
 
 //------------------------------------------------------------------------------
+// Operator types
+//------------------------------------------------------------------------------
+
+/// Binary operator kinds.
+pub const BinOp = enum {
+    add,
+    sub,
+    mul,
+    div,
+    mod,
+    pow,
+    eq,
+    neq,
+    lt,
+    gt,
+    leq,
+    geq,
+    and_,
+    or_,
+    bitwise_and,
+    bitwise_or,
+    bitwise_xor,
+    lshift,
+    rshift,
+};
+
+/// Unary operator kinds.
+pub const UnOp = enum {
+    neg,
+    not,
+    bitwise_not,
+};
+
+//------------------------------------------------------------------------------
 // AST Nodes
 //------------------------------------------------------------------------------
 
@@ -80,11 +152,17 @@ pub const Node = union(enum) {
     constant_read: *ConstantReadNode,
     self: *SelfNode,
 
+    // --- Expressions ---
+    binary: *BinaryNode,
+    unary: *UnaryNode,
+    index: *IndexNode,
+    range: *RangeNode,
+
     // --- Methods & Calls ---
-    method_def: *MethodDefNode,
+    def: *DefNode,
     class_def: *ClassDefNode,
     module_def: *ModuleDefNode,
-    method_call: *MethodCallNode,
+    call: *CallNode,
     block: *BlockNode,
     return_node: *ReturnNode,
     yield_node: *YieldNode,
@@ -153,10 +231,10 @@ pub const ArrayLiteralNode = struct {
 
 pub const HashLiteralNode = struct {
     loc: Location,
-    elements: []HashElement,
+    elements: []HashPair,
 };
 
-pub const HashElement = struct {
+pub const HashPair = struct {
     key: Node,
     value: Node,
 };
@@ -171,6 +249,33 @@ pub const FalseNode = struct {
 
 pub const NilNode = struct {
     loc: Location,
+};
+
+// Expressions
+pub const BinaryNode = struct {
+    loc: Location,
+    op: BinOp,
+    left: Node,
+    right: Node,
+};
+
+pub const UnaryNode = struct {
+    loc: Location,
+    op: UnOp,
+    operand: Node,
+};
+
+pub const IndexNode = struct {
+    loc: Location,
+    object: Node,
+    index: Node,
+};
+
+pub const RangeNode = struct {
+    loc: Location,
+    start: Node,
+    end: Node,
+    inclusive: bool,
 };
 
 // Variables
@@ -216,7 +321,7 @@ pub const SelfNode = struct {
 };
 
 // Methods & Classes
-pub const MethodDefNode = struct {
+pub const DefNode = struct {
     loc: Location,
     name: []const u8,
     params: []ParameterNode,
@@ -251,7 +356,7 @@ pub const ModuleDefNode = struct {
     body: Node,
 };
 
-pub const MethodCallNode = struct {
+pub const CallNode = struct {
     loc: Location,
     receiver: ?Node,
     method: []const u8,
@@ -276,10 +381,17 @@ pub const YieldNode = struct {
 };
 
 // Control flow
+pub const ElsifBranch = struct {
+    loc: Location,
+    condition: Node,
+    body: Node,
+};
+
 pub const IfNode = struct {
     loc: Location,
     condition: Node,
     then_branch: Node,
+    elsif_branches: []ElsifBranch,
     else_branch: ?Node,
 };
 
@@ -390,10 +502,14 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         GlobalVariableReadNode => return .{ .global_variable_read = ptr },
         ConstantReadNode => return .{ .constant_read = ptr },
         SelfNode => return .{ .self = ptr },
-        MethodDefNode => return .{ .method_def = ptr },
+        BinaryNode => return .{ .binary = ptr },
+        UnaryNode => return .{ .unary = ptr },
+        IndexNode => return .{ .index = ptr },
+        RangeNode => return .{ .range = ptr },
+        DefNode => return .{ .def = ptr },
         ClassDefNode => return .{ .class_def = ptr },
         ModuleDefNode => return .{ .module_def = ptr },
-        MethodCallNode => return .{ .method_call = ptr },
+        CallNode => return .{ .call = ptr },
         BlockNode => return .{ .block = ptr },
         ReturnNode => return .{ .return_node = ptr },
         YieldNode => return .{ .yield_node = ptr },
@@ -466,8 +582,28 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
         .global_variable_read => |n| try writer.print("GVarRead({s})\n", .{n.name}),
         .constant_read => |n| try writer.print("ConstRead({s})\n", .{n.name}),
         .self => try writer.print("self\n", .{}),
-        .method_def => |n| {
-            try writer.print("MethodDef({s})\n", .{n.name});
+        .binary => |n| {
+            try writer.print("Binary({s})\n", .{@tagName(n.op)});
+            try print(n.left, writer, indent + 1);
+            try print(n.right, writer, indent + 1);
+        },
+        .unary => |n| {
+            try writer.print("Unary({s})\n", .{@tagName(n.op)});
+            try print(n.operand, writer, indent + 1);
+        },
+        .index => |n| {
+            try writer.print("Index\n", .{});
+            try print(n.object, writer, indent + 1);
+            try print(n.index, writer, indent + 1);
+        },
+        .range => |n| {
+            const delim = if (n.inclusive) ".." else "...";
+            try writer.print("Range({s})\n", .{delim});
+            try print(n.start, writer, indent + 1);
+            try print(n.end, writer, indent + 1);
+        },
+        .def => |n| {
+            try writer.print("Def({s})\n", .{n.name});
             for (n.params) |p| {
                 for (0..indent + 1) |_| try writer.writeAll(spaces);
                 try writer.print("Param({s})\n", .{p.name});
@@ -483,7 +619,7 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
             try writer.print("ModuleDef({s})\n", .{n.name});
             try print(n.body, writer, indent + 1);
         },
-        .method_call => |n| {
+        .call => |n| {
             try writer.print("Call({s})\n", .{n.method});
             if (n.receiver) |r| try print(r, writer, indent + 1);
             for (n.args) |a| try print(a, writer, indent + 1);
@@ -505,6 +641,10 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
             try writer.print("If\n", .{});
             try print(n.condition, writer, indent + 1);
             try print(n.then_branch, writer, indent + 1);
+            for (n.elsif_branches) |eb| {
+                try print(eb.condition, writer, indent + 1);
+                try print(eb.body, writer, indent + 1);
+            }
             if (n.else_branch) |e| try print(e, writer, indent + 1);
         },
         .unless_node => |n| {
@@ -583,4 +723,48 @@ test "AST node creation" {
 
     try std.testing.expect(std.meta.activeTag(forty_two) == .integer_literal);
     try std.testing.expectEqual(@as(i64, 42), forty_two.integer_literal.value);
+}
+
+test "AST expression nodes" {
+    const gpa = std.testing.allocator;
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+
+    const arena = AstArena.init(arena_impl.allocator());
+
+    const one = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = 1 });
+    const two = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = 2 });
+
+    const binary = makeNode(arena, BinaryNode{
+        .loc = Location.none(),
+        .op = .add,
+        .left = one,
+        .right = two,
+    });
+
+    try std.testing.expect(std.meta.activeTag(binary) == .binary);
+    try std.testing.expectEqual(BinOp.add, binary.binary.op);
+}
+
+test "AST renamed nodes" {
+    const gpa = std.testing.allocator;
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+
+    const arena = AstArena.init(arena_impl.allocator());
+
+    const int_node = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = 1 });
+    const args = arena.alloc(Node, 1);
+    args[0] = int_node;
+
+    const call = makeNode(arena, CallNode{
+        .loc = Location.none(),
+        .receiver = null,
+        .method = "puts",
+        .args = args,
+        .block = null,
+    });
+
+    try std.testing.expect(std.meta.activeTag(call) == .call);
+    try std.testing.expectEqualStrings("puts", call.call.method);
 }

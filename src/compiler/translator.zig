@@ -191,7 +191,7 @@ fn translateArrayNode(ctx: *Context, node: *prism.pm_node_t) ast.Node {
 
 fn translateHashNode(ctx: *Context, node: *prism.pm_node_t) ast.Node {
     const body = getNodeList(node, @sizeOf(prism.pm_node_t));
-    const elements = ctx.arena.alloc(ast.HashElement, body.size);
+    const elements = ctx.arena.alloc(ast.HashPair, body.size);
     var i: usize = 0;
     while (i < body.size) : (i += 1) {
         // Hash elements in Prism are typically AssocNode with key and value.
@@ -319,7 +319,7 @@ fn translateMethodDef(ctx: *Context, node: *prism.pm_node_t) ast.Node {
         params = ctx.arena.alloc(ast.ParameterNode, 0);
     }
 
-    return ast.makeNode(ctx.arena, ast.MethodDefNode{
+    return ast.makeNode(ctx.arena, ast.DefNode{
         .loc = loc,
         .name = name,
         .params = params,
@@ -371,7 +371,7 @@ fn translateCallNode(ctx: *Context, node: *prism.pm_node_t) ast.Node {
         }
     }
 
-    return ast.makeNode(ctx.arena, ast.MethodCallNode{
+    return ast.makeNode(ctx.arena, ast.CallNode{
         .loc = loc,
         .receiver = if (receiver_ptr.type != 0) translateNode(ctx, receiver_ptr) else null,
         .method = method,
@@ -426,6 +426,7 @@ fn translateIfNode(ctx: *Context, node: *prism.pm_node_t) ast.Node {
         .loc = loc,
         .condition = translateNode(ctx, cond_ptr),
         .then_branch = if (then_ptr.type != 0) translateNode(ctx, then_ptr) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
+        .elsif_branches = &.{},
         .else_branch = if (else_ptr.type != 0) translateNode(ctx, else_ptr) else null,
     });
 }

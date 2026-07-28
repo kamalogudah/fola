@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- BinaryNode, UnaryNode, IndexNode, RangeNode expression node types
+- BinOp and UnOp enums for binary/unary operators
+- ElsifBranch helper struct for if/elsif chains
+- Doc-comment documenting the full AST type hierarchy
+
+### Changed
+- Renamed MethodCallNode to CallNode
+- Renamed MethodDefNode to DefNode
+- Renamed HashElement to HashPair
+- IfNode now includes elsif_branches: []ElsifBranch field
+- Updated translator.zig to use renamed node types
+
 ## [0.0.1] - 2024-09-27
 
 ## Added for new features.
