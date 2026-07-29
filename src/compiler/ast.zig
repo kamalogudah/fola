@@ -45,11 +45,63 @@
 const std = @import("std");
 
 //------------------------------------------------------------------------------
+// Top-level AST container
+//------------------------------------------------------------------------------
+
+/// An arena-backed AST for a single compilation unit.
+///
+/// All nodes live in the arena so that calling `deinit()` frees the
+/// entire tree at once — no individual node cleanup is needed.
+///
+/// Usage:
+/// ```zig
+/// var ast = Ast.init(gpa);
+/// defer ast.deinit();
+///
+/// const node = makeNode(ast.toArena(), IntegerLiteralNode{ .loc = Location.none(), .value = 42 });
+/// ast.root = node;
+/// ```
+pub const Ast = struct {
+    arena: std.heap.ArenaAllocator,
+    root: ?Node,
+
+    pub fn init(backing: std.mem.Allocator) Ast {
+        return .{
+            .arena = std.heap.ArenaAllocator.init(backing),
+            .root = null,
+        };
+    }
+
+    /// Free the entire AST (all arena memory) without any per-node cleanup.
+    pub fn deinit(self: *Ast) void {
+        self.arena.deinit();
+    }
+
+    /// Return the arena allocator that backs this AST.
+    /// All nodes must be allocated from this allocator.
+    pub fn allocator(self: *Ast) std.mem.Allocator {
+        return self.arena.allocator();
+    }
+
+    /// Convenience: return an AstArena wrapping the AST's allocator.
+    pub fn toArena(self: *Ast) AstArena {
+        return AstArena.init(self.allocator());
+    }
+};
+
+//------------------------------------------------------------------------------
 // Arena allocator wrapper
 //------------------------------------------------------------------------------
 
-/// An arena that holds all AST nodes for a single compilation unit.
-/// This is typically backed by `std.heap.ArenaAllocator` or by Prism's own arena.
+/// A thin allocator helper used by node constructors.
+///
+/// Obtain one from an existing `Ast` via `ast.toArena()`, or create one
+/// directly against any `std.mem.Allocator` (e.g. for ad-hoc use).
+///
+/// ```zig
+/// const aa = AstArena.init(some_allocator);
+/// const node = aa.create(IntegerLiteralNode{ ... });
+/// ```
 pub const AstArena = struct {
     allocator: std.mem.Allocator,
 
@@ -767,4 +819,120 @@ test "AST renamed nodes" {
 
     try std.testing.expect(std.meta.activeTag(call) == .call);
     try std.testing.expectEqualStrings("puts", call.call.method);
+}
+
+//------------------------------------------------------------------------------
+// Stress & memory-leak tests
+//------------------------------------------------------------------------------
+
+test "Ast.init / deinit with empty AST" {
+    var ast = Ast.init(std.testing.allocator);
+    defer ast.deinit();
+
+    try std.testing.expect(ast.root == null);
+}
+
+test "Ast.init / deinit with single node" {
+    var ast = Ast.init(std.testing.allocator);
+    defer ast.deinit();
+
+    const node = makeNode(ast.toArena(), IntegerLiteralNode{ .loc = Location.none(), .value = 42 });
+    ast.root = node;
+
+    try std.testing.expect(ast.root != null);
+    try std.testing.expectEqual(@as(i64, 42), ast.root.?.integer_literal.value);
+}
+
+test "Ast.init / deinit with 1000 nodes — no leak" {
+    var ast = Ast.init(std.testing.allocator);
+    defer ast.deinit();
+
+    const arena = ast.toArena();
+
+    // Build 1000 nested binary expressions: ((((1 + 2) + 3) + 4) + ...)
+    var current = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = 1 });
+    var i: usize = 2;
+    while (i <= 1000) : (i += 1) {
+        const right = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = @as(i64, @intCast(i)) });
+        current = makeNode(arena, BinaryNode{
+            .loc = Location.none(),
+            .op = .add,
+            .left = current,
+            .right = right,
+        });
+    }
+
+    ast.root = current;
+    try std.testing.expect(ast.root != null);
+    // deinit in defer frees all 1000+ nodes without per-node cleanup
+}
+
+test "Ast.init / deinit with 2000 nodes — no leak" {
+    var ast = Ast.init(std.testing.allocator);
+    defer ast.deinit();
+
+    const arena = ast.toArena();
+
+    var current = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = 0 });
+    var i: usize = 1;
+    while (i < 2000) : (i += 1) {
+        const right = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = @as(i64, @intCast(i)) });
+        current = makeNode(arena, BinaryNode{
+            .loc = Location.none(),
+            .op = .add,
+            .left = current,
+            .right = right,
+        });
+    }
+
+    ast.root = current;
+}
+
+test "Ast.init / deinit with mixed node types — no leak" {
+    var ast = Ast.init(std.testing.allocator);
+    defer ast.deinit();
+
+    const arena = ast.toArena();
+
+    const elements = arena.alloc(Node, 100);
+    for (elements, 0..) |*el, i| {
+        const idx: i64 = @intCast(i);
+        el.* = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = idx });
+    }
+
+    const hash_pairs = arena.alloc(HashPair, 50);
+    for (hash_pairs, 0..) |*hp, i| {
+        const idx: i64 = @intCast(i);
+        hp.* = .{
+            .key = makeNode(arena, SymbolLiteralNode{ .loc = Location.none(), .value = &[_]u8{@intCast(97 + @rem(i, 26))} }),
+            .value = makeNode(arena, FloatLiteralNode{ .loc = Location.none(), .value = @as(f64, @floatFromInt(idx)) }),
+        };
+    }
+
+    ast.root = makeNode(arena, ProgramNode{
+        .loc = Location.none(),
+        .statements = elements,
+    });
+}
+
+test "Ast multiple init/deinit cycles — no leak" {
+    var i: usize = 0;
+    while (i < 20) : (i += 1) {
+        var ast = Ast.init(std.testing.allocator);
+        defer ast.deinit();
+
+        const arena = ast.toArena();
+        var current = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = 0 });
+        var j: usize = 0;
+        while (j < 100) : (j += 1) {
+            current = makeNode(arena, BinaryNode{
+                .loc = Location.none(),
+                .op = .sub,
+                .left = current,
+                .right = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = @as(i64, @intCast(j)) }),
+            });
+        }
+        ast.root = current;
+        // deinit via defer each iteration
+    }
 }

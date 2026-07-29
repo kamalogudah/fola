@@ -15,10 +15,10 @@ pub const Context = struct {
     arena: ast.AstArena,
     source: []const u8,
 
-    /// Create a new translation context backed by an allocator.
-    pub fn init(allocator: std.mem.Allocator, source: []const u8) Context {
+    /// Create a new translation context backed by a Fola AST arena.
+    pub fn init(fola_ast: *ast.Ast, source: []const u8) Context {
         return .{
-            .arena = ast.AstArena.init(allocator),
+            .arena = fola_ast.toArena(),
             .source = source,
         };
     }
@@ -606,8 +606,8 @@ fn getNodeList(node: *prism.pm_node_t, offset: usize) prism.pm_node_list_t {
 
 test "translate integer literal" {
     const gpa = std.testing.allocator;
-    var arena_impl = std.heap.ArenaAllocator.init(gpa);
-    defer arena_impl.deinit();
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
 
     const source = "42";
     const prism_arena = prism.pm_arena_new();
@@ -615,7 +615,7 @@ test "translate integer literal" {
 
     const root = prism.parse(prism_arena, source);
 
-    var ctx = Context.init(arena_impl.allocator(), source);
+    var ctx = Context.init(&fola_ast_obj, source);
     const fola_ast = translate(&ctx, root);
 
     try std.testing.expect(std.meta.activeTag(fola_ast) == .integer_literal);
@@ -624,8 +624,8 @@ test "translate integer literal" {
 
 test "translate string literal" {
     const gpa = std.testing.allocator;
-    var arena_impl = std.heap.ArenaAllocator.init(gpa);
-    defer arena_impl.deinit();
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
 
     const source = "\"hello\"";
     const prism_arena = prism.pm_arena_new();
@@ -633,7 +633,7 @@ test "translate string literal" {
 
     const root = prism.parse(prism_arena, source);
 
-    var ctx = Context.init(arena_impl.allocator(), source);
+    var ctx = Context.init(&fola_ast_obj, source);
     const fola_ast = translate(&ctx, root);
 
     try std.testing.expect(std.meta.activeTag(fola_ast) == .string_literal);

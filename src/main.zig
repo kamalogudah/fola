@@ -63,10 +63,10 @@ pub fn main(init: std.process.Init) !void {
         const root = prism.parse(prism_arena, source);
 
         // Translate to Fola AST
-        var fola_arena_impl = std.heap.ArenaAllocator.init(gpa);
-        defer fola_arena_impl.deinit();
+        var fola_ast_obj = ast.Ast.init(gpa);
+        defer fola_ast_obj.deinit();
 
-        var ctx = translator.Context.init(fola_arena_impl.allocator(), source);
+        var ctx = translator.Context.init(&fola_ast_obj, source);
         const fola_ast = translator.translate(&ctx, root);
 
         // Print AST
