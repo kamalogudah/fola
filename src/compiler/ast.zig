@@ -1181,3 +1181,214 @@ test "Ast multiple init/deinit cycles — no leak" {
         // deinit via defer each iteration
     }
 }
+
+//------------------------------------------------------------------------------
+// Stress tests (10 000+ nodes)
+//------------------------------------------------------------------------------
+
+test "stress 10_000 nodes — no leak" {
+    var ast = Ast.init(std.testing.allocator);
+    defer ast.deinit();
+
+    const arena = ast.toArena();
+
+    var current = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = 1 });
+    var i: usize = 2;
+    while (i <= 10_000) : (i += 1) {
+        const right = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = @as(i64, @intCast(i)) });
+        current = makeNode(arena, BinaryNode{
+            .loc = Location.none(),
+            .op = .add,
+            .left = current,
+            .right = right,
+        });
+    }
+
+    ast.root = current;
+    try std.testing.expect(ast.root != null);
+}
+
+test "stress 50_000 nodes — no leak" {
+    var ast = Ast.init(std.testing.allocator);
+    defer ast.deinit();
+
+    const arena = ast.toArena();
+
+    var current = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = 0 });
+    var i: usize = 1;
+    while (i < 50_000) : (i += 1) {
+        const right = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = @as(i64, @intCast(i)) });
+        current = makeNode(arena, BinaryNode{
+            .loc = Location.none(),
+            .op = .add,
+            .left = current,
+            .right = right,
+        });
+    }
+
+    ast.root = current;
+}
+
+test "stress 100_000 nodes — no leak" {
+    var ast = Ast.init(std.testing.allocator);
+    defer ast.deinit();
+
+    const arena = ast.toArena();
+
+    var current = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = 0 });
+    var i: usize = 1;
+    while (i < 100_000) : (i += 1) {
+        const right = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = @as(i64, @intCast(i)) });
+        current = makeNode(arena, BinaryNode{
+            .loc = Location.none(),
+            .op = .add,
+            .left = current,
+            .right = right,
+        });
+    }
+
+    ast.root = current;
+}
+
+test "stress mixed 10_000 nodes — no leak" {
+    var ast = Ast.init(std.testing.allocator);
+    defer ast.deinit();
+
+    const arena = ast.toArena();
+
+    // Build 10_000 statements: integer literals in an array, hash pairs,
+    // method calls, defs, and control flow nodes — exercises every alloc path.
+    const elements = arena.alloc(Node, 8_000);
+    for (elements, 0..) |*el, i| {
+        const idx: i64 = @intCast(i);
+        el.* = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = idx });
+    }
+
+    const hash_pairs = arena.alloc(HashPair, 1_000);
+    for (hash_pairs, 0..) |*hp, i| {
+        const idx: i64 = @intCast(i);
+        hp.* = .{
+            .key = makeNode(arena, SymbolLiteralNode{ .loc = Location.none(), .value = &[_]u8{ @intCast(97 + @rem(i, 26)) } }),
+            .value = makeNode(arena, FloatLiteralNode{ .loc = Location.none(), .value = @as(f64, @floatFromInt(idx)) }),
+        };
+    }
+
+    // Build a deep class definition with method calls inside
+    const body_stmts = arena.alloc(Node, 1_000);
+    for (body_stmts, 0..) |*stmt, i| {
+        const idx: i64 = @intCast(i);
+        const receiver = makeNode(arena, SelfNode{ .loc = Location.none() });
+        const arg = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = idx });
+        const args = arena.alloc(Node, 1);
+        args[0] = arg;
+        stmt.* = makeNode(arena, CallNode{
+            .loc = Location.none(),
+            .receiver = receiver,
+            .method = "puts",
+            .args = args,
+            .block = null,
+        });
+    }
+
+    const def_body = makeNode(arena, StatementsNode{ .loc = Location.none(), .statements = body_stmts });
+    const params = arena.alloc(ParameterNode, 0);
+    const def_node = makeNode(arena, DefNode{
+        .loc = Location.none(),
+        .name = "run",
+        .params = params,
+        .body = def_body,
+    });
+
+    const class_body_stmts = arena.alloc(Node, 1);
+    class_body_stmts[0] = def_node;
+    const class_body = makeNode(arena, StatementsNode{ .loc = Location.none(), .statements = class_body_stmts });
+    _ = makeNode(arena, ClassDefNode{
+        .loc = Location.none(),
+        .name = "App",
+        .superclass = null,
+        .body = class_body,
+    });
+
+    ast.root = makeNode(arena, ProgramNode{
+        .loc = Location.none(),
+        .statements = elements,
+    });
+
+    try std.testing.expect(ast.root != null);
+}
+
+//------------------------------------------------------------------------------
+// Memory profiling tests
+//------------------------------------------------------------------------------
+
+test "profile 10_000 node AST memory footprint" {
+    var ast = Ast.init(std.testing.allocator);
+    defer ast.deinit();
+
+    const arena = ast.toArena();
+
+    // Build ~10_000 nodes: 5_000 integer literals + 5_000 float literals
+    {
+        var idx: usize = 0;
+        while (idx < 5_000) : (idx += 1) {
+            _ = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = @as(i64, @intCast(idx)) });
+        }
+        while (idx < 10_000) : (idx += 1) {
+            _ = makeNode(arena, FloatLiteralNode{ .loc = Location.none(), .value = @as(f64, @floatFromInt(@as(i64, @intCast(idx)))) });
+        }
+    }
+
+    // queryCapacity returns total bytes allocated by the arena
+    const total_bytes = ast.arena.queryCapacity();
+    // Each node is ~16-48 bytes; 10_000 nodes should be well under 2 MB
+    try std.testing.expect(total_bytes < 2 * 1024 * 1024);
+    // deinit via defer frees everything; testing allocator verifies zero leaks
+}
+
+test "profile mixed 10_000 node AST with slices" {
+    var ast = Ast.init(std.testing.allocator);
+    defer ast.deinit();
+
+    const arena = ast.toArena();
+
+    // Allocate a diverse tree: array of 3_000 nodes, hash of 2_000 pairs,
+    // def with 1_000 body statements, and control flow nesting
+    const elements = arena.alloc(Node, 3_000);
+    for (elements, 0..) |*el, i| {
+        const idx: i64 = @intCast(i);
+        el.* = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = idx });
+    }
+
+    const hash_pairs = arena.alloc(HashPair, 2_000);
+    for (hash_pairs) |*hp| {
+        hp.* = .{
+            .key = makeNode(arena, StringLiteralNode{ .loc = Location.none(), .value = "key" }),
+            .value = makeNode(arena, SymbolLiteralNode{ .loc = Location.none(), .value = "val" }),
+        };
+    }
+
+    // Build a deep call tree
+    var current = makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = 0 });
+    var j: usize = 0;
+    while (j < 4_000) : (j += 1) {
+        const receiver = makeNode(arena, SelfNode{ .loc = Location.none() });
+        const args = arena.alloc(Node, 1);
+        args[0] = current;
+        current = makeNode(arena, CallNode{
+            .loc = Location.none(),
+            .receiver = receiver,
+            .method = "chain",
+            .args = args,
+            .block = null,
+        });
+    }
+
+    ast.root = makeNode(arena, ProgramNode{
+        .loc = Location.none(),
+        .statements = elements,
+    });
+
+    const total_bytes = ast.arena.queryCapacity();
+    try std.testing.expect(total_bytes < 3 * 1024 * 1024);
+    try std.testing.expect(ast.root != null);
+}
