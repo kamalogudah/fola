@@ -583,6 +583,182 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
 }
 
 //------------------------------------------------------------------------------
+// Named factory helpers
+//------------------------------------------------------------------------------
+
+pub fn makeProgram(arena: AstArena, statements: []Node) Node {
+    return makeNode(arena, ProgramNode{ .loc = Location.none(), .statements = statements });
+}
+
+pub fn makeStatements(arena: AstArena, statements: []Node) Node {
+    return makeNode(arena, StatementsNode{ .loc = Location.none(), .statements = statements });
+}
+
+pub fn makeInteger(arena: AstArena, value: i64) Node {
+    return makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = value });
+}
+
+pub fn makeFloat(arena: AstArena, value: f64) Node {
+    return makeNode(arena, FloatLiteralNode{ .loc = Location.none(), .value = value });
+}
+
+pub fn makeString(arena: AstArena, value: []const u8) Node {
+    return makeNode(arena, StringLiteralNode{ .loc = Location.none(), .value = value });
+}
+
+pub fn makeSymbol(arena: AstArena, value: []const u8) Node {
+    return makeNode(arena, SymbolLiteralNode{ .loc = Location.none(), .value = value });
+}
+
+pub fn makeTrue(arena: AstArena) Node {
+    return makeNode(arena, TrueNode{ .loc = Location.none() });
+}
+
+pub fn makeFalse(arena: AstArena) Node {
+    return makeNode(arena, FalseNode{ .loc = Location.none() });
+}
+
+pub fn makeNil(arena: AstArena) Node {
+    return makeNode(arena, NilNode{ .loc = Location.none() });
+}
+
+pub fn makeArray(arena: AstArena, elements: []Node) Node {
+    return makeNode(arena, ArrayLiteralNode{ .loc = Location.none(), .elements = elements });
+}
+
+pub fn makeHash(arena: AstArena, elements: []HashPair) Node {
+    return makeNode(arena, HashLiteralNode{ .loc = Location.none(), .elements = elements });
+}
+
+pub fn makeBinary(arena: AstArena, op: BinOp, left: Node, right: Node) Node {
+    return makeNode(arena, BinaryNode{ .loc = Location.none(), .op = op, .left = left, .right = right });
+}
+
+pub fn makeUnary(arena: AstArena, op: UnOp, operand: Node) Node {
+    return makeNode(arena, UnaryNode{ .loc = Location.none(), .op = op, .operand = operand });
+}
+
+pub fn makeIndex(arena: AstArena, object: Node, index: Node) Node {
+    return makeNode(arena, IndexNode{ .loc = Location.none(), .object = object, .index = index });
+}
+
+pub fn makeRange(arena: AstArena, start: Node, end: Node, inclusive: bool) Node {
+    return makeNode(arena, RangeNode{ .loc = Location.none(), .start = start, .end = end, .inclusive = inclusive });
+}
+
+pub fn makeLocalVarRead(arena: AstArena, name: []const u8) Node {
+    return makeNode(arena, LocalVariableReadNode{ .loc = Location.none(), .name = name });
+}
+
+pub fn makeLocalVarWrite(arena: AstArena, name: []const u8, value: Node) Node {
+    return makeNode(arena, LocalVariableWriteNode{ .loc = Location.none(), .name = name, .value = value });
+}
+
+pub fn makeInstanceVarRead(arena: AstArena, name: []const u8) Node {
+    return makeNode(arena, InstanceVariableReadNode{ .loc = Location.none(), .name = name });
+}
+
+pub fn makeInstanceVarWrite(arena: AstArena, name: []const u8, value: Node) Node {
+    return makeNode(arena, InstanceVariableWriteNode{ .loc = Location.none(), .name = name, .value = value });
+}
+
+pub fn makeClassVarRead(arena: AstArena, name: []const u8) Node {
+    return makeNode(arena, ClassVariableReadNode{ .loc = Location.none(), .name = name });
+}
+
+pub fn makeGlobalVarRead(arena: AstArena, name: []const u8) Node {
+    return makeNode(arena, GlobalVariableReadNode{ .loc = Location.none(), .name = name });
+}
+
+pub fn makeConstantRead(arena: AstArena, name: []const u8) Node {
+    return makeNode(arena, ConstantReadNode{ .loc = Location.none(), .name = name });
+}
+
+pub fn makeSelf(arena: AstArena) Node {
+    return makeNode(arena, SelfNode{ .loc = Location.none() });
+}
+
+pub fn makeDef(arena: AstArena, name: []const u8, params: []ParameterNode, body: Node) Node {
+    return makeNode(arena, DefNode{ .loc = Location.none(), .name = name, .params = params, .body = body });
+}
+
+pub fn makeClassDef(arena: AstArena, name: []const u8, superclass: ?Node, body: Node) Node {
+    return makeNode(arena, ClassDefNode{ .loc = Location.none(), .name = name, .superclass = superclass, .body = body });
+}
+
+pub fn makeModuleDef(arena: AstArena, name: []const u8, body: Node) Node {
+    return makeNode(arena, ModuleDefNode{ .loc = Location.none(), .name = name, .body = body });
+}
+
+pub fn makeCall(arena: AstArena, receiver: ?Node, method: []const u8, args: []Node, block: ?Node) Node {
+    return makeNode(arena, CallNode{ .loc = Location.none(), .receiver = receiver, .method = method, .args = args, .block = block });
+}
+
+pub fn makeBlock(arena: AstArena, params: []ParameterNode, body: Node) Node {
+    return makeNode(arena, BlockNode{ .loc = Location.none(), .params = params, .body = body });
+}
+
+pub fn makeReturn(arena: AstArena, value: ?Node) Node {
+    return makeNode(arena, ReturnNode{ .loc = Location.none(), .value = value });
+}
+
+pub fn makeYield(arena: AstArena, args: []Node) Node {
+    return makeNode(arena, YieldNode{ .loc = Location.none(), .args = args });
+}
+
+pub fn makeIf(arena: AstArena, condition: Node, then_branch: Node, elsif_branches: []ElsifBranch, else_branch: ?Node) Node {
+    return makeNode(arena, IfNode{ .loc = Location.none(), .condition = condition, .then_branch = then_branch, .elsif_branches = elsif_branches, .else_branch = else_branch });
+}
+
+pub fn makeUnless(arena: AstArena, condition: Node, then_branch: Node, else_branch: ?Node) Node {
+    return makeNode(arena, UnlessNode{ .loc = Location.none(), .condition = condition, .then_branch = then_branch, .else_branch = else_branch });
+}
+
+pub fn makeWhile(arena: AstArena, condition: Node, body: Node) Node {
+    return makeNode(arena, WhileNode{ .loc = Location.none(), .condition = condition, .body = body });
+}
+
+pub fn makeFor(arena: AstArena, vars: []LocalVariableReadNode, iterable: Node, body: Node) Node {
+    return makeNode(arena, ForNode{ .loc = Location.none(), .vars = vars, .iterable = iterable, .body = body });
+}
+
+pub fn makeCase(arena: AstArena, expression: ?Node, whens: []WhenNode, else_branch: ?Node) Node {
+    return makeNode(arena, CaseNode{ .loc = Location.none(), .expression = expression, .whens = whens, .else_branch = else_branch });
+}
+
+pub fn makeWhen(arena: AstArena, conditions: []Node, body: Node) Node {
+    return makeNode(arena, WhenNode{ .loc = Location.none(), .conditions = conditions, .body = body });
+}
+
+pub fn makeAnd(arena: AstArena, left: Node, right: Node) Node {
+    return makeNode(arena, AndNode{ .loc = Location.none(), .left = left, .right = right });
+}
+
+pub fn makeOr(arena: AstArena, left: Node, right: Node) Node {
+    return makeNode(arena, OrNode{ .loc = Location.none(), .left = left, .right = right });
+}
+
+pub fn makeBegin(arena: AstArena, body: Node, rescues: []RescueNode, else_branch: ?Node, ensure_branch: ?EnsureNode) Node {
+    return makeNode(arena, BeginNode{ .loc = Location.none(), .body = body, .rescues = rescues, .else_branch = else_branch, .ensure_branch = ensure_branch });
+}
+
+pub fn makeRescue(arena: AstArena, exceptions: []Node, variable: ?LocalVariableReadNode, body: Node) Node {
+    return makeNode(arena, RescueNode{ .loc = Location.none(), .exceptions = exceptions, .variable = variable, .body = body });
+}
+
+pub fn makeEnsure(arena: AstArena, body: Node) Node {
+    return makeNode(arena, EnsureNode{ .loc = Location.none(), .body = body });
+}
+
+pub fn makeAssignment(arena: AstArena, target: Node, value: Node) Node {
+    return makeNode(arena, AssignmentNode{ .loc = Location.none(), .target = target, .value = value });
+}
+
+pub fn makeNoOp(arena: AstArena) Node {
+    return makeNode(arena, NoOpNode{ .loc = Location.none() });
+}
+
+//------------------------------------------------------------------------------
 // Pretty-print (for debugging)
 //------------------------------------------------------------------------------
 
@@ -757,9 +933,78 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
     }
 }
 
+test "x = 1 + 2 built via helpers" {
+    var ast_obj = Ast.init(std.testing.allocator);
+    defer ast_obj.deinit();
+    const arena = ast_obj.toArena();
+
+    const one = makeInteger(arena, 1);
+    const two = makeInteger(arena, 2);
+    const sum = makeBinary(arena, .add, one, two);
+    const target = makeLocalVarRead(arena, "x");
+    const assign = makeAssignment(arena, target, sum);
+    ast_obj.root = assign;
+
+    try std.testing.expect(std.meta.activeTag(assign) == .assignment);
+    try std.testing.expectEqual(@as(i64, 1), assign.assignment.value.binary.left.integer_literal.value);
+    try std.testing.expectEqual(@as(i64, 2), assign.assignment.value.binary.right.integer_literal.value);
+    try std.testing.expectEqual(BinOp.add, assign.assignment.value.binary.op);
+    try std.testing.expectEqualStrings("x", assign.assignment.target.local_variable_read.name);
+}
+
+test "complex nested expression with helpers" {
+    var ast_obj = Ast.init(std.testing.allocator);
+    defer ast_obj.deinit();
+    const arena = ast_obj.toArena();
+
+    const x_read = makeLocalVarRead(arena, "x");
+    const y_read = makeLocalVarRead(arena, "y");
+    const z_read = makeLocalVarRead(arena, "z");
+    const one = makeInteger(arena, 1);
+
+    const sum = makeBinary(arena, .add, x_read, y_read);
+    const diff = makeBinary(arena, .sub, z_read, one);
+    const product = makeBinary(arena, .mul, sum, diff);
+
+    const target = makeLocalVarRead(arena, "result");
+    const assign = makeAssignment(arena, target, product);
+    ast_obj.root = assign;
+
+    try std.testing.expect(std.meta.activeTag(assign) == .assignment);
+    try std.testing.expect(std.meta.activeTag(assign.assignment.value) == .binary);
+    try std.testing.expectEqual(BinOp.mul, assign.assignment.value.binary.op);
+    try std.testing.expect(std.meta.activeTag(assign.assignment.value.binary.left) == .binary);
+    try std.testing.expectEqual(BinOp.add, assign.assignment.value.binary.left.binary.op);
+    try std.testing.expect(std.meta.activeTag(assign.assignment.value.binary.right) == .binary);
+    try std.testing.expectEqual(BinOp.sub, assign.assignment.value.binary.right.binary.op);
+    try std.testing.expectEqualStrings("x", assign.assignment.value.binary.left.binary.left.local_variable_read.name);
+    try std.testing.expectEqualStrings("y", assign.assignment.value.binary.left.binary.right.local_variable_read.name);
+    try std.testing.expectEqualStrings("z", assign.assignment.value.binary.right.binary.left.local_variable_read.name);
+    try std.testing.expectEqual(@as(i64, 1), assign.assignment.value.binary.right.binary.right.integer_literal.value);
+}
+
+test "factory helpers produce correct node types" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = AstArena.init(arena_impl.allocator());
+
+    try std.testing.expect(std.meta.activeTag(makeInteger(arena, 42)) == .integer_literal);
+    try std.testing.expect(std.meta.activeTag(makeFloat(arena, 3.14)) == .float_literal);
+    try std.testing.expect(std.meta.activeTag(makeString(arena, "hi")) == .string_literal);
+    try std.testing.expect(std.meta.activeTag(makeSymbol(arena, "foo")) == .symbol_literal);
+    try std.testing.expect(std.meta.activeTag(makeTrue(arena)) == .true_literal);
+    try std.testing.expect(std.meta.activeTag(makeFalse(arena)) == .false_literal);
+    try std.testing.expect(std.meta.activeTag(makeNil(arena)) == .nil_literal);
+    try std.testing.expect(std.meta.activeTag(makeLocalVarRead(arena, "x")) == .local_variable_read);
+    try std.testing.expect(std.meta.activeTag(makeBinary(arena, .add, makeInteger(arena, 1), makeInteger(arena, 2))) == .binary);
+    try std.testing.expect(std.meta.activeTag(makeUnary(arena, .neg, makeInteger(arena, 1))) == .unary);
+    try std.testing.expect(std.meta.activeTag(makeNoOp(arena)) == .no_op);
+    try std.testing.expect(std.meta.activeTag(makeSelf(arena)) == .self);
+    try std.testing.expect(std.meta.activeTag(makeAssignment(arena, makeLocalVarRead(arena, "x"), makeInteger(arena, 1))) == .assignment);
+}
+
 //------------------------------------------------------------------------------
 // Tests
-//------------------------------------------------------------------------------
 
 test "AST node creation" {
     const gpa = std.testing.allocator;

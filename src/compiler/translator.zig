@@ -92,9 +92,7 @@ fn translateNode(ctx: *Context, node: *prism.pm_node_t) ast.Node {
         // Fallback for anything we haven't handled yet.
         else => {
             // For unsupported nodes, emit a NoOp so the compiler can keep going.
-            return ast.makeNode(ctx.arena, ast.NoOpNode{
-                .loc = locationFromPrism(node.location),
-            });
+            return ast.makeNoOp(ctx.arena);
         },
     }
 }
