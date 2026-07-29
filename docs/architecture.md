@@ -125,6 +125,63 @@ Two arenas, two lifetimes — no individual node is ever freed:
 
 ---
 
+## AST detail
+
+The Fola AST (`src/compiler/ast.zig`) is a **tagged union** of pointers to
+concrete node structs, each carrying a `Location` for source mapping:
+
+```
+ast.zig
+┌──────────────────────────────────────────────────────────────────┐
+│ Node = union(enum) {                 Arena allocated             │
+│   integer_literal: *IntegerLiteralNode  ←──────────────────────┐ │
+│   binary:          *BinaryNode         ←──────────────────────┐│ │
+│   call:            *CallNode           ←──────────────────────┐││ │
+│   if_node:         *IfNode             ←──────────────────────┐│││ │
+│   ... (35+ variants)                                          ││││ │
+│ }                                                             ││││ │
+└────────────────────────────────────────────────────────────────┘││││
+         ▲              ▲              ▲              ▲           ││││
+         │              │              │              │           ││││
+   IntegerLiteralNode  BinaryNode    CallNode       IfNode       ││││
+   ┌──────────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐   ││││
+   │ loc: Location│  │loc       │  │loc       │  │loc       │   ││││
+   │ value: i64   │  │op: BinOp │  │receiver  │  │condition │   ││││
+   └──────────────┘  │left: Node│  │method    │  │then_branch│   ││││
+                     │right     │  │args      │  │else_branch│   ││││
+                     └──────────┘  │block     │  └──────────┘   ││││
+                                   └──────────┘                 ││││
+                                                                ││││
+   Ast (arena container)                         ┌──────────────┘│││
+   ┌──────────────────────────────┐               │ All nodes live││
+   │ arena: ArenaAllocator        │◄──────────────┤ in this arena ││
+   │ root: ?Node                  │               └───────────────┘│
+   └──────────────────────────────┘                                │
+          ▲                                   ┌────────────────────┘
+          │                                   │ Deinit frees
+   AstArena (wrapper)                         │ everything at once
+   ┌──────────────────────┐                   └─────────────────────
+   │ create(T) -> *T      │
+   │ alloc(T, n) -> []T   │
+   │ OOM: panic           │
+   └──────────────────────┘
+```
+
+Key design points:
+- **`makeNode(arena, ConcreteNode{...})`** allocates the struct in the arena
+  and wraps it in the appropriate `Node` variant via a compile-time switch.
+- **Factory helpers** (`makeInteger`, `makeBinary`, etc.) provide a shorter
+  path: `makeInteger(arena, 42)` vs `makeNode(arena, IntegerLiteralNode{...})`.
+- **`Node` variants use pointers** (`*ConcreteNode`) so the tagged union
+  is always a single machine word regardless of which variant is active.
+- **Immutable after construction** — the AST is built, walked, and discarded;
+  no node is ever mutated once allocated.
+
+See [ast-overview.md](ast-overview.md) for the full node type hierarchy,
+field reference, and traversal examples.
+
+---
+
 ## Module map
 
 ```

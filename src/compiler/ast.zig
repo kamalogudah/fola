@@ -245,65 +245,76 @@ pub const Node = union(enum) {
 // Individual node structs
 //------------------------------------------------------------------------------
 
+/// Root node of a compilation unit. Holds all top-level statements.
 pub const ProgramNode = struct {
     loc: Location,
     statements: []Node,
 };
 
+/// A sequence of statements (implicit begin/end block).
 pub const StatementsNode = struct {
     loc: Location,
     statements: []Node,
 };
 
-// Literals
+/// An integer literal (e.g. `42`, `-1`).
 pub const IntegerLiteralNode = struct {
     loc: Location,
     value: i64,
 };
 
+/// A floating-point literal (e.g. `3.14`, `-0.5`).
 pub const FloatLiteralNode = struct {
     loc: Location,
     value: f64,
 };
 
+/// A string literal (e.g. `"hello"`). The value is a slice into the source buffer.
 pub const StringLiteralNode = struct {
     loc: Location,
     value: []const u8,
 };
 
+/// A symbol literal (e.g. `:foo`). The value is a slice into the source buffer.
 pub const SymbolLiteralNode = struct {
     loc: Location,
     value: []const u8,
 };
 
+/// An array literal (e.g. `[1, 2, 3]`).
 pub const ArrayLiteralNode = struct {
     loc: Location,
     elements: []Node,
 };
 
+/// A hash literal (e.g. `{a: 1, b: 2}`).
 pub const HashLiteralNode = struct {
     loc: Location,
     elements: []HashPair,
 };
 
+/// A key-value pair within a hash literal.
 pub const HashPair = struct {
     key: Node,
     value: Node,
 };
 
+/// The `true` literal.
 pub const TrueNode = struct {
     loc: Location,
 };
 
+/// The `false` literal.
 pub const FalseNode = struct {
     loc: Location,
 };
 
+/// The `nil` literal.
 pub const NilNode = struct {
     loc: Location,
 };
 
-// Expressions
+/// A binary operation (e.g. `a + b`, `x && y`).
 pub const BinaryNode = struct {
     loc: Location,
     op: BinOp,
@@ -311,18 +322,21 @@ pub const BinaryNode = struct {
     right: Node,
 };
 
+/// A unary operation (e.g. `-x`, `!flag`).
 pub const UnaryNode = struct {
     loc: Location,
     op: UnOp,
     operand: Node,
 };
 
+/// An index access (e.g. `arr[i]`).
 pub const IndexNode = struct {
     loc: Location,
     object: Node,
     index: Node,
 };
 
+/// A range literal (e.g. `1..5`, `1...5`).
 pub const RangeNode = struct {
     loc: Location,
     start: Node,
@@ -330,49 +344,56 @@ pub const RangeNode = struct {
     inclusive: bool,
 };
 
-// Variables
+/// Read the value of a local variable by name.
 pub const LocalVariableReadNode = struct {
     loc: Location,
     name: []const u8,
 };
 
+/// Write a value to a local variable by name.
 pub const LocalVariableWriteNode = struct {
     loc: Location,
     name: []const u8,
     value: Node,
 };
 
+/// Read an instance variable (e.g. `@name`).
 pub const InstanceVariableReadNode = struct {
     loc: Location,
     name: []const u8,
 };
 
+/// Write to an instance variable (e.g. `@name = value`).
 pub const InstanceVariableWriteNode = struct {
     loc: Location,
     name: []const u8,
     value: Node,
 };
 
+/// Read a class variable (e.g. `@@count`).
 pub const ClassVariableReadNode = struct {
     loc: Location,
     name: []const u8,
 };
 
+/// Read a global variable (e.g. `$stdout`).
 pub const GlobalVariableReadNode = struct {
     loc: Location,
     name: []const u8,
 };
 
+/// Read a constant (e.g. `Math::PI`).
 pub const ConstantReadNode = struct {
     loc: Location,
     name: []const u8,
 };
 
+/// The `self` keyword.
 pub const SelfNode = struct {
     loc: Location,
 };
 
-// Methods & Classes
+/// A method definition (`def name(params) body end`).
 pub const DefNode = struct {
     loc: Location,
     name: []const u8,
@@ -380,6 +401,7 @@ pub const DefNode = struct {
     body: Node,
 };
 
+/// A single parameter in a method definition.
 pub const ParameterNode = struct {
     loc: Location,
     name: []const u8,
@@ -387,6 +409,7 @@ pub const ParameterNode = struct {
     kind: ParamKind,
 };
 
+/// The kind of a method parameter.
 pub const ParamKind = enum {
     positional,
     keyword,
@@ -395,6 +418,7 @@ pub const ParamKind = enum {
     block,
 };
 
+/// A class definition (`class Name < Superclass body end`).
 pub const ClassDefNode = struct {
     loc: Location,
     name: []const u8,
@@ -402,12 +426,14 @@ pub const ClassDefNode = struct {
     body: Node,
 };
 
+/// A module definition (`module Name body end`).
 pub const ModuleDefNode = struct {
     loc: Location,
     name: []const u8,
     body: Node,
 };
 
+/// A method call (e.g. `obj.method(args, &block)`).
 pub const CallNode = struct {
     loc: Location,
     receiver: ?Node,
@@ -416,29 +442,33 @@ pub const CallNode = struct {
     block: ?Node,
 };
 
+/// A block / closure (e.g. `{ |params| body }` or `do |params| body end`).
 pub const BlockNode = struct {
     loc: Location,
     params: []ParameterNode,
     body: Node,
 };
 
+/// A return statement.
 pub const ReturnNode = struct {
     loc: Location,
     value: ?Node,
 };
 
+/// A yield to the attached block.
 pub const YieldNode = struct {
     loc: Location,
     args: []Node,
 };
 
-// Control flow
+/// An elsif branch within an IfNode.
 pub const ElsifBranch = struct {
     loc: Location,
     condition: Node,
     body: Node,
 };
 
+/// An if/elsif/else conditional.
 pub const IfNode = struct {
     loc: Location,
     condition: Node,
@@ -447,6 +477,7 @@ pub const IfNode = struct {
     else_branch: ?Node,
 };
 
+/// An unless conditional (inverted if).
 pub const UnlessNode = struct {
     loc: Location,
     condition: Node,
@@ -454,12 +485,14 @@ pub const UnlessNode = struct {
     else_branch: ?Node,
 };
 
+/// A while loop.
 pub const WhileNode = struct {
     loc: Location,
     condition: Node,
     body: Node,
 };
 
+/// A for-in loop.
 pub const ForNode = struct {
     loc: Location,
     vars: []LocalVariableReadNode,
@@ -467,6 +500,7 @@ pub const ForNode = struct {
     body: Node,
 };
 
+/// A case/when expression (pattern matching).
 pub const CaseNode = struct {
     loc: Location,
     expression: ?Node,
@@ -474,25 +508,28 @@ pub const CaseNode = struct {
     else_branch: ?Node,
 };
 
+/// A single when clause within a CaseNode.
 pub const WhenNode = struct {
     loc: Location,
     conditions: []Node,
     body: Node,
 };
 
+/// A short-circuit `&&` / `and` expression.
 pub const AndNode = struct {
     loc: Location,
     left: Node,
     right: Node,
 };
 
+/// A short-circuit `||` / `or` expression.
 pub const OrNode = struct {
     loc: Location,
     left: Node,
     right: Node,
 };
 
-// Rescue / Ensure
+/// A begin/rescue/ensure exception-handling block.
 pub const BeginNode = struct {
     loc: Location,
     body: Node,
@@ -501,6 +538,7 @@ pub const BeginNode = struct {
     ensure_branch: ?EnsureNode,
 };
 
+/// A single rescue clause within a BeginNode.
 pub const RescueNode = struct {
     loc: Location,
     exceptions: []Node,
@@ -508,18 +546,20 @@ pub const RescueNode = struct {
     body: Node,
 };
 
+/// An ensure clause within a BeginNode.
 pub const EnsureNode = struct {
     loc: Location,
     body: Node,
 };
 
-// Assignment
+/// A generic assignment (target = value). Supports destructuring.
 pub const AssignmentNode = struct {
     loc: Location,
     target: Node,
     value: Node,
 };
 
+/// A no-op placeholder for unsupported or empty nodes.
 pub const NoOpNode = struct {
     loc: Location,
 };
@@ -586,174 +626,217 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
 // Named factory helpers
 //------------------------------------------------------------------------------
 
+/// Build a ProgramNode and wrap it as a Node.
 pub fn makeProgram(arena: AstArena, statements: []Node) Node {
     return makeNode(arena, ProgramNode{ .loc = Location.none(), .statements = statements });
 }
 
+/// Build a StatementsNode and wrap it as a Node.
 pub fn makeStatements(arena: AstArena, statements: []Node) Node {
     return makeNode(arena, StatementsNode{ .loc = Location.none(), .statements = statements });
 }
 
+/// Build an IntegerLiteralNode and wrap it as a Node.
 pub fn makeInteger(arena: AstArena, value: i64) Node {
     return makeNode(arena, IntegerLiteralNode{ .loc = Location.none(), .value = value });
 }
 
+/// Build a FloatLiteralNode and wrap it as a Node.
 pub fn makeFloat(arena: AstArena, value: f64) Node {
     return makeNode(arena, FloatLiteralNode{ .loc = Location.none(), .value = value });
 }
 
+/// Build a StringLiteralNode and wrap it as a Node.
 pub fn makeString(arena: AstArena, value: []const u8) Node {
     return makeNode(arena, StringLiteralNode{ .loc = Location.none(), .value = value });
 }
 
+/// Build a SymbolLiteralNode and wrap it as a Node.
 pub fn makeSymbol(arena: AstArena, value: []const u8) Node {
     return makeNode(arena, SymbolLiteralNode{ .loc = Location.none(), .value = value });
 }
 
+/// Build a TrueNode and wrap it as a Node.
 pub fn makeTrue(arena: AstArena) Node {
     return makeNode(arena, TrueNode{ .loc = Location.none() });
 }
 
+/// Build a FalseNode and wrap it as a Node.
 pub fn makeFalse(arena: AstArena) Node {
     return makeNode(arena, FalseNode{ .loc = Location.none() });
 }
 
+/// Build a NilNode and wrap it as a Node.
 pub fn makeNil(arena: AstArena) Node {
     return makeNode(arena, NilNode{ .loc = Location.none() });
 }
 
+/// Build an ArrayLiteralNode and wrap it as a Node.
 pub fn makeArray(arena: AstArena, elements: []Node) Node {
     return makeNode(arena, ArrayLiteralNode{ .loc = Location.none(), .elements = elements });
 }
 
+/// Build a HashLiteralNode and wrap it as a Node.
 pub fn makeHash(arena: AstArena, elements: []HashPair) Node {
     return makeNode(arena, HashLiteralNode{ .loc = Location.none(), .elements = elements });
 }
 
+/// Build a BinaryNode and wrap it as a Node.
 pub fn makeBinary(arena: AstArena, op: BinOp, left: Node, right: Node) Node {
     return makeNode(arena, BinaryNode{ .loc = Location.none(), .op = op, .left = left, .right = right });
 }
 
+/// Build an UnaryNode and wrap it as a Node.
 pub fn makeUnary(arena: AstArena, op: UnOp, operand: Node) Node {
     return makeNode(arena, UnaryNode{ .loc = Location.none(), .op = op, .operand = operand });
 }
 
+/// Build an IndexNode and wrap it as a Node.
 pub fn makeIndex(arena: AstArena, object: Node, index: Node) Node {
     return makeNode(arena, IndexNode{ .loc = Location.none(), .object = object, .index = index });
 }
 
+/// Build a RangeNode and wrap it as a Node.
 pub fn makeRange(arena: AstArena, start: Node, end: Node, inclusive: bool) Node {
     return makeNode(arena, RangeNode{ .loc = Location.none(), .start = start, .end = end, .inclusive = inclusive });
 }
 
+/// Build a LocalVariableReadNode and wrap it as a Node.
 pub fn makeLocalVarRead(arena: AstArena, name: []const u8) Node {
     return makeNode(arena, LocalVariableReadNode{ .loc = Location.none(), .name = name });
 }
 
+/// Build a LocalVariableWriteNode and wrap it as a Node.
 pub fn makeLocalVarWrite(arena: AstArena, name: []const u8, value: Node) Node {
     return makeNode(arena, LocalVariableWriteNode{ .loc = Location.none(), .name = name, .value = value });
 }
 
+/// Build an InstanceVariableReadNode and wrap it as a Node.
 pub fn makeInstanceVarRead(arena: AstArena, name: []const u8) Node {
     return makeNode(arena, InstanceVariableReadNode{ .loc = Location.none(), .name = name });
 }
 
+/// Build an InstanceVariableWriteNode and wrap it as a Node.
 pub fn makeInstanceVarWrite(arena: AstArena, name: []const u8, value: Node) Node {
     return makeNode(arena, InstanceVariableWriteNode{ .loc = Location.none(), .name = name, .value = value });
 }
 
+/// Build a ClassVariableReadNode and wrap it as a Node.
 pub fn makeClassVarRead(arena: AstArena, name: []const u8) Node {
     return makeNode(arena, ClassVariableReadNode{ .loc = Location.none(), .name = name });
 }
 
+/// Build a GlobalVariableReadNode and wrap it as a Node.
 pub fn makeGlobalVarRead(arena: AstArena, name: []const u8) Node {
     return makeNode(arena, GlobalVariableReadNode{ .loc = Location.none(), .name = name });
 }
 
+/// Build a ConstantReadNode and wrap it as a Node.
 pub fn makeConstantRead(arena: AstArena, name: []const u8) Node {
     return makeNode(arena, ConstantReadNode{ .loc = Location.none(), .name = name });
 }
 
+/// Build a SelfNode and wrap it as a Node.
 pub fn makeSelf(arena: AstArena) Node {
     return makeNode(arena, SelfNode{ .loc = Location.none() });
 }
 
+/// Build a DefNode and wrap it as a Node.
 pub fn makeDef(arena: AstArena, name: []const u8, params: []ParameterNode, body: Node) Node {
     return makeNode(arena, DefNode{ .loc = Location.none(), .name = name, .params = params, .body = body });
 }
 
+/// Build a ClassDefNode and wrap it as a Node.
 pub fn makeClassDef(arena: AstArena, name: []const u8, superclass: ?Node, body: Node) Node {
     return makeNode(arena, ClassDefNode{ .loc = Location.none(), .name = name, .superclass = superclass, .body = body });
 }
 
+/// Build a ModuleDefNode and wrap it as a Node.
 pub fn makeModuleDef(arena: AstArena, name: []const u8, body: Node) Node {
     return makeNode(arena, ModuleDefNode{ .loc = Location.none(), .name = name, .body = body });
 }
 
+/// Build a CallNode and wrap it as a Node.
 pub fn makeCall(arena: AstArena, receiver: ?Node, method: []const u8, args: []Node, block: ?Node) Node {
     return makeNode(arena, CallNode{ .loc = Location.none(), .receiver = receiver, .method = method, .args = args, .block = block });
 }
 
+/// Build a BlockNode and wrap it as a Node.
 pub fn makeBlock(arena: AstArena, params: []ParameterNode, body: Node) Node {
     return makeNode(arena, BlockNode{ .loc = Location.none(), .params = params, .body = body });
 }
 
+/// Build a ReturnNode and wrap it as a Node.
 pub fn makeReturn(arena: AstArena, value: ?Node) Node {
     return makeNode(arena, ReturnNode{ .loc = Location.none(), .value = value });
 }
 
+/// Build a YieldNode and wrap it as a Node.
 pub fn makeYield(arena: AstArena, args: []Node) Node {
     return makeNode(arena, YieldNode{ .loc = Location.none(), .args = args });
 }
 
+/// Build an IfNode and wrap it as a Node.
 pub fn makeIf(arena: AstArena, condition: Node, then_branch: Node, elsif_branches: []ElsifBranch, else_branch: ?Node) Node {
     return makeNode(arena, IfNode{ .loc = Location.none(), .condition = condition, .then_branch = then_branch, .elsif_branches = elsif_branches, .else_branch = else_branch });
 }
 
+/// Build an UnlessNode and wrap it as a Node.
 pub fn makeUnless(arena: AstArena, condition: Node, then_branch: Node, else_branch: ?Node) Node {
     return makeNode(arena, UnlessNode{ .loc = Location.none(), .condition = condition, .then_branch = then_branch, .else_branch = else_branch });
 }
 
+/// Build a WhileNode and wrap it as a Node.
 pub fn makeWhile(arena: AstArena, condition: Node, body: Node) Node {
     return makeNode(arena, WhileNode{ .loc = Location.none(), .condition = condition, .body = body });
 }
 
+/// Build a ForNode and wrap it as a Node.
 pub fn makeFor(arena: AstArena, vars: []LocalVariableReadNode, iterable: Node, body: Node) Node {
     return makeNode(arena, ForNode{ .loc = Location.none(), .vars = vars, .iterable = iterable, .body = body });
 }
 
+/// Build a CaseNode and wrap it as a Node.
 pub fn makeCase(arena: AstArena, expression: ?Node, whens: []WhenNode, else_branch: ?Node) Node {
     return makeNode(arena, CaseNode{ .loc = Location.none(), .expression = expression, .whens = whens, .else_branch = else_branch });
 }
 
+/// Build a WhenNode and wrap it as a Node.
 pub fn makeWhen(arena: AstArena, conditions: []Node, body: Node) Node {
     return makeNode(arena, WhenNode{ .loc = Location.none(), .conditions = conditions, .body = body });
 }
 
+/// Build an AndNode and wrap it as a Node.
 pub fn makeAnd(arena: AstArena, left: Node, right: Node) Node {
     return makeNode(arena, AndNode{ .loc = Location.none(), .left = left, .right = right });
 }
 
+/// Build an OrNode and wrap it as a Node.
 pub fn makeOr(arena: AstArena, left: Node, right: Node) Node {
     return makeNode(arena, OrNode{ .loc = Location.none(), .left = left, .right = right });
 }
 
+/// Build a BeginNode and wrap it as a Node.
 pub fn makeBegin(arena: AstArena, body: Node, rescues: []RescueNode, else_branch: ?Node, ensure_branch: ?EnsureNode) Node {
     return makeNode(arena, BeginNode{ .loc = Location.none(), .body = body, .rescues = rescues, .else_branch = else_branch, .ensure_branch = ensure_branch });
 }
 
+/// Build a RescueNode and wrap it as a Node.
 pub fn makeRescue(arena: AstArena, exceptions: []Node, variable: ?LocalVariableReadNode, body: Node) Node {
     return makeNode(arena, RescueNode{ .loc = Location.none(), .exceptions = exceptions, .variable = variable, .body = body });
 }
 
+/// Build an EnsureNode and wrap it as a Node.
 pub fn makeEnsure(arena: AstArena, body: Node) Node {
     return makeNode(arena, EnsureNode{ .loc = Location.none(), .body = body });
 }
 
+/// Build an AssignmentNode and wrap it as a Node.
 pub fn makeAssignment(arena: AstArena, target: Node, value: Node) Node {
     return makeNode(arena, AssignmentNode{ .loc = Location.none(), .target = target, .value = value });
 }
 
+/// Build a NoOpNode and wrap it as a Node.
 pub fn makeNoOp(arena: AstArena) Node {
     return makeNode(arena, NoOpNode{ .loc = Location.none() });
 }
