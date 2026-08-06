@@ -16,6 +16,9 @@ pub const value = @import("vm/value.zig");
 /// Environment/scope management for the tree-walking interpreter.
 pub const env = @import("vm/env.zig");
 
+/// Tree-walking evaluator for the Fola AST.
+pub const eval = @import("vm/eval.zig");
+
 /// Basic math helper (placeholder from scaffold).
 pub fn add(a: i32, b: i32) i32 {
     return a + b;

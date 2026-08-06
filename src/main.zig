@@ -4,6 +4,8 @@ const fola = @import("fola");
 const prism = fola.prism;
 const ast = fola.ast;
 const translator = fola.translator;
+const env_mod = fola.env;
+const eval_mod = fola.eval;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
@@ -77,9 +79,23 @@ pub fn main(init: std.process.Init) !void {
             try stderr.flush();
         }
 
-        // Print AST
-        try stdout.print("--- Fola AST ---\n", .{});
-        try ast.print(fola_ast, stdout, 0);
+        if (std.mem.eql(u8, command, "parse")) {
+            try stdout.print("--- Fola AST ---\n", .{});
+            try ast.print(fola_ast, stdout, 0);
+            try stdout.flush();
+            return;
+        }
+
+        // Evaluate the translated AST.
+        var env = env_mod.Environment.init(gpa, null);
+        defer env.deinit();
+
+        _ = eval_mod.eval(fola_ast, &env, gpa, stdout) catch |err| {
+            try stdout.flush();
+            try stderr.print("{s}: {s}\n", .{ file_path, evalErrorMessage(err) });
+            try stderr.flush();
+            return err;
+        };
         try stdout.flush();
         return;
     }
@@ -87,6 +103,18 @@ pub fn main(init: std.process.Init) !void {
     try stderr.print("Unknown command: {s}\n", .{command});
     try stderr.flush();
     return error.InvalidUsage;
+}
+
+fn evalErrorMessage(err: eval_mod.EvalError) []const u8 {
+    return switch (err) {
+        error.TypeMismatch => "type mismatch",
+        error.DivisionByZero => "division by zero",
+        error.UndefinedVariable => "undefined local variable",
+        error.UnknownMethod => "undefined method",
+        error.UnsupportedNode => "unsupported syntax",
+        error.OutOfMemory => "out of memory",
+        error.WriteFailed => "write failed",
+    };
 }
 
 //------------------------------------------------------------------------------

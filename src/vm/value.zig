@@ -64,7 +64,7 @@ pub const Value = union(enum) {
         };
     }
 
-    pub const OpError = error{ TypeMismatch, OutOfMemory };
+    pub const OpError = error{ TypeMismatch, DivisionByZero, OutOfMemory };
 
     /// Numeric addition (with int->float promotion) or string concatenation.
     /// String concatenation allocates a new buffer via `allocator`.
@@ -91,6 +91,181 @@ pub const Value = union(enum) {
             },
             else => return error.TypeMismatch,
         }
+    }
+
+    /// Numeric subtraction, with int->float promotion.
+    pub fn sub(self: Value, other: Value) OpError!Value {
+        switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| return .{ .integer = a - b },
+                .float => |b| return .{ .float = @as(f64, @floatFromInt(a)) - b },
+                else => return error.TypeMismatch,
+            },
+            .float => |a| switch (other) {
+                .integer => |b| return .{ .float = a - @as(f64, @floatFromInt(b)) },
+                .float => |b| return .{ .float = a - b },
+                else => return error.TypeMismatch,
+            },
+            else => return error.TypeMismatch,
+        }
+    }
+
+    /// Numeric multiplication, with int->float promotion.
+    pub fn mul(self: Value, other: Value) OpError!Value {
+        switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| return .{ .integer = a * b },
+                .float => |b| return .{ .float = @as(f64, @floatFromInt(a)) * b },
+                else => return error.TypeMismatch,
+            },
+            .float => |a| switch (other) {
+                .integer => |b| return .{ .float = a * @as(f64, @floatFromInt(b)) },
+                .float => |b| return .{ .float = a * b },
+                else => return error.TypeMismatch,
+            },
+            else => return error.TypeMismatch,
+        }
+    }
+
+    /// Numeric division, with int->float promotion. Division by zero is a
+    /// `DivisionByZero` error for both integer and float operands, rather
+    /// than silently producing an IEEE infinity/NaN.
+    pub fn div(self: Value, other: Value) OpError!Value {
+        switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| {
+                    if (b == 0) return error.DivisionByZero;
+                    return .{ .integer = @divTrunc(a, b) };
+                },
+                .float => |b| {
+                    if (b == 0) return error.DivisionByZero;
+                    return .{ .float = @as(f64, @floatFromInt(a)) / b };
+                },
+                else => return error.TypeMismatch,
+            },
+            .float => |a| switch (other) {
+                .integer => |b| {
+                    if (b == 0) return error.DivisionByZero;
+                    return .{ .float = a / @as(f64, @floatFromInt(b)) };
+                },
+                .float => |b| {
+                    if (b == 0) return error.DivisionByZero;
+                    return .{ .float = a / b };
+                },
+                else => return error.TypeMismatch,
+            },
+            else => return error.TypeMismatch,
+        }
+    }
+
+    /// Numeric modulo, with int->float promotion. Division by zero is a
+    /// `DivisionByZero` error.
+    pub fn mod(self: Value, other: Value) OpError!Value {
+        switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| {
+                    if (b == 0) return error.DivisionByZero;
+                    return .{ .integer = @mod(a, b) };
+                },
+                .float => |b| {
+                    if (b == 0) return error.DivisionByZero;
+                    return .{ .float = @mod(@as(f64, @floatFromInt(a)), b) };
+                },
+                else => return error.TypeMismatch,
+            },
+            .float => |a| switch (other) {
+                .integer => |b| {
+                    if (b == 0) return error.DivisionByZero;
+                    return .{ .float = @mod(a, @as(f64, @floatFromInt(b))) };
+                },
+                .float => |b| {
+                    if (b == 0) return error.DivisionByZero;
+                    return .{ .float = @mod(a, b) };
+                },
+                else => return error.TypeMismatch,
+            },
+            else => return error.TypeMismatch,
+        }
+    }
+
+    /// Exponentiation. Integer base raised to a non-negative integer exponent
+    /// stays an integer; any float operand or a negative integer exponent
+    /// promotes the whole computation to float.
+    pub fn pow(self: Value, other: Value) OpError!Value {
+        switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| {
+                    if (b < 0) return .{ .float = std.math.pow(f64, @floatFromInt(a), @floatFromInt(b)) };
+                    var result: i64 = 1;
+                    var exp = b;
+                    while (exp > 0) : (exp -= 1) result *= a;
+                    return .{ .integer = result };
+                },
+                .float => |b| return .{ .float = std.math.pow(f64, @floatFromInt(a), b) },
+                else => return error.TypeMismatch,
+            },
+            .float => |a| switch (other) {
+                .integer => |b| return .{ .float = std.math.pow(f64, a, @floatFromInt(b)) },
+                .float => |b| return .{ .float = std.math.pow(f64, a, b) },
+                else => return error.TypeMismatch,
+            },
+            else => return error.TypeMismatch,
+        }
+    }
+
+    /// Bitwise AND. Integers only.
+    pub fn bitwiseAnd(self: Value, other: Value) OpError!Value {
+        return switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| .{ .integer = a & b },
+                else => error.TypeMismatch,
+            },
+            else => error.TypeMismatch,
+        };
+    }
+
+    /// Bitwise OR. Integers only.
+    pub fn bitwiseOr(self: Value, other: Value) OpError!Value {
+        return switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| .{ .integer = a | b },
+                else => error.TypeMismatch,
+            },
+            else => error.TypeMismatch,
+        };
+    }
+
+    /// Bitwise XOR. Integers only.
+    pub fn bitwiseXor(self: Value, other: Value) OpError!Value {
+        return switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| .{ .integer = a ^ b },
+                else => error.TypeMismatch,
+            },
+            else => error.TypeMismatch,
+        };
+    }
+
+    /// Left shift. Integers only.
+    pub fn lshift(self: Value, other: Value) OpError!Value {
+        return switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| .{ .integer = a << @intCast(b) },
+                else => error.TypeMismatch,
+            },
+            else => error.TypeMismatch,
+        };
+    }
+
+    /// Right shift. Integers only.
+    pub fn rshift(self: Value, other: Value) OpError!Value {
+        return switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| .{ .integer = a >> @intCast(b) },
+                else => error.TypeMismatch,
+            },
+            else => error.TypeMismatch,
+        };
     }
 
     /// Structural equality. Numeric types compare across int/float. Objects
@@ -212,6 +387,45 @@ test "add: string concatenation allocates a new buffer" {
 test "add: mismatched types return TypeMismatch" {
     const result = (Value{ .integer = 1 }).add(.{ .string = "s" }, std.testing.allocator);
     try std.testing.expectError(error.TypeMismatch, result);
+}
+
+test "sub: integer - integer and integer - float promotion" {
+    try std.testing.expectEqual(@as(i64, 2), (try (Value{ .integer = 5 }).sub(.{ .integer = 3 })).integer);
+    try std.testing.expectEqual(@as(f64, 3.5), (try (Value{ .integer = 5 }).sub(.{ .float = 1.5 })).float);
+}
+
+test "mul: integer * integer and integer * float promotion" {
+    try std.testing.expectEqual(@as(i64, 15), (try (Value{ .integer = 5 }).mul(.{ .integer = 3 })).integer);
+    try std.testing.expectEqual(@as(f64, 7.5), (try (Value{ .integer = 5 }).mul(.{ .float = 1.5 })).float);
+}
+
+test "div: integer / integer truncates, promotes with float operand" {
+    try std.testing.expectEqual(@as(i64, 2), (try (Value{ .integer = 7 }).div(.{ .integer = 3 })).integer);
+    try std.testing.expectEqual(@as(f64, 2.0), (try (Value{ .integer = 5 }).div(.{ .float = 2.5 })).float);
+}
+
+test "div: division by zero returns DivisionByZero" {
+    try std.testing.expectError(error.DivisionByZero, (Value{ .integer = 1 }).div(.{ .integer = 0 }));
+    try std.testing.expectError(error.DivisionByZero, (Value{ .float = 1.0 }).div(.{ .float = 0.0 }));
+}
+
+test "mod: integer % integer, and mod by zero returns DivisionByZero" {
+    try std.testing.expectEqual(@as(i64, 1), (try (Value{ .integer = 7 }).mod(.{ .integer = 3 })).integer);
+    try std.testing.expectError(error.DivisionByZero, (Value{ .integer = 1 }).mod(.{ .integer = 0 }));
+}
+
+test "pow: integer ** integer stays integer, negative/float promotes" {
+    try std.testing.expectEqual(@as(i64, 8), (try (Value{ .integer = 2 }).pow(.{ .integer = 3 })).integer);
+    try std.testing.expectEqual(@as(f64, 0.5), (try (Value{ .integer = 2 }).pow(.{ .integer = -1 })).float);
+}
+
+test "bitwise ops: and/or/xor/shifts on integers, TypeMismatch otherwise" {
+    try std.testing.expectEqual(@as(i64, 0b1000), (try (Value{ .integer = 0b1100 }).bitwiseAnd(.{ .integer = 0b1001 })).integer);
+    try std.testing.expectEqual(@as(i64, 0b1101), (try (Value{ .integer = 0b1100 }).bitwiseOr(.{ .integer = 0b0001 })).integer);
+    try std.testing.expectEqual(@as(i64, 0b0101), (try (Value{ .integer = 0b1100 }).bitwiseXor(.{ .integer = 0b1001 })).integer);
+    try std.testing.expectEqual(@as(i64, 8), (try (Value{ .integer = 1 }).lshift(.{ .integer = 3 })).integer);
+    try std.testing.expectEqual(@as(i64, 1), (try (Value{ .integer = 8 }).rshift(.{ .integer = 3 })).integer);
+    try std.testing.expectError(error.TypeMismatch, (Value{ .string = "x" }).bitwiseAnd(.{ .integer = 1 }));
 }
 
 test "equals: same and cross-type numeric equality" {
