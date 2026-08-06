@@ -81,6 +81,17 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(prism_lib);
 
+    // The Fola AST module is shared (via named import) by every module that
+    // needs it — the main library, the translator, and the VM's value system —
+    // so that they all agree on the identity of `ast.Node` and friends. Relying
+    // on relative imports (`../compiler/ast.zig`) only works within a single
+    // module's directory tree, which breaks for src/vm/value.zig since it lives
+    // outside src/compiler/.
+    const ast_mod = b.createModule(.{
+        .root_source_file = b.path("src/compiler/ast.zig"),
+        .target = target,
+    });
+
     // This creates a module, which represents a collection of source files alongside
     // some compilation options, such as optimization mode and linked system libraries.
     // Zig modules are the preferred way of making Zig code available to consumers.
@@ -104,6 +115,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         // Prism is a C library; we need libc linked.
         .link_libc = true,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+        },
     });
 
     // Link the shared Prism static library; the include path is needed here
@@ -231,22 +245,31 @@ pub fn build(b: *std.Build) void {
     const prism_tests = b.addTest(.{ .root_module = prism_test_mod });
     const run_prism_tests = b.addRunArtifact(prism_tests);
 
-    const ast_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/compiler/ast.zig"),
-        .target = target,
-    });
-    const ast_tests = b.addTest(.{ .root_module = ast_test_mod });
+    const ast_tests = b.addTest(.{ .root_module = ast_mod });
     const run_ast_tests = b.addRunArtifact(ast_tests);
 
     const translator_test_mod = b.createModule(.{
         .root_source_file = b.path("src/compiler/translator.zig"),
         .target = target,
         .link_libc = true,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+        },
     });
     translator_test_mod.linkLibrary(prism_lib);
     translator_test_mod.addIncludePath(b.path("vendor/prism/include"));
     const translator_tests = b.addTest(.{ .root_module = translator_test_mod });
     const run_translator_tests = b.addRunArtifact(translator_tests);
+
+    const value_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/value.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+        },
+    });
+    const value_tests = b.addTest(.{ .root_module = value_test_mod });
+    const run_value_tests = b.addRunArtifact(value_tests);
 
     // A top level step for running all tests. dependOn can be called multiple
     // times and since the run steps do not depend on one another, this will
@@ -257,6 +280,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_prism_tests.step);
     test_step.dependOn(&run_ast_tests.step);
     test_step.dependOn(&run_translator_tests.step);
+    test_step.dependOn(&run_value_tests.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //

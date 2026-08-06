@@ -1,0 +1,242 @@
+//! Runtime value system for the Fola tree-walking interpreter.
+//!
+//! `Value` is the tagged union every expression evaluates to. `Object`/`Class`
+//! are intentionally minimal placeholders until `object.zig`/`gc.zig` exist —
+//! they carry just enough (`class`, `ivars`) for `typeName()` to work.
+
+const std = @import("std");
+const ast = @import("ast");
+
+pub const Class = struct {
+    name: []const u8,
+    superclass: ?*Class = null,
+    methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,
+};
+
+pub const Object = struct {
+    class: *Class,
+    ivars: std.StringHashMapUnmanaged(Value) = .empty,
+};
+
+pub const UserFunction = struct {
+    name: []const u8,
+    params: []const ast.ParameterNode,
+    body: ast.Node,
+};
+
+pub const BuiltinFunction = *const fn (allocator: std.mem.Allocator, args: []const Value) anyerror!Value;
+
+pub const Value = union(enum) {
+    integer: i64,
+    float: f64,
+    string: []const u8,
+    symbol: []const u8,
+    boolean: bool,
+    nil,
+    array: std.ArrayList(Value),
+    hash: std.StringHashMapUnmanaged(Value),
+    object: *Object,
+    function: *UserFunction,
+    builtin: BuiltinFunction,
+
+    /// Ruby-like truthiness: only `false` and `nil` are falsy.
+    pub fn isTruthy(self: Value) bool {
+        return switch (self) {
+            .boolean => |b| b,
+            .nil => false,
+            else => true,
+        };
+    }
+
+    pub fn typeName(self: Value) []const u8 {
+        return switch (self) {
+            .integer => "Integer",
+            .float => "Float",
+            .string => "String",
+            .symbol => "Symbol",
+            .boolean => "Boolean",
+            .nil => "NilClass",
+            .array => "Array",
+            .hash => "Hash",
+            .object => |o| o.class.name,
+            .function => "Proc",
+            .builtin => "Builtin",
+        };
+    }
+
+    pub const OpError = error{ TypeMismatch, OutOfMemory };
+
+    /// Numeric addition (with int->float promotion) or string concatenation.
+    /// String concatenation allocates a new buffer via `allocator`.
+    pub fn add(self: Value, other: Value, allocator: std.mem.Allocator) OpError!Value {
+        switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| return .{ .integer = a + b },
+                .float => |b| return .{ .float = @as(f64, @floatFromInt(a)) + b },
+                else => return error.TypeMismatch,
+            },
+            .float => |a| switch (other) {
+                .integer => |b| return .{ .float = a + @as(f64, @floatFromInt(b)) },
+                .float => |b| return .{ .float = a + b },
+                else => return error.TypeMismatch,
+            },
+            .string => |a| switch (other) {
+                .string => |b| {
+                    const buf = try allocator.alloc(u8, a.len + b.len);
+                    @memcpy(buf[0..a.len], a);
+                    @memcpy(buf[a.len..], b);
+                    return .{ .string = buf };
+                },
+                else => return error.TypeMismatch,
+            },
+            else => return error.TypeMismatch,
+        }
+    }
+
+    /// Structural equality. Numeric types compare across int/float. Objects
+    /// and functions compare by identity (pointer equality).
+    pub fn equals(self: Value, other: Value) bool {
+        return switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| a == b,
+                .float => |b| @as(f64, @floatFromInt(a)) == b,
+                else => false,
+            },
+            .float => |a| switch (other) {
+                .integer => |b| a == @as(f64, @floatFromInt(b)),
+                .float => |b| a == b,
+                else => false,
+            },
+            .string => |a| switch (other) {
+                .string => |b| std.mem.eql(u8, a, b),
+                else => false,
+            },
+            .symbol => |a| switch (other) {
+                .symbol => |b| std.mem.eql(u8, a, b),
+                else => false,
+            },
+            .boolean => |a| switch (other) {
+                .boolean => |b| a == b,
+                else => false,
+            },
+            .nil => other == .nil,
+            .object => |a| switch (other) {
+                .object => |b| a == b,
+                else => false,
+            },
+            .function => |a| switch (other) {
+                .function => |b| a == b,
+                else => false,
+            },
+            .builtin => |a| switch (other) {
+                .builtin => |b| a == b,
+                else => false,
+            },
+            .array, .hash => false,
+        };
+    }
+
+    /// Numeric (cross int/float) or lexicographic string ordering.
+    pub fn compare(self: Value, other: Value) error{Incomparable}!std.math.Order {
+        switch (self) {
+            .integer => |a| switch (other) {
+                .integer => |b| return std.math.order(a, b),
+                .float => |b| return std.math.order(@as(f64, @floatFromInt(a)), b),
+                else => return error.Incomparable,
+            },
+            .float => |a| switch (other) {
+                .integer => |b| return std.math.order(a, @as(f64, @floatFromInt(b))),
+                .float => |b| return std.math.order(a, b),
+                else => return error.Incomparable,
+            },
+            .string => |a| switch (other) {
+                .string => |b| return std.mem.order(u8, a, b),
+                else => return error.Incomparable,
+            },
+            else => return error.Incomparable,
+        }
+    }
+};
+
+test "isTruthy: only false and nil are falsy" {
+    try std.testing.expect(!(Value{ .boolean = false }).isTruthy());
+    try std.testing.expect(!(Value{ .nil = {} }).isTruthy());
+    try std.testing.expect((Value{ .boolean = true }).isTruthy());
+    try std.testing.expect((Value{ .integer = 0 }).isTruthy());
+    try std.testing.expect((Value{ .string = "" }).isTruthy());
+    try std.testing.expect((Value{ .array = .empty }).isTruthy());
+    try std.testing.expect((Value{ .hash = .empty }).isTruthy());
+}
+
+test "typeName: all variants" {
+    var class = Class{ .name = "Widget" };
+    var object = Object{ .class = &class };
+    var func = UserFunction{ .name = "f", .params = &.{}, .body = undefined };
+    const builtin: BuiltinFunction = struct {
+        fn call(allocator: std.mem.Allocator, args: []const Value) anyerror!Value {
+            _ = allocator;
+            _ = args;
+            return Value{ .nil = {} };
+        }
+    }.call;
+
+    try std.testing.expectEqualStrings("Integer", (Value{ .integer = 1 }).typeName());
+    try std.testing.expectEqualStrings("Float", (Value{ .float = 1.0 }).typeName());
+    try std.testing.expectEqualStrings("String", (Value{ .string = "s" }).typeName());
+    try std.testing.expectEqualStrings("Symbol", (Value{ .symbol = "s" }).typeName());
+    try std.testing.expectEqualStrings("Boolean", (Value{ .boolean = true }).typeName());
+    try std.testing.expectEqualStrings("NilClass", (Value{ .nil = {} }).typeName());
+    try std.testing.expectEqualStrings("Array", (Value{ .array = .empty }).typeName());
+    try std.testing.expectEqualStrings("Hash", (Value{ .hash = .empty }).typeName());
+    try std.testing.expectEqualStrings("Widget", (Value{ .object = &object }).typeName());
+    try std.testing.expectEqualStrings("Proc", (Value{ .function = &func }).typeName());
+    try std.testing.expectEqualStrings("Builtin", (Value{ .builtin = builtin }).typeName());
+}
+
+test "add: integer + integer" {
+    const result = try (Value{ .integer = 2 }).add(.{ .integer = 3 }, std.testing.allocator);
+    try std.testing.expectEqual(@as(i64, 5), result.integer);
+}
+
+test "add: integer + float promotes to float" {
+    const result = try (Value{ .integer = 2 }).add(.{ .float = 1.5 }, std.testing.allocator);
+    try std.testing.expectEqual(@as(f64, 3.5), result.float);
+}
+
+test "add: string concatenation allocates a new buffer" {
+    const result = try (Value{ .string = "foo" }).add(.{ .string = "bar" }, std.testing.allocator);
+    defer std.testing.allocator.free(result.string);
+    try std.testing.expectEqualStrings("foobar", result.string);
+}
+
+test "add: mismatched types return TypeMismatch" {
+    const result = (Value{ .integer = 1 }).add(.{ .string = "s" }, std.testing.allocator);
+    try std.testing.expectError(error.TypeMismatch, result);
+}
+
+test "equals: same and cross-type numeric equality" {
+    try std.testing.expect((Value{ .integer = 1 }).equals(.{ .integer = 1 }));
+    try std.testing.expect(!(Value{ .integer = 1 }).equals(.{ .integer = 2 }));
+    try std.testing.expect((Value{ .integer = 1 }).equals(.{ .float = 1.0 }));
+    try std.testing.expect((Value{ .string = "a" }).equals(.{ .string = "a" }));
+    try std.testing.expect(!(Value{ .string = "a" }).equals(.{ .string = "b" }));
+}
+
+test "equals: object identity" {
+    var class = Class{ .name = "Widget" };
+    var a = Object{ .class = &class };
+    var b = Object{ .class = &class };
+    try std.testing.expect((Value{ .object = &a }).equals(.{ .object = &a }));
+    try std.testing.expect(!(Value{ .object = &a }).equals(.{ .object = &b }));
+}
+
+test "compare: numeric and string ordering" {
+    try std.testing.expectEqual(std.math.Order.lt, try (Value{ .integer = 1 }).compare(.{ .integer = 2 }));
+    try std.testing.expectEqual(std.math.Order.eq, try (Value{ .integer = 2 }).compare(.{ .float = 2.0 }));
+    try std.testing.expectEqual(std.math.Order.lt, try (Value{ .string = "a" }).compare(.{ .string = "b" }));
+}
+
+test "compare: incomparable types" {
+    const result = (Value{ .boolean = true }).compare(.{ .boolean = false });
+    try std.testing.expectError(error.Incomparable, result);
+}

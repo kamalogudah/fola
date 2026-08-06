@@ -5,10 +5,13 @@ const std = @import("std");
 pub const prism = @import("compiler/prism.zig");
 
 /// Fola Abstract Syntax Tree definitions.
-pub const ast = @import("compiler/ast.zig");
+pub const ast = @import("ast");
 
 /// Prism-to-Fola AST translator.
 pub const translator = @import("compiler/translator.zig");
+
+/// Runtime value system for the tree-walking interpreter.
+pub const value = @import("vm/value.zig");
 
 /// Basic math helper (placeholder from scaffold).
 pub fn add(a: i32, b: i32) i32 {

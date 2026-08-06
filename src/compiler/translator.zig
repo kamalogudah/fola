@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const prism = @import("prism.zig");
-const ast = @import("ast.zig");
+const ast = @import("ast");
 
 //------------------------------------------------------------------------------
 // Errors & diagnostics
