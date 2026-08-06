@@ -324,14 +324,12 @@ fn translateLocalVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node
 
 fn translateLocalVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    // Layout: base, name (pm_string_t), value (*pm_node_t)
-    // For now we just grab the source slice for the name.
-    const name = ctx.source[loc.offset..][0..loc.length];
-    const value_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(prism.pm_node_t)));
+    const write_node = @as(*prism.pm_local_variable_write_node_t, @ptrCast(@alignCast(node)));
+    const name = prism.slice(ctx.source, write_node.name_loc);
     return ast.makeNode(ctx.arena, ast.LocalVariableWriteNode{
         .loc = loc,
         .name = name,
-        .value = translateNode(ctx, value_ptr),
+        .value = translateNode(ctx, write_node.value),
     });
 }
 
@@ -434,20 +432,69 @@ fn translateModuleDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     });
 }
 
+/// Translate a call-node method/operator name into a Fola binary operator,
+/// or null if it does not name one.
+fn binOpFromText(text: []const u8) ?ast.BinOp {
+    const map = .{
+        .{ "+", ast.BinOp.add },       .{ "-", ast.BinOp.sub },
+        .{ "*", ast.BinOp.mul },       .{ "/", ast.BinOp.div },
+        .{ "%", ast.BinOp.mod },       .{ "**", ast.BinOp.pow },
+        .{ "==", ast.BinOp.eq },       .{ "!=", ast.BinOp.neq },
+        .{ "<", ast.BinOp.lt },        .{ ">", ast.BinOp.gt },
+        .{ "<=", ast.BinOp.leq },      .{ ">=", ast.BinOp.geq },
+        .{ "&", ast.BinOp.bitwise_and }, .{ "|", ast.BinOp.bitwise_or },
+        .{ "^", ast.BinOp.bitwise_xor }, .{ "<<", ast.BinOp.lshift },
+        .{ ">>", ast.BinOp.rshift },
+    };
+    inline for (map) |entry| {
+        if (std.mem.eql(u8, text, entry[0])) return entry[1];
+    }
+    return null;
+}
+
+/// Translate a call-node method/operator name into a Fola unary operator,
+/// or null if it does not name one. Fola's `UnOp` has no "unary plus"
+/// variant, so `+x` is not classified here and falls back to a plain call.
+fn unOpFromText(text: []const u8) ?ast.UnOp {
+    if (std.mem.eql(u8, text, "-")) return .neg;
+    if (std.mem.eql(u8, text, "!")) return .not;
+    if (std.mem.eql(u8, text, "~")) return .bitwise_not;
+    return null;
+}
+
 fn translateCallNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    // CallNode layout is complex; for now we extract receiver, method, and arguments.
-    // Simplified layout: base, receiver (*pm_node_t), method (pm_string_t), arguments (*pm_node_t), block (*pm_node_t)
-    const receiver_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
-    const method_loc = loc; // placeholder
-    const method = ctx.source[method_loc.offset..][0..method_loc.length];
+    const call = @as(*prism.pm_call_node_t, @ptrCast(@alignCast(node)));
+    const message = prism.slice(ctx.source, call.message_loc);
+    const implicit_operator = call.call_operator_loc.length == 0;
+    const arg_count: usize = if (call.arguments) |a| a.arguments.size else 0;
 
-    const args_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t) + @sizeOf(prism.pm_node_t)));
-    const block_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
+    if (call.receiver) |receiver_ptr| {
+        if (implicit_operator and arg_count == 1) {
+            if (binOpFromText(message)) |op| {
+                const right = call.arguments.?.arguments.nodes.?[0];
+                return ast.makeNode(ctx.arena, ast.BinaryNode{
+                    .loc = loc,
+                    .op = op,
+                    .left = translateNode(ctx, receiver_ptr),
+                    .right = translateNode(ctx, right),
+                });
+            }
+        }
+        if (implicit_operator and arg_count == 0) {
+            if (unOpFromText(message)) |op| {
+                return ast.makeNode(ctx.arena, ast.UnaryNode{
+                    .loc = loc,
+                    .op = op,
+                    .operand = translateNode(ctx, receiver_ptr),
+                });
+            }
+        }
+    }
 
-    var args: []ast.Node = &.{ };
-    if (args_ptr.type != 0) {
-        const body = getNodeList(args_ptr, @sizeOf(prism.pm_node_t));
+    var args: []ast.Node = &.{};
+    if (call.arguments) |arguments_node| {
+        const body = arguments_node.arguments;
         args = ctx.arena.alloc(ast.Node, body.size);
         var i: usize = 0;
         while (i < body.size) : (i += 1) {
@@ -457,10 +504,10 @@ fn translateCallNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 
     return ast.makeNode(ctx.arena, ast.CallNode{
         .loc = loc,
-        .receiver = if (receiver_ptr.type != 0) translateNode(ctx, receiver_ptr) else null,
-        .method = method,
+        .receiver = if (call.receiver) |r| translateNode(ctx, r) else null,
+        .method = message,
         .args = args,
-        .block = if (block_ptr.type != 0) translateNode(ctx, block_ptr) else null,
+        .block = if (call.block) |b| translateNode(ctx, b) else null,
     });
 }
 
@@ -907,9 +954,7 @@ test "translate nil literal" {
 
 test "translate local variable read" {
     // `foo = 1; foo` exercises PM_LOCAL_VARIABLE_WRITE_NODE for the first
-    // statement, which the translator does not yet support correctly (its
-    // handler is an unrelated placeholder, out of scope for literal
-    // translation). Reach directly into the parsed tree for the second
+    // statement. Reach directly into the parsed tree for the second
     // statement (the bare `foo` read, a real PM_LOCAL_VARIABLE_READ_NODE
     // once Prism has seen the prior assignment) so this test isolates the
     // read-node translation itself.
@@ -935,6 +980,177 @@ test "translate local variable read" {
 
     try std.testing.expect(std.meta.activeTag(fola_node) == .local_variable_read);
     try std.testing.expectEqualStrings("foo", fola_node.local_variable_read.name);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate local variable write" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "foo = 1";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expect(std.meta.activeTag(fola_ast) == .local_variable_write);
+    try std.testing.expectEqualStrings("foo", fola_ast.local_variable_write.name);
+    try std.testing.expect(std.meta.activeTag(fola_ast.local_variable_write.value) == .integer_literal);
+    try std.testing.expectEqual(@as(i64, 1), fola_ast.local_variable_write.value.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate binary expression" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "1 + 2";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expect(std.meta.activeTag(fola_ast) == .binary);
+    try std.testing.expectEqual(ast.BinOp.add, fola_ast.binary.op);
+    try std.testing.expectEqual(@as(i64, 1), fola_ast.binary.left.integer_literal.value);
+    try std.testing.expectEqual(@as(i64, 2), fola_ast.binary.right.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate binary expression respects precedence" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    // `a`, `b`, `c` must be assigned first so Prism resolves the bare
+    // identifiers below as PM_LOCAL_VARIABLE_READ_NODE rather than
+    // implicit-self method calls.
+    const source = "a = 0; b = 0; c = 0; a + b * c";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expect(std.meta.activeTag(fola_ast) == .statements);
+    const stmts = fola_ast.statements.statements;
+    const expr = stmts[stmts.len - 1];
+
+    try std.testing.expect(std.meta.activeTag(expr) == .binary);
+    try std.testing.expectEqual(ast.BinOp.add, expr.binary.op);
+    try std.testing.expect(std.meta.activeTag(expr.binary.left) == .local_variable_read);
+    try std.testing.expectEqualStrings("a", expr.binary.left.local_variable_read.name);
+    try std.testing.expect(std.meta.activeTag(expr.binary.right) == .binary);
+    try std.testing.expectEqual(ast.BinOp.mul, expr.binary.right.binary.op);
+    try std.testing.expectEqualStrings("b", expr.binary.right.binary.left.local_variable_read.name);
+    try std.testing.expectEqualStrings("c", expr.binary.right.binary.right.local_variable_read.name);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate unary negation" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "x = 0; -x";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expect(std.meta.activeTag(fola_ast) == .statements);
+    const stmts = fola_ast.statements.statements;
+    const expr = stmts[stmts.len - 1];
+
+    try std.testing.expect(std.meta.activeTag(expr) == .unary);
+    try std.testing.expectEqual(ast.UnOp.neg, expr.unary.op);
+    try std.testing.expect(std.meta.activeTag(expr.unary.operand) == .local_variable_read);
+    try std.testing.expectEqualStrings("x", expr.unary.operand.local_variable_read.name);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate unary not" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "!x";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expect(std.meta.activeTag(fola_ast) == .unary);
+    try std.testing.expectEqual(ast.UnOp.not, fola_ast.unary.op);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate method call with receiver and argument" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "foo.bar(baz)";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expect(std.meta.activeTag(fola_ast) == .call);
+    try std.testing.expectEqualStrings("bar", fola_ast.call.method);
+    const receiver = fola_ast.call.receiver orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.meta.activeTag(receiver) == .call);
+    try std.testing.expectEqualStrings("foo", receiver.call.method);
+    try std.testing.expectEqual(@as(usize, 1), fola_ast.call.args.len);
+    try std.testing.expect(std.meta.activeTag(fola_ast.call.args[0]) == .call);
+    try std.testing.expectEqualStrings("baz", fola_ast.call.args[0].call.method);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate implicit-self call with multiple arguments" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "foo(1, 2)";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expect(std.meta.activeTag(fola_ast) == .call);
+    try std.testing.expectEqualStrings("foo", fola_ast.call.method);
+    try std.testing.expect(fola_ast.call.receiver == null);
+    try std.testing.expectEqual(@as(usize, 2), fola_ast.call.args.len);
     try std.testing.expect(!translator.hasErrors());
 }
 

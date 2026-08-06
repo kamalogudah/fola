@@ -216,6 +216,16 @@ pub const pm_arguments_node_t = extern struct {
     arguments: pm_node_list_t,
 };
 
+/// LocalVariableWriteNode — an assignment to a local variable.
+pub const pm_local_variable_write_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    depth: u32,
+    name_loc: pm_location_t,
+    value: *pm_node_t,
+    operator_loc: pm_location_t,
+};
+
 /// CallNode — a method call. Binary operators like `1 + 2` are represented
 /// as a call to `:+` on the receiver (the historical `PM_BINARY_NODE` was
 /// removed upstream in favor of this).
