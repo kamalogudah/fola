@@ -13,6 +13,9 @@ pub const translator = @import("compiler/translator.zig");
 /// Runtime value system for the tree-walking interpreter.
 pub const value = @import("vm/value.zig");
 
+/// Environment/scope management for the tree-walking interpreter.
+pub const env = @import("vm/env.zig");
+
 /// Basic math helper (placeholder from scaffold).
 pub fn add(a: i32, b: i32) i32 {
     return a + b;
