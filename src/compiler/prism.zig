@@ -104,6 +104,16 @@ pub const PM_BEGIN_NODE: pm_node_type_t = 11;
 pub const PM_RESCUE_NODE: pm_node_type_t = 129;
 pub const PM_ENSURE_NODE: pm_node_type_t = 50;
 pub const PM_ASSIGNMENT_NODE: pm_node_type_t = 5; // Actually PM_ARGUMENTS_NODE? No, there's no generic assignment node.
+pub const PM_ELSE_NODE: pm_node_type_t = 47;
+pub const PM_PARAMETERS_NODE: pm_node_type_t = 116;
+pub const PM_REQUIRED_PARAMETER_NODE: pm_node_type_t = 128;
+pub const PM_OPTIONAL_PARAMETER_NODE: pm_node_type_t = 114;
+pub const PM_REST_PARAMETER_NODE: pm_node_type_t = 131;
+pub const PM_KEYWORD_REST_PARAMETER_NODE: pm_node_type_t = 92;
+pub const PM_REQUIRED_KEYWORD_PARAMETER_NODE: pm_node_type_t = 127;
+pub const PM_OPTIONAL_KEYWORD_PARAMETER_NODE: pm_node_type_t = 113;
+pub const PM_BLOCK_PARAMETER_NODE: pm_node_type_t = 15;
+pub const PM_BLOCK_PARAMETERS_NODE: pm_node_type_t = 16;
 
 /// Node flags bitfield.
 pub const pm_node_flags_t = u16;
@@ -240,6 +250,138 @@ pub const pm_call_node_t = extern struct {
     closing_loc: pm_location_t,
     equal_loc: pm_location_t,
     block: ?*pm_node_t,
+};
+
+/// IfNode — an `if`/`elsif`/`end` conditional. `subsequent` is either a
+/// nested `pm_if_node_t` (for `elsif`) or a `pm_else_node_t` (for `else`).
+pub const pm_if_node_t = extern struct {
+    base: pm_node_t,
+    if_keyword_loc: pm_location_t,
+    predicate: *pm_node_t,
+    then_keyword_loc: pm_location_t,
+    statements: ?*pm_statements_node_t,
+    subsequent: ?*pm_node_t,
+    end_keyword_loc: pm_location_t,
+};
+
+/// ElseNode — the `else` clause of an `if`/`unless`/`case`.
+pub const pm_else_node_t = extern struct {
+    base: pm_node_t,
+    else_keyword_loc: pm_location_t,
+    statements: ?*pm_statements_node_t,
+    end_keyword_loc: pm_location_t,
+};
+
+/// WhileNode — a `while` loop.
+pub const pm_while_node_t = extern struct {
+    base: pm_node_t,
+    keyword_loc: pm_location_t,
+    do_keyword_loc: pm_location_t,
+    closing_loc: pm_location_t,
+    predicate: *pm_node_t,
+    statements: ?*pm_statements_node_t,
+};
+
+/// ParametersNode — the parameter list of a method/block definition.
+pub const pm_parameters_node_t = extern struct {
+    base: pm_node_t,
+    requireds: pm_node_list_t,
+    optionals: pm_node_list_t,
+    rest: ?*pm_node_t,
+    posts: pm_node_list_t,
+    keywords: pm_node_list_t,
+    keyword_rest: ?*pm_node_t,
+    block: ?*pm_node_t,
+};
+
+/// DefNode — a method definition.
+pub const pm_def_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    receiver: ?*pm_node_t,
+    parameters: ?*pm_parameters_node_t,
+    body: ?*pm_node_t,
+    locals: pm_constant_id_list_t,
+    def_keyword_loc: pm_location_t,
+    operator_loc: pm_location_t,
+    lparen_loc: pm_location_t,
+    rparen_loc: pm_location_t,
+    equal_loc: pm_location_t,
+    end_keyword_loc: pm_location_t,
+};
+
+/// RequiredParameterNode — a plain required positional parameter (`def a(b)`).
+pub const pm_required_parameter_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+};
+
+/// OptionalParameterNode — a positional parameter with a default (`def a(b = 1)`).
+pub const pm_optional_parameter_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+
+/// RestParameterNode — a splat parameter (`def a(*b)`).
+pub const pm_rest_parameter_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    operator_loc: pm_location_t,
+};
+
+/// KeywordRestParameterNode — a double-splat parameter (`def a(**b)`).
+pub const pm_keyword_rest_parameter_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    operator_loc: pm_location_t,
+};
+
+/// RequiredKeywordParameterNode — a required keyword parameter (`def a(b:)`).
+pub const pm_required_keyword_parameter_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+};
+
+/// OptionalKeywordParameterNode — a keyword parameter with a default (`def a(b: 1)`).
+pub const pm_optional_keyword_parameter_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    value: *pm_node_t,
+};
+
+/// BlockParameterNode — a block parameter (`def a(&b)`).
+pub const pm_block_parameter_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    operator_loc: pm_location_t,
+};
+
+/// BlockNode — a `{ ... }` or `do ... end` block attached to a call.
+pub const pm_block_node_t = extern struct {
+    base: pm_node_t,
+    locals: pm_constant_id_list_t,
+    parameters: ?*pm_node_t,
+    body: ?*pm_node_t,
+    opening_loc: pm_location_t,
+    closing_loc: pm_location_t,
+};
+
+/// BlockParametersNode — the `|...|` parameter list of a block.
+pub const pm_block_parameters_node_t = extern struct {
+    base: pm_node_t,
+    parameters: ?*pm_parameters_node_t,
+    locals: pm_node_list_t,
+    opening_loc: pm_location_t,
+    closing_loc: pm_location_t,
 };
 
 /// Return the value of an IntegerNode as a `u32`, or null if the node is not
