@@ -66,8 +66,16 @@ pub fn main(init: std.process.Init) !void {
         var fola_ast_obj = ast.Ast.init(gpa);
         defer fola_ast_obj.deinit();
 
-        var ctx = translator.Context.init(&fola_ast_obj, source);
-        const fola_ast = translator.translate(&ctx, root);
+        var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+        defer trans.deinit();
+        const fola_ast = translator.translate(&trans, root);
+
+        if (trans.hasErrors()) {
+            for (trans.errors.items) |diag| {
+                try stderr.print("{s}:{d}:{d}: {s}\n", .{ file_path, diag.line, diag.column, diag.message });
+            }
+            try stderr.flush();
+        }
 
         // Print AST
         try stdout.print("--- Fola AST ---\n", .{});
