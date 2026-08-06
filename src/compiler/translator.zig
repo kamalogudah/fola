@@ -292,19 +292,23 @@ fn translateArrayNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateHashNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const body = getNodeList(node, @sizeOf(prism.pm_node_t));
+    // pm_hash_node_t layout: base, opening_loc (pm_location_t), elements.
+    const body = getNodeList(node, @sizeOf(prism.pm_node_t) + @sizeOf(prism.pm_location_t));
     const elements = ctx.arena.alloc(ast.HashPair, body.size);
     var i: usize = 0;
     while (i < body.size) : (i += 1) {
         // Hash elements in Prism are typically AssocNode with key and value.
-        // For now we treat them as pairs of nodes.
-        const assoc = body.nodes.?[i];
-        // AssocNode layout: base, key (*pm_node_t), value (*pm_node_t)
-        const key_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(assoc) + @sizeOf(prism.pm_node_t)));
-        const value_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(assoc) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
+        // For now we treat them as pairs of nodes (AssocSplatNode `**foo`
+        // entries are not yet supported and fall through to translateNode's
+        // UnsupportedNode diagnostic).
+        const assoc_node = body.nodes.?[i];
+        const assoc = @as(*prism.pm_assoc_node_t, @ptrCast(@alignCast(assoc_node)));
+        const value_loc = locationFromPrism(assoc_node.location);
         elements[i] = .{
-            .key = translateNode(ctx, key_ptr),
-            .value = translateNode(ctx, value_ptr),
+            .key = translateNode(ctx, assoc.key),
+            // `value` is only omitted for the `{x:}` shorthand (value defaults
+            // to a read of local `x`), which is not yet translated distinctly.
+            .value = if (assoc.value) |v| translateNode(ctx, v) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = value_loc }),
         };
     }
     return ast.makeNode(ctx.arena, ast.HashLiteralNode{
@@ -362,12 +366,12 @@ fn translateInstanceVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.N
 
 fn translateInstanceVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const name = ctx.source[loc.offset..][0..loc.length];
-    const value_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(prism.pm_node_t)));
+    const write_node = @as(*prism.pm_instance_variable_write_node_t, @ptrCast(@alignCast(node)));
+    const name = prism.slice(ctx.source, write_node.name_loc);
     return ast.makeNode(ctx.arena, ast.InstanceVariableWriteNode{
         .loc = loc,
         .name = name,
-        .value = translateNode(ctx, value_ptr),
+        .value = translateNode(ctx, write_node.value),
     });
 }
 
@@ -543,24 +547,27 @@ fn translateParameters(ctx: *Translator, params_ptr: ?*prism.pm_parameters_node_
 
 fn translateClassDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const name = ctx.source[loc.offset..][0..loc.length];
-    const body_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
+    const class = @as(*prism.pm_class_node_t, @ptrCast(@alignCast(node)));
+    // `constant_path` is the class's own name expression (e.g. `Foo` or
+    // `Foo::Bar`); its location covers just the name, not the whole
+    // `class ... end` block.
+    const name = ctx.source[class.constant_path.location.start..][0..class.constant_path.location.length];
     return ast.makeNode(ctx.arena, ast.ClassDefNode{
         .loc = loc,
         .name = name,
-        .superclass = null,
-        .body = if (body_ptr.type != 0) translateNode(ctx, body_ptr) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
+        .superclass = if (class.superclass) |s| translateNode(ctx, s) else null,
+        .body = if (class.body) |b| translateNode(ctx, b) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
     });
 }
 
 fn translateModuleDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const name = ctx.source[loc.offset..][0..loc.length];
-    const body_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
+    const module = @as(*prism.pm_module_node_t, @ptrCast(@alignCast(node)));
+    const name = ctx.source[module.constant_path.location.start..][0..module.constant_path.location.length];
     return ast.makeNode(ctx.arena, ast.ModuleDefNode{
         .loc = loc,
         .name = name,
-        .body = if (body_ptr.type != 0) translateNode(ctx, body_ptr) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
+        .body = if (module.body) |b| translateNode(ctx, b) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
     });
 }
 
@@ -568,12 +575,12 @@ fn translateModuleDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 /// or null if it does not name one.
 fn binOpFromText(text: []const u8) ?ast.BinOp {
     const map = .{
-        .{ "+", ast.BinOp.add },       .{ "-", ast.BinOp.sub },
-        .{ "*", ast.BinOp.mul },       .{ "/", ast.BinOp.div },
-        .{ "%", ast.BinOp.mod },       .{ "**", ast.BinOp.pow },
-        .{ "==", ast.BinOp.eq },       .{ "!=", ast.BinOp.neq },
-        .{ "<", ast.BinOp.lt },        .{ ">", ast.BinOp.gt },
-        .{ "<=", ast.BinOp.leq },      .{ ">=", ast.BinOp.geq },
+        .{ "+", ast.BinOp.add },         .{ "-", ast.BinOp.sub },
+        .{ "*", ast.BinOp.mul },         .{ "/", ast.BinOp.div },
+        .{ "%", ast.BinOp.mod },         .{ "**", ast.BinOp.pow },
+        .{ "==", ast.BinOp.eq },         .{ "!=", ast.BinOp.neq },
+        .{ "<", ast.BinOp.lt },          .{ ">", ast.BinOp.gt },
+        .{ "<=", ast.BinOp.leq },        .{ ">=", ast.BinOp.geq },
         .{ "&", ast.BinOp.bitwise_and }, .{ "|", ast.BinOp.bitwise_or },
         .{ "^", ast.BinOp.bitwise_xor }, .{ "<<", ast.BinOp.lshift },
         .{ ">>", ast.BinOp.rshift },
@@ -666,19 +673,26 @@ fn translateBlockNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 
 fn translateReturnNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const value_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
+    const return_node = @as(*prism.pm_return_node_t, @ptrCast(@alignCast(node)));
+    // `return a, b` wraps multiple values in `arguments`; Fola's ReturnNode
+    // only holds a single value, so only the first is translated for now.
+    var value: ?ast.Node = null;
+    if (return_node.arguments) |arguments_node| {
+        const body = arguments_node.arguments;
+        if (body.size > 0) value = translateNode(ctx, body.nodes.?[0]);
+    }
     return ast.makeNode(ctx.arena, ast.ReturnNode{
         .loc = loc,
-        .value = if (value_ptr.type != 0) translateNode(ctx, value_ptr) else null,
+        .value = value,
     });
 }
 
 fn translateYieldNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const args_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
-    var args: []ast.Node = &.{ };
-    if (args_ptr.type != 0) {
-        const body = getNodeList(args_ptr, @sizeOf(prism.pm_node_t));
+    const yield_node = @as(*prism.pm_yield_node_t, @ptrCast(@alignCast(node)));
+    var args: []ast.Node = &.{};
+    if (yield_node.arguments) |arguments_node| {
+        const body = arguments_node.arguments;
         args = ctx.arena.alloc(ast.Node, body.size);
         var i: usize = 0;
         while (i < body.size) : (i += 1) {
@@ -736,14 +750,12 @@ fn translateIfNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 
 fn translateUnlessNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const cond_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
-    const then_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
-    const else_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
+    const unless_node = @as(*prism.pm_unless_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.UnlessNode{
         .loc = loc,
-        .condition = translateNode(ctx, cond_ptr),
-        .then_branch = if (then_ptr.type != 0) translateNode(ctx, then_ptr) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
-        .else_branch = if (else_ptr.type != 0) translateNode(ctx, else_ptr) else null,
+        .condition = translateNode(ctx, unless_node.predicate),
+        .then_branch = translateOptionalStatements(ctx, unless_node.statements, loc),
+        .else_branch = if (unless_node.else_clause) |e| translateOptionalStatements(ctx, e.statements, locationFromPrism(e.base.location)) else null,
     });
 }
 
@@ -759,93 +771,84 @@ fn translateWhileNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 
 fn translateForNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    // Simplified: extract iterable and body.
-    const iterable_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
-    const body_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
+    const for_node = @as(*prism.pm_for_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.ForNode{
         .loc = loc,
-        .vars = &.{ },
-        .iterable = if (iterable_ptr.type != 0) translateNode(ctx, iterable_ptr) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
-        .body = if (body_ptr.type != 0) translateNode(ctx, body_ptr) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
+        // Simplified: `index` (the loop variable target, e.g. a
+        // PM_LOCAL_VARIABLE_TARGET_NODE) is not yet translated into `vars`.
+        .vars = &.{},
+        .iterable = translateNode(ctx, for_node.collection),
+        .body = translateOptionalStatements(ctx, for_node.statements, loc),
     });
 }
 
 fn translateCaseNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const expr_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
-    const whens_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
-    const else_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
+    const case_node = @as(*prism.pm_case_node_t, @ptrCast(@alignCast(node)));
 
-    var whens: []ast.WhenNode = &.{ };
-    if (whens_ptr.type != 0) {
-        const body = getNodeList(whens_ptr, @sizeOf(prism.pm_node_t));
-        whens = ctx.arena.alloc(ast.WhenNode, body.size);
-        var i: usize = 0;
-        while (i < body.size) : (i += 1) {
-            const when_node = translateNode(ctx, body.nodes.?[i]);
-            whens[i] = when_node.when_node.*;
-        }
+    const body = case_node.conditions;
+    const whens = ctx.arena.alloc(ast.WhenNode, body.size);
+    var i: usize = 0;
+    while (i < body.size) : (i += 1) {
+        const when_node = translateNode(ctx, body.nodes.?[i]);
+        whens[i] = when_node.when_node.*;
     }
 
     return ast.makeNode(ctx.arena, ast.CaseNode{
         .loc = loc,
-        .expression = if (expr_ptr.type != 0) translateNode(ctx, expr_ptr) else null,
+        .expression = if (case_node.predicate) |p| translateNode(ctx, p) else null,
         .whens = whens,
-        .else_branch = if (else_ptr.type != 0) translateNode(ctx, else_ptr) else null,
+        .else_branch = if (case_node.else_clause) |e| translateOptionalStatements(ctx, e.statements, locationFromPrism(e.base.location)) else null,
     });
 }
 
 fn translateWhenNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const conds_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
-    const body_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
+    const when_node = @as(*prism.pm_when_node_t, @ptrCast(@alignCast(node)));
 
-    var conditions: []ast.Node = &.{ };
-    if (conds_ptr.type != 0) {
-        const body = getNodeList(conds_ptr, @sizeOf(prism.pm_node_t));
-        conditions = ctx.arena.alloc(ast.Node, body.size);
-        var i: usize = 0;
-        while (i < body.size) : (i += 1) {
-            conditions[i] = translateNode(ctx, body.nodes.?[i]);
-        }
+    const body = when_node.conditions;
+    const conditions = ctx.arena.alloc(ast.Node, body.size);
+    var i: usize = 0;
+    while (i < body.size) : (i += 1) {
+        conditions[i] = translateNode(ctx, body.nodes.?[i]);
     }
 
     return ast.makeNode(ctx.arena, ast.WhenNode{
         .loc = loc,
         .conditions = conditions,
-        .body = if (body_ptr.type != 0) translateNode(ctx, body_ptr) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
+        .body = translateOptionalStatements(ctx, when_node.statements, loc),
     });
 }
 
 fn translateAndNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const left_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
-    const right_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
+    const and_node = @as(*prism.pm_and_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.AndNode{
         .loc = loc,
-        .left = translateNode(ctx, left_ptr),
-        .right = translateNode(ctx, right_ptr),
+        .left = translateNode(ctx, and_node.left),
+        .right = translateNode(ctx, and_node.right),
     });
 }
 
 fn translateOrNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const left_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
-    const right_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
+    const or_node = @as(*prism.pm_or_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.OrNode{
         .loc = loc,
-        .left = translateNode(ctx, left_ptr),
-        .right = translateNode(ctx, right_ptr),
+        .left = translateNode(ctx, or_node.left),
+        .right = translateNode(ctx, or_node.right),
     });
 }
 
 fn translateBeginNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const body_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
+    const begin_node = @as(*prism.pm_begin_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.BeginNode{
         .loc = loc,
-        .body = if (body_ptr.type != 0) translateNode(ctx, body_ptr) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
-        .rescues = &.{ },
+        .body = translateOptionalStatements(ctx, begin_node.statements, loc),
+        // Simplified: the rescue/else/ensure clauses are not yet threaded
+        // through into the Fola AST beyond their own direct translation.
+        .rescues = &.{},
         .else_branch = null,
         .ensure_branch = null,
     });
@@ -853,21 +856,24 @@ fn translateBeginNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 
 fn translateRescueNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const body_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
+    const rescue_node = @as(*prism.pm_rescue_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.RescueNode{
         .loc = loc,
-        .exceptions = &.{ },
+        // Simplified: the list of rescued exception classes and the
+        // exception-binding variable (`rescue Foo => e`) are not yet
+        // translated.
+        .exceptions = &.{},
         .variable = null,
-        .body = if (body_ptr.type != 0) translateNode(ctx, body_ptr) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
+        .body = translateOptionalStatements(ctx, rescue_node.statements, loc),
     });
 }
 
 fn translateEnsureNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
-    const body_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
+    const ensure_node = @as(*prism.pm_ensure_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.EnsureNode{
         .loc = loc,
-        .body = if (body_ptr.type != 0) translateNode(ctx, body_ptr) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
+        .body = translateOptionalStatements(ctx, ensure_node.statements, loc),
     });
 }
 
@@ -1635,5 +1641,1112 @@ test "translate acceptance criteria: def greet(name) + call" {
     try std.testing.expectEqual(@as(usize, 1), call_stmt.call.args.len);
     try std.testing.expectEqualStrings("world", call_stmt.call.args[0].string_literal.value);
 
+    try std.testing.expect(!translator.hasErrors());
+}
+
+//------------------------------------------------------------------------------
+// Literals: arrays, hashes, integer overflow
+//------------------------------------------------------------------------------
+
+test "translate array literal" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "[1, 2, 3]";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .array_literal);
+    try std.testing.expectEqual(@as(usize, 3), stmt.array_literal.elements.len);
+    try std.testing.expectEqual(@as(i64, 1), stmt.array_literal.elements[0].integer_literal.value);
+    try std.testing.expectEqual(@as(i64, 2), stmt.array_literal.elements[1].integer_literal.value);
+    try std.testing.expectEqual(@as(i64, 3), stmt.array_literal.elements[2].integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate empty array literal" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "[]";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .array_literal);
+    try std.testing.expectEqual(@as(usize, 0), stmt.array_literal.elements.len);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate hash literal" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "{a: 1, \"b\" => 2}";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .hash_literal);
+    try std.testing.expectEqual(@as(usize, 2), stmt.hash_literal.elements.len);
+
+    const pair0 = stmt.hash_literal.elements[0];
+    try std.testing.expect(std.meta.activeTag(pair0.key) == .symbol_literal);
+    try std.testing.expectEqualStrings("a", pair0.key.symbol_literal.value);
+    try std.testing.expectEqual(@as(i64, 1), pair0.value.integer_literal.value);
+
+    const pair1 = stmt.hash_literal.elements[1];
+    try std.testing.expect(std.meta.activeTag(pair1.key) == .string_literal);
+    try std.testing.expectEqualStrings("b", pair1.key.string_literal.value);
+    try std.testing.expectEqual(@as(i64, 2), pair1.value.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate empty hash literal" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "{}";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .hash_literal);
+    try std.testing.expectEqual(@as(usize, 0), stmt.hash_literal.elements.len);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate integer literal overflow reports InvalidStructure" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    // Wider than i64 (max ~9.2e18); Prism represents this with a
+    // multi-word `pm_integer_t`, which the translator does not attempt to
+    // reduce, so it reports InvalidStructure and falls back to 0.
+    const source = "99999999999999999999999999999999";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .integer_literal);
+    try std.testing.expectEqual(@as(i64, 0), stmt.integer_literal.value);
+
+    try std.testing.expect(translator.hasErrors());
+    try std.testing.expectEqual(TranslationError.InvalidStructure, translator.errors.items[0].kind);
+}
+
+//------------------------------------------------------------------------------
+// Variables: ivar, cvar, gvar, constant, self
+//------------------------------------------------------------------------------
+
+test "translate instance variable write" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "@x = 1";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .instance_variable_write);
+    try std.testing.expectEqualStrings("@x", stmt.instance_variable_write.name);
+    try std.testing.expectEqual(@as(i64, 1), stmt.instance_variable_write.value.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate instance variable read" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "@x = 1; @x";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[1];
+    try std.testing.expect(std.meta.activeTag(stmt) == .instance_variable_read);
+    try std.testing.expectEqualStrings("@x", stmt.instance_variable_read.name);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate class variable read" {
+    // Class variable assignment (PM_CLASS_VARIABLE_WRITE_NODE) has no
+    // translator support yet, so isolate the read by reaching directly into
+    // the parsed tree, matching the local-variable-read test's approach.
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "@@x = 1; @@x";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    const program = @as(*prism.pm_program_node_t, @ptrCast(@alignCast(root)));
+    const statements = program.statements orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), statements.body.size);
+
+    const read_node = statements.body.nodes.?[1];
+    try std.testing.expectEqual(prism.PM_CLASS_VARIABLE_READ_NODE, read_node.type);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_node = translateNode(&translator, read_node);
+
+    try std.testing.expect(std.meta.activeTag(fola_node) == .class_variable_read);
+    try std.testing.expectEqualStrings("@@x", fola_node.class_variable_read.name);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate global variable read" {
+    // Global variable assignment (PM_GLOBAL_VARIABLE_WRITE_NODE) has no
+    // translator support yet, so isolate the read as above.
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "$x = 1; $x";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    const program = @as(*prism.pm_program_node_t, @ptrCast(@alignCast(root)));
+    const statements = program.statements orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), statements.body.size);
+
+    const read_node = statements.body.nodes.?[1];
+    try std.testing.expectEqual(prism.PM_GLOBAL_VARIABLE_READ_NODE, read_node.type);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_node = translateNode(&translator, read_node);
+
+    try std.testing.expect(std.meta.activeTag(fola_node) == .global_variable_read);
+    try std.testing.expectEqualStrings("$x", fola_node.global_variable_read.name);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate constant read" {
+    // Constant assignment (PM_CONSTANT_WRITE_NODE) has no translator
+    // support yet, so isolate the read as above.
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "Foo = 1; Foo";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    const program = @as(*prism.pm_program_node_t, @ptrCast(@alignCast(root)));
+    const statements = program.statements orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), statements.body.size);
+
+    const read_node = statements.body.nodes.?[1];
+    try std.testing.expectEqual(prism.PM_CONSTANT_READ_NODE, read_node.type);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_node = translateNode(&translator, read_node);
+
+    try std.testing.expect(std.meta.activeTag(fola_node) == .constant_read);
+    try std.testing.expectEqualStrings("Foo", fola_node.constant_read.name);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate self" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "self";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expect(std.meta.activeTag(fola_ast.program.statements[0]) == .self);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+//------------------------------------------------------------------------------
+// Methods & calls: class, module, yield, return
+//------------------------------------------------------------------------------
+
+test "translate class definition" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\class Foo
+        \\  1
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .class_def);
+    try std.testing.expectEqualStrings("Foo", stmt.class_def.name);
+    // Superclass is only populated when the class explicitly extends one.
+    try std.testing.expect(stmt.class_def.superclass == null);
+    try std.testing.expectEqual(@as(i64, 1), stmt.class_def.body.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate class definition with superclass" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\class Foo < Bar
+        \\  1
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .class_def);
+    try std.testing.expectEqualStrings("Foo", stmt.class_def.name);
+    const superclass = stmt.class_def.superclass orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.meta.activeTag(superclass) == .constant_read);
+    try std.testing.expectEqualStrings("Bar", superclass.constant_read.name);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate empty class definition" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\class Foo
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .class_def);
+    try std.testing.expect(std.meta.activeTag(stmt.class_def.body) == .nil_literal);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate module definition" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\module Foo
+        \\  1
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .module_def);
+    try std.testing.expectEqualStrings("Foo", stmt.module_def.name);
+    try std.testing.expectEqual(@as(i64, 1), stmt.module_def.body.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate yield with arguments" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\def foo
+        \\  yield 1, 2
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const body = fola_ast.program.statements[0].def.body;
+    try std.testing.expect(std.meta.activeTag(body) == .yield_node);
+    try std.testing.expectEqual(@as(usize, 2), body.yield_node.args.len);
+    try std.testing.expectEqual(@as(i64, 1), body.yield_node.args[0].integer_literal.value);
+    try std.testing.expectEqual(@as(i64, 2), body.yield_node.args[1].integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate yield with no arguments" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\def foo
+        \\  yield
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const body = fola_ast.program.statements[0].def.body;
+    try std.testing.expect(std.meta.activeTag(body) == .yield_node);
+    try std.testing.expectEqual(@as(usize, 0), body.yield_node.args.len);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate return with value" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "return 1";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .return_node);
+    const value = stmt.return_node.value orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i64, 1), value.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate return with no value" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "return";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .return_node);
+    try std.testing.expect(stmt.return_node.value == null);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+//------------------------------------------------------------------------------
+// Control flow: unless, for, case/when, and/or
+//------------------------------------------------------------------------------
+
+test "translate unless with else" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\unless a
+        \\  1
+        \\else
+        \\  2
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .unless_node);
+    try std.testing.expectEqual(@as(i64, 1), stmt.unless_node.then_branch.integer_literal.value);
+    const else_branch = stmt.unless_node.else_branch orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i64, 2), else_branch.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate bare unless with no else" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\unless a
+        \\  1
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .unless_node);
+    try std.testing.expectEqual(@as(i64, 1), stmt.unless_node.then_branch.integer_literal.value);
+    try std.testing.expect(stmt.unless_node.else_branch == null);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate for loop" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\for x in [1, 2]
+        \\  x
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .for_node);
+    // Simplified: the loop variable target is not yet translated into `vars`.
+    try std.testing.expectEqual(@as(usize, 0), stmt.for_node.vars.len);
+    try std.testing.expect(std.meta.activeTag(stmt.for_node.iterable) == .array_literal);
+    try std.testing.expectEqual(@as(usize, 2), stmt.for_node.iterable.array_literal.elements.len);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate case/when with multiple whens and else" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\case x
+        \\when 1
+        \\  :a
+        \\when 2
+        \\  :b
+        \\else
+        \\  :c
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .case_node);
+    const case_node = stmt.case_node;
+
+    const expr = case_node.expression orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.meta.activeTag(expr) == .call);
+    try std.testing.expectEqualStrings("x", expr.call.method);
+
+    try std.testing.expectEqual(@as(usize, 2), case_node.whens.len);
+    try std.testing.expectEqual(@as(usize, 1), case_node.whens[0].conditions.len);
+    try std.testing.expectEqual(@as(i64, 1), case_node.whens[0].conditions[0].integer_literal.value);
+    try std.testing.expectEqualStrings("a", case_node.whens[0].body.symbol_literal.value);
+    try std.testing.expectEqual(@as(i64, 2), case_node.whens[1].conditions[0].integer_literal.value);
+    try std.testing.expectEqualStrings("b", case_node.whens[1].body.symbol_literal.value);
+
+    const else_branch = case_node.else_branch orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("c", else_branch.symbol_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate case with no expression" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\case
+        \\when true
+        \\  1
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .case_node);
+    try std.testing.expect(stmt.case_node.expression == null);
+    try std.testing.expectEqual(@as(usize, 1), stmt.case_node.whens.len);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate when node directly" {
+    // WhenNode is only reachable as an element of CaseNode.conditions, not
+    // as a top-level statement, so isolate it directly to get a direct
+    // `.when_node` tag assertion alongside the case/when integration above.
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\case x
+        \\when 1, 2
+        \\  :a
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    const program = @as(*prism.pm_program_node_t, @ptrCast(@alignCast(root)));
+    const statements = program.statements orelse return error.TestUnexpectedResult;
+    const case_node = @as(*prism.pm_case_node_t, @ptrCast(@alignCast(statements.body.nodes.?[0])));
+    try std.testing.expectEqual(@as(usize, 1), case_node.conditions.size);
+    const when_ptr = case_node.conditions.nodes.?[0];
+    try std.testing.expectEqual(prism.PM_WHEN_NODE, when_ptr.type);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_node = translateNode(&translator, when_ptr);
+
+    try std.testing.expect(std.meta.activeTag(fola_node) == .when_node);
+    try std.testing.expectEqual(@as(usize, 2), fola_node.when_node.conditions.len);
+    try std.testing.expectEqual(@as(i64, 1), fola_node.when_node.conditions[0].integer_literal.value);
+    try std.testing.expectEqual(@as(i64, 2), fola_node.when_node.conditions[1].integer_literal.value);
+    try std.testing.expectEqualStrings("a", fola_node.when_node.body.symbol_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate and expression" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "a = true; b = true; a && b";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmts = fola_ast.program.statements;
+    const expr = stmts[stmts.len - 1];
+    try std.testing.expect(std.meta.activeTag(expr) == .and_node);
+    try std.testing.expectEqualStrings("a", expr.and_node.left.local_variable_read.name);
+    try std.testing.expectEqualStrings("b", expr.and_node.right.local_variable_read.name);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate or expression" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "a = true; b = true; a || b";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmts = fola_ast.program.statements;
+    const expr = stmts[stmts.len - 1];
+    try std.testing.expect(std.meta.activeTag(expr) == .or_node);
+    try std.testing.expectEqualStrings("a", expr.or_node.left.local_variable_read.name);
+    try std.testing.expectEqualStrings("b", expr.or_node.right.local_variable_read.name);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+//------------------------------------------------------------------------------
+// Begin / Rescue / Ensure
+//------------------------------------------------------------------------------
+
+test "translate begin/end block" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\begin
+        \\  1
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .begin);
+    try std.testing.expectEqual(@as(i64, 1), stmt.begin.body.integer_literal.value);
+    // Simplified: rescue/else/ensure clauses are not yet threaded through
+    // from Prism's BeginNode into the Fola BeginNode.
+    try std.testing.expectEqual(@as(usize, 0), stmt.begin.rescues.len);
+    try std.testing.expect(stmt.begin.else_branch == null);
+    try std.testing.expect(stmt.begin.ensure_branch == null);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate rescue node directly" {
+    // RescueNode is only reachable as BeginNode.rescue_clause, not as a
+    // top-level statement, so isolate it directly.
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\begin
+        \\  1
+        \\rescue => e
+        \\  2
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    const program = @as(*prism.pm_program_node_t, @ptrCast(@alignCast(root)));
+    const statements = program.statements orelse return error.TestUnexpectedResult;
+    const begin_node = @as(*prism.pm_begin_node_t, @ptrCast(@alignCast(statements.body.nodes.?[0])));
+    const rescue_node = begin_node.rescue_clause orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(prism.PM_RESCUE_NODE, rescue_node.base.type);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_node = translateNode(&translator, &rescue_node.base);
+
+    try std.testing.expect(std.meta.activeTag(fola_node) == .rescue);
+    try std.testing.expectEqual(@as(i64, 2), fola_node.rescue.body.integer_literal.value);
+    // Simplified: exception classes and the `=> e` binding variable are not
+    // yet translated.
+    try std.testing.expectEqual(@as(usize, 0), fola_node.rescue.exceptions.len);
+    try std.testing.expect(fola_node.rescue.variable == null);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate ensure node directly" {
+    // EnsureNode is only reachable as BeginNode.ensure_clause, not as a
+    // top-level statement, so isolate it directly.
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\begin
+        \\  1
+        \\ensure
+        \\  2
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    const program = @as(*prism.pm_program_node_t, @ptrCast(@alignCast(root)));
+    const statements = program.statements orelse return error.TestUnexpectedResult;
+    const begin_node = @as(*prism.pm_begin_node_t, @ptrCast(@alignCast(statements.body.nodes.?[0])));
+    const ensure_node = begin_node.ensure_clause orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(prism.PM_ENSURE_NODE, ensure_node.base.type);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_node = translateNode(&translator, &ensure_node.base);
+
+    try std.testing.expect(std.meta.activeTag(fola_node) == .ensure);
+    try std.testing.expectEqual(@as(i64, 2), fola_node.ensure.body.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+//------------------------------------------------------------------------------
+// Diagnostics: unsupported features
+//------------------------------------------------------------------------------
+
+test "multiple unsupported nodes accumulate diagnostics" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "alias foo bar\nundef foo";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expectEqual(@as(usize, 2), translator.errors.items.len);
+    try std.testing.expectEqual(TranslationError.UnsupportedNode, translator.errors.items[0].kind);
+    try std.testing.expectEqual(@as(u32, 1), translator.errors.items[0].line);
+    try std.testing.expectEqual(TranslationError.UnsupportedNode, translator.errors.items[1].kind);
+    try std.testing.expectEqual(@as(u32, 2), translator.errors.items[1].line);
+
+    // Both unsupported statements still produce NoOp placeholders rather
+    // than aborting the rest of the translation.
+    try std.testing.expectEqual(@as(usize, 2), fola_ast.program.statements.len);
+    try std.testing.expect(std.meta.activeTag(fola_ast.program.statements[0]) == .no_op);
+    try std.testing.expect(std.meta.activeTag(fola_ast.program.statements[1]) == .no_op);
+}
+
+test "unsupported node nested inside if body still translates the rest of the tree" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\if true
+        \\  alias foo bar
+        \\end
+        \\1
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expect(translator.hasErrors());
+    try std.testing.expectEqual(TranslationError.UnsupportedNode, translator.errors.items[0].kind);
+
+    try std.testing.expectEqual(@as(usize, 2), fola_ast.program.statements.len);
+    const if_stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(if_stmt) == .if_node);
+    try std.testing.expect(std.meta.activeTag(if_stmt.if_node.then_branch) == .no_op);
+
+    // The sibling statement after the `if` is unaffected.
+    try std.testing.expectEqual(@as(i64, 1), fola_ast.program.statements[1].integer_literal.value);
+}
+
+//------------------------------------------------------------------------------
+// Integration: full programs
+//------------------------------------------------------------------------------
+
+test "translate integration: class with methods, conditionals, and a call" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\class Calculator
+        \\  def add(a, b)
+        \\    a + b
+        \\  end
+        \\
+        \\  def classify(n)
+        \\    if n > 0
+        \\      :positive
+        \\    elsif n < 0
+        \\      :negative
+        \\    else
+        \\      :zero
+        \\    end
+        \\  end
+        \\end
+        \\Calculator.new
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expect(std.meta.activeTag(fola_ast) == .program);
+    try std.testing.expectEqual(@as(usize, 2), fola_ast.program.statements.len);
+
+    const class_stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(class_stmt) == .class_def);
+    try std.testing.expectEqualStrings("Calculator", class_stmt.class_def.name);
+
+    const body = class_stmt.class_def.body;
+    try std.testing.expect(std.meta.activeTag(body) == .statements);
+    try std.testing.expectEqual(@as(usize, 2), body.statements.statements.len);
+
+    const add_def = body.statements.statements[0];
+    try std.testing.expect(std.meta.activeTag(add_def) == .def);
+    try std.testing.expectEqualStrings("add", add_def.def.name);
+    try std.testing.expectEqual(@as(usize, 2), add_def.def.params.len);
+    try std.testing.expect(std.meta.activeTag(add_def.def.body) == .binary);
+    try std.testing.expectEqual(ast.BinOp.add, add_def.def.body.binary.op);
+
+    const classify_def = body.statements.statements[1];
+    try std.testing.expect(std.meta.activeTag(classify_def) == .def);
+    try std.testing.expectEqualStrings("classify", classify_def.def.name);
+
+    const if_node = classify_def.def.body;
+    try std.testing.expect(std.meta.activeTag(if_node) == .if_node);
+    try std.testing.expect(std.meta.activeTag(if_node.if_node.condition) == .binary);
+    try std.testing.expectEqualStrings("positive", if_node.if_node.then_branch.symbol_literal.value);
+    try std.testing.expectEqual(@as(usize, 1), if_node.if_node.elsif_branches.len);
+    try std.testing.expectEqualStrings("negative", if_node.if_node.elsif_branches[0].body.symbol_literal.value);
+    const else_branch = if_node.if_node.else_branch orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("zero", else_branch.symbol_literal.value);
+
+    const call_stmt = fola_ast.program.statements[1];
+    try std.testing.expect(std.meta.activeTag(call_stmt) == .call);
+    try std.testing.expectEqualStrings("new", call_stmt.call.method);
+    const receiver = call_stmt.call.receiver orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Calculator", receiver.constant_read.name);
+
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate integration: block over an array literal building a hash" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\[1, 2, 3].each do |n|
+        \\  {value: n}
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .call);
+    try std.testing.expectEqualStrings("each", stmt.call.method);
+
+    const receiver = stmt.call.receiver orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.meta.activeTag(receiver) == .array_literal);
+    try std.testing.expectEqual(@as(usize, 3), receiver.array_literal.elements.len);
+
+    const block = stmt.call.block orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.meta.activeTag(block) == .block);
+    try std.testing.expectEqual(@as(usize, 1), block.block.params.len);
+    try std.testing.expectEqualStrings("n", block.block.params[0].name);
+
+    const hash = block.block.body;
+    try std.testing.expect(std.meta.activeTag(hash) == .hash_literal);
+    try std.testing.expectEqual(@as(usize, 1), hash.hash_literal.elements.len);
+    try std.testing.expectEqualStrings("value", hash.hash_literal.elements[0].key.symbol_literal.value);
+    try std.testing.expectEqualStrings("n", hash.hash_literal.elements[0].value.local_variable_read.name);
+
+    try std.testing.expect(!translator.hasErrors());
+}
+
+//------------------------------------------------------------------------------
+// Edge cases
+//------------------------------------------------------------------------------
+
+test "translate empty program" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expect(std.meta.activeTag(fola_ast) == .program);
+    try std.testing.expectEqual(@as(usize, 0), fola_ast.program.statements.len);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate program with only a comment" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "  # just a comment\n";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    try std.testing.expect(std.meta.activeTag(fola_ast) == .program);
+    try std.testing.expectEqual(@as(usize, 0), fola_ast.program.statements.len);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate deeply nested if statements" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\if true
+        \\  if true
+        \\    if true
+        \\      if true
+        \\        42
+        \\      end
+        \\    end
+        \\  end
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    var current = fola_ast.program.statements[0];
+    var depth: usize = 0;
+    while (std.meta.activeTag(current) == .if_node) : (depth += 1) {
+        current = current.if_node.then_branch;
+    }
+    try std.testing.expectEqual(@as(usize, 4), depth);
+    try std.testing.expect(std.meta.activeTag(current) == .integer_literal);
+    try std.testing.expectEqual(@as(i64, 42), current.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate deeply nested arithmetic expression" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    // Parentheses (PM_PARENTHESES_NODE) have no translator support yet, so
+    // nesting here comes from `-`'s left-associativity rather than parens.
+    const source = "1 - 2 - 3 - 4 - 5";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    // `1 - 2 - 3 - 4 - 5` parses as `(((1 - 2) - 3) - 4) - 5`.
+    var current = fola_ast.program.statements[0];
+    var depth: usize = 0;
+    while (std.meta.activeTag(current) == .binary) : (depth += 1) {
+        try std.testing.expectEqual(ast.BinOp.sub, current.binary.op);
+        current = current.binary.left;
+    }
+    try std.testing.expectEqual(@as(usize, 4), depth);
+    try std.testing.expect(std.meta.activeTag(current) == .integer_literal);
+    try std.testing.expectEqual(@as(i64, 1), current.integer_literal.value);
+
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate single-statement def body collapses instead of wrapping in StatementsNode" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\def foo
+        \\  1
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const body = fola_ast.program.statements[0].def.body;
+    // A single-statement body collapses to the bare node rather than being
+    // wrapped in a StatementsNode.
+    try std.testing.expect(std.meta.activeTag(body) == .integer_literal);
     try std.testing.expect(!translator.hasErrors());
 }

@@ -79,29 +79,29 @@ pub const PM_FALSE_NODE: pm_node_type_t = 52;
 pub const PM_NIL_NODE: pm_node_type_t = 108;
 pub const PM_LOCAL_VARIABLE_READ_NODE: pm_node_type_t = 97;
 pub const PM_LOCAL_VARIABLE_WRITE_NODE: pm_node_type_t = 99;
-pub const PM_INSTANCE_VARIABLE_READ_NODE: pm_node_type_t = 82;
-pub const PM_INSTANCE_VARIABLE_WRITE_NODE: pm_node_type_t = 84;
+pub const PM_INSTANCE_VARIABLE_READ_NODE: pm_node_type_t = 80;
+pub const PM_INSTANCE_VARIABLE_WRITE_NODE: pm_node_type_t = 82;
 pub const PM_CLASS_VARIABLE_READ_NODE: pm_node_type_t = 30;
-pub const PM_GLOBAL_VARIABLE_READ_NODE: pm_node_type_t = 72;
+pub const PM_GLOBAL_VARIABLE_READ_NODE: pm_node_type_t = 63;
 pub const PM_CONSTANT_READ_NODE: pm_node_type_t = 42;
-pub const PM_SELF_NODE: pm_node_type_t = 138;
+pub const PM_SELF_NODE: pm_node_type_t = 134;
 pub const PM_DEF_NODE: pm_node_type_t = 45;
 pub const PM_CLASS_NODE: pm_node_type_t = 26;
-pub const PM_MODULE_NODE: pm_node_type_t = 107;
+pub const PM_MODULE_NODE: pm_node_type_t = 104;
 pub const PM_CALL_NODE: pm_node_type_t = 19;
 pub const PM_BLOCK_NODE: pm_node_type_t = 14;
-pub const PM_RETURN_NODE: pm_node_type_t = 130;
+pub const PM_RETURN_NODE: pm_node_type_t = 133;
 pub const PM_YIELD_NODE: pm_node_type_t = 152;
 pub const PM_IF_NODE: pm_node_type_t = 68;
-pub const PM_UNLESS_NODE: pm_node_type_t = 148;
+pub const PM_UNLESS_NODE: pm_node_type_t = 147;
 pub const PM_WHILE_NODE: pm_node_type_t = 150;
-pub const PM_FOR_NODE: pm_node_type_t = 54;
+pub const PM_FOR_NODE: pm_node_type_t = 56;
 pub const PM_CASE_NODE: pm_node_type_t = 25;
 pub const PM_WHEN_NODE: pm_node_type_t = 149;
 pub const PM_AND_NODE: pm_node_type_t = 4;
 pub const PM_OR_NODE: pm_node_type_t = 115;
 pub const PM_BEGIN_NODE: pm_node_type_t = 11;
-pub const PM_RESCUE_NODE: pm_node_type_t = 129;
+pub const PM_RESCUE_NODE: pm_node_type_t = 130;
 pub const PM_ENSURE_NODE: pm_node_type_t = 50;
 pub const PM_ASSIGNMENT_NODE: pm_node_type_t = 5; // Actually PM_ARGUMENTS_NODE? No, there's no generic assignment node.
 pub const PM_ELSE_NODE: pm_node_type_t = 47;
@@ -382,6 +382,152 @@ pub const pm_block_parameters_node_t = extern struct {
     locals: pm_node_list_t,
     opening_loc: pm_location_t,
     closing_loc: pm_location_t,
+};
+
+/// InstanceVariableWriteNode — an assignment to an instance variable.
+pub const pm_instance_variable_write_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    value: *pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// AssocNode — a `key => value` or `key: value` pair within a HashNode.
+pub const pm_assoc_node_t = extern struct {
+    base: pm_node_t,
+    key: *pm_node_t,
+    value: ?*pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// AndNode — a short-circuit `&&` / `and` expression.
+pub const pm_and_node_t = extern struct {
+    base: pm_node_t,
+    left: *pm_node_t,
+    right: *pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// OrNode — a short-circuit `||` / `or` expression.
+pub const pm_or_node_t = extern struct {
+    base: pm_node_t,
+    left: *pm_node_t,
+    right: *pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// ClassNode — a `class Name < Superclass ... end` definition.
+pub const pm_class_node_t = extern struct {
+    base: pm_node_t,
+    locals: pm_constant_id_list_t,
+    class_keyword_loc: pm_location_t,
+    constant_path: *pm_node_t,
+    inheritance_operator_loc: pm_location_t,
+    superclass: ?*pm_node_t,
+    body: ?*pm_node_t,
+    end_keyword_loc: pm_location_t,
+    name: pm_constant_id_t,
+};
+
+/// ModuleNode — a `module Name ... end` definition.
+pub const pm_module_node_t = extern struct {
+    base: pm_node_t,
+    locals: pm_constant_id_list_t,
+    module_keyword_loc: pm_location_t,
+    constant_path: *pm_node_t,
+    body: ?*pm_node_t,
+    end_keyword_loc: pm_location_t,
+    name: pm_constant_id_t,
+};
+
+/// UnlessNode — an `unless`/`else`/`end` conditional (inverted `if`).
+pub const pm_unless_node_t = extern struct {
+    base: pm_node_t,
+    keyword_loc: pm_location_t,
+    predicate: *pm_node_t,
+    then_keyword_loc: pm_location_t,
+    statements: ?*pm_statements_node_t,
+    else_clause: ?*pm_else_node_t,
+    end_keyword_loc: pm_location_t,
+};
+
+/// ForNode — a `for x in collection ... end` loop.
+pub const pm_for_node_t = extern struct {
+    base: pm_node_t,
+    index: *pm_node_t,
+    collection: *pm_node_t,
+    statements: ?*pm_statements_node_t,
+    for_keyword_loc: pm_location_t,
+    in_keyword_loc: pm_location_t,
+    do_keyword_loc: pm_location_t,
+    end_keyword_loc: pm_location_t,
+};
+
+/// CaseNode — a `case ... when ... end` expression.
+pub const pm_case_node_t = extern struct {
+    base: pm_node_t,
+    predicate: ?*pm_node_t,
+    conditions: pm_node_list_t,
+    else_clause: ?*pm_else_node_t,
+    case_keyword_loc: pm_location_t,
+    end_keyword_loc: pm_location_t,
+};
+
+/// WhenNode — a single `when` clause within a CaseNode.
+pub const pm_when_node_t = extern struct {
+    base: pm_node_t,
+    keyword_loc: pm_location_t,
+    conditions: pm_node_list_t,
+    then_keyword_loc: pm_location_t,
+    statements: ?*pm_statements_node_t,
+};
+
+/// BeginNode — a `begin ... rescue ... else ... ensure ... end` block.
+pub const pm_begin_node_t = extern struct {
+    base: pm_node_t,
+    begin_keyword_loc: pm_location_t,
+    statements: ?*pm_statements_node_t,
+    rescue_clause: ?*pm_rescue_node_t,
+    else_clause: ?*pm_else_node_t,
+    ensure_clause: ?*pm_ensure_node_t,
+    end_keyword_loc: pm_location_t,
+};
+
+/// RescueNode — a single `rescue` clause within a BeginNode.
+pub const pm_rescue_node_t = extern struct {
+    base: pm_node_t,
+    keyword_loc: pm_location_t,
+    exceptions: pm_node_list_t,
+    operator_loc: pm_location_t,
+    reference: ?*pm_node_t,
+    then_keyword_loc: pm_location_t,
+    statements: ?*pm_statements_node_t,
+    subsequent: ?*pm_rescue_node_t,
+};
+
+/// EnsureNode — the `ensure` clause of a BeginNode.
+pub const pm_ensure_node_t = extern struct {
+    base: pm_node_t,
+    ensure_keyword_loc: pm_location_t,
+    statements: ?*pm_statements_node_t,
+    end_keyword_loc: pm_location_t,
+};
+
+/// ReturnNode — a `return` statement.
+pub const pm_return_node_t = extern struct {
+    base: pm_node_t,
+    keyword_loc: pm_location_t,
+    arguments: ?*pm_arguments_node_t,
+};
+
+/// YieldNode — a `yield` to the attached block.
+pub const pm_yield_node_t = extern struct {
+    base: pm_node_t,
+    keyword_loc: pm_location_t,
+    lparen_loc: pm_location_t,
+    arguments: ?*pm_arguments_node_t,
+    rparen_loc: pm_location_t,
 };
 
 /// Return the value of an IntegerNode as a `u32`, or null if the node is not

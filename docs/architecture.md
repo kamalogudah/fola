@@ -71,7 +71,7 @@ how the pieces fit together.
 |-------|--------|--------|
 | 1. Prism parser | `vendor/prism` (C) | **Implemented** — compiled once into `libprism.a` |
 | 1a. FFI bindings | `src/compiler/prism.zig` | **Implemented** — parse, diagnostics, node introspection; see [prism-bindings.md](prism-bindings.md) |
-| 2. Translator | `src/compiler/translator.zig` | **Partial** — literals, variables, and simple structure translate; some node kinds (e.g. call sites) still use placeholder offsets and fall back to `NoOp` when unknown |
+| 2. Translator | `src/compiler/translator.zig` | **Partial** — literals, variables, and control-flow structure translate; a handful of clauses (e.g. `rescue`/`ensure` details, `for` loop variables) are still simplified and fall back to `NoOp`/empty results. See [translation-pipeline.md](translation-pipeline.md) |
 | 3. Fola AST | `src/compiler/ast.zig` | **Implemented** — full node set, arena wrapper, pretty-printer |
 | 4. Type checker | `src/compiler/type_checker.zig` | Planned |
 | 5. Bytecode compiler | `src/compiler/bytecode.zig`, `compiler.zig`, `optimizer.zig` | Planned |
