@@ -161,6 +161,55 @@ pub const pm_integer_node_t = extern struct {
     value: pm_integer_t,
 };
 
+/// A generic string type Prism uses for unescaped content (stringy.h).
+/// Ownership (`type`) doesn't matter to us: the backing memory outlives the
+/// arena the node was allocated in, so we only ever read `source`/`length`.
+pub const pm_string_t = extern struct {
+    source: ?[*]const u8,
+    length: usize,
+    type: c_uint, // PM_STRING_CONSTANT | PM_STRING_SHARED | PM_STRING_OWNED
+};
+
+/// FloatNode — a floating-point literal.
+pub const pm_float_node_t = extern struct {
+    base: pm_node_t,
+    value: f64,
+};
+
+/// StringNode — a string literal.
+pub const pm_string_node_t = extern struct {
+    base: pm_node_t,
+    opening_loc: pm_location_t,
+    content_loc: pm_location_t,
+    closing_loc: pm_location_t,
+    unescaped: pm_string_t,
+};
+
+/// SymbolNode — a symbol literal.
+pub const pm_symbol_node_t = extern struct {
+    base: pm_node_t,
+    opening_loc: pm_location_t,
+    value_loc: pm_location_t,
+    closing_loc: pm_location_t,
+    unescaped: pm_string_t,
+};
+
+/// TrueNode — the `true` literal. No extra fields.
+pub const pm_true_node_t = extern struct { base: pm_node_t };
+
+/// FalseNode — the `false` literal. No extra fields.
+pub const pm_false_node_t = extern struct { base: pm_node_t };
+
+/// NilNode — the `nil` literal. No extra fields.
+pub const pm_nil_node_t = extern struct { base: pm_node_t };
+
+/// LocalVariableReadNode — a read of a local variable.
+pub const pm_local_variable_read_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    depth: u32,
+};
+
 /// ArgumentsNode — the arguments of a method call.
 pub const pm_arguments_node_t = extern struct {
     base: pm_node_t,
@@ -195,6 +244,13 @@ pub fn integerValue(node: *const pm_node_t) ?u32 {
 /// Return the source slice covered by a location.
 pub fn slice(source: []const u8, location: pm_location_t) []const u8 {
     return source[location.start .. location.start + location.length];
+}
+
+/// Return the bytes backing a Prism `pm_string_t` (e.g. a node's
+/// `unescaped` field) as a Zig slice.
+pub fn stringValue(s: pm_string_t) []const u8 {
+    if (s.source == null or s.length == 0) return &.{};
+    return s.source.?[0..s.length];
 }
 
 /// The levels of errors generated during parsing.
