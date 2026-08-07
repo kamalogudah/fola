@@ -298,3 +298,146 @@ test "e2e: nested if inside a while loop body" {
     _ = try eval.eval(fola_ast, &environment, gpa, &w);
     try std.testing.expectEqualStrings("2\n", w.buffered());
 }
+
+test "e2e: acceptance — recursive factorial(5) evaluates to 120" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\def factorial(n)
+        \\  if n <= 1
+        \\    1
+        \\  else
+        \\    n * factorial(n - 1)
+        \\  end
+        \\end
+        \\puts factorial(5)
+        \\
+    ;
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    _ = try eval.eval(fola_ast, &environment, gpa, &w);
+    try std.testing.expectEqualStrings("120\n", w.buffered());
+}
+
+test "e2e: nested if/elsif/else inside a method classifies its argument" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\def classify(n)
+        \\  if n < 0
+        \\    "negative"
+        \\  else
+        \\    if n == 0
+        \\      "zero"
+        \\    else
+        \\      "positive"
+        \\    end
+        \\  end
+        \\end
+        \\puts classify(-5)
+        \\puts classify(0)
+        \\puts classify(5)
+        \\
+    ;
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    _ = try eval.eval(fola_ast, &environment, gpa, &w);
+    try std.testing.expectEqualStrings("negative\nzero\npositive\n", w.buffered());
+}
+
+test "e2e: while loop inside a method sums 1..n" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\def sum_upto(n)
+        \\  total = 0
+        \\  i = 1
+        \\  while i <= n
+        \\    total = total + i
+        \\    i = i + 1
+        \\  end
+        \\  total
+        \\end
+        \\puts sum_upto(5)
+        \\
+    ;
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    _ = try eval.eval(fola_ast, &environment, gpa, &w);
+    try std.testing.expectEqualStrings("15\n", w.buffered());
+}
+
+test "e2e: calling an undefined method from within another method's body produces UnknownMethod" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\def caller
+        \\  this_method_was_never_defined
+        \\end
+        \\caller
+        \\
+    ;
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    try std.testing.expectError(error.UnknownMethod, eval.eval(fola_ast, &environment, gpa, &w));
+}
