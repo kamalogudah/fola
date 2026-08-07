@@ -160,3 +160,141 @@ test "e2e: calling an undefined method produces an UnknownMethod error" {
 
     try std.testing.expectError(error.UnknownMethod, eval.eval(fola_ast, &environment, gpa, &w));
 }
+
+test "e2e: acceptance — if 1 > 0 evaluates to yes" {
+    const gpa = std.testing.allocator;
+    const source = "if 1 > 0\n  \"yes\"\nelse\n  \"no\"\nend\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const result = try eval.eval(fola_ast, &environment, gpa, &w);
+    try std.testing.expectEqualStrings("yes", result.string);
+}
+
+test "e2e: if/elsif/else chain picks the matching branch" {
+    const gpa = std.testing.allocator;
+    const source = "x = 2\nif x == 1\n  \"one\"\nelsif x == 2\n  \"two\"\nelse\n  \"other\"\nend\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const result = try eval.eval(fola_ast, &environment, gpa, &w);
+    try std.testing.expectEqualStrings("two", result.string);
+}
+
+test "e2e: while loop increments a counter" {
+    const gpa = std.testing.allocator;
+    const source = "i = 0\nwhile i < 3\n  i = i + 1\nend\nputs i\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    _ = try eval.eval(fola_ast, &environment, gpa, &w);
+    try std.testing.expectEqualStrings("3\n", w.buffered());
+    try std.testing.expectEqual(@as(i64, 3), environment.get("i").?.integer);
+}
+
+test "e2e: until loop desugars to while-not and increments a counter" {
+    const gpa = std.testing.allocator;
+    const source = "i = 0\nuntil i == 3\n  i = i + 1\nend\nputs i\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    _ = try eval.eval(fola_ast, &environment, gpa, &w);
+    try std.testing.expectEqualStrings("3\n", w.buffered());
+    try std.testing.expectEqual(@as(i64, 3), environment.get("i").?.integer);
+}
+
+test "e2e: nested if inside a while loop body" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\i = 0
+        \\evens = 0
+        \\while i < 4
+        \\  if i % 2 == 0
+        \\    evens = evens + 1
+        \\  end
+        \\  i = i + 1
+        \\end
+        \\puts evens
+        \\
+    ;
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    _ = try eval.eval(fola_ast, &environment, gpa, &w);
+    try std.testing.expectEqualStrings("2\n", w.buffered());
+}

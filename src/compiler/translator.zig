@@ -156,6 +156,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_IF_NODE => return translateIfNode(ctx, node),
         prism.PM_UNLESS_NODE => return translateUnlessNode(ctx, node),
         prism.PM_WHILE_NODE => return translateWhileNode(ctx, node),
+        prism.PM_UNTIL_NODE => return translateUntilNode(ctx, node),
         prism.PM_FOR_NODE => return translateForNode(ctx, node),
         prism.PM_CASE_NODE => return translateCaseNode(ctx, node),
         prism.PM_WHEN_NODE => return translateWhenNode(ctx, node),
@@ -766,6 +767,16 @@ fn translateWhileNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .loc = loc,
         .condition = translateNode(ctx, while_node.predicate),
         .body = translateOptionalStatements(ctx, while_node.statements, loc),
+    });
+}
+
+fn translateUntilNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(node.location);
+    const until_node = @as(*prism.pm_until_node_t, @ptrCast(@alignCast(node)));
+    return ast.makeNode(ctx.arena, ast.WhileNode{
+        .loc = loc,
+        .condition = ast.makeUnary(ctx.arena, .not, translateNode(ctx, until_node.predicate)),
+        .body = translateOptionalStatements(ctx, until_node.statements, loc),
     });
 }
 
@@ -1489,6 +1500,33 @@ test "translate while loop" {
 
     const stmt = fola_ast.program.statements[0];
     try std.testing.expect(std.meta.activeTag(stmt) == .while_node);
+    try std.testing.expectEqual(@as(i64, 1), stmt.while_node.body.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate until loop desugars to negated while" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source =
+        \\until a
+        \\  1
+        \\end
+    ;
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .while_node);
+    try std.testing.expect(std.meta.activeTag(stmt.while_node.condition) == .unary);
+    try std.testing.expect(stmt.while_node.condition.unary.op == .not);
     try std.testing.expectEqual(@as(i64, 1), stmt.while_node.body.integer_literal.value);
     try std.testing.expect(!translator.hasErrors());
 }

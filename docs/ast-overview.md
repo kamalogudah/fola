@@ -181,7 +181,7 @@ the additional fields per type.
 |------|--------|-------------|
 | `IfNode` | `condition, then_branch: Node, elsif_branches: []ElsifBranch, else_branch: ?Node` | If/elsif/else |
 | `UnlessNode` | `condition, then_branch: Node, else_branch: ?Node` | Unless |
-| `WhileNode` | `condition, body: Node` | While loop |
+| `WhileNode` | `condition, body: Node` | While loop. `until` has no dedicated node — the translator desugars it into a `WhileNode` whose `condition` is wrapped in a `UnaryNode{.op = .not}` |
 | `ForNode` | `vars: []LocalVariableReadNode, iterable, body: Node` | For-in loop |
 | `CaseNode` | `expression: ?Node, whens: []WhenNode, else_branch: ?Node` | Case/when |
 | `WhenNode` | `conditions: []Node, body: Node` | A single when clause |

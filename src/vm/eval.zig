@@ -2,14 +2,15 @@
 //!
 //! `eval()` recursively walks a Fola `ast.Node` tree, producing a runtime
 //! `Value`. It covers literals, binary operations, local variable reads and
-//! writes, and a minimal `puts`/`print` builtin — enough to evaluate:
+//! writes, `if`/`elsif`/`else`, `unless`, `while` (and desugared `until`),
+//! and a minimal `puts`/`print` builtin — enough to evaluate:
 //! ```ruby
 //! x = 3
 //! y = 4
 //! puts x + y
 //! ```
-//! Control flow, method/class definitions, and other statement forms are not
-//! yet supported and surface as `error.UnsupportedNode`.
+//! Method/class definitions and other statement forms are not yet supported
+//! and surface as `error.UnsupportedNode`.
 
 const std = @import("std");
 const ast = @import("ast");
@@ -64,6 +65,11 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .binary => |n| evalBinary(n, env, allocator, writer),
         .call => |n| evalCall(n, env, allocator, writer),
 
+        .if_node => |n| evalIf(n, env, allocator, writer),
+        .unless_node => |n| evalUnless(n, env, allocator, writer),
+        .while_node => |n| evalWhile(n, env, allocator, writer),
+        .unary => |n| evalUnary(n, env, allocator, writer),
+
         else => error.UnsupportedNode,
     };
 }
@@ -100,6 +106,47 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
         .geq => .{ .boolean = (left.compare(right) catch return error.TypeMismatch) != .lt },
         .and_ => .{ .boolean = left.isTruthy() and right.isTruthy() },
         .or_ => .{ .boolean = left.isTruthy() or right.isTruthy() },
+    };
+}
+
+fn evalIf(n: *ast.IfNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if ((try eval(n.condition, env, allocator, writer)).isTruthy()) {
+        return eval(n.then_branch, env, allocator, writer);
+    }
+    for (n.elsif_branches) |branch| {
+        if ((try eval(branch.condition, env, allocator, writer)).isTruthy()) {
+            return eval(branch.body, env, allocator, writer);
+        }
+    }
+    if (n.else_branch) |else_branch| {
+        return eval(else_branch, env, allocator, writer);
+    }
+    return .{ .nil = {} };
+}
+
+fn evalUnless(n: *ast.UnlessNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (!(try eval(n.condition, env, allocator, writer)).isTruthy()) {
+        return eval(n.then_branch, env, allocator, writer);
+    }
+    if (n.else_branch) |else_branch| {
+        return eval(else_branch, env, allocator, writer);
+    }
+    return .{ .nil = {} };
+}
+
+fn evalWhile(n: *ast.WhileNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    while ((try eval(n.condition, env, allocator, writer)).isTruthy()) {
+        _ = try eval(n.body, env, allocator, writer);
+    }
+    return .{ .nil = {} };
+}
+
+/// Only `not` (used by `until`'s while-not desugaring) is currently
+/// evaluated; `neg`/`bitwise_not` are not yet supported.
+fn evalUnary(n: *ast.UnaryNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    return switch (n.op) {
+        .not => .{ .boolean = !(try eval(n.operand, env, allocator, writer)).isTruthy() },
+        else => error.UnsupportedNode,
     };
 }
 
@@ -323,6 +370,211 @@ test "eval: unknown method call errors" {
 
     const node = ast.makeCall(arena, null, "frobnicate", &.{}, null);
     try std.testing.expectError(error.UnknownMethod, eval(node, &env, alloc, &w));
+}
+
+test "eval: if takes then branch when condition is truthy" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const node = ast.makeIf(arena, ast.makeTrue(arena), ast.makeString(arena, "yes"), &.{}, ast.makeString(arena, "no"));
+    try std.testing.expectEqualStrings("yes", (try eval(node, &env, alloc, &w)).string);
+}
+
+test "eval: if falls through to else branch when condition is falsy" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const node = ast.makeIf(arena, ast.makeFalse(arena), ast.makeString(arena, "yes"), &.{}, ast.makeString(arena, "no"));
+    try std.testing.expectEqualStrings("no", (try eval(node, &env, alloc, &w)).string);
+}
+
+test "eval: if with no else and falsy condition returns nil" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const node = ast.makeIf(arena, ast.makeNil(arena), ast.makeString(arena, "yes"), &.{}, null);
+    try std.testing.expect((try eval(node, &env, alloc, &w)) == .nil);
+}
+
+test "eval: 1 > 0 acceptance case evaluates to yes" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const condition = ast.makeBinary(arena, .gt, ast.makeInteger(arena, 1), ast.makeInteger(arena, 0));
+    const node = ast.makeIf(arena, condition, ast.makeString(arena, "yes"), &.{}, ast.makeString(arena, "no"));
+    try std.testing.expectEqualStrings("yes", (try eval(node, &env, alloc, &w)).string);
+}
+
+test "eval: elsif chain picks the first truthy branch" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const elsif_branches = arena.alloc(ast.ElsifBranch, 2);
+    elsif_branches[0] = .{ .loc = ast.Location.none(), .condition = ast.makeFalse(arena), .body = ast.makeInteger(arena, 1) };
+    elsif_branches[1] = .{ .loc = ast.Location.none(), .condition = ast.makeTrue(arena), .body = ast.makeInteger(arena, 2) };
+
+    const node = ast.makeIf(arena, ast.makeFalse(arena), ast.makeInteger(arena, 0), elsif_branches, ast.makeInteger(arena, 3));
+    try std.testing.expectEqual(@as(i64, 2), (try eval(node, &env, alloc, &w)).integer);
+}
+
+test "eval: nested if inside an if branch" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const inner = ast.makeIf(arena, ast.makeTrue(arena), ast.makeString(arena, "inner-yes"), &.{}, ast.makeString(arena, "inner-no"));
+    const outer = ast.makeIf(arena, ast.makeTrue(arena), inner, &.{}, ast.makeString(arena, "outer-no"));
+    try std.testing.expectEqualStrings("inner-yes", (try eval(outer, &env, alloc, &w)).string);
+}
+
+test "eval: unless takes then branch when condition is falsy" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const node = ast.makeUnless(arena, ast.makeNil(arena), ast.makeString(arena, "yes"), ast.makeString(arena, "no"));
+    try std.testing.expectEqualStrings("yes", (try eval(node, &env, alloc, &w)).string);
+}
+
+test "eval: unless falls through to else when condition is truthy" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const node = ast.makeUnless(arena, ast.makeTrue(arena), ast.makeString(arena, "yes"), ast.makeString(arena, "no"));
+    try std.testing.expectEqualStrings("no", (try eval(node, &env, alloc, &w)).string);
+}
+
+test "eval: truthiness in if condition treats 0 and empty string as truthy" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const zero_if = ast.makeIf(arena, ast.makeInteger(arena, 0), ast.makeString(arena, "yes"), &.{}, ast.makeString(arena, "no"));
+    try std.testing.expectEqualStrings("yes", (try eval(zero_if, &env, alloc, &w)).string);
+
+    const empty_string_if = ast.makeIf(arena, ast.makeString(arena, ""), ast.makeString(arena, "yes"), &.{}, ast.makeString(arena, "no"));
+    try std.testing.expectEqualStrings("yes", (try eval(empty_string_if, &env, alloc, &w)).string);
+
+    const nil_if = ast.makeIf(arena, ast.makeNil(arena), ast.makeString(arena, "yes"), &.{}, ast.makeString(arena, "no"));
+    try std.testing.expectEqualStrings("no", (try eval(nil_if, &env, alloc, &w)).string);
+
+    const false_if = ast.makeIf(arena, ast.makeFalse(arena), ast.makeString(arena, "yes"), &.{}, ast.makeString(arena, "no"));
+    try std.testing.expectEqualStrings("no", (try eval(false_if, &env, alloc, &w)).string);
+}
+
+test "eval: while loop mutates a counter until condition is falsy" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const init_write = ast.makeLocalVarWrite(arena, "i", ast.makeInteger(arena, 0));
+    _ = try eval(init_write, &env, alloc, &w);
+
+    const condition = ast.makeBinary(arena, .lt, ast.makeLocalVarRead(arena, "i"), ast.makeInteger(arena, 3));
+    const increment = ast.makeBinary(arena, .add, ast.makeLocalVarRead(arena, "i"), ast.makeInteger(arena, 1));
+    const body = ast.makeLocalVarWrite(arena, "i", increment);
+    const while_node = ast.makeWhile(arena, condition, body);
+
+    _ = try eval(while_node, &env, alloc, &w);
+    try std.testing.expectEqual(@as(i64, 3), env.get("i").?.integer);
+}
+
+test "eval: nested if inside a while loop body" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    _ = try eval(ast.makeLocalVarWrite(arena, "i", ast.makeInteger(arena, 0)), &env, alloc, &w);
+    _ = try eval(ast.makeLocalVarWrite(arena, "evens", ast.makeInteger(arena, 0)), &env, alloc, &w);
+
+    const condition = ast.makeBinary(arena, .lt, ast.makeLocalVarRead(arena, "i"), ast.makeInteger(arena, 4));
+    const is_even = ast.makeBinary(arena, .eq, ast.makeBinary(arena, .mod, ast.makeLocalVarRead(arena, "i"), ast.makeInteger(arena, 2)), ast.makeInteger(arena, 0));
+    const bump_evens = ast.makeLocalVarWrite(arena, "evens", ast.makeBinary(arena, .add, ast.makeLocalVarRead(arena, "evens"), ast.makeInteger(arena, 1)));
+    const inner_if = ast.makeIf(arena, is_even, bump_evens, &.{}, null);
+    const increment = ast.makeLocalVarWrite(arena, "i", ast.makeBinary(arena, .add, ast.makeLocalVarRead(arena, "i"), ast.makeInteger(arena, 1)));
+
+    const body_statements = arena.alloc(ast.Node, 2);
+    body_statements[0] = inner_if;
+    body_statements[1] = increment;
+    const body = ast.makeStatements(arena, body_statements);
+
+    const while_node = ast.makeWhile(arena, condition, body);
+    _ = try eval(while_node, &env, alloc, &w);
+
+    try std.testing.expectEqual(@as(i64, 4), env.get("i").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), env.get("evens").?.integer);
 }
 
 test "acceptance: x = 3; y = 4; puts x + y prints 7" {

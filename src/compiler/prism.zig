@@ -95,6 +95,7 @@ pub const PM_YIELD_NODE: pm_node_type_t = 152;
 pub const PM_IF_NODE: pm_node_type_t = 68;
 pub const PM_UNLESS_NODE: pm_node_type_t = 147;
 pub const PM_WHILE_NODE: pm_node_type_t = 150;
+pub const PM_UNTIL_NODE: pm_node_type_t = 148;
 pub const PM_FOR_NODE: pm_node_type_t = 56;
 pub const PM_CASE_NODE: pm_node_type_t = 25;
 pub const PM_WHEN_NODE: pm_node_type_t = 149;
@@ -274,6 +275,16 @@ pub const pm_else_node_t = extern struct {
 
 /// WhileNode — a `while` loop.
 pub const pm_while_node_t = extern struct {
+    base: pm_node_t,
+    keyword_loc: pm_location_t,
+    do_keyword_loc: pm_location_t,
+    closing_loc: pm_location_t,
+    predicate: *pm_node_t,
+    statements: ?*pm_statements_node_t,
+};
+
+/// UntilNode — an `until` loop (translated as a negated WhileNode).
+pub const pm_until_node_t = extern struct {
     base: pm_node_t,
     keyword_loc: pm_location_t,
     do_keyword_loc: pm_location_t,
