@@ -111,6 +111,7 @@ fn evalErrorMessage(err: eval_mod.EvalError) []const u8 {
         error.DivisionByZero => "division by zero",
         error.UndefinedVariable => "undefined local variable",
         error.UnknownMethod => "undefined method",
+        error.ArgumentError => "wrong number of arguments",
         error.UnsupportedNode => "unsupported syntax",
         error.OutOfMemory => "out of memory",
         error.WriteFailed => "write failed",

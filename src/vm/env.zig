@@ -12,12 +12,16 @@ pub const Environment = struct {
     allocator: std.mem.Allocator,
     parent: ?*Environment,
     vars: std.StringHashMapUnmanaged(Value) = .empty,
+    functions: std.StringHashMapUnmanaged(*value.UserFunction) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, parent: ?*Environment) Environment {
-        return .{ .allocator = allocator, .parent = parent, .vars = .empty };
+        return .{ .allocator = allocator, .parent = parent, .vars = .empty, .functions = .empty };
     }
 
     pub fn deinit(self: *Environment) void {
+        var it = self.functions.valueIterator();
+        while (it.next()) |f| self.allocator.destroy(f.*);
+        self.functions.deinit(self.allocator);
         self.vars.deinit(self.allocator);
     }
 
@@ -31,6 +35,30 @@ pub const Environment = struct {
         if (self.vars.get(name)) |v| return v;
         if (self.parent) |p| return p.get(name);
         return null;
+    }
+
+    /// Define/overwrite a method in this scope only (does not touch parents).
+    /// Takes ownership of `func`; freed when this scope's `deinit()` runs.
+    pub fn setFunction(self: *Environment, name: []const u8, func: *value.UserFunction) !void {
+        try self.functions.put(self.allocator, name, func);
+    }
+
+    /// Look up a method named `name`, walking up the parent chain if not
+    /// found locally.
+    pub fn getFunction(self: *const Environment, name: []const u8) ?*value.UserFunction {
+        if (self.functions.get(name)) |f| return f;
+        if (self.parent) |p| return p.getFunction(name);
+        return null;
+    }
+
+    /// The top-most scope in the parent chain. Method bodies run in a fresh
+    /// scope parented on the root so they can call sibling methods (defs are
+    /// typically registered at the top level) without inheriting the
+    /// caller's local variables.
+    pub fn root(self: *Environment) *Environment {
+        var current: *Environment = self;
+        while (current.parent) |p| current = p;
+        return current;
     }
 };
 

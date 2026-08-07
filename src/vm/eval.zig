@@ -25,6 +25,7 @@ pub const EvalError = error{
     DivisionByZero,
     UndefinedVariable,
     UnknownMethod,
+    ArgumentError,
     UnsupportedNode,
     OutOfMemory,
     WriteFailed,
@@ -69,6 +70,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .unless_node => |n| evalUnless(n, env, allocator, writer),
         .while_node => |n| evalWhile(n, env, allocator, writer),
         .unary => |n| evalUnary(n, env, allocator, writer),
+        .def => |n| evalDef(n, env, allocator),
 
         else => error.UnsupportedNode,
     };
@@ -158,6 +160,15 @@ fn mapOpError(err: Value.OpError) EvalError {
     };
 }
 
+/// Store a method definition in `env`'s local scope. Returns the method
+/// name as a symbol, matching Ruby's `def` return value.
+fn evalDef(n: *ast.DefNode, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const func = allocator.create(value.UserFunction) catch return error.OutOfMemory;
+    func.* = .{ .name = n.name, .params = n.params, .body = n.body };
+    env.setFunction(n.name, func) catch return error.OutOfMemory;
+    return .{ .symbol = n.name };
+}
+
 fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     if (n.receiver != null) return error.UnsupportedNode;
 
@@ -175,7 +186,37 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
         return .{ .nil = {} };
     }
 
+    if (env.getFunction(n.method)) |func| {
+        return callFunction(func, n.args, env, allocator, writer);
+    }
+
     return error.UnknownMethod;
+}
+
+/// Bind `arg_nodes` (evaluated against the caller's `env`) to `func`'s
+/// positional parameters — falling back to each parameter's default value
+/// when an argument is missing — then evaluate the method body in a fresh
+/// scope parented on the root environment (methods don't close over the
+/// caller's locals).
+fn callFunction(func: *value.UserFunction, arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (arg_nodes.len > func.params.len) return error.ArgumentError;
+
+    var call_env = Environment.init(allocator, env.root());
+    defer call_env.deinit();
+
+    for (func.params, 0..) |param, i| {
+        if (i < arg_nodes.len) {
+            const val = try eval(arg_nodes[i], env, allocator, writer);
+            call_env.set(param.name, val) catch return error.OutOfMemory;
+        } else if (param.default_value) |default| {
+            const val = try eval(default, &call_env, allocator, writer);
+            call_env.set(param.name, val) catch return error.OutOfMemory;
+        } else {
+            return error.ArgumentError;
+        }
+    }
+
+    return eval(func.body, &call_env, allocator, writer);
 }
 
 fn writeValue(writer: *std.Io.Writer, val: Value) !void {
@@ -603,4 +644,162 @@ test "acceptance: x = 3; y = 4; puts x + y prints 7" {
 
     _ = try eval(program, &env, alloc, &w);
     try std.testing.expectEqualStrings("7\n", w.buffered());
+}
+
+test "acceptance: def add(a, b); a + b; end; add(2, 3) evaluates to 5" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const params = arena.alloc(ast.ParameterNode, 2);
+    params[0] = .{ .loc = ast.Location.none(), .name = "a", .default_value = null, .kind = .positional };
+    params[1] = .{ .loc = ast.Location.none(), .name = "b", .default_value = null, .kind = .positional };
+    const body = ast.makeBinary(arena, .add, ast.makeLocalVarRead(arena, "a"), ast.makeLocalVarRead(arena, "b"));
+    const def_node = ast.makeDef(arena, "add", params, body);
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const args = arena.alloc(ast.Node, 2);
+    args[0] = ast.makeInteger(arena, 2);
+    args[1] = ast.makeInteger(arena, 3);
+    const call_node = ast.makeCall(arena, null, "add", args, null);
+
+    try std.testing.expectEqual(@as(i64, 5), (try eval(call_node, &env, alloc, &w)).integer);
+}
+
+test "eval: def with no parameters" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const def_node = ast.makeDef(arena, "greet", &.{}, ast.makeString(arena, "hi"));
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const call_node = ast.makeCall(arena, null, "greet", &.{}, null);
+    try std.testing.expectEqualStrings("hi", (try eval(call_node, &env, alloc, &w)).string);
+}
+
+test "eval: def with a default parameter value used when arg omitted" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const params = arena.alloc(ast.ParameterNode, 2);
+    params[0] = .{ .loc = ast.Location.none(), .name = "a", .default_value = null, .kind = .positional };
+    params[1] = .{ .loc = ast.Location.none(), .name = "b", .default_value = ast.makeInteger(arena, 10), .kind = .positional };
+    const body = ast.makeBinary(arena, .add, ast.makeLocalVarRead(arena, "a"), ast.makeLocalVarRead(arena, "b"));
+    const def_node = ast.makeDef(arena, "add_with_default", params, body);
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const one_arg = arena.alloc(ast.Node, 1);
+    one_arg[0] = ast.makeInteger(arena, 5);
+    const call_default = ast.makeCall(arena, null, "add_with_default", one_arg, null);
+    try std.testing.expectEqual(@as(i64, 15), (try eval(call_default, &env, alloc, &w)).integer);
+
+    const two_args = arena.alloc(ast.Node, 2);
+    two_args[0] = ast.makeInteger(arena, 5);
+    two_args[1] = ast.makeInteger(arena, 100);
+    const call_override = ast.makeCall(arena, null, "add_with_default", two_args, null);
+    try std.testing.expectEqual(@as(i64, 105), (try eval(call_override, &env, alloc, &w)).integer);
+}
+
+test "eval: calling a method with too few args and no default errors ArgumentError" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const params = arena.alloc(ast.ParameterNode, 2);
+    params[0] = .{ .loc = ast.Location.none(), .name = "a", .default_value = null, .kind = .positional };
+    params[1] = .{ .loc = ast.Location.none(), .name = "b", .default_value = null, .kind = .positional };
+    const body = ast.makeBinary(arena, .add, ast.makeLocalVarRead(arena, "a"), ast.makeLocalVarRead(arena, "b"));
+    const def_node = ast.makeDef(arena, "add", params, body);
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const args = arena.alloc(ast.Node, 1);
+    args[0] = ast.makeInteger(arena, 2);
+    const call_node = ast.makeCall(arena, null, "add", args, null);
+    try std.testing.expectError(error.ArgumentError, eval(call_node, &env, alloc, &w));
+}
+
+test "eval: calling a method with too many args errors ArgumentError" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const params = arena.alloc(ast.ParameterNode, 1);
+    params[0] = .{ .loc = ast.Location.none(), .name = "a", .default_value = null, .kind = .positional };
+    const def_node = ast.makeDef(arena, "identity", params, ast.makeLocalVarRead(arena, "a"));
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const args = arena.alloc(ast.Node, 2);
+    args[0] = ast.makeInteger(arena, 1);
+    args[1] = ast.makeInteger(arena, 2);
+    const call_node = ast.makeCall(arena, null, "identity", args, null);
+    try std.testing.expectError(error.ArgumentError, eval(call_node, &env, alloc, &w));
+}
+
+test "eval: recursive method call (factorial)" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // def fact(n)
+    //   if n <= 1
+    //     1
+    //   else
+    //     n * fact(n - 1)
+    //   end
+    // end
+    const params = arena.alloc(ast.ParameterNode, 1);
+    params[0] = .{ .loc = ast.Location.none(), .name = "n", .default_value = null, .kind = .positional };
+
+    const condition = ast.makeBinary(arena, .leq, ast.makeLocalVarRead(arena, "n"), ast.makeInteger(arena, 1));
+    const recurse_args = arena.alloc(ast.Node, 1);
+    recurse_args[0] = ast.makeBinary(arena, .sub, ast.makeLocalVarRead(arena, "n"), ast.makeInteger(arena, 1));
+    const recurse_call = ast.makeCall(arena, null, "fact", recurse_args, null);
+    const else_branch = ast.makeBinary(arena, .mul, ast.makeLocalVarRead(arena, "n"), recurse_call);
+    const body = ast.makeIf(arena, condition, ast.makeInteger(arena, 1), &.{}, else_branch);
+
+    const def_node = ast.makeDef(arena, "fact", params, body);
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const call_args = arena.alloc(ast.Node, 1);
+    call_args[0] = ast.makeInteger(arena, 5);
+    const call_node = ast.makeCall(arena, null, "fact", call_args, null);
+    try std.testing.expectEqual(@as(i64, 120), (try eval(call_node, &env, alloc, &w)).integer);
 }
