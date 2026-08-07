@@ -13,6 +13,23 @@ pub const Environment = struct {
     parent: ?*Environment,
     vars: std.StringHashMapUnmanaged(Value) = .empty,
     functions: std.StringHashMapUnmanaged(*value.UserFunction) = .empty,
+    /// Set on a method call's scope to the slot that should receive the
+    /// value of a `return` statement executed anywhere within that call
+    /// (including inside a block yielded to from the method body) — this is
+    /// what makes `return` inside a block a *non-local* return that exits
+    /// the enclosing method rather than just the block.
+    return_slot: ?*Value = null,
+    /// The block (if any) passed to the method call this scope belongs to,
+    /// available to `yield` within the method body.
+    current_block: ?*value.Closure = null,
+    /// Identifies which in-flight method call's `return_slot` a live
+    /// `error.Return` is actually meant for (only meaningful on the root
+    /// scope — see `root()`). A `callFunction` frame that catches
+    /// `error.Return` but finds its own slot doesn't match this must
+    /// re-raise rather than swallow it, so a non-local return from a block
+    /// unwinds through any intermediate method calls (e.g. the method that
+    /// yielded to the block) rather than stopping at the first one.
+    pending_return_target: ?*Value = null,
 
     pub fn init(allocator: std.mem.Allocator, parent: ?*Environment) Environment {
         return .{ .allocator = allocator, .parent = parent, .vars = .empty, .functions = .empty };
@@ -59,6 +76,23 @@ pub const Environment = struct {
         var current: *Environment = self;
         while (current.parent) |p| current = p;
         return current;
+    }
+
+    /// Find the nearest enclosing method call's return slot, walking up the
+    /// parent chain (through any block scopes) so `return` inside a block
+    /// unwinds all the way to the method that yielded to it.
+    pub fn findReturnSlot(self: *const Environment) ?*Value {
+        if (self.return_slot) |s| return s;
+        if (self.parent) |p| return p.findReturnSlot();
+        return null;
+    }
+
+    /// Find the block passed to the nearest enclosing method call, walking
+    /// up the parent chain so `yield` works from within nested scopes.
+    pub fn getBlock(self: *const Environment) ?*value.Closure {
+        if (self.current_block) |b| return b;
+        if (self.parent) |p| return p.getBlock();
+        return null;
     }
 };
 

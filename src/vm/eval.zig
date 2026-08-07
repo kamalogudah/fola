@@ -26,9 +26,14 @@ pub const EvalError = error{
     UndefinedVariable,
     UnknownMethod,
     ArgumentError,
+    NoBlockGiven,
     UnsupportedNode,
     OutOfMemory,
     WriteFailed,
+    /// Internal control-flow signal for `return`; always caught by the
+    /// enclosing method call (`callFunction`) and never observed by
+    /// `eval`'s callers. See `Environment.return_slot`.
+    Return,
 };
 
 /// Evaluate `node` against `env`, using `allocator` for any heap allocation
@@ -71,6 +76,8 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .while_node => |n| evalWhile(n, env, allocator, writer),
         .unary => |n| evalUnary(n, env, allocator, writer),
         .def => |n| evalDef(n, env, allocator),
+        .return_node => |n| evalReturn(n, env, allocator, writer),
+        .yield_node => |n| evalYield(n, env, allocator, writer),
 
         else => error.UnsupportedNode,
     };
@@ -169,6 +176,26 @@ fn evalDef(n: *ast.DefNode, env: *Environment, allocator: std.mem.Allocator) Eva
     return .{ .symbol = n.name };
 }
 
+/// Evaluate a `return` statement: writes its value into the nearest
+/// enclosing method call's return slot (walking up through any block
+/// scopes, so a `return` inside a yielded block is a non-local return that
+/// exits the method) and unwinds via `error.Return`.
+fn evalReturn(n: *ast.ReturnNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const val = if (n.value) |v| try eval(v, env, allocator, writer) else Value{ .nil = {} };
+    if (env.findReturnSlot()) |slot| {
+        slot.* = val;
+        env.root().pending_return_target = slot;
+    }
+    return error.Return;
+}
+
+/// Evaluate a `yield` by invoking the block passed to the nearest enclosing
+/// method call.
+fn evalYield(n: *ast.YieldNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const block = env.getBlock() orelse return error.NoBlockGiven;
+    return invokeClosure(block, n.args, env, allocator, writer);
+}
+
 fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     if (n.receiver != null) return error.UnsupportedNode;
 
@@ -187,7 +214,13 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
     }
 
     if (env.getFunction(n.method)) |func| {
-        return callFunction(func, n.args, env, allocator, writer);
+        var closure: value.Closure = undefined;
+        var block: ?*value.Closure = null;
+        if (n.block) |block_node| {
+            closure = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
+            block = &closure;
+        }
+        return callFunction(func, n.args, block, env, allocator, writer);
     }
 
     return error.UnknownMethod;
@@ -197,12 +230,19 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
 /// positional parameters — falling back to each parameter's default value
 /// when an argument is missing — then evaluate the method body in a fresh
 /// scope parented on the root environment (methods don't close over the
-/// caller's locals).
-fn callFunction(func: *value.UserFunction, arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+/// caller's locals). `block`, if given, is exposed to the method body via
+/// `yield`. A `return` executed anywhere in the body (directly, or via a
+/// non-local return from a yielded block) unwinds here and becomes the
+/// call's result instead of propagating further.
+fn callFunction(func: *value.UserFunction, arg_nodes: []ast.Node, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     if (arg_nodes.len > func.params.len) return error.ArgumentError;
 
     var call_env = Environment.init(allocator, env.root());
     defer call_env.deinit();
+
+    var return_value: Value = .{ .nil = {} };
+    call_env.return_slot = &return_value;
+    call_env.current_block = block;
 
     for (func.params, 0..) |param, i| {
         if (i < arg_nodes.len) {
@@ -216,7 +256,44 @@ fn callFunction(func: *value.UserFunction, arg_nodes: []ast.Node, env: *Environm
         }
     }
 
-    return eval(func.body, &call_env, allocator, writer);
+    if (eval(func.body, &call_env, allocator, writer)) |v| {
+        return v;
+    } else |err| {
+        if (err == error.Return) {
+            const root_env = call_env.root();
+            if (root_env.pending_return_target == &return_value) {
+                root_env.pending_return_target = null;
+                return return_value;
+            }
+        }
+        return err;
+    }
+}
+
+/// Invoke a block/closure: bind `arg_nodes` (evaluated against the caller's
+/// `env`) to the block's parameters — Ruby blocks are arity-lenient, so
+/// missing arguments become `nil` (or their default) and extra arguments
+/// are simply ignored — then evaluate the block body in a fresh scope
+/// parented on the block's *captured* lexical environment, making it a true
+/// closure over the locals visible where the block literal was written.
+fn invokeClosure(closure: *value.Closure, arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const captured_env: *Environment = @ptrCast(@alignCast(closure.env));
+    var block_env = Environment.init(allocator, captured_env);
+    defer block_env.deinit();
+
+    for (closure.params, 0..) |param, i| {
+        if (i < arg_nodes.len) {
+            const val = try eval(arg_nodes[i], env, allocator, writer);
+            block_env.set(param.name, val) catch return error.OutOfMemory;
+        } else if (param.default_value) |default| {
+            const val = try eval(default, &block_env, allocator, writer);
+            block_env.set(param.name, val) catch return error.OutOfMemory;
+        } else {
+            block_env.set(param.name, .{ .nil = {} }) catch return error.OutOfMemory;
+        }
+    }
+
+    return eval(closure.body, &block_env, allocator, writer);
 }
 
 fn writeValue(writer: *std.Io.Writer, val: Value) !void {
@@ -802,4 +879,239 @@ test "eval: recursive method call (factorial)" {
     call_args[0] = ast.makeInteger(arena, 5);
     const call_node = ast.makeCall(arena, null, "fact", call_args, null);
     try std.testing.expectEqual(@as(i64, 120), (try eval(call_node, &env, alloc, &w)).integer);
+}
+
+test "acceptance: def foo; return 42; 100; end; foo evaluates to 42" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const return_stmt = ast.makeReturn(arena, ast.makeInteger(arena, 42));
+    const body_statements = arena.alloc(ast.Node, 2);
+    body_statements[0] = return_stmt;
+    body_statements[1] = ast.makeInteger(arena, 100);
+    const body = ast.makeStatements(arena, body_statements);
+
+    const def_node = ast.makeDef(arena, "foo", &.{}, body);
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const call_node = ast.makeCall(arena, null, "foo", &.{}, null);
+    try std.testing.expectEqual(@as(i64, 42), (try eval(call_node, &env, alloc, &w)).integer);
+}
+
+test "eval: return with no value evaluates to nil" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const def_node = ast.makeDef(arena, "foo", &.{}, ast.makeReturn(arena, null));
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const call_node = ast.makeCall(arena, null, "foo", &.{}, null);
+    try std.testing.expect((try eval(call_node, &env, alloc, &w)) == .nil);
+}
+
+test "eval: return inside an if branch exits the method early" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // def check(n)
+    //   if n > 0
+    //     return "positive"
+    //   end
+    //   "non-positive"
+    // end
+    const params = arena.alloc(ast.ParameterNode, 1);
+    params[0] = .{ .loc = ast.Location.none(), .name = "n", .default_value = null, .kind = .positional };
+
+    const condition = ast.makeBinary(arena, .gt, ast.makeLocalVarRead(arena, "n"), ast.makeInteger(arena, 0));
+    const early_return = ast.makeIf(arena, condition, ast.makeReturn(arena, ast.makeString(arena, "positive")), &.{}, null);
+
+    const body_statements = arena.alloc(ast.Node, 2);
+    body_statements[0] = early_return;
+    body_statements[1] = ast.makeString(arena, "non-positive");
+    const body = ast.makeStatements(arena, body_statements);
+
+    const def_node = ast.makeDef(arena, "check", params, body);
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const pos_args = arena.alloc(ast.Node, 1);
+    pos_args[0] = ast.makeInteger(arena, 5);
+    const pos_call = ast.makeCall(arena, null, "check", pos_args, null);
+    try std.testing.expectEqualStrings("positive", (try eval(pos_call, &env, alloc, &w)).string);
+
+    const neg_args = arena.alloc(ast.Node, 1);
+    neg_args[0] = ast.makeInteger(arena, -5);
+    const neg_call = ast.makeCall(arena, null, "check", neg_args, null);
+    try std.testing.expectEqualStrings("non-positive", (try eval(neg_call, &env, alloc, &w)).string);
+}
+
+test "eval: block passed to a method invoked via yield, with block parameters" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // def apply(x)
+    //   yield x
+    // end
+    // apply(5) { |y| y * 2 }
+    const params = arena.alloc(ast.ParameterNode, 1);
+    params[0] = .{ .loc = ast.Location.none(), .name = "x", .default_value = null, .kind = .positional };
+    const yield_args = arena.alloc(ast.Node, 1);
+    yield_args[0] = ast.makeLocalVarRead(arena, "x");
+    const def_node = ast.makeDef(arena, "apply", params, ast.makeYield(arena, yield_args));
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const block_params = arena.alloc(ast.ParameterNode, 1);
+    block_params[0] = .{ .loc = ast.Location.none(), .name = "y", .default_value = null, .kind = .positional };
+    const block_body = ast.makeBinary(arena, .mul, ast.makeLocalVarRead(arena, "y"), ast.makeInteger(arena, 2));
+    const block_node = ast.makeBlock(arena, block_params, block_body);
+
+    const call_args = arena.alloc(ast.Node, 1);
+    call_args[0] = ast.makeInteger(arena, 5);
+    const call_node = ast.makeCall(arena, null, "apply", call_args, block_node);
+
+    try std.testing.expectEqual(@as(i64, 10), (try eval(call_node, &env, alloc, &w)).integer);
+}
+
+test "eval: yield without a block given errors NoBlockGiven" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const def_node = ast.makeDef(arena, "needs_block", &.{}, ast.makeYield(arena, &.{}));
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const call_node = ast.makeCall(arena, null, "needs_block", &.{}, null);
+    try std.testing.expectError(error.NoBlockGiven, eval(call_node, &env, alloc, &w));
+}
+
+test "eval: block captures the lexical scope where it was written" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // n = 10
+    // def use_block
+    //   yield 5
+    // end
+    // use_block { |y| y + n }   # block closes over the caller's `n`
+    _ = try eval(ast.makeLocalVarWrite(arena, "n", ast.makeInteger(arena, 10)), &env, alloc, &w);
+
+    const yield_args = arena.alloc(ast.Node, 1);
+    yield_args[0] = ast.makeInteger(arena, 5);
+    const def_node = ast.makeDef(arena, "use_block", &.{}, ast.makeYield(arena, yield_args));
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const block_params = arena.alloc(ast.ParameterNode, 1);
+    block_params[0] = .{ .loc = ast.Location.none(), .name = "y", .default_value = null, .kind = .positional };
+    const block_body = ast.makeBinary(arena, .add, ast.makeLocalVarRead(arena, "y"), ast.makeLocalVarRead(arena, "n"));
+    const block_node = ast.makeBlock(arena, block_params, block_body);
+
+    const call_node = ast.makeCall(arena, null, "use_block", &.{}, block_node);
+    try std.testing.expectEqual(@as(i64, 15), (try eval(call_node, &env, alloc, &w)).integer);
+}
+
+test "eval: block parameter falls back to its default value when omitted" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // def call_it
+    //   yield
+    // end
+    // call_it { |a = 7| a }
+    const def_node = ast.makeDef(arena, "call_it", &.{}, ast.makeYield(arena, &.{}));
+    _ = try eval(def_node, &env, alloc, &w);
+
+    const block_params = arena.alloc(ast.ParameterNode, 1);
+    block_params[0] = .{ .loc = ast.Location.none(), .name = "a", .default_value = ast.makeInteger(arena, 7), .kind = .positional };
+    const block_node = ast.makeBlock(arena, block_params, ast.makeLocalVarRead(arena, "a"));
+
+    const call_node = ast.makeCall(arena, null, "call_it", &.{}, block_node);
+    try std.testing.expectEqual(@as(i64, 7), (try eval(call_node, &env, alloc, &w)).integer);
+}
+
+test "eval: non-local return from a block exits the enclosing method, past an intermediate call" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // def helper
+    //   yield
+    //   50            # must never be reached once the block returns
+    // end
+    // def outer
+    //   helper { return 7 }
+    //   999           # must never be reached: the block's return exits outer too
+    // end
+    // outer evaluates to 7
+    const helper_body_statements = arena.alloc(ast.Node, 2);
+    helper_body_statements[0] = ast.makeYield(arena, &.{});
+    helper_body_statements[1] = ast.makeInteger(arena, 50);
+    const helper_body = ast.makeStatements(arena, helper_body_statements);
+    const helper_def = ast.makeDef(arena, "helper", &.{}, helper_body);
+    _ = try eval(helper_def, &env, alloc, &w);
+
+    const block_node = ast.makeBlock(arena, &.{}, ast.makeReturn(arena, ast.makeInteger(arena, 7)));
+    const helper_call = ast.makeCall(arena, null, "helper", &.{}, block_node);
+
+    const outer_body_statements = arena.alloc(ast.Node, 2);
+    outer_body_statements[0] = helper_call;
+    outer_body_statements[1] = ast.makeInteger(arena, 999);
+    const outer_body = ast.makeStatements(arena, outer_body_statements);
+    const outer_def = ast.makeDef(arena, "outer", &.{}, outer_body);
+    _ = try eval(outer_def, &env, alloc, &w);
+
+    const outer_call = ast.makeCall(arena, null, "outer", &.{}, null);
+    try std.testing.expectEqual(@as(i64, 7), (try eval(outer_call, &env, alloc, &w)).integer);
 }

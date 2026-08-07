@@ -112,9 +112,11 @@ fn evalErrorMessage(err: eval_mod.EvalError) []const u8 {
         error.UndefinedVariable => "undefined local variable",
         error.UnknownMethod => "undefined method",
         error.ArgumentError => "wrong number of arguments",
+        error.NoBlockGiven => "no block given (yield)",
         error.UnsupportedNode => "unsupported syntax",
         error.OutOfMemory => "out of memory",
         error.WriteFailed => "write failed",
+        error.Return => "unexpected return",
     };
 }
 

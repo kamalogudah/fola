@@ -24,6 +24,18 @@ pub const UserFunction = struct {
     body: ast.Node,
 };
 
+/// A block/closure passed to a method call (e.g. `foo { |x| x * 2 }`).
+/// `env` is the lexically-enclosing `env.Environment` captured at the point
+/// the block literal was evaluated, stored as `*anyopaque` to avoid a
+/// circular import between this module and `env.zig` (which already
+/// imports `value.zig` for `Value`/`UserFunction`); callers cast it back
+/// via `@ptrCast`/`@alignCast`.
+pub const Closure = struct {
+    params: []const ast.ParameterNode,
+    body: ast.Node,
+    env: *anyopaque,
+};
+
 pub const BuiltinFunction = *const fn (allocator: std.mem.Allocator, args: []const Value) anyerror!Value;
 
 pub const Value = union(enum) {
@@ -37,6 +49,7 @@ pub const Value = union(enum) {
     hash: std.StringHashMapUnmanaged(Value),
     object: *Object,
     function: *UserFunction,
+    closure: *Closure,
     builtin: BuiltinFunction,
 
     /// Ruby-like truthiness: only `false` and `nil` are falsy.
@@ -60,6 +73,7 @@ pub const Value = union(enum) {
             .hash => "Hash",
             .object => |o| o.class.name,
             .function => "Proc",
+            .closure => "Proc",
             .builtin => "Builtin",
         };
     }
@@ -301,6 +315,10 @@ pub const Value = union(enum) {
             },
             .function => |a| switch (other) {
                 .function => |b| a == b,
+                else => false,
+            },
+            .closure => |a| switch (other) {
+                .closure => |b| a == b,
                 else => false,
             },
             .builtin => |a| switch (other) {
