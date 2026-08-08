@@ -200,6 +200,11 @@ fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allo
     const class_obj = allocator.create(value.Class) catch return error.OutOfMemory;
     class_obj.* = .{ .name = n.name, .superclass = null, .methods = .empty };
 
+    // Take ownership immediately so the class (and any accessor allocations
+    // made while evaluating its body) is freed by `env.deinit()` even when a
+    // body error aborts before the constant is bound.
+    env.classes.append(allocator, class_obj) catch return error.OutOfMemory;
+
     if (n.superclass) |superclass_node| {
         if (eval(superclass_node, env, allocator, writer)) |super_val| {
             if (super_val == .class) class_obj.superclass = super_val.class;
@@ -216,7 +221,6 @@ fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allo
     _ = try eval(n.body, &class_env, allocator, writer);
 
     env.setConstant(n.name, .{ .class = class_obj }) catch return error.OutOfMemory;
-    env.classes.append(allocator, class_obj) catch return error.OutOfMemory;
     return .{ .class = class_obj };
 }
 
@@ -320,6 +324,12 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
 
     switch (receiver) {
         .class => |class_obj| {
+            if (std.mem.eql(u8, n.method, "attr_reader") or
+                std.mem.eql(u8, n.method, "attr_writer") or
+                std.mem.eql(u8, n.method, "attr_accessor"))
+            {
+                return evalAttrAccessor(class_obj, n, allocator);
+            }
             if (std.mem.eql(u8, n.method, "new")) return evalNew(class_obj, n, env, block, allocator, writer);
             return error.UnknownMethod;
         },
@@ -355,6 +365,76 @@ fn evalNew(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, block: 
         _ = try invokeFunction(init, n.args, block, .{ .object = obj }, env, allocator, writer);
     }
     return .{ .object = obj };
+}
+
+/// Implement the `attr_reader`/`attr_writer`/`attr_accessor` macros called on
+/// a class body: each symbol argument registers a synthesized getter and/or
+/// setter method on the class's method table. Ruby's `attr_*` return value is
+/// `nil`, matching Ruby.
+fn evalAttrAccessor(class_obj: *value.Class, n: *ast.CallNode, allocator: std.mem.Allocator) EvalError!Value {
+    const reader = std.mem.eql(u8, n.method, "attr_reader");
+    const writer = std.mem.eql(u8, n.method, "attr_writer");
+    const accessor = std.mem.eql(u8, n.method, "attr_accessor");
+
+    for (n.args) |arg| {
+        const name = switch (arg) {
+            .symbol_literal => |sym| sym.value,
+            else => return error.ArgumentError,
+        };
+        if (reader or accessor) {
+            installAccessorGetter(class_obj, name, allocator) catch return error.OutOfMemory;
+        }
+        if (writer or accessor) {
+            installAccessorSetter(class_obj, name, allocator) catch return error.OutOfMemory;
+        }
+    }
+    return .{ .nil = {} };
+}
+
+/// The parameter name used by synthesized setters; shared (and never freed)
+/// because it is a static slice.
+const setter_param_name: []const u8 = "value";
+
+/// Register the getter method `name` (no params, body reads `@name`) on
+/// `class_node`'s method table. Owns the ivar name and body node via the
+/// class's accessor lists.
+fn installAccessorGetter(class_node: *value.Class, name: []const u8, allocator: std.mem.Allocator) !void {
+    const ivar_key = std.fmt.allocPrint(allocator, "@{s}", .{name}) catch return error.OutOfMemory;
+    try class_node.accessor_keys.append(allocator, ivar_key);
+
+    const read_node = allocator.create(ast.InstanceVariableReadNode) catch return error.OutOfMemory;
+    read_node.* = .{ .loc = ast.Location.none(), .name = ivar_key };
+    try class_node.accessor_bodies.append(allocator, .{ .instance_variable_read = read_node });
+
+    const func = allocator.create(value.UserFunction) catch return error.OutOfMemory;
+    func.* = .{ .name = name, .params = &.{}, .body = .{ .instance_variable_read = read_node } };
+    try class_node.methods.put(allocator, name, func);
+}
+
+/// Register the setter method `name=` (one param, body writes `@name`) on
+/// `class_obj`'s method table. Owns the ivar name, setter method name, param
+/// slice, and body nodes via the class's accessor lists.
+fn installAccessorSetter(class_node: *value.Class, name: []const u8, allocator: std.mem.Allocator) !void {
+    const ivar_key = std.fmt.allocPrint(allocator, "@{s}", .{name}) catch return error.OutOfMemory;
+    try class_node.accessor_keys.append(allocator, ivar_key);
+    const setter_key = std.fmt.allocPrint(allocator, "{s}=", .{name}) catch return error.OutOfMemory;
+    try class_node.accessor_keys.append(allocator, setter_key);
+
+    const params = allocator.alloc(ast.ParameterNode, 1) catch return error.OutOfMemory;
+    params[0] = .{ .loc = ast.Location.none(), .name = setter_param_name, .default_value = null, .kind = .positional };
+    try class_node.accessor_params.append(allocator, params);
+
+    const param_read = allocator.create(ast.LocalVariableReadNode) catch return error.OutOfMemory;
+    param_read.* = .{ .loc = ast.Location.none(), .name = setter_param_name };
+    try class_node.accessor_bodies.append(allocator, .{ .local_variable_read = param_read });
+
+    const write_node = allocator.create(ast.InstanceVariableWriteNode) catch return error.OutOfMemory;
+    write_node.* = .{ .loc = ast.Location.none(), .name = ivar_key, .value = .{ .local_variable_read = param_read } };
+    try class_node.accessor_bodies.append(allocator, .{ .instance_variable_write = write_node });
+
+    const func = allocator.create(value.UserFunction) catch return error.OutOfMemory;
+    func.* = .{ .name = setter_key, .params = params, .body = .{ .instance_variable_write = write_node } };
+    try class_node.methods.put(allocator, setter_key, func);
 }
 
 /// Bind `arg_nodes` (evaluated against the caller's `env`) to `func`'s
@@ -1567,4 +1647,248 @@ test "eval: calling an undefined class method on a class errors UnknownMethod" {
 
     const call = ast.makeCall(arena, ast.makeConstantRead(arena, "Foo"), "explode", &.{}, null);
     try std.testing.expectError(error.UnknownMethod, eval(call, &env, alloc, &w));
+}
+
+test "eval: attr_reader generates a getter method for an instance variable" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // class Box
+    //   attr_reader :value
+    //   def initialize(v)
+    //     @value = v
+    //   end
+    // end
+    // Box.new(5).value
+    const attr_args = arena.alloc(ast.Node, 1);
+    attr_args[0] = ast.makeSymbol(arena, "value");
+    const attr_reader_call = ast.makeCall(arena, null, "attr_reader", attr_args, null);
+
+    const init_params = arena.alloc(ast.ParameterNode, 1);
+    init_params[0] = .{ .loc = ast.Location.none(), .name = "v", .default_value = null, .kind = .positional };
+    const init_body = ast.makeInstanceVarWrite(arena, "@value", ast.makeLocalVarRead(arena, "v"));
+    const init_def = ast.makeDef(arena, "initialize", init_params, init_body);
+
+    const class_body = arena.alloc(ast.Node, 2);
+    class_body[0] = attr_reader_call;
+    class_body[1] = init_def;
+    _ = try eval(ast.makeClassDef(arena, "Box", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    const new_args = arena.alloc(ast.Node, 1);
+    new_args[0] = ast.makeInteger(arena, 5);
+    const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Box"), "new", new_args, null);
+    const getter_call = ast.makeCall(arena, new_call, "value", &.{}, null);
+
+    try std.testing.expectEqual(@as(i64, 5), (try eval(getter_call, &env, alloc, &w)).integer);
+}
+
+test "eval: attr_writer generates a setter method for an instance variable" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // class Box
+    //   attr_writer :value
+    //   def initialize(v)
+    //     @value = v
+    //   end
+    // end
+    // b = Box.new(1)
+    // b.value = 9
+    const attr_args = arena.alloc(ast.Node, 1);
+    attr_args[0] = ast.makeSymbol(arena, "value");
+    const attr_writer_call = ast.makeCall(arena, null, "attr_writer", attr_args, null);
+
+    const init_params = arena.alloc(ast.ParameterNode, 1);
+    init_params[0] = .{ .loc = ast.Location.none(), .name = "v", .default_value = null, .kind = .positional };
+    const init_def = ast.makeDef(arena, "initialize", init_params, ast.makeInstanceVarWrite(arena, "@value", ast.makeLocalVarRead(arena, "v")));
+
+    const class_body = arena.alloc(ast.Node, 2);
+    class_body[0] = attr_writer_call;
+    class_body[1] = init_def;
+    _ = try eval(ast.makeClassDef(arena, "Box", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    const init_args = arena.alloc(ast.Node, 1);
+    init_args[0] = ast.makeInteger(arena, 1);
+    const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Box"), "new", init_args, null);
+    _ = try eval(ast.makeLocalVarWrite(arena, "b", new_call), &env, alloc, &w);
+
+    const set_args = arena.alloc(ast.Node, 1);
+    set_args[0] = ast.makeInteger(arena, 9);
+    const setter_call = ast.makeCall(arena, ast.makeLocalVarRead(arena, "b"), "value=", set_args, null);
+    _ = try eval(setter_call, &env, alloc, &w);
+
+    try std.testing.expectEqual(@as(i64, 9), env.get("b").?.object.ivars.get("@value").?.integer);
+}
+
+test "eval: attr_accessor generates both getter and setter methods" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // class Box
+    //   attr_accessor :value
+    //   def initialize(v)
+    //     @value = v
+    //   end
+    // end
+    // b = Box.new(3)
+    // b.value = 42
+    // b.value
+    const attr_args = arena.alloc(ast.Node, 1);
+    attr_args[0] = ast.makeSymbol(arena, "value");
+    const attr_call = ast.makeCall(arena, null, "attr_accessor", attr_args, null);
+
+    const init_params = arena.alloc(ast.ParameterNode, 1);
+    init_params[0] = .{ .loc = ast.Location.none(), .name = "v", .default_value = null, .kind = .positional };
+    const init_def = ast.makeDef(arena, "initialize", init_params, ast.makeInstanceVarWrite(arena, "@value", ast.makeLocalVarRead(arena, "v")));
+
+    const class_body = arena.alloc(ast.Node, 2);
+    class_body[0] = attr_call;
+    class_body[1] = init_def;
+    _ = try eval(ast.makeClassDef(arena, "Box", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    const init_args = arena.alloc(ast.Node, 1);
+    init_args[0] = ast.makeInteger(arena, 3);
+    const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Box"), "new", init_args, null);
+    _ = try eval(ast.makeLocalVarWrite(arena, "b", new_call), &env, alloc, &w);
+
+    const set_args = arena.alloc(ast.Node, 1);
+    set_args[0] = ast.makeInteger(arena, 42);
+    const setter_call = ast.makeCall(arena, ast.makeLocalVarRead(arena, "b"), "value=", set_args, null);
+    _ = try eval(setter_call, &env, alloc, &w);
+
+    const getter_call = ast.makeCall(arena, ast.makeLocalVarRead(arena, "b"), "value", &.{}, null);
+    try std.testing.expectEqual(@as(i64, 42), (try eval(getter_call, &env, alloc, &w)).integer);
+}
+
+test "eval: attr_reader getter reads an uninitialized instance variable as nil" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const attr_args = arena.alloc(ast.Node, 1);
+    attr_args[0] = ast.makeSymbol(arena, "never_set");
+    const class_body = arena.alloc(ast.Node, 1);
+    class_body[0] = ast.makeCall(arena, null, "attr_reader", attr_args, null);
+    _ = try eval(ast.makeClassDef(arena, "Blank", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Blank"), "new", &.{}, null);
+    const getter_call = ast.makeCall(arena, new_call, "never_set", &.{}, null);
+
+    try std.testing.expect((try eval(getter_call, &env, alloc, &w)) == .nil);
+}
+
+test "eval: attr_accessor registers getters and setters for multiple names" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const attr_args = arena.alloc(ast.Node, 2);
+    attr_args[0] = ast.makeSymbol(arena, "a");
+    attr_args[1] = ast.makeSymbol(arena, "b");
+    const class_body = arena.alloc(ast.Node, 1);
+    class_body[0] = ast.makeCall(arena, null, "attr_accessor", attr_args, null);
+    _ = try eval(ast.makeClassDef(arena, "Pair", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Pair"), "new", &.{}, null);
+    _ = try eval(ast.makeLocalVarWrite(arena, "p", new_call), &env, alloc, &w);
+
+    const a_set_args = arena.alloc(ast.Node, 1);
+    a_set_args[0] = ast.makeInteger(arena, 10);
+    const b_set_args = arena.alloc(ast.Node, 1);
+    b_set_args[0] = ast.makeInteger(arena, 20);
+    _ = try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "p"), "a=", a_set_args, null), &env, alloc, &w);
+    _ = try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "p"), "b=", b_set_args, null), &env, alloc, &w);
+
+    try std.testing.expectEqual(@as(i64, 10), (try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "p"), "a", &.{}, null), &env, alloc, &w)).integer);
+    try std.testing.expectEqual(@as(i64, 20), (try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "p"), "b", &.{}, null), &env, alloc, &w)).integer);
+}
+
+test "eval: attr_accessor with a non-symbol argument errors ArgumentError" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const attr_args = arena.alloc(ast.Node, 1);
+    attr_args[0] = ast.makeInteger(arena, 5);
+    const class_body = arena.alloc(ast.Node, 1);
+    class_body[0] = ast.makeCall(arena, null, "attr_accessor", attr_args, null);
+
+    try std.testing.expectError(error.ArgumentError, eval(ast.makeClassDef(arena, "Bad", null, ast.makeStatements(arena, class_body)), &env, alloc, &w));
+}
+
+test "eval: self.attr_reader with an explicit receiver installs a getter" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // class Box
+    //   self.attr_reader :value
+    //   def initialize(v)
+    //     @value = v
+    //   end
+    // end
+    const attr_args = arena.alloc(ast.Node, 1);
+    attr_args[0] = ast.makeSymbol(arena, "value");
+    const attr_call = ast.makeCall(arena, ast.makeSelf(arena), "attr_reader", attr_args, null);
+
+    const init_params = arena.alloc(ast.ParameterNode, 1);
+    init_params[0] = .{ .loc = ast.Location.none(), .name = "v", .default_value = null, .kind = .positional };
+    const init_def = ast.makeDef(arena, "initialize", init_params, ast.makeInstanceVarWrite(arena, "@value", ast.makeLocalVarRead(arena, "v")));
+
+    const class_body = arena.alloc(ast.Node, 2);
+    class_body[0] = attr_call;
+    class_body[1] = init_def;
+    _ = try eval(ast.makeClassDef(arena, "Box", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    const new_args = arena.alloc(ast.Node, 1);
+    new_args[0] = ast.makeInteger(arena, 7);
+    const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Box"), "new", new_args, null);
+    const getter_call = ast.makeCall(arena, new_call, "value", &.{}, null);
+
+    try std.testing.expectEqual(@as(i64, 7), (try eval(getter_call, &env, alloc, &w)).integer);
 }
