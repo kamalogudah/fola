@@ -11,9 +11,31 @@ pub const Class = struct {
     name: []const u8,
     superclass: ?*Class = null,
     methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,
+    /// Owned byte buffers backing synthesized `attr_*` accessors: ivar keys
+    /// (e.g. `@x`) and setter method names (e.g. `x=`). Allocated by the
+    /// evaluator, freed wholesale in `deinit()`.
+    accessor_keys: std.ArrayListUnmanaged([]u8) = .empty,
+    /// Synthesized accessor body AST nodes (referenced by the accessor
+    /// `UserFunction`s in `methods`). Each variant's pointee is freed in
+    /// `deinit()`.
+    accessor_bodies: std.ArrayListUnmanaged(ast.Node) = .empty,
+    /// Parameter slices for synthesized setter methods. Freed in `deinit()`.
+    accessor_params: std.ArrayListUnmanaged([]ast.ParameterNode) = .empty,
 
-    /// Free the method table, including every `*UserFunction` it owns.
+    /// Free the accessor support allocations, then the method table,
+    /// including every `*UserFunction` it owns.
     pub fn deinit(self: *Class, allocator: std.mem.Allocator) void {
+        for (self.accessor_keys.items) |key| allocator.free(key);
+        self.accessor_keys.deinit(allocator);
+        for (self.accessor_bodies.items) |body| switch (body) {
+            .instance_variable_read => |node| allocator.destroy(node),
+            .instance_variable_write => |node| allocator.destroy(node),
+            .local_variable_read => |node| allocator.destroy(node),
+            else => unreachable,
+        };
+        self.accessor_bodies.deinit(allocator);
+        for (self.accessor_params.items) |params| allocator.free(params);
+        self.accessor_params.deinit(allocator);
         var it = self.methods.valueIterator();
         while (it.next()) |f| allocator.destroy(f.*);
         self.methods.deinit(allocator);

@@ -605,7 +605,18 @@ fn unOpFromText(text: []const u8) ?ast.UnOp {
 fn translateCallNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
     const call = @as(*prism.pm_call_node_t, @ptrCast(@alignCast(node)));
-    const message = prism.slice(ctx.source, call.message_loc);
+    var message = prism.slice(ctx.source, call.message_loc);
+
+    // Attribute writes (`recv.attr = value`, `self.attr = value`) are CallNodes
+    // whose `message_loc` covers just the read name while `equal_loc` marks the
+    // `=`. Append it so the call resolves to the `attr=` setter method.
+    if (call.equal_loc.length > 0) {
+        const buf = ctx.arena.alloc(u8, message.len + 1);
+        @memcpy(buf[0..message.len], message);
+        buf[message.len] = '=';
+        message = buf;
+    }
+
     const implicit_operator = call.call_operator_loc.length == 0;
     const arg_count: usize = if (call.arguments) |a| a.arguments.size else 0;
 
@@ -1330,6 +1341,55 @@ test "translate method call with receiver and argument" {
     try std.testing.expectEqual(@as(usize, 1), stmt.call.args.len);
     try std.testing.expect(std.meta.activeTag(stmt.call.args[0]) == .call);
     try std.testing.expectEqualStrings("baz", stmt.call.args[0].call.method);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate attribute write resolves to the setter method" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "p.x = 10";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .call);
+    try std.testing.expectEqualStrings("x=", stmt.call.method);
+    const receiver = stmt.call.receiver orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("p", receiver.call.method);
+    try std.testing.expectEqual(@as(usize, 1), stmt.call.args.len);
+    try std.testing.expectEqual(@as(i64, 10), stmt.call.args[0].integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate self attribute write resolves to the setter method" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "self.x = 9";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_ast = translate(&translator, root);
+
+    const stmt = fola_ast.program.statements[0];
+    try std.testing.expect(std.meta.activeTag(stmt) == .call);
+    try std.testing.expectEqualStrings("x=", stmt.call.method);
+    const receiver = stmt.call.receiver orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.meta.activeTag(receiver) == .self);
+    try std.testing.expectEqual(@as(i64, 9), stmt.call.args[0].integer_literal.value);
     try std.testing.expect(!translator.hasErrors());
 }
 

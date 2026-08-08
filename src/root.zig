@@ -480,3 +480,116 @@ test "e2e: acceptance — class definition with initialize and Point.new(1, 2)" 
     try std.testing.expectEqual(@as(i64, 1), p.object.ivars.get("@x").?.integer);
     try std.testing.expectEqual(@as(i64, 2), p.object.ivars.get("@y").?.integer);
 }
+
+test "e2e: acceptance — attr_accessor provides working getters and setters" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\class Point
+        \\  attr_accessor :x, :y
+        \\  def initialize(x, y)
+        \\    @x = x
+        \\    @y = y
+        \\  end
+        \\end
+        \\p = Point.new(1, 2)
+        \\p.x = 10
+        \\p.x
+        \\
+    ;
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const result = try eval.eval(fola_ast, &environment, gpa, &w);
+    try std.testing.expectEqual(@as(i64, 10), result.integer);
+
+    const p = environment.get("p") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i64, 10), p.object.ivars.get("@x").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), p.object.ivars.get("@y").?.integer);
+}
+
+test "e2e: attr_reader exposes an instance variable getter" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\class Box
+        \\  attr_reader :value
+        \\  def initialize(v)
+        \\    @value = v
+        \\  end
+        \\end
+        \\b = Box.new(7)
+        \\puts b.value
+        \\
+    ;
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    _ = try eval.eval(fola_ast, &environment, gpa, &w);
+    try std.testing.expectEqualStrings("7\n", w.buffered());
+}
+
+test "e2e: attr_writer setter updates an instance variable" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\class Box
+        \\  attr_writer :value
+        \\  def initialize(v)
+        \\    @value = v
+        \\  end
+        \\end
+        \\b = Box.new(1)
+        \\b.value = 9
+        \\
+    ;
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    _ = try eval.eval(fola_ast, &environment, gpa, &w);
+
+    const b = environment.get("b") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i64, 9), b.object.ivars.get("@value").?.integer);
+}
