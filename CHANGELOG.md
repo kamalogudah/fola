@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - BinOp and UnOp enums for binary/unary operators
 - ElsifBranch helper struct for if/elsif chains
 - Doc-comment documenting the full AST type hierarchy
+- Builtin `Math` module with `Math.sqrt` (int and float arguments)
 
 ### Changed
 - Renamed MethodCallNode to CallNode

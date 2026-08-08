@@ -606,8 +606,7 @@ test "e2e: acceptance — Point class with initialize, accessors, and distance e
         \\  def distance(other)
         \\    dx = @x - other.x
         \\    dy = @y - other.y
-        \\    sum = dx*dx + dy*dy
-        \\    sum ** 0.5
+        \\    Math.sqrt(dx*dx + dy*dy)
         \\  end
         \\end
         \\p1 = Point.new(0, 0)

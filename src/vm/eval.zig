@@ -271,6 +271,12 @@ fn evalYield(n: *ast.YieldNode, env: *Environment, allocator: std.mem.Allocator,
 fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     // Explicit receiver (e.g. `Point.new`, `p.distance(q)`).
     if (n.receiver) |receiver_node| {
+        // The builtin `Math` module (e.g. `Math.sqrt(...)`) is dispatched
+        // before the receiver node is evaluated, so `Math` need not be
+        // registered as a runtime constant.
+        if (receiver_node == .constant_read and std.mem.eql(u8, receiver_node.constant_read.name, "Math")) {
+            return evalMathModuleCall(n, env, allocator, writer);
+        }
         const receiver = try eval(receiver_node, env, allocator, writer);
         return evalReceiverCall(receiver, n, env, allocator, writer);
     }
@@ -306,6 +312,24 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
         return evalReceiverCall(self_val, n, env, allocator, writer);
     }
 
+    return error.UnknownMethod;
+}
+
+/// Implement the builtin `Math` module. Currently only `sqrt` is supported
+/// (e.g. `Math.sqrt(9)`); the receiver node is the `Math` constant and the
+/// single argument is evaluated against `env`. Only callable methods
+/// dispatched from `evalCall` — `Math` is not a registered constant.
+fn evalMathModuleCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (std.mem.eql(u8, n.method, "sqrt")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const arg = try eval(n.args[0], env, allocator, writer);
+        const arg_num: f64 = switch (arg) {
+            .integer => |i| @floatFromInt(i),
+            .float => |f| f,
+            else => return error.TypeMismatch,
+        };
+        return .{ .float = std.math.sqrt(arg_num) };
+    }
     return error.UnknownMethod;
 }
 
@@ -1368,6 +1392,76 @@ test "eval: reading an undefined constant errors UndefinedConstant" {
 
     const node = ast.makeConstantRead(arena, "Missing");
     try std.testing.expectError(error.UndefinedConstant, eval(node, &env, alloc, &w));
+}
+
+test "eval: Math.sqrt computes the square root of an integer argument" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const args = arena.alloc(ast.Node, 1);
+    args[0] = ast.makeInteger(arena, 9);
+    const call = ast.makeCall(arena, ast.makeConstantRead(arena, "Math"), "sqrt", args, null);
+    const result = try eval(call, &env, alloc, &w);
+    try std.testing.expect(result == .float);
+    try std.testing.expectApproxEqRel(@as(f64, 3.0), result.float, @as(f64, 1e-9));
+}
+
+test "eval: Math.sqrt accepts a float argument" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const args = arena.alloc(ast.Node, 1);
+    args[0] = ast.makeFloat(arena, 16.0);
+    const call = ast.makeCall(arena, ast.makeConstantRead(arena, "Math"), "sqrt", args, null);
+    const result = try eval(call, &env, alloc, &w);
+    try std.testing.expect(result == .float);
+    try std.testing.expectApproxEqRel(@as(f64, 4.0), result.float, @as(f64, 1e-9));
+}
+
+test "eval: Math.sqrt with a non-numeric argument errors TypeMismatch" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const args = arena.alloc(ast.Node, 1);
+    args[0] = ast.makeString(arena, "x");
+    const call = ast.makeCall(arena, ast.makeConstantRead(arena, "Math"), "sqrt", args, null);
+    try std.testing.expectError(error.TypeMismatch, eval(call, &env, alloc, &w));
+}
+
+test "eval: Math.sqrt with arity != 1 errors ArgumentError" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const call = ast.makeCall(arena, ast.makeConstantRead(arena, "Math"), "sqrt", &.{}, null);
+    try std.testing.expectError(error.ArgumentError, eval(call, &env, alloc, &w));
 }
 
 test "eval: calling a method on an undefined class errors UnknownMethod" {
