@@ -13,6 +13,21 @@ pub const Environment = struct {
     parent: ?*Environment,
     vars: std.StringHashMapUnmanaged(Value) = .empty,
     functions: std.StringHashMapUnmanaged(*value.UserFunction) = .empty,
+    /// Top-level constant bindings (e.g. `Point` → the class object created
+    /// by `class Point`), resolved by walking up the parent chain.
+    constants: std.StringHashMapUnmanaged(Value) = .empty,
+    /// The receiver for `self` / implicit-ivar / implicit-method access in
+    /// the current method call or class body. `null` at the top level.
+    current_self: ?Value = null,
+    /// Set while evaluating a class body so `def` statements register their
+    /// methods on the class's method table instead of this scope.
+    current_class: ?*value.Class = null,
+    /// Owned runtime class objects. Freed (with their method tables) when
+    /// this scope's `deinit()` runs.
+    classes: std.ArrayList(*value.Class) = .empty,
+    /// Owned runtime object instances. Freed (with their ivars) when this
+    /// scope's `deinit()` runs.
+    objects: std.ArrayList(*value.Object) = .empty,
     /// Set on a method call's scope to the slot that should receive the
     /// value of a `return` statement executed anywhere within that call
     /// (including inside a block yielded to from the method body) — this is
@@ -40,6 +55,17 @@ pub const Environment = struct {
         while (it.next()) |f| self.allocator.destroy(f.*);
         self.functions.deinit(self.allocator);
         self.vars.deinit(self.allocator);
+        self.constants.deinit(self.allocator);
+        for (self.classes.items) |c| {
+            c.deinit(self.allocator);
+            self.allocator.destroy(c);
+        }
+        self.classes.deinit(self.allocator);
+        for (self.objects.items) |o| {
+            o.deinit(self.allocator);
+            self.allocator.destroy(o);
+        }
+        self.objects.deinit(self.allocator);
     }
 
     /// Define/overwrite a binding in this scope only (does not touch parents).
@@ -65,6 +91,35 @@ pub const Environment = struct {
     pub fn getFunction(self: *const Environment, name: []const u8) ?*value.UserFunction {
         if (self.functions.get(name)) |f| return f;
         if (self.parent) |p| return p.getFunction(name);
+        return null;
+    }
+
+    /// Define/overwrite a constant binding in this scope only.
+    pub fn setConstant(self: *Environment, name: []const u8, val: Value) !void {
+        try self.constants.put(self.allocator, name, val);
+    }
+
+    /// Look up a constant, walking up the parent chain if not found locally.
+    pub fn getConstant(self: *const Environment, name: []const u8) ?Value {
+        if (self.constants.get(name)) |v| return v;
+        if (self.parent) |p| return p.getConstant(name);
+        return null;
+    }
+
+    /// Find the nearest enclosing class body's class object, walking up the
+    /// parent chain so a `def` nested inside the class body (e.g. beneath an
+    /// `if`) still registers its method on the class.
+    pub fn findCurrentClass(self: *const Environment) ?*value.Class {
+        if (self.current_class) |c| return c;
+        if (self.parent) |p| return p.findCurrentClass();
+        return null;
+    }
+
+    /// Find the `self` for the nearest enclosing method call or class body,
+    /// walking up the parent chain (through any block scopes).
+    pub fn findSelf(self: *const Environment) ?Value {
+        if (self.current_self) |s| return s;
+        if (self.parent) |p| return p.findSelf();
         return null;
     }
 
