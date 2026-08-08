@@ -441,3 +441,42 @@ test "e2e: calling an undefined method from within another method's body produce
 
     try std.testing.expectError(error.UnknownMethod, eval.eval(fola_ast, &environment, gpa, &w));
 }
+
+test "e2e: acceptance — class definition with initialize and Point.new(1, 2)" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\class Point
+        \\  def initialize(x, y)
+        \\    @x = x
+        \\    @y = y
+        \\  end
+        \\end
+        \\p = Point.new(1, 2)
+        \\
+    ;
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+    try std.testing.expectEqual(@as(usize, 2), fola_ast.program.statements.len);
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    _ = try eval.eval(fola_ast, &environment, gpa, &w);
+
+    const p = environment.get("p") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Point", p.object.class.name);
+    try std.testing.expectEqual(@as(i64, 1), p.object.ivars.get("@x").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), p.object.ivars.get("@y").?.integer);
+}

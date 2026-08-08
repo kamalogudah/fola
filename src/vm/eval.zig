@@ -3,14 +3,18 @@
 //! `eval()` recursively walks a Fola `ast.Node` tree, producing a runtime
 //! `Value`. It covers literals, binary operations, local variable reads and
 //! writes, `if`/`elsif`/`else`, `unless`, `while` (and desugared `until`),
-//! and a minimal `puts`/`print` builtin — enough to evaluate:
+//! method definitions and calls, blocks/`yield`, `return`, and a minimal
+//! `puts`/`print` builtin — enough to evaluate:
 //! ```ruby
 //! x = 3
 //! y = 4
 //! puts x + y
 //! ```
-//! Method/class definitions and other statement forms are not yet supported
-//! and surface as `error.UnsupportedNode`.
+//! Class definitions and object instantiation are also supported: `class
+//! Point ... end` registers a runtime class object, `Point.new(args)` allocates
+//! an instance and invokes its `initialize`, and defined instance methods can
+//! be dispatched on objects (with `self` and `@ivar` access in scope). Other
+//! statement forms surface as `error.UnsupportedNode`.
 
 const std = @import("std");
 const ast = @import("ast");
@@ -24,6 +28,7 @@ pub const EvalError = error{
     TypeMismatch,
     DivisionByZero,
     UndefinedVariable,
+    UndefinedConstant,
     UnknownMethod,
     ArgumentError,
     NoBlockGiven,
@@ -57,6 +62,10 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
             env.set(n.name, val) catch return error.OutOfMemory;
             break :blk val;
         },
+        .constant_read => |n| env.getConstant(n.name) orelse error.UndefinedConstant,
+        .self => env.findSelf() orelse error.UnsupportedNode,
+        .instance_variable_read => |n| evalIvarRead(n, env),
+        .instance_variable_write => |n| evalIvarWrite(n, env, allocator, writer),
         .assignment => |n| blk: {
             const val = try eval(n.value, env, allocator, writer);
             const name = switch (n.target) {
@@ -76,6 +85,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .while_node => |n| evalWhile(n, env, allocator, writer),
         .unary => |n| evalUnary(n, env, allocator, writer),
         .def => |n| evalDef(n, env, allocator),
+        .class_def => |n| evalClassDef(n, env, allocator, writer),
         .return_node => |n| evalReturn(n, env, allocator, writer),
         .yield_node => |n| evalYield(n, env, allocator, writer),
 
@@ -167,13 +177,71 @@ fn mapOpError(err: Value.OpError) EvalError {
     };
 }
 
-/// Store a method definition in `env`'s local scope. Returns the method
-/// name as a symbol, matching Ruby's `def` return value.
+/// Store a method definition. Inside a class body the method is registered on
+/// the enclosing class's method table (the class owns it); otherwise it is
+/// stored in `env`'s local scope. Returns the method name as a symbol,
+/// matching Ruby's `def` return value.
 fn evalDef(n: *ast.DefNode, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
     const func = allocator.create(value.UserFunction) catch return error.OutOfMemory;
     func.* = .{ .name = n.name, .params = n.params, .body = n.body };
-    env.setFunction(n.name, func) catch return error.OutOfMemory;
+    if (env.findCurrentClass()) |class_obj| {
+        class_obj.methods.put(allocator, n.name, func) catch return error.OutOfMemory;
+    } else {
+        env.setFunction(n.name, func) catch return error.OutOfMemory;
+    }
     return .{ .symbol = n.name };
+}
+
+/// Evaluate a `class Name ... end` definition: allocate a runtime class
+/// object, evaluate its body (so `def`s register instance methods on it), bind
+/// the name as a constant, and return the class value. Instance/class
+/// inheritance resolution is deferred to a later milestone.
+fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const class_obj = allocator.create(value.Class) catch return error.OutOfMemory;
+    class_obj.* = .{ .name = n.name, .superclass = null, .methods = .empty };
+
+    if (n.superclass) |superclass_node| {
+        if (eval(superclass_node, env, allocator, writer)) |super_val| {
+            if (super_val == .class) class_obj.superclass = super_val.class;
+        } else |_| {}
+    }
+
+    // Evaluate the body in a transient scope that routes `def` to the class
+    // and exposes `self` (the class object) for instance-variable access.
+    var class_env = Environment.init(allocator, env);
+    defer class_env.deinit();
+    class_env.current_class = class_obj;
+    class_env.current_self = .{ .class = class_obj };
+
+    _ = try eval(n.body, &class_env, allocator, writer);
+
+    env.setConstant(n.name, .{ .class = class_obj }) catch return error.OutOfMemory;
+    env.classes.append(allocator, class_obj) catch return error.OutOfMemory;
+    return .{ .class = class_obj };
+}
+
+/// Read an instance variable from the current `self` object. Ruby semantics:
+/// an uninitialized instance variable evaluates to `nil`.
+fn evalIvarRead(n: *ast.InstanceVariableReadNode, env: *Environment) EvalError!Value {
+    const self_value = env.findSelf() orelse return error.UnsupportedNode;
+    const self_obj: *value.Object = switch (self_value) {
+        .object => |o| o,
+        else => return error.UnsupportedNode,
+    };
+    return self_obj.ivars.get(n.name) orelse Value{ .nil = {} };
+}
+
+/// Write an instance variable on the current self object. Returns the value,
+/// matching Ruby's assignment semantics.
+fn evalIvarWrite(n: *ast.InstanceVariableWriteNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const val = try eval(n.value, env, allocator, writer);
+    const self_value = env.findSelf() orelse return error.UnsupportedNode;
+    const self_obj: *value.Object = switch (self_value) {
+        .object => |o| o,
+        else => return error.UnsupportedNode,
+    };
+    self_obj.ivars.put(allocator, n.name, val) catch return error.OutOfMemory;
+    return val;
 }
 
 /// Evaluate a `return` statement: writes its value into the nearest
@@ -197,8 +265,13 @@ fn evalYield(n: *ast.YieldNode, env: *Environment, allocator: std.mem.Allocator,
 }
 
 fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    if (n.receiver != null) return error.UnsupportedNode;
+    // Explicit receiver (e.g. `Point.new`, `p.distance(q)`).
+    if (n.receiver) |receiver_node| {
+        const receiver = try eval(receiver_node, env, allocator, writer);
+        return evalReceiverCall(receiver, n, env, allocator, writer);
+    }
 
+    // puts / print builtins.
     if (std.mem.eql(u8, n.method, "puts") or std.mem.eql(u8, n.method, "print")) {
         const newline = std.mem.eql(u8, n.method, "puts");
         if (n.args.len == 0) {
@@ -213,6 +286,7 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
         return .{ .nil = {} };
     }
 
+    // A user-defined top-level function registered with `def name ... end`.
     if (env.getFunction(n.method)) |func| {
         var closure: value.Closure = undefined;
         var block: ?*value.Closure = null;
@@ -220,21 +294,79 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
             closure = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
             block = &closure;
         }
-        return callFunction(func, n.args, block, env, allocator, writer);
+        return invokeFunction(func, n.args, block, null, env, allocator, writer);
+    }
+
+    // Implicit receiver inside a method body: dispatch on `self`.
+    if (env.findSelf()) |self_val| {
+        return evalReceiverCall(self_val, n, env, allocator, writer);
     }
 
     return error.UnknownMethod;
+}
+
+/// Dispatch a method call on an explicit receiver value. Class receivers
+/// (`Point.new`) instantiate; object receivers dispatch to an instance
+/// method defined on the object's class (or its ancestors, in a later
+/// milestone). Blocks attached to the call are passed through to the method
+/// body, where they're available to `yield`.
+fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    var closure: value.Closure = undefined;
+    var block: ?*value.Closure = null;
+    if (n.block) |block_node| {
+        closure = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
+        block = &closure;
+    }
+
+    switch (receiver) {
+        .class => |class_obj| {
+            if (std.mem.eql(u8, n.method, "new")) return evalNew(class_obj, n, env, block, allocator, writer);
+            return error.UnknownMethod;
+        },
+        .object => |obj| {
+            const func = findMethod(obj.class, n.method) orelse return error.UnknownMethod;
+            return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
+        },
+        else => return error.UnknownMethod,
+    }
+}
+
+/// Look up `name` in `class_obj`'s method table, walking the superclass chain
+/// (single inheritance — resolved in a later milestone).
+fn findMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
+    var current: ?*value.Class = class_obj;
+    while (current) |cls| {
+        if (cls.methods.get(name)) |func| return func;
+        current = cls.superclass;
+    }
+    return null;
+}
+
+/// Implement `Class.new`: allocate an instance (owned by the root
+/// environment), invoke its `initialize` method if one is defined, and return
+/// the new object. The return value of `initialize` is discarded — `new`
+/// always yields the instance, matching Ruby.
+fn evalNew(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, block: ?*value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const obj = allocator.create(value.Object) catch return error.OutOfMemory;
+    obj.* = .{ .class = class_obj, .ivars = .empty };
+    env.root().objects.append(allocator, obj) catch return error.OutOfMemory;
+
+    if (findMethod(class_obj, "initialize")) |init| {
+        _ = try invokeFunction(init, n.args, block, .{ .object = obj }, env, allocator, writer);
+    }
+    return .{ .object = obj };
 }
 
 /// Bind `arg_nodes` (evaluated against the caller's `env`) to `func`'s
 /// positional parameters — falling back to each parameter's default value
 /// when an argument is missing — then evaluate the method body in a fresh
 /// scope parented on the root environment (methods don't close over the
-/// caller's locals). `block`, if given, is exposed to the method body via
-/// `yield`. A `return` executed anywhere in the body (directly, or via a
+/// caller's locals). `self_value`, if given, is exposed to the body as `self`
+/// (enabling `@ivar` access). `block`, if given, is exposed to the method body
+/// via `yield`. A `return` executed anywhere in the body (directly, or via a
 /// non-local return from a yielded block) unwinds here and becomes the
 /// call's result instead of propagating further.
-fn callFunction(func: *value.UserFunction, arg_nodes: []ast.Node, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+fn invokeFunction(func: *value.UserFunction, arg_nodes: []ast.Node, block: ?*value.Closure, self_value: ?Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     if (arg_nodes.len > func.params.len) return error.ArgumentError;
 
     var call_env = Environment.init(allocator, env.root());
@@ -243,6 +375,7 @@ fn callFunction(func: *value.UserFunction, arg_nodes: []ast.Node, block: ?*value
     var return_value: Value = .{ .nil = {} };
     call_env.return_slot = &return_value;
     call_env.current_block = block;
+    if (self_value) |self_v| call_env.current_self = self_v;
 
     for (func.params, 0..) |param, i| {
         if (i < arg_nodes.len) {
@@ -1114,4 +1247,324 @@ test "eval: non-local return from a block exits the enclosing method, past an in
 
     const outer_call = ast.makeCall(arena, null, "outer", &.{}, null);
     try std.testing.expectEqual(@as(i64, 7), (try eval(outer_call, &env, alloc, &w)).integer);
+}
+
+//------------------------------------------------------------------------------
+// Objects & Classes — Part 1
+//------------------------------------------------------------------------------
+
+test "eval: class definition creates a class object and registers a constant" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const class_def = ast.makeClassDef(arena, "Point", null, ast.makeNil(arena));
+    const result = try eval(class_def, &env, alloc, &w);
+
+    try std.testing.expect(result == .class);
+    try std.testing.expectEqualStrings("Point", result.class.name);
+
+    const constant = env.getConstant("Point") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(constant == .class);
+    try std.testing.expectEqualStrings("Point", constant.class.name);
+}
+
+test "eval: reading an undefined constant errors UndefinedConstant" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const node = ast.makeConstantRead(arena, "Missing");
+    try std.testing.expectError(error.UndefinedConstant, eval(node, &env, alloc, &w));
+}
+
+test "eval: calling a method on an undefined class errors UnknownMethod" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const call = ast.makeCall(arena, ast.makeConstantRead(arena, "Missing"), "new", &.{}, null);
+    try std.testing.expectError(error.UndefinedConstant, eval(call, &env, alloc, &w));
+}
+
+test "eval: Point.new(1, 2) creates a Point instance with instance variables" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // def initialize(x, y)
+    //   @x = x
+    //   @y = y
+    // end
+    const params = arena.alloc(ast.ParameterNode, 2);
+    params[0] = .{ .loc = ast.Location.none(), .name = "x", .default_value = null, .kind = .positional };
+    params[1] = .{ .loc = ast.Location.none(), .name = "y", .default_value = null, .kind = .positional };
+
+    const init_body = arena.alloc(ast.Node, 2);
+    init_body[0] = ast.makeInstanceVarWrite(arena, "@x", ast.makeLocalVarRead(arena, "x"));
+    init_body[1] = ast.makeInstanceVarWrite(arena, "@y", ast.makeLocalVarRead(arena, "y"));
+    const init_def = ast.makeDef(arena, "initialize", params, ast.makeStatements(arena, init_body));
+
+    const class_body = arena.alloc(ast.Node, 1);
+    class_body[0] = init_def;
+    _ = try eval(ast.makeClassDef(arena, "Point", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    const new_args = arena.alloc(ast.Node, 2);
+    new_args[0] = ast.makeInteger(arena, 1);
+    new_args[1] = ast.makeInteger(arena, 2);
+    const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Point"), "new", new_args, null);
+
+    const result = try eval(new_call, &env, alloc, &w);
+    try std.testing.expect(result == .object);
+    try std.testing.expectEqualStrings("Point", result.object.class.name);
+    try std.testing.expectEqual(@as(i64, 1), result.object.ivars.get("@x").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), result.object.ivars.get("@y").?.integer);
+}
+
+test "eval: new returns the instance even when initialize returns another value" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // def initialize
+    //   42
+    // end
+    const init_def = ast.makeDef(arena, "initialize", &.{}, ast.makeInteger(arena, 42));
+    const class_body = arena.alloc(ast.Node, 1);
+    class_body[0] = init_def;
+    _ = try eval(ast.makeClassDef(arena, "Foo", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    const result = try eval(ast.makeCall(arena, ast.makeConstantRead(arena, "Foo"), "new", &.{}, null), &env, alloc, &w);
+    try std.testing.expect(result == .object);
+    try std.testing.expectEqualStrings("Foo", result.object.class.name);
+}
+
+test "eval: new on a class without initialize still returns an instance" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    _ = try eval(ast.makeClassDef(arena, "Bar", null, ast.makeNil(arena)), &env, alloc, &w);
+
+    const result = try eval(ast.makeCall(arena, ast.makeConstantRead(arena, "Bar"), "new", &.{}, null), &env, alloc, &w);
+    try std.testing.expect(result == .object);
+    try std.testing.expectEqualStrings("Bar", result.object.class.name);
+}
+
+test "eval: each instance keeps its own instance variables" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // def initialize(v)
+    //   @value = v
+    // end
+    const params = arena.alloc(ast.ParameterNode, 1);
+    params[0] = .{ .loc = ast.Location.none(), .name = "v", .default_value = null, .kind = .positional };
+    const init_body = ast.makeInstanceVarWrite(arena, "@value", ast.makeLocalVarRead(arena, "v"));
+    const init_def = ast.makeDef(arena, "initialize", params, init_body);
+    const class_body = arena.alloc(ast.Node, 1);
+    class_body[0] = init_def;
+    _ = try eval(ast.makeClassDef(arena, "Box", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    var args = arena.alloc(ast.Node, 1);
+    args[0] = ast.makeInteger(arena, 10);
+    const a = try eval(ast.makeCall(arena, ast.makeConstantRead(arena, "Box"), "new", args, null), &env, alloc, &w);
+    args = arena.alloc(ast.Node, 1);
+    args[0] = ast.makeInteger(arena, 20);
+    const b = try eval(ast.makeCall(arena, ast.makeConstantRead(arena, "Box"), "new", args, null), &env, alloc, &w);
+
+    try std.testing.expectEqual(@as(i64, 10), a.object.ivars.get("@value").?.integer);
+    try std.testing.expectEqual(@as(i64, 20), b.object.ivars.get("@value").?.integer);
+}
+
+test "eval: instance method reads its own ivars via self" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // def initialize(v)
+    //   @value = v
+    // end
+    // def read
+    //   @value
+    // end
+    const init_params = arena.alloc(ast.ParameterNode, 1);
+    init_params[0] = .{ .loc = ast.Location.none(), .name = "v", .default_value = null, .kind = .positional };
+    const init_body = ast.makeInstanceVarWrite(arena, "@value", ast.makeLocalVarRead(arena, "v"));
+    const init_def = ast.makeDef(arena, "initialize", init_params, init_body);
+    const read_def = ast.makeDef(arena, "read", &.{}, ast.makeInstanceVarRead(arena, "@value"));
+
+    const class_body = arena.alloc(ast.Node, 2);
+    class_body[0] = init_def;
+    class_body[1] = read_def;
+    _ = try eval(ast.makeClassDef(arena, "Reader", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    const new_args = arena.alloc(ast.Node, 1);
+    new_args[0] = ast.makeInteger(arena, 7);
+    const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Reader"), "new", new_args, null);
+    const read_call = ast.makeCall(arena, new_call, "read", &.{}, null);
+
+    try std.testing.expectEqual(@as(i64, 7), (try eval(read_call, &env, alloc, &w)).integer);
+}
+
+test "eval: uninitialized instance variable reads as nil" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const read_def = ast.makeDef(arena, "read", &.{}, ast.makeInstanceVarRead(arena, "@never_set"));
+    const class_body = arena.alloc(ast.Node, 1);
+    class_body[0] = read_def;
+    _ = try eval(ast.makeClassDef(arena, "Blank", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Blank"), "new", &.{}, null);
+    const read_call = ast.makeCall(arena, new_call, "read", &.{}, null);
+
+    try std.testing.expect((try eval(read_call, &env, alloc, &w)) == .nil);
+}
+
+test "eval: implicit self dispatch routes to a sibling instance method" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // def answer
+    //   helper
+    // end
+    // def helper
+    //   42
+    // end
+    const answer_def = ast.makeDef(arena, "answer", &.{}, ast.makeCall(arena, null, "helper", &.{}, null));
+    const helper_def = ast.makeDef(arena, "helper", &.{}, ast.makeInteger(arena, 42));
+    const class_body = arena.alloc(ast.Node, 2);
+    class_body[0] = answer_def;
+    class_body[1] = helper_def;
+    _ = try eval(ast.makeClassDef(arena, "Sender", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Sender"), "new", &.{}, null);
+    const answer_call = ast.makeCall(arena, new_call, "answer", &.{}, null);
+
+    try std.testing.expectEqual(@as(i64, 42), (try eval(answer_call, &env, alloc, &w)).integer);
+}
+
+test "eval: self inside an instance method resolves to an object of the class" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const me_def = ast.makeDef(arena, "me", &.{}, ast.makeSelf(arena));
+    const class_body = arena.alloc(ast.Node, 1);
+    class_body[0] = me_def;
+    _ = try eval(ast.makeClassDef(arena, "Ego", null, ast.makeStatements(arena, class_body)), &env, alloc, &w);
+
+    const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Ego"), "new", &.{}, null);
+    const me_call = ast.makeCall(arena, new_call, "me", &.{}, null);
+
+    const result = try eval(me_call, &env, alloc, &w);
+    try std.testing.expect(result == .object);
+    try std.testing.expectEqualStrings("Ego", result.object.class.name);
+}
+
+test "eval: calling an undefined method on an object errors UnknownMethod" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    _ = try eval(ast.makeClassDef(arena, "Foo", null, ast.makeNil(arena)), &env, alloc, &w);
+
+    const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Foo"), "new", &.{}, null);
+    const call = ast.makeCall(arena, new_call, "no_such_method", &.{}, null);
+
+    try std.testing.expectError(error.UnknownMethod, eval(call, &env, alloc, &w));
+}
+
+test "eval: calling an undefined class method on a class errors UnknownMethod" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = std.testing.allocator;
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const class_def = ast.makeClassDef(arena, "Foo", null, ast.makeNil(arena));
+    _ = try eval(class_def, &env, alloc, &w);
+
+    const call = ast.makeCall(arena, ast.makeConstantRead(arena, "Foo"), "explode", &.{}, null);
+    try std.testing.expectError(error.UnknownMethod, eval(call, &env, alloc, &w));
 }

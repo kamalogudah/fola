@@ -11,11 +11,22 @@ pub const Class = struct {
     name: []const u8,
     superclass: ?*Class = null,
     methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,
+
+    /// Free the method table, including every `*UserFunction` it owns.
+    pub fn deinit(self: *Class, allocator: std.mem.Allocator) void {
+        var it = self.methods.valueIterator();
+        while (it.next()) |f| allocator.destroy(f.*);
+        self.methods.deinit(allocator);
+    }
 };
 
 pub const Object = struct {
     class: *Class,
     ivars: std.StringHashMapUnmanaged(Value) = .empty,
+
+    pub fn deinit(self: *Object, allocator: std.mem.Allocator) void {
+        self.ivars.deinit(allocator);
+    }
 };
 
 pub const UserFunction = struct {
@@ -48,6 +59,7 @@ pub const Value = union(enum) {
     array: std.ArrayList(Value),
     hash: std.StringHashMapUnmanaged(Value),
     object: *Object,
+    class: *Class,
     function: *UserFunction,
     closure: *Closure,
     builtin: BuiltinFunction,
@@ -72,6 +84,7 @@ pub const Value = union(enum) {
             .array => "Array",
             .hash => "Hash",
             .object => |o| o.class.name,
+            .class => "Class",
             .function => "Proc",
             .closure => "Proc",
             .builtin => "Builtin",
@@ -313,6 +326,10 @@ pub const Value = union(enum) {
                 .object => |b| a == b,
                 else => false,
             },
+            .class => |a| switch (other) {
+                .class => |b| a == b,
+                else => false,
+            },
             .function => |a| switch (other) {
                 .function => |b| a == b,
                 else => false,
@@ -382,6 +399,7 @@ test "typeName: all variants" {
     try std.testing.expectEqualStrings("Array", (Value{ .array = .empty }).typeName());
     try std.testing.expectEqualStrings("Hash", (Value{ .hash = .empty }).typeName());
     try std.testing.expectEqualStrings("Widget", (Value{ .object = &object }).typeName());
+    try std.testing.expectEqualStrings("Class", (Value{ .class = &class }).typeName());
     try std.testing.expectEqualStrings("Proc", (Value{ .function = &func }).typeName());
     try std.testing.expectEqualStrings("Builtin", (Value{ .builtin = builtin }).typeName());
 }
@@ -460,6 +478,14 @@ test "equals: object identity" {
     var b = Object{ .class = &class };
     try std.testing.expect((Value{ .object = &a }).equals(.{ .object = &a }));
     try std.testing.expect(!(Value{ .object = &a }).equals(.{ .object = &b }));
+}
+
+test "equals: class identity" {
+    var a = Class{ .name = "Widget" };
+    var b = Class{ .name = "Gadget" };
+    try std.testing.expect((Value{ .class = &a }).equals(.{ .class = &a }));
+    try std.testing.expect(!(Value{ .class = &a }).equals(.{ .class = &b }));
+    try std.testing.expect(!(Value{ .class = &a }).equals(.{ .object = @ptrCast(&b) }));
 }
 
 test "compare: numeric and string ordering" {

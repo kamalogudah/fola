@@ -110,6 +110,7 @@ fn evalErrorMessage(err: eval_mod.EvalError) []const u8 {
         error.TypeMismatch => "type mismatch",
         error.DivisionByZero => "division by zero",
         error.UndefinedVariable => "undefined local variable",
+        error.UndefinedConstant => "undefined constant",
         error.UnknownMethod => "undefined method",
         error.ArgumentError => "wrong number of arguments",
         error.NoBlockGiven => "no block given (yield)",
