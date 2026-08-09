@@ -88,6 +88,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .class_def => |n| evalClassDef(n, env, allocator, writer),
         .return_node => |n| evalReturn(n, env, allocator, writer),
         .yield_node => |n| evalYield(n, env, allocator, writer),
+        .super_node => |n| evalSuper(n, env, allocator, writer),
 
         else => error.UnsupportedNode,
     };
@@ -183,9 +184,11 @@ fn mapOpError(err: Value.OpError) EvalError {
 /// matching Ruby's `def` return value.
 fn evalDef(n: *ast.DefNode, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
     const func = allocator.create(value.UserFunction) catch return error.OutOfMemory;
-    func.* = .{ .name = n.name, .params = n.params, .body = n.body };
+    func.* = .{ .name = n.name, .params = n.params, .body = n.body, .kind = n.kind };
     if (env.findCurrentClass()) |class_obj| {
-        class_obj.methods.put(allocator, n.name, func) catch return error.OutOfMemory;
+        func.owner = class_obj;
+        const methods = if (n.kind == .singleton) &class_obj.singleton_methods else &class_obj.methods;
+        methods.put(allocator, n.name, func) catch return error.OutOfMemory;
     } else {
         env.setFunction(n.name, func) catch return error.OutOfMemory;
     }
@@ -230,11 +233,11 @@ fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allo
 /// an uninitialized instance variable evaluates to `nil`.
 fn evalIvarRead(n: *ast.InstanceVariableReadNode, env: *Environment) EvalError!Value {
     const self_value = env.findSelf() orelse return error.UnsupportedNode;
-    const self_obj: *value.Object = switch (self_value) {
-        .object => |o| o,
+    return switch (self_value) {
+        .object => |o| o.ivars.get(n.name) orelse Value{ .nil = {} },
+        .class => |c| c.ivars.get(n.name) orelse Value{ .nil = {} },
         else => return error.UnsupportedNode,
     };
-    return self_obj.ivars.get(n.name) orelse Value{ .nil = {} };
 }
 
 /// Write an instance variable on the current self object. Returns the value,
@@ -242,11 +245,11 @@ fn evalIvarRead(n: *ast.InstanceVariableReadNode, env: *Environment) EvalError!V
 fn evalIvarWrite(n: *ast.InstanceVariableWriteNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const val = try eval(n.value, env, allocator, writer);
     const self_value = env.findSelf() orelse return error.UnsupportedNode;
-    const self_obj: *value.Object = switch (self_value) {
-        .object => |o| o,
+    switch (self_value) {
+        .object => |o| o.ivars.put(allocator, n.name, val) catch return error.OutOfMemory,
+        .class => |c| c.ivars.put(allocator, n.name, val) catch return error.OutOfMemory,
         else => return error.UnsupportedNode,
-    };
-    self_obj.ivars.put(allocator, n.name, val) catch return error.OutOfMemory;
+    }
     return val;
 }
 
@@ -268,6 +271,29 @@ fn evalReturn(n: *ast.ReturnNode, env: *Environment, allocator: std.mem.Allocato
 fn evalYield(n: *ast.YieldNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const block = env.getBlock() orelse return error.NoBlockGiven;
     return invokeClosure(block, n.args, env, allocator, writer);
+}
+
+fn evalSuper(n: *ast.SuperNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const current_func = env.findCurrentFunction() orelse return error.UnknownMethod;
+    const owner = current_func.owner orelse return error.UnknownMethod;
+    const self_value = env.findSelf() orelse return error.UnknownMethod;
+    const parent = owner.superclass orelse return error.UnknownMethod;
+    const parent_func = findMethodByKind(parent, current_func.name, current_func.kind) orelse return error.UnknownMethod;
+
+    var closure: value.Closure = undefined;
+    var block = env.getBlock();
+    if (n.block) |block_node| {
+        if (block_node != .block) return error.UnsupportedNode;
+        closure = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
+        block = &closure;
+    }
+
+    if (n.forward_args) {
+        return invokeFunctionValues(parent_func, env.findCurrentArgs(), block, self_value, env, allocator, writer);
+    }
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    return invokeFunctionValues(parent_func, args, block, self_value, env, allocator, writer);
 }
 
 fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -350,6 +376,9 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
 
     switch (receiver) {
         .class => |class_obj| {
+            if (findSingletonMethod(class_obj, n.method)) |func| {
+                return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
+            }
             if (std.mem.eql(u8, n.method, "attr_reader") or
                 std.mem.eql(u8, n.method, "attr_writer") or
                 std.mem.eql(u8, n.method, "attr_accessor"))
@@ -376,6 +405,19 @@ fn findMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
         current = cls.superclass;
     }
     return null;
+}
+
+fn findSingletonMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
+    var current: ?*value.Class = class_obj;
+    while (current) |cls| {
+        if (cls.singleton_methods.get(name)) |func| return func;
+        current = cls.superclass;
+    }
+    return null;
+}
+
+fn findMethodByKind(class_obj: *value.Class, name: []const u8, kind: ast.MethodKind) ?*value.UserFunction {
+    return if (kind == .singleton) findSingletonMethod(class_obj, name) else findMethod(class_obj, name);
 }
 
 /// Implement `Class.new`: allocate an instance (owned by the root
@@ -433,7 +475,7 @@ fn installAccessorGetter(class_node: *value.Class, name: []const u8, allocator: 
     try class_node.accessor_bodies.append(allocator, .{ .instance_variable_read = read_node });
 
     const func = allocator.create(value.UserFunction) catch return error.OutOfMemory;
-    func.* = .{ .name = name, .params = &.{}, .body = .{ .instance_variable_read = read_node } };
+    func.* = .{ .name = name, .params = &.{}, .body = .{ .instance_variable_read = read_node }, .owner = class_node };
     try class_node.methods.put(allocator, name, func);
 }
 
@@ -459,7 +501,7 @@ fn installAccessorSetter(class_node: *value.Class, name: []const u8, allocator: 
     try class_node.accessor_bodies.append(allocator, .{ .instance_variable_write = write_node });
 
     const func = allocator.create(value.UserFunction) catch return error.OutOfMemory;
-    func.* = .{ .name = setter_key, .params = params, .body = .{ .instance_variable_write = write_node } };
+    func.* = .{ .name = setter_key, .params = params, .body = .{ .instance_variable_write = write_node }, .owner = class_node };
     try class_node.methods.put(allocator, setter_key, func);
 }
 
@@ -473,7 +515,20 @@ fn installAccessorSetter(class_node: *value.Class, name: []const u8, allocator: 
 /// non-local return from a yielded block) unwinds here and becomes the
 /// call's result instead of propagating further.
 fn invokeFunction(func: *value.UserFunction, arg_nodes: []ast.Node, block: ?*value.Closure, self_value: ?Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    if (arg_nodes.len > func.params.len) return error.ArgumentError;
+    const args = try evalArguments(arg_nodes, env, allocator, writer);
+    defer allocator.free(args);
+    return invokeFunctionValues(func, args, block, self_value, env, allocator, writer);
+}
+
+fn evalArguments(arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]Value {
+    const args = allocator.alloc(Value, arg_nodes.len) catch return error.OutOfMemory;
+    errdefer allocator.free(args);
+    for (arg_nodes, 0..) |arg, i| args[i] = try eval(arg, env, allocator, writer);
+    return args;
+}
+
+fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?*value.Closure, self_value: ?Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (args.len > func.params.len) return error.ArgumentError;
 
     var call_env = Environment.init(allocator, env.root());
     defer call_env.deinit();
@@ -481,12 +536,13 @@ fn invokeFunction(func: *value.UserFunction, arg_nodes: []ast.Node, block: ?*val
     var return_value: Value = .{ .nil = {} };
     call_env.return_slot = &return_value;
     call_env.current_block = block;
+    call_env.current_function = func;
+    call_env.current_args = args;
     if (self_value) |self_v| call_env.current_self = self_v;
 
     for (func.params, 0..) |param, i| {
-        if (i < arg_nodes.len) {
-            const val = try eval(arg_nodes[i], env, allocator, writer);
-            call_env.set(param.name, val) catch return error.OutOfMemory;
+        if (i < args.len) {
+            call_env.set(param.name, args[i]) catch return error.OutOfMemory;
         } else if (param.default_value) |default| {
             const val = try eval(default, &call_env, allocator, writer);
             call_env.set(param.name, val) catch return error.OutOfMemory;

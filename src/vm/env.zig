@@ -37,6 +37,9 @@ pub const Environment = struct {
     /// The block (if any) passed to the method call this scope belongs to,
     /// available to `yield` within the method body.
     current_block: ?*value.Closure = null,
+    /// Method metadata and evaluated positional arguments for `super`.
+    current_function: ?*value.UserFunction = null,
+    current_args: []const Value = &.{},
     /// Identifies which in-flight method call's `return_slot` a live
     /// `error.Return` is actually meant for (only meaningful on the root
     /// scope — see `root()`). A `callFunction` frame that catches
@@ -148,6 +151,18 @@ pub const Environment = struct {
         if (self.current_block) |b| return b;
         if (self.parent) |p| return p.getBlock();
         return null;
+    }
+
+    pub fn findCurrentFunction(self: *const Environment) ?*value.UserFunction {
+        if (self.current_function) |f| return f;
+        if (self.parent) |p| return p.findCurrentFunction();
+        return null;
+    }
+
+    pub fn findCurrentArgs(self: *const Environment) []const Value {
+        if (self.current_function != null) return self.current_args;
+        if (self.parent) |p| return p.findCurrentArgs();
+        return &.{};
     }
 };
 

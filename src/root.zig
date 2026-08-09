@@ -874,3 +874,111 @@ test "e2e: unknown method errors after exhausting inheritance chain" {
     var w: std.Io.Writer = .fixed(&buf);
     try std.testing.expectError(error.UnknownMethod, eval.eval(fola_ast, &environment, gpa, &w));
 }
+
+test "e2e: super delegation, singleton methods, and class instance variables" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const runtime_alloc = runtime_arena.allocator();
+    const source =
+        \\class Animal
+        \\  def speak
+        \\    "sound"
+        \\  end
+        \\end
+        \\class Dog < Animal
+        \\  def speak
+        \\    super + " woof"
+        \\  end
+        \\end
+        \\puts Dog.new.speak
+        \\class Base
+        \\  def label(value)
+        \\    value + " base"
+        \\  end
+        \\  def no_args
+        \\    "none"
+        \\  end
+        \\  def wrap(value)
+        \\    yield value
+        \\  end
+        \\  def self.kind(value)
+        \\    value + " parent"
+        \\  end
+        \\  def self.store(value)
+        \\    @value = value
+        \\  end
+        \\  def self.value
+        \\    @value
+        \\  end
+        \\end
+        \\class Child < Base
+        \\  def label(value)
+        \\    super(value + " child")
+        \\  end
+        \\  def no_args(ignored)
+        \\    super()
+        \\  end
+        \\  def wrap(value)
+        \\    super
+        \\  end
+        \\  def self.kind(value)
+        \\    super(value) + " child"
+        \\  end
+        \\end
+        \\puts Child.new.label("start")
+        \\puts Child.new.no_args("ignored")
+        \\puts Child.new.wrap("ok") { |value| value + " block" }
+        \\puts Child.kind("class")
+        \\Child.store(7)
+        \\puts Child.value
+        \\puts Base.value
+        \\
+    ;
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(runtime_alloc, null);
+    defer environment.deinit();
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    _ = try eval.eval(fola_ast, &environment, runtime_alloc, &w);
+
+    try std.testing.expectEqualStrings(
+        "sound woof\nstart child base\nnone\nok block\nclass parent child\n7\n\n",
+        w.buffered(),
+    );
+    const base = environment.getConstant("Base").?.class;
+    const child = environment.getConstant("Child").?.class;
+    try std.testing.expect(base.ivars.get("@value") == null);
+    try std.testing.expectEqual(@as(i64, 7), child.ivars.get("@value").?.integer);
+}
+
+test "e2e: super without a matching ancestor method is unknown" {
+    const gpa = std.testing.allocator;
+    const source = "class Parent\nend\nclass Child < Parent\n  def missing\n    super\n  end\nend\nChild.new.missing\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try std.testing.expectError(error.UnknownMethod, eval.eval(fola_ast, &environment, gpa, &w));
+}

@@ -218,6 +218,7 @@ pub const Node = union(enum) {
     block: *BlockNode,
     return_node: *ReturnNode,
     yield_node: *YieldNode,
+    super_node: *SuperNode,
 
     // --- Control flow ---
     if_node: *IfNode,
@@ -399,7 +400,10 @@ pub const DefNode = struct {
     name: []const u8,
     params: []ParameterNode,
     body: Node,
+    kind: MethodKind = .instance,
 };
+
+pub const MethodKind = enum { instance, singleton };
 
 /// A single parameter in a method definition.
 pub const ParameterNode = struct {
@@ -459,6 +463,15 @@ pub const ReturnNode = struct {
 pub const YieldNode = struct {
     loc: Location,
     args: []Node,
+};
+
+/// A `super` call. `forward_args` distinguishes bare `super` from
+/// `super()`, which has no explicit arguments but does not forward any.
+pub const SuperNode = struct {
+    loc: Location,
+    args: []Node,
+    block: ?Node,
+    forward_args: bool,
 };
 
 /// An elsif branch within an IfNode.
@@ -605,6 +618,7 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         BlockNode => return .{ .block = ptr },
         ReturnNode => return .{ .return_node = ptr },
         YieldNode => return .{ .yield_node = ptr },
+        SuperNode => return .{ .super_node = ptr },
         IfNode => return .{ .if_node = ptr },
         UnlessNode => return .{ .unless_node = ptr },
         WhileNode => return .{ .while_node = ptr },
@@ -746,6 +760,10 @@ pub fn makeDef(arena: AstArena, name: []const u8, params: []ParameterNode, body:
     return makeNode(arena, DefNode{ .loc = Location.none(), .name = name, .params = params, .body = body });
 }
 
+pub fn makeSingletonDef(arena: AstArena, name: []const u8, params: []ParameterNode, body: Node) Node {
+    return makeNode(arena, DefNode{ .loc = Location.none(), .name = name, .params = params, .body = body, .kind = .singleton });
+}
+
 /// Build a ClassDefNode and wrap it as a Node.
 pub fn makeClassDef(arena: AstArena, name: []const u8, superclass: ?Node, body: Node) Node {
     return makeNode(arena, ClassDefNode{ .loc = Location.none(), .name = name, .superclass = superclass, .body = body });
@@ -774,6 +792,10 @@ pub fn makeReturn(arena: AstArena, value: ?Node) Node {
 /// Build a YieldNode and wrap it as a Node.
 pub fn makeYield(arena: AstArena, args: []Node) Node {
     return makeNode(arena, YieldNode{ .loc = Location.none(), .args = args });
+}
+
+pub fn makeSuper(arena: AstArena, args: []Node, block: ?Node, forward_args: bool) Node {
+    return makeNode(arena, SuperNode{ .loc = Location.none(), .args = args, .block = block, .forward_args = forward_args });
 }
 
 /// Build an IfNode and wrap it as a Node.
@@ -947,6 +969,11 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
         .yield_node => |n| {
             try writer.print("Yield\n", .{});
             for (n.args) |a| try print(a, writer, indent + 1);
+        },
+        .super_node => |n| {
+            try writer.print("Super({s})\n", .{if (n.forward_args) "forward" else "explicit"});
+            for (n.args) |a| try print(a, writer, indent + 1);
+            if (n.block) |b| try print(b, writer, indent + 1);
         },
         .if_node => |n| {
             try writer.print("If\n", .{});
@@ -1351,7 +1378,7 @@ test "stress mixed 10_000 nodes — no leak" {
     for (hash_pairs, 0..) |*hp, i| {
         const idx: i64 = @intCast(i);
         hp.* = .{
-            .key = makeNode(arena, SymbolLiteralNode{ .loc = Location.none(), .value = &[_]u8{ @intCast(97 + @rem(i, 26)) } }),
+            .key = makeNode(arena, SymbolLiteralNode{ .loc = Location.none(), .value = &[_]u8{@intCast(97 + @rem(i, 26))} }),
             .value = makeNode(arena, FloatLiteralNode{ .loc = Location.none(), .value = @as(f64, @floatFromInt(idx)) }),
         };
     }

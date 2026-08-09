@@ -86,11 +86,13 @@ pub const PM_GLOBAL_VARIABLE_READ_NODE: pm_node_type_t = 63;
 pub const PM_CONSTANT_READ_NODE: pm_node_type_t = 42;
 pub const PM_SELF_NODE: pm_node_type_t = 134;
 pub const PM_DEF_NODE: pm_node_type_t = 45;
+pub const PM_FORWARDING_SUPER_NODE: pm_node_type_t = 59;
 pub const PM_CLASS_NODE: pm_node_type_t = 26;
 pub const PM_MODULE_NODE: pm_node_type_t = 104;
 pub const PM_CALL_NODE: pm_node_type_t = 19;
 pub const PM_BLOCK_NODE: pm_node_type_t = 14;
 pub const PM_RETURN_NODE: pm_node_type_t = 133;
+pub const PM_SUPER_NODE: pm_node_type_t = 143;
 pub const PM_YIELD_NODE: pm_node_type_t = 152;
 pub const PM_IF_NODE: pm_node_type_t = 68;
 pub const PM_UNLESS_NODE: pm_node_type_t = 147;
@@ -320,6 +322,21 @@ pub const pm_def_node_t = extern struct {
     rparen_loc: pm_location_t,
     equal_loc: pm_location_t,
     end_keyword_loc: pm_location_t,
+};
+
+pub const pm_forwarding_super_node_t = extern struct {
+    base: pm_node_t,
+    keyword_loc: pm_location_t,
+    block: ?*pm_block_node_t,
+};
+
+pub const pm_super_node_t = extern struct {
+    base: pm_node_t,
+    keyword_loc: pm_location_t,
+    lparen_loc: pm_location_t,
+    arguments: ?*pm_arguments_node_t,
+    rparen_loc: pm_location_t,
+    block: ?*pm_node_t,
 };
 
 /// RequiredParameterNode — a plain required positional parameter (`def a(b)`).
