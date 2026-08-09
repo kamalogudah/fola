@@ -11,6 +11,8 @@ pub const Class = struct {
     name: []const u8,
     superclass: ?*Class = null,
     methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,
+    singleton_methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,
+    ivars: std.StringHashMapUnmanaged(Value) = .empty,
     /// Owned byte buffers backing synthesized `attr_*` accessors: ivar keys
     /// (e.g. `@x`) and setter method names (e.g. `x=`). Allocated by the
     /// evaluator, freed wholesale in `deinit()`.
@@ -39,6 +41,10 @@ pub const Class = struct {
         var it = self.methods.valueIterator();
         while (it.next()) |f| allocator.destroy(f.*);
         self.methods.deinit(allocator);
+        var singleton_it = self.singleton_methods.valueIterator();
+        while (singleton_it.next()) |f| allocator.destroy(f.*);
+        self.singleton_methods.deinit(allocator);
+        self.ivars.deinit(allocator);
     }
 };
 
@@ -55,6 +61,8 @@ pub const UserFunction = struct {
     name: []const u8,
     params: []const ast.ParameterNode,
     body: ast.Node,
+    owner: ?*Class = null,
+    kind: ast.MethodKind = .instance,
 };
 
 /// A block/closure passed to a method call (e.g. `foo { |x| x * 2 }`).

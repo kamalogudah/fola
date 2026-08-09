@@ -145,6 +145,8 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 
         // Methods
         prism.PM_DEF_NODE => return translateMethodDef(ctx, node),
+        prism.PM_FORWARDING_SUPER_NODE => return translateForwardingSuperNode(ctx, node),
+        prism.PM_SUPER_NODE => return translateSuperNode(ctx, node),
         prism.PM_CLASS_NODE => return translateClassDef(ctx, node),
         prism.PM_MODULE_NODE => return translateModuleDef(ctx, node),
         prism.PM_CALL_NODE => return translateCallNode(ctx, node),
@@ -414,11 +416,46 @@ fn translateMethodDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const def = @as(*prism.pm_def_node_t, @ptrCast(@alignCast(node)));
     const name = prism.slice(ctx.source, def.name_loc);
 
+    var kind: ast.MethodKind = .instance;
+    if (def.receiver) |receiver| {
+        if (receiver.type != prism.PM_SELF_NODE) {
+            ctx.reportError(.UnsupportedNode, locationFromPrism(receiver.location), "singleton method receiver must be self", .{});
+            return ast.makeNoOp(ctx.arena);
+        }
+        kind = .singleton;
+    }
+
     return ast.makeNode(ctx.arena, ast.DefNode{
         .loc = loc,
         .name = name,
         .params = translateParameters(ctx, def.parameters),
         .body = if (def.body) |b| translateNode(ctx, b) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
+        .kind = kind,
+    });
+}
+
+fn translateForwardingSuperNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const n = @as(*prism.pm_forwarding_super_node_t, @ptrCast(@alignCast(node)));
+    return ast.makeNode(ctx.arena, ast.SuperNode{
+        .loc = locationFromPrism(node.location),
+        .args = &.{},
+        .block = if (n.block) |b| translateNode(ctx, &b.base) else null,
+        .forward_args = true,
+    });
+}
+
+fn translateSuperNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const n = @as(*prism.pm_super_node_t, @ptrCast(@alignCast(node)));
+    var args: []ast.Node = &.{};
+    if (n.arguments) |arguments| {
+        args = ctx.arena.alloc(ast.Node, arguments.arguments.size);
+        for (0..arguments.arguments.size) |i| args[i] = translateNode(ctx, arguments.arguments.nodes.?[i]);
+    }
+    return ast.makeNode(ctx.arena, ast.SuperNode{
+        .loc = locationFromPrism(node.location),
+        .args = args,
+        .block = if (n.block) |b| translateNode(ctx, b) else null,
+        .forward_args = false,
     });
 }
 
