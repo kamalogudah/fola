@@ -86,6 +86,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .unary => |n| evalUnary(n, env, allocator, writer),
         .def => |n| evalDef(n, env, allocator),
         .class_def => |n| evalClassDef(n, env, allocator, writer),
+        .module_def => |n| evalModuleDef(n, env, allocator, writer),
         .return_node => |n| evalReturn(n, env, allocator, writer),
         .yield_node => |n| evalYield(n, env, allocator, writer),
         .super_node => |n| evalSuper(n, env, allocator, writer),
@@ -211,7 +212,7 @@ fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allo
     if (n.superclass) |superclass_node| {
         const super_val = try eval(superclass_node, env, allocator, writer);
         class_obj.superclass = switch (super_val) {
-            .class => |superclass| superclass,
+            .class => |superclass| if (!superclass.is_module) superclass else return error.TypeMismatch,
             else => return error.TypeMismatch,
         };
     }
@@ -227,6 +228,21 @@ fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allo
 
     env.setConstant(n.name, .{ .class = class_obj }) catch return error.OutOfMemory;
     return .{ .class = class_obj };
+}
+
+fn evalModuleDef(n: *ast.ModuleDefNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const module_obj = allocator.create(value.Class) catch return error.OutOfMemory;
+    module_obj.* = .{ .name = n.name, .is_module = true };
+    env.classes.append(allocator, module_obj) catch return error.OutOfMemory;
+
+    var module_env = Environment.init(allocator, env);
+    defer module_env.deinit();
+    module_env.current_class = module_obj;
+    module_env.current_self = .{ .class = module_obj };
+    _ = try eval(n.body, &module_env, allocator, writer);
+
+    env.setConstant(n.name, .{ .class = module_obj }) catch return error.OutOfMemory;
+    return .{ .class = module_obj };
 }
 
 /// Read an instance variable from the current `self` object. Ruby semantics:
@@ -277,8 +293,17 @@ fn evalSuper(n: *ast.SuperNode, env: *Environment, allocator: std.mem.Allocator,
     const current_func = env.findCurrentFunction() orelse return error.UnknownMethod;
     const owner = current_func.owner orelse return error.UnknownMethod;
     const self_value = env.findSelf() orelse return error.UnknownMethod;
-    const parent = owner.superclass orelse return error.UnknownMethod;
-    const parent_func = findMethodByKind(parent, current_func.name, current_func.kind) orelse return error.UnknownMethod;
+    const parent_func = if (current_func.kind == .singleton) blk: {
+        const parent = owner.superclass orelse return error.UnknownMethod;
+        break :blk findSingletonMethod(parent, current_func.name) orelse return error.UnknownMethod;
+    } else blk: {
+        const receiver_class = switch (self_value) {
+            .object => |object| object.class,
+            .class => |class_obj| class_obj,
+            else => return error.UnknownMethod,
+        };
+        break :blk findMethodAfter(receiver_class, owner, current_func.name) orelse return error.UnknownMethod;
+    };
 
     var closure: value.Closure = undefined;
     var block = env.getBlock();
@@ -385,7 +410,11 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             {
                 return evalAttrAccessor(class_obj, n, allocator);
             }
-            if (std.mem.eql(u8, n.method, "new")) return evalNew(class_obj, n, env, block, allocator, writer);
+            if (std.mem.eql(u8, n.method, "include")) return evalInclude(class_obj, n, env, allocator, writer);
+            if (std.mem.eql(u8, n.method, "new")) {
+                if (class_obj.is_module) return error.UnknownMethod;
+                return evalNew(class_obj, n, env, block, allocator, writer);
+            }
             return error.UnknownMethod;
         },
         .object => |obj| {
@@ -399,12 +428,52 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
 /// Look up `name` using single-inheritance method resolution order: the
 /// receiver's class first, followed by each superclass up to the root.
 fn findMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
-    var current: ?*value.Class = class_obj;
-    while (current) |cls| {
-        if (cls.methods.get(name)) |func| return func;
-        current = cls.superclass;
+    if (class_obj.methods.get(name)) |func| return func;
+    var i = class_obj.included_modules.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (findMethod(class_obj.included_modules.items[i], name)) |func| return func;
     }
+    return if (class_obj.superclass) |superclass| findMethod(superclass, name) else null;
+}
+
+fn findMethodAfter(class_obj: *value.Class, owner: *value.Class, name: []const u8) ?*value.UserFunction {
+    var found_owner = false;
+    return findMethodAfterWalk(class_obj, owner, name, &found_owner);
+}
+
+fn findMethodAfterWalk(current: *value.Class, owner: *value.Class, name: []const u8, found_owner: *bool) ?*value.UserFunction {
+    if (found_owner.*) {
+        if (current.methods.get(name)) |func| return func;
+    } else if (current == owner) found_owner.* = true;
+    var i = current.included_modules.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (findMethodAfterWalk(current.included_modules.items[i], owner, name, found_owner)) |func| return func;
+    }
+    if (current.superclass) |superclass| return findMethodAfterWalk(superclass, owner, name, found_owner);
     return null;
+}
+
+fn evalInclude(target: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    for (n.args) |arg_node| {
+        const included = switch (try eval(arg_node, env, allocator, writer)) {
+            .class => |candidate| if (candidate.is_module) candidate else return error.TypeMismatch,
+            else => return error.TypeMismatch,
+        };
+        if (included == target or containsModule(included, target)) return error.ArgumentError;
+        for (target.included_modules.items) |existing| {
+            if (existing == included) break;
+        } else target.included_modules.append(allocator, included) catch return error.OutOfMemory;
+    }
+    return .{ .nil = {} };
+}
+
+fn containsModule(container: *value.Class, sought: *value.Class) bool {
+    for (container.included_modules.items) |included| {
+        if (included == sought or containsModule(included, sought)) return true;
+    }
+    return false;
 }
 
 fn findSingletonMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {

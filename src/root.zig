@@ -768,6 +768,42 @@ test "e2e: method resolution dispatches to the receiver's class" {
 }
 
 //------------------------------------------------------------------------------
+// Objects & Classes — Part 2: inheritance, modules, and method resolution
+//------------------------------------------------------------------------------
+
+test "e2e: module include composes methods and respects MRO precedence" {
+    const gpa = std.testing.allocator;
+    const source =
+        "module Greetable\n  def greet\n    \"hello\"\n  end\nend\n" ++
+        "module Formal\n  def greet\n    \"good day\"\n  end\nend\n" ++
+        "module Composed\n  include Greetable\n  def farewell\n    \"bye\"\n  end\nend\n" ++
+        "class Person\n  include Greetable\nend\n" ++
+        "class Greeter\n  include Greetable\n  include Formal\nend\n" ++
+        "class Custom\n  include Formal, Composed\n  def greet\n    \"custom\"\n  end\nend\n" ++
+        "puts Person.new.greet\nputs Greeter.new.greet\n" ++
+        "puts Custom.new.greet\nputs Custom.new.farewell\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    _ = try eval.eval(fola_ast, &environment, gpa, &w);
+
+    try std.testing.expectEqualStrings("hello\ngood day\ncustom\nbye\n", w.buffered());
+    try std.testing.expect(environment.getConstant("Greetable").?.class.is_module);
+    try std.testing.expectEqual(@as(usize, 2), environment.getConstant("Custom").?.class.included_modules.items.len);
+}
+
 // Objects & Classes — Part 2: inheritance and method resolution
 //------------------------------------------------------------------------------
 

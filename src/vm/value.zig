@@ -9,7 +9,9 @@ const ast = @import("ast");
 
 pub const Class = struct {
     name: []const u8,
+    is_module: bool = false,
     superclass: ?*Class = null,
+    included_modules: std.ArrayListUnmanaged(*Class) = .empty,
     methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,
     singleton_methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,
     ivars: std.StringHashMapUnmanaged(Value) = .empty,
@@ -27,6 +29,7 @@ pub const Class = struct {
     /// Free the accessor support allocations, then the method table,
     /// including every `*UserFunction` it owns.
     pub fn deinit(self: *Class, allocator: std.mem.Allocator) void {
+        self.included_modules.deinit(allocator);
         for (self.accessor_keys.items) |key| allocator.free(key);
         self.accessor_keys.deinit(allocator);
         for (self.accessor_bodies.items) |body| switch (body) {
@@ -114,7 +117,7 @@ pub const Value = union(enum) {
             .array => "Array",
             .hash => "Hash",
             .object => |o| o.class.name,
-            .class => "Class",
+            .class => |c| if (c.is_module) "Module" else "Class",
             .function => "Proc",
             .closure => "Proc",
             .builtin => "Builtin",
