@@ -194,8 +194,8 @@ fn evalDef(n: *ast.DefNode, env: *Environment, allocator: std.mem.Allocator) Eva
 
 /// Evaluate a `class Name ... end` definition: allocate a runtime class
 /// object, evaluate its body (so `def`s register instance methods on it), bind
-/// the name as a constant, and return the class value. Instance/class
-/// inheritance resolution is deferred to a later milestone.
+/// the name as a constant, and return the class value. An explicit superclass
+/// must resolve to a class before the body is evaluated.
 fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const class_obj = allocator.create(value.Class) catch return error.OutOfMemory;
     class_obj.* = .{ .name = n.name, .superclass = null, .methods = .empty };
@@ -206,9 +206,11 @@ fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allo
     env.classes.append(allocator, class_obj) catch return error.OutOfMemory;
 
     if (n.superclass) |superclass_node| {
-        if (eval(superclass_node, env, allocator, writer)) |super_val| {
-            if (super_val == .class) class_obj.superclass = super_val.class;
-        } else |_| {}
+        const super_val = try eval(superclass_node, env, allocator, writer);
+        class_obj.superclass = switch (super_val) {
+            .class => |superclass| superclass,
+            else => return error.TypeMismatch,
+        };
     }
 
     // Evaluate the body in a transient scope that routes `def` to the class
@@ -365,8 +367,8 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
     }
 }
 
-/// Look up `name` in `class_obj`'s method table, walking the superclass chain
-/// (single inheritance — resolved in a later milestone).
+/// Look up `name` using single-inheritance method resolution order: the
+/// receiver's class first, followed by each superclass up to the root.
 fn findMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
     var current: ?*value.Class = class_obj;
     while (current) |cls| {
