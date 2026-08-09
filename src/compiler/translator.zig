@@ -1493,6 +1493,32 @@ test "unsupported node reports a diagnostic with line/column info" {
     try std.testing.expectEqual(@as(u32, 2), diag.line);
 }
 
+// Range has no translator support yet — `1..5` parses fine in Prism but has
+// no case in `translate`, so it reports `UnsupportedNode` like any other
+// unhandled construct (see `alias` above). `RangeNode`/`makeRange` exist in
+// the AST layer for when Range gets built out (see fola_plan.md's Range
+// entry), but nothing produces or evaluates them yet. This test documents
+// the current gap; it should be revisited once Range support lands.
+test "range literals have no translator support yet" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "(1..5).to_a";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    _ = translate(&translator, root);
+
+    try std.testing.expect(translator.hasErrors());
+    const diag = translator.errors.items[0];
+    try std.testing.expectEqual(TranslationError.UnsupportedNode, diag.kind);
+}
+
 test "translate program wraps statements in a ProgramNode" {
     const gpa = std.testing.allocator;
     var fola_ast_obj = ast.Ast.init(gpa);

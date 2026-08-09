@@ -1413,6 +1413,27 @@ test "e2e: hash iteration accumulation and combined methods" {
     );
 }
 
+test "e2e: hash merge and access chained in a single pipeline" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\prices = {apple: 1, banana: 2}
+        \\updated = prices.merge({cherry: 3, apple: 10})
+        \\puts updated.keys
+        \\puts updated.values
+        \\puts updated.to_a.select { |pair| pair[1] > 2 }.map { |pair| pair[0] }
+        \\puts updated.fetch(:banana) + updated.fetch(:cherry)
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[:apple, :banana, :cherry]\n[10, 2, 3]\n[:apple, :cherry]\n5\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
 //------------------------------------------------------------------------------
 // Standard Types & Operations: Strings
 //
@@ -1593,6 +1614,60 @@ test "e2e: string reverse, to_i, to_f, to_s, inspect, and intern" {
     var buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings(
         "olleh\n42\n-42\n0\n26\n3\n3.14\n-2.5\n5\n0\nhi\n\"hi\"\n\"a\\nb\"\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string manipulation pipeline — chained transforms" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "  Hello World  ".strip.downcase.gsub("o", "0").reverse
+        \\puts "the quick brown fox".split(" ").map { |w| w.capitalize }.join(" ")
+        \\puts "a-b-c".split("-").map { |s| s.upcase }.join("_")
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "dlr0w 0lleh\nThe Quick Brown Fox\nA_B_C\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+//------------------------------------------------------------------------------
+// Standard Types & Operations: Symbols
+//
+// Symbols are interned identifiers (`Value.symbol`, a `[]const u8`). They
+// support literal creation, structural equality, and use as Hash keys, but
+// — unlike Array/Hash/String — have no method dispatch yet: `eval.zig`'s
+// receiver switch only special-cases array/hash/string/object/class, so a
+// call like `:x.to_s` raises `UnknownMethod`. This test covers what's
+// actually implemented today.
+//------------------------------------------------------------------------------
+
+test "e2e: symbol literals, equality, and hash keys" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts :name
+        \\puts [:name]
+        \\puts :name == :name
+        \\puts :name == :other
+        \\puts :name == "name"
+        \\puts :name == "name".intern
+        \\h = {name: "Ada", role: :engineer}
+        \\puts h[:name]
+        \\puts h[:role]
+        \\puts h.keys
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "name\n[:name]\ntrue\nfalse\nfalse\ntrue\nAda\nengineer\n[:name, :role]\n",
         try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
     );
 }
