@@ -22,6 +22,9 @@ pub const array = @import("vm/array.zig");
 /// Pure Hash operations backing the Hash builtin methods.
 pub const hash = @import("vm/hash.zig");
 
+/// Pure String operations backing the String builtin methods.
+pub const string = @import("vm/string.zig");
+
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
 
@@ -1406,6 +1409,190 @@ test "e2e: hash iteration accumulation and combined methods" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings(
         "[2, 1, 3]\n6\n6\n4\ntrue\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+//------------------------------------------------------------------------------
+// Standard Types & Operations: Strings
+//
+// Strings are immutable `[]const u8` slices (see src/vm/string.zig), so every
+// transform below returns a fresh buffer or a sub-slice; the runtime arena
+// reclaims them in one shot.
+//------------------------------------------------------------------------------
+
+test "e2e: string concatenation, repetition, and append" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "foo" + "bar"
+        \\puts "ab" * 3
+        \\puts "ab" * 0
+        \\puts "foo" << "bar"
+        \\puts "x" * 2 + "y" * 2
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "foobar\nababab\n\nfoobar\nxxyy\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string upcase, downcase, capitalize, length, and empty" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "Hello World".upcase
+        \\puts "Hello World".downcase
+        \\puts "hELLO world".capitalize
+        \\puts "ups".length
+        \\puts "ups".size
+        \\puts "".empty?
+        \\puts "x".empty?
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "HELLO WORLD\nhello world\nHello world\n3\n3\ntrue\nfalse\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string strip, lstrip, and rstrip" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "  hi  ".strip
+        \\puts "  hi  ".lstrip
+        \\puts "  hi  ".rstrip
+        \\
+    ;
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "hi\nhi  \n  hi\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string indexing, slicing, and element assignment" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "hello"[1]
+        \\puts "hello"[-1]
+        \\puts "hello"[9]
+        \\puts "hello"[1, 3]
+        \\puts "hello"[-2, 2]
+        \\puts "hello"[4, 0]
+        \\puts "hello"[9, 3]
+        \\s = "hello"
+        \\puts(s[1] = "E")
+        \\puts(s[0, 2] = "XX")
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "e\no\n\nell\nlo\n\n\nE\nXX\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string split with separators, whitespace, and limits" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "a,b,c".split(",")
+        \\puts "a,b,,c,".split(",")
+        \\puts "  a b c ".split
+        \\puts "a,b,c".split(",", 2)
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[\"a\", \"b\", \"c\"]\n[\"a\", \"b\", \"\", \"c\"]\n[\"a\", \"b\", \"c\"]\n[\"a\", \"b,c\"]\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string include?, start_with?, and end_with?" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "hello world".include?("lo w")
+        \\puts "hello world".include?("xyz")
+        \\puts "hello".start_with?("he")
+        \\puts "hello".start_with?("lo")
+        \\puts "hello".start_with?("h", "x")
+        \\puts "hello".end_with?("llo")
+        \\puts "hello".end_with?("lo")
+        \\puts "hello".end_with?("x", "lo")
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nfalse\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string gsub and sub with string and block replacements" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "bob and bob".gsub("bob", "Rob")
+        \\puts "bob and bob".sub("bob", "Rob")
+        \\puts "abc".gsub("x", "-")
+        \\puts "one two two three".gsub("two") { |m| m.upcase }
+        \\puts "bob".sub("b") { |m| m.upcase }
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "Rob and Rob\nRob and bob\nabc\none TWO TWO three\nBob\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string reverse, to_i, to_f, to_s, inspect, and intern" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "hello".reverse
+        \\puts "42abc".to_i
+        \\puts "-42".to_i
+        \\puts "abc".to_i
+        \\puts "0x1A".to_i(0)
+        \\puts "11".to_i(2)
+        \\puts "3.14xyz".to_f
+        \\puts "-2.5".to_f
+        \\puts "5".to_f
+        \\puts "abc".to_f
+        \\puts "hi".to_s
+        \\puts "hi".inspect
+        \\puts "a\nb".inspect
+        \\puts "name".intern == :name
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "olleh\n42\n-42\n0\n26\n3\n3.14\n-2.5\n5\n0\nhi\n\"hi\"\n\"a\\nb\"\ntrue\n",
         try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
     );
 }
