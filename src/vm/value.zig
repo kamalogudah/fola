@@ -82,6 +82,12 @@ pub const Closure = struct {
 
 pub const BuiltinFunction = *const fn (allocator: std.mem.Allocator, args: []const Value) anyerror!Value;
 
+/// Heap-allocated array element storage. Arrays are reference types: a
+/// `*Array` is shared by every `Value` copy that mentions it, so in-place
+/// mutation (`push`, `[]=`, `shift`, …) is visible through all aliases,
+/// matching Ruby.
+pub const Array = std.ArrayList(Value);
+
 pub const Value = union(enum) {
     integer: i64,
     float: f64,
@@ -89,7 +95,7 @@ pub const Value = union(enum) {
     symbol: []const u8,
     boolean: bool,
     nil,
-    array: std.ArrayList(Value),
+    array: *Array,
     hash: std.StringHashMapUnmanaged(Value),
     object: *Object,
     class: *Class,
@@ -375,7 +381,11 @@ pub const Value = union(enum) {
                 .builtin => |b| a == b,
                 else => false,
             },
-            .array, .hash => false,
+            .array => |a| switch (other) {
+                .array => |b| a == b,
+                else => false,
+            },
+            .hash => false,
         };
     }
 
@@ -402,12 +412,13 @@ pub const Value = union(enum) {
 };
 
 test "isTruthy: only false and nil are falsy" {
+    var list: Array = .empty;
     try std.testing.expect(!(Value{ .boolean = false }).isTruthy());
     try std.testing.expect(!(Value{ .nil = {} }).isTruthy());
     try std.testing.expect((Value{ .boolean = true }).isTruthy());
     try std.testing.expect((Value{ .integer = 0 }).isTruthy());
     try std.testing.expect((Value{ .string = "" }).isTruthy());
-    try std.testing.expect((Value{ .array = .empty }).isTruthy());
+    try std.testing.expect((Value{ .array = &list }).isTruthy());
     try std.testing.expect((Value{ .hash = .empty }).isTruthy());
 }
 
@@ -428,8 +439,9 @@ test "typeName: all variants" {
     try std.testing.expectEqualStrings("String", (Value{ .string = "s" }).typeName());
     try std.testing.expectEqualStrings("Symbol", (Value{ .symbol = "s" }).typeName());
     try std.testing.expectEqualStrings("Boolean", (Value{ .boolean = true }).typeName());
+    var list: Array = .empty;
     try std.testing.expectEqualStrings("NilClass", (Value{ .nil = {} }).typeName());
-    try std.testing.expectEqualStrings("Array", (Value{ .array = .empty }).typeName());
+    try std.testing.expectEqualStrings("Array", (Value{ .array = &list }).typeName());
     try std.testing.expectEqualStrings("Hash", (Value{ .hash = .empty }).typeName());
     try std.testing.expectEqualStrings("Widget", (Value{ .object = &object }).typeName());
     try std.testing.expectEqualStrings("Class", (Value{ .class = &class }).typeName());

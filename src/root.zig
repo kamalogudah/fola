@@ -16,6 +16,9 @@ pub const value = @import("vm/value.zig");
 /// Environment/scope management for the tree-walking interpreter.
 pub const env = @import("vm/env.zig");
 
+/// Pure Array operations backing the Array builtin methods.
+pub const array = @import("vm/array.zig");
+
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
 
@@ -1017,4 +1020,199 @@ test "e2e: super without a matching ancestor method is unknown" {
     var buf: [64]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try std.testing.expectError(error.UnknownMethod, eval.eval(fola_ast, &environment, gpa, &w));
+}
+
+//------------------------------------------------------------------------------
+// Standard Types & Operations: Arrays
+//
+// Runtime values are backed by an ArenaAllocator: array storage is
+// heap-allocated and shared by reference, and `Value` has no `deinit`, so
+// the arena reclaims everything in one shot.
+//------------------------------------------------------------------------------
+
+/// Parse, translate, and evaluate `source`, returning whatever it printed.
+/// The arena (freed by the caller) owns every runtime value, including the
+/// heap-allocated array storage.
+fn evalPrinted(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const u8, buf: []u8) ![]const u8 {
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(arena, null);
+    defer environment.deinit();
+    var w: std.Io.Writer = .fixed(buf);
+    _ = try eval.eval(fola_ast, &environment, arena, &w);
+    return w.buffered();
+}
+
+test "e2e: array indexing and element assignment" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\arr = [10, 20, 30]
+        \\puts arr[0]
+        \\puts arr[-1]
+        \\puts arr[5]
+        \\arr[1] = 99
+        \\puts arr
+        \\arr[4] = 50
+        \\puts arr
+        \\arr[-1] = 55
+        \\puts arr.last
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "10\n30\n\n[10, 99, 30]\n[10, 99, 30, nil, 50]\n55\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: array push, pop, shift, unshift, and size queries" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\arr = [2, 3]
+        \\arr.push(4)
+        \\arr << 5
+        \\puts arr
+        \\puts arr.pop
+        \\puts arr.shift
+        \\arr.unshift(0, 1)
+        \\puts arr
+        \\puts arr.length
+        \\puts arr.size
+        \\puts arr.empty?
+        \\puts [].empty?
+        \\puts arr.first
+        \\puts arr.last
+        \\puts arr.first(2)
+        \\puts arr.last(2)
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[2, 3, 4, 5]\n5\n2\n[0, 1, 3, 4]\n4\n4\nfalse\ntrue\n0\n4\n[0, 1]\n[3, 4]\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: array each, map, select, reject, and find with blocks" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts [1, 2, 3].map { |n| n * 2 }
+        \\puts [1, 2, 3, 4].select { |n| n % 2 == 0 }
+        \\puts [1, 2, 3, 4].reject { |n| n % 2 == 0 }
+        \\puts [1, 2, 3, 4].find { |n| n > 2 }
+        \\puts [1, 2, 3].find { |n| n > 9 }
+        \\out = []
+        \\[1, 2, 3].each { |n| out.push(n + 10) }
+        \\puts out
+        \\puts [1, 2].each { |n| n }
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[2, 4, 6]\n[2, 4]\n[1, 3]\n3\n\n[11, 12, 13]\n[1, 2]\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: array sort, reverse, uniq, compact, flatten, and membership" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts [3, 1, 2].sort
+        \\puts [3, 1, 2].sort { |a, b| b - a }
+        \\puts [1, 2, 3].reverse
+        \\puts [1, 2, 1, 3, 1].uniq
+        \\puts [1, nil, 2, nil].compact
+        \\puts [[1, [2, 3]], 4].flatten
+        \\puts [[1, [2, 3]], 4].flatten(1)
+        \\puts [1, 2, 3].include?(2)
+        \\puts [1, 2, 3].include?(9)
+        \\puts [1, 2, 3].index(3)
+        \\puts [1, 2, 3].index(9)
+        \\puts [10, 20, 30].index { |n| n > 10 }
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[1, 2, 3]\n[3, 2, 1]\n[3, 2, 1]\n[1, 2, 3]\n[1, 2]\n[1, 2, 3, 4]\n[1, [2, 3], 4]\ntrue\nfalse\n2\n\n1\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: array join, split, and string elements" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts [1, 2, 3].join(", ")
+        \\puts [1, 2, 3].join
+        \\puts [1, [2, 3]].join("-")
+        \\puts [[1, 2], "x", nil].join(",")
+        \\puts [1, 0, 2, 0, 3].split(0)
+        \\puts ["a", "b"].map { |s| s + "!" }
+        \\puts ["x", nil, 1]
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "1, 2, 3\n123\n1-2-3\n1,2,x,\n[[1], [2], [3]]\n[\"a!\", \"b!\"]\n[\"x\", nil, 1]\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: array reduce and inject accumulate with a block" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts [1, 2, 3, 4].reduce(0) { |acc, n| acc + n }
+        \\puts [1, 2, 3, 4].inject { |acc, n| acc * n }
+        \\puts [].reduce(5) { |acc, n| acc + n }
+        \\puts [5].reduce { |acc, n| acc + n }
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "10\n24\n5\n5\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: Week 8 milestone — select/map/join chaining" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\arr = [1, 2, 3, 4, 5]
+        \\result = arr.select { |n| n > 2 }.map { |n| n * n }.join(", ")
+        \\puts result
+        \\
+    ;
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "9, 16, 25\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
 }

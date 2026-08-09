@@ -19,6 +19,7 @@
 const std = @import("std");
 const ast = @import("ast");
 const value = @import("value.zig");
+const array = @import("array.zig");
 const env_mod = @import("env.zig");
 
 const Value = value.Value;
@@ -31,6 +32,7 @@ pub const EvalError = error{
     UndefinedConstant,
     UnknownMethod,
     ArgumentError,
+    IndexError,
     NoBlockGiven,
     UnsupportedNode,
     OutOfMemory,
@@ -79,6 +81,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
 
         .binary => |n| evalBinary(n, env, allocator, writer),
         .call => |n| evalCall(n, env, allocator, writer),
+        .array_literal => |n| evalArrayLiteral(n, env, allocator, writer),
 
         .if_node => |n| evalIf(n, env, allocator, writer),
         .unless_node => |n| evalUnless(n, env, allocator, writer),
@@ -103,6 +106,17 @@ fn evalStatements(statements: []ast.Node, env: *Environment, allocator: std.mem.
     return result;
 }
 
+/// Evaluate an array literal (e.g. `[1, 2, 3]`): a fresh heap-allocated
+/// `value.Array` holding each element's evaluated value.
+fn evalArrayLiteral(n: *ast.ArrayLiteralNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    for (n.elements) |element| {
+        const val = try eval(element, env, allocator, writer);
+        list.append(allocator, val) catch return error.OutOfMemory;
+    }
+    return .{ .array = list };
+}
+
 fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const left = try eval(n.left, env, allocator, writer);
     const right = try eval(n.right, env, allocator, writer);
@@ -117,7 +131,15 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
         .bitwise_and => left.bitwiseAnd(right) catch |err| mapOpError(err),
         .bitwise_or => left.bitwiseOr(right) catch |err| mapOpError(err),
         .bitwise_xor => left.bitwiseXor(right) catch |err| mapOpError(err),
-        .lshift => left.lshift(right) catch |err| mapOpError(err),
+        // `array << value` appends in place and evaluates to the array,
+        // matching Ruby; integer `<<` stays a bitwise shift.
+        .lshift => blk: {
+            if (left == .array) {
+                left.array.append(allocator, right) catch return error.OutOfMemory;
+                break :blk left;
+            }
+            break :blk left.lshift(right) catch |err| mapOpError(err);
+        },
         .rshift => left.rshift(right) catch |err| mapOpError(err),
         .eq => .{ .boolean = left.equals(right) },
         .neq => .{ .boolean = !left.equals(right) },
@@ -421,6 +443,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             const func = findMethod(obj.class, n.method) orelse return error.UnknownMethod;
             return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
         },
+        .array => |list| return evalArrayCall(list, n, block, env, allocator, writer),
         else => return error.UnknownMethod,
     }
 }
@@ -474,6 +497,310 @@ fn containsModule(container: *value.Class, sought: *value.Class) bool {
         if (included == sought or containsModule(included, sought)) return true;
     }
     return false;
+}
+
+//------------------------------------------------------------------------------
+// Array builtins
+//------------------------------------------------------------------------------
+
+/// The Array builtin methods, dispatched by `evalArrayCall`.
+const ArrayMethod = enum {
+    index_read, // []
+    index_write, // []=
+    append, // push
+    pop,
+    shift,
+    unshift,
+    length, // length / size
+    empty, // empty?
+    each,
+    map,
+    select,
+    reject,
+    find,
+    includes, // include?
+    index,
+    sort,
+    reverse,
+    uniq,
+    join,
+    split,
+    first,
+    last,
+    compact,
+    reduce, // reduce / inject
+    flatten,
+};
+
+fn arrayMethod(name: []const u8) ?ArrayMethod {
+    const map = .{
+        .{ "[]", ArrayMethod.index_read },
+        .{ "[]=", ArrayMethod.index_write },
+        .{ "push", ArrayMethod.append },
+        .{ "pop", ArrayMethod.pop },
+        .{ "shift", ArrayMethod.shift },
+        .{ "unshift", ArrayMethod.unshift },
+        .{ "length", ArrayMethod.length },
+        .{ "size", ArrayMethod.length },
+        .{ "empty?", ArrayMethod.empty },
+        .{ "each", ArrayMethod.each },
+        .{ "map", ArrayMethod.map },
+        .{ "select", ArrayMethod.select },
+        .{ "reject", ArrayMethod.reject },
+        .{ "find", ArrayMethod.find },
+        .{ "include?", ArrayMethod.includes },
+        .{ "index", ArrayMethod.index },
+        .{ "sort", ArrayMethod.sort },
+        .{ "reverse", ArrayMethod.reverse },
+        .{ "uniq", ArrayMethod.uniq },
+        .{ "join", ArrayMethod.join },
+        .{ "split", ArrayMethod.split },
+        .{ "first", ArrayMethod.first },
+        .{ "last", ArrayMethod.last },
+        .{ "compact", ArrayMethod.compact },
+        .{ "reduce", ArrayMethod.reduce },
+        .{ "inject", ArrayMethod.reduce },
+        .{ "flatten", ArrayMethod.flatten },
+    };
+    inline for (map) |entry| {
+        if (std.mem.eql(u8, name, entry[0])) return entry[1];
+    }
+    return null;
+}
+
+/// Evaluate `node` and require an integer result (e.g. an array index).
+fn evalInt(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!i64 {
+    return switch (try eval(node, env, allocator, writer)) {
+        .integer => |i| i,
+        else => error.TypeMismatch,
+    };
+}
+
+/// Dispatch an Array builtin method call (`arr.push(1)`, `arr.map { … }`,
+/// `arr[0]`, …). Mutating methods (`push`, `[]=`, `shift`, `unshift`)
+/// operate on the shared backing list in place — visible through every
+/// alias, matching Ruby. Pure operations (`map`, `select`, `sort`, …)
+/// return freshly allocated arrays. Blocks arrive as closures captured at
+/// the call site and are invoked per element via `invokeClosureValues`.
+fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const method = arrayMethod(n.method) orelse return error.UnknownMethod;
+    switch (method) {
+        .index_read => {
+            if (n.args.len != 1) return error.ArgumentError;
+            return array.at(list.items, try evalInt(n.args[0], env, allocator, writer));
+        },
+        .index_write => {
+            if (n.args.len != 2) return error.ArgumentError;
+            const index = try evalInt(n.args[0], env, allocator, writer);
+            const val = try eval(n.args[1], env, allocator, writer);
+            return array.set(list, allocator, index, val);
+        },
+        .append => {
+            if (n.args.len == 0) return error.ArgumentError;
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            for (args) |arg| list.append(allocator, arg) catch return error.OutOfMemory;
+            return .{ .array = list };
+        },
+        .pop => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return list.pop() orelse .{ .nil = {} };
+        },
+        .shift => {
+            if (n.args.len != 0) return error.ArgumentError;
+            if (list.items.len == 0) return .{ .nil = {} };
+            return list.orderedRemove(0);
+        },
+        .unshift => {
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            list.insertSlice(allocator, 0, args) catch return error.OutOfMemory;
+            return .{ .array = list };
+        },
+        .length => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .integer = @intCast(list.items.len) };
+        },
+        .empty => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = list.items.len == 0 };
+        },
+        .each => {
+            const b = block orelse return error.NoBlockGiven;
+            for (list.items) |item| {
+                _ = try invokeClosureValues(b, &.{item}, allocator, writer);
+            }
+            return .{ .array = list };
+        },
+        .map => {
+            const b = block orelse return error.NoBlockGiven;
+            const result = array.create(allocator) catch return error.OutOfMemory;
+            for (list.items) |item| {
+                const mapped = try invokeClosureValues(b, &.{item}, allocator, writer);
+                result.append(allocator, mapped) catch return error.OutOfMemory;
+            }
+            return .{ .array = result };
+        },
+        .select => {
+            const b = block orelse return error.NoBlockGiven;
+            const result = array.create(allocator) catch return error.OutOfMemory;
+            for (list.items) |item| {
+                const keep = try invokeClosureValues(b, &.{item}, allocator, writer);
+                if (keep.isTruthy()) result.append(allocator, item) catch return error.OutOfMemory;
+            }
+            return .{ .array = result };
+        },
+        .reject => {
+            const b = block orelse return error.NoBlockGiven;
+            const result = array.create(allocator) catch return error.OutOfMemory;
+            for (list.items) |item| {
+                const drop = try invokeClosureValues(b, &.{item}, allocator, writer);
+                if (!drop.isTruthy()) result.append(allocator, item) catch return error.OutOfMemory;
+            }
+            return .{ .array = result };
+        },
+        .find => {
+            const b = block orelse return error.NoBlockGiven;
+            for (list.items) |item| {
+                const found = try invokeClosureValues(b, &.{item}, allocator, writer);
+                if (found.isTruthy()) return item;
+            }
+            return .{ .nil = {} };
+        },
+        .includes => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const needle = try eval(n.args[0], env, allocator, writer);
+            return .{ .boolean = array.includes(list.items, needle) };
+        },
+        .index => {
+            if (block) |b| {
+                for (list.items, 0..) |item, i| {
+                    const matches = try invokeClosureValues(b, &.{item}, allocator, writer);
+                    if (matches.isTruthy()) return .{ .integer = @intCast(i) };
+                }
+                return .{ .nil = {} };
+            }
+            if (n.args.len != 1) return error.ArgumentError;
+            const needle = try eval(n.args[0], env, allocator, writer);
+            const i = array.indexOf(list.items, needle) orelse return .{ .nil = {} };
+            return .{ .integer = @intCast(i) };
+        },
+        .sort => {
+            if (n.args.len != 0) return error.ArgumentError;
+            const result = array.copy(allocator, list.items) catch return error.OutOfMemory;
+            if (block) |b| {
+                try sortWithBlock(result.items, b, allocator, writer);
+            } else {
+                array.sort(result.items) catch return error.TypeMismatch;
+            }
+            return .{ .array = result };
+        },
+        .reverse => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .array = array.reverse(allocator, list.items) catch return error.OutOfMemory };
+        },
+        .uniq => {
+            if (n.args.len != 0) return error.ArgumentError;
+            if (block) |b| {
+                // With a block, deduplicate by the block's return value.
+                const result = array.create(allocator) catch return error.OutOfMemory;
+                const keys = array.create(allocator) catch return error.OutOfMemory;
+                for (list.items) |item| {
+                    const key = try invokeClosureValues(b, &.{item}, allocator, writer);
+                    if (!array.includes(keys.items, key)) {
+                        keys.append(allocator, key) catch return error.OutOfMemory;
+                        result.append(allocator, item) catch return error.OutOfMemory;
+                    }
+                }
+                return .{ .array = result };
+            }
+            return .{ .array = array.uniq(allocator, list.items) catch return error.OutOfMemory };
+        },
+        .join => {
+            const separator: []const u8 = if (n.args.len == 0) "" else blk: {
+                if (n.args.len != 1) return error.ArgumentError;
+                break :blk switch (try eval(n.args[0], env, allocator, writer)) {
+                    .string => |s| s,
+                    else => return error.TypeMismatch,
+                };
+            };
+            return array.join(allocator, list.items, separator) catch return error.OutOfMemory;
+        },
+        .split => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const separator = try eval(n.args[0], env, allocator, writer);
+            return .{ .array = array.split(allocator, list.items, separator) catch return error.OutOfMemory };
+        },
+        .first => return evalArrayFirstLast(list, n, true, env, allocator, writer),
+        .last => return evalArrayFirstLast(list, n, false, env, allocator, writer),
+        .compact => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .array = array.compact(allocator, list.items) catch return error.OutOfMemory };
+        },
+        .reduce => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len > 1) return error.ArgumentError;
+            var start: usize = 0;
+            var acc: Value = undefined;
+            if (n.args.len == 1) {
+                acc = try eval(n.args[0], env, allocator, writer);
+            } else {
+                if (list.items.len == 0) return .{ .nil = {} };
+                acc = list.items[0];
+                start = 1;
+            }
+            for (list.items[start..]) |item| {
+                acc = try invokeClosureValues(b, &.{ acc, item }, allocator, writer);
+            }
+            return acc;
+        },
+        .flatten => {
+            const depth: i64 = if (n.args.len == 0) -1 else blk: {
+                if (n.args.len != 1) return error.ArgumentError;
+                break :blk try evalInt(n.args[0], env, allocator, writer);
+            };
+            const result = array.create(allocator) catch return error.OutOfMemory;
+            array.flattenInto(result, allocator, list.items, depth) catch return error.OutOfMemory;
+            return .{ .array = result };
+        },
+    }
+}
+
+/// `first` / `last`: with no argument the single element from that end
+/// (`nil` when empty); with a count, a new array of up to that many
+/// elements from the respective end.
+fn evalArrayFirstLast(list: *value.Array, n: *ast.CallNode, comptime is_first: bool, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len == 0) {
+        if (list.items.len == 0) return .{ .nil = {} };
+        return if (is_first) list.items[0] else list.items[list.items.len - 1];
+    }
+    if (n.args.len != 1) return error.ArgumentError;
+    const count = try evalInt(n.args[0], env, allocator, writer);
+    if (count < 0) return error.ArgumentError;
+    const kept: usize = @min(@as(usize, @intCast(count)), list.items.len);
+    const slice = if (is_first) list.items[0..kept] else list.items[list.items.len - kept ..];
+    return .{ .array = array.copy(allocator, slice) catch return error.OutOfMemory };
+}
+
+/// Insertion sort using the block as a `<=>` comparator: it must return an
+/// integer whose sign orders its two arguments.
+fn sortWithBlock(items: []Value, closure: *value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    var i: usize = 1;
+    while (i < items.len) : (i += 1) {
+        const key = items[i];
+        var j = i;
+        while (j > 0) {
+            const order = try invokeClosureValues(closure, &.{ items[j - 1], key }, allocator, writer);
+            const cmp = switch (order) {
+                .integer => |v| v,
+                else => return error.TypeMismatch,
+            };
+            if (cmp <= 0) break;
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        items[j] = key;
+    }
 }
 
 fn findSingletonMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
@@ -634,21 +961,30 @@ fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?
     }
 }
 
-/// Invoke a block/closure: bind `arg_nodes` (evaluated against the caller's
-/// `env`) to the block's parameters — Ruby blocks are arity-lenient, so
-/// missing arguments become `nil` (or their default) and extra arguments
-/// are simply ignored — then evaluate the block body in a fresh scope
-/// parented on the block's *captured* lexical environment, making it a true
-/// closure over the locals visible where the block literal was written.
+/// Invoke a block/closure: evaluate `arg_nodes` against the caller's `env`
+/// and delegate to `invokeClosureValues`.
 fn invokeClosure(closure: *value.Closure, arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const args = try evalArguments(arg_nodes, env, allocator, writer);
+    defer allocator.free(args);
+    return invokeClosureValues(closure, args, allocator, writer);
+}
+
+/// Invoke a block/closure with already-evaluated argument values (used by
+/// `yield` via `invokeClosure`, and by the Array iteration builtins which
+/// yield runtime elements). Bind the values to the block's parameters —
+/// Ruby blocks are arity-lenient, so missing arguments become `nil` (or
+/// their default) and extra arguments are simply ignored — then evaluate
+/// the block body in a fresh scope parented on the block's *captured*
+/// lexical environment, making it a true closure over the locals visible
+/// where the block literal was written.
+fn invokeClosureValues(closure: *value.Closure, args: []const Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const captured_env: *Environment = @ptrCast(@alignCast(closure.env));
     var block_env = Environment.init(allocator, captured_env);
     defer block_env.deinit();
 
     for (closure.params, 0..) |param, i| {
-        if (i < arg_nodes.len) {
-            const val = try eval(arg_nodes[i], env, allocator, writer);
-            block_env.set(param.name, val) catch return error.OutOfMemory;
+        if (i < args.len) {
+            block_env.set(param.name, args[i]) catch return error.OutOfMemory;
         } else if (param.default_value) |default| {
             const val = try eval(default, &block_env, allocator, writer);
             block_env.set(param.name, val) catch return error.OutOfMemory;
@@ -668,7 +1004,30 @@ fn writeValue(writer: *std.Io.Writer, val: Value) !void {
         .symbol => |v| try writer.writeAll(v),
         .boolean => |v| try writer.writeAll(if (v) "true" else "false"),
         .nil => try writer.writeAll(""),
+        .array => |list| try writeArrayValue(writer, list.items),
         else => try writer.print("#<{s}>", .{val.typeName()}),
+    }
+}
+
+/// Ruby-style array rendering for `puts`/`print` (e.g. `[1, "a", nil]`):
+/// elements appear in `inspect` form — strings quoted, symbols
+/// colon-prefixed, `nil` spelled out, nested arrays recursive.
+fn writeArrayValue(writer: *std.Io.Writer, items: []const Value) error{WriteFailed}!void {
+    try writer.writeAll("[");
+    for (items, 0..) |item, i| {
+        if (i > 0) try writer.writeAll(", ");
+        try writeInspectValue(writer, item);
+    }
+    try writer.writeAll("]");
+}
+
+fn writeInspectValue(writer: *std.Io.Writer, val: Value) error{WriteFailed}!void {
+    switch (val) {
+        .string => |v| try writer.print("\"{s}\"", .{v}),
+        .symbol => |v| try writer.print(":{s}", .{v}),
+        .nil => try writer.writeAll("nil"),
+        .array => |list| try writeArrayValue(writer, list.items),
+        else => try writeValue(writer, val),
     }
 }
 
@@ -2109,7 +2468,180 @@ test "eval: self.attr_reader with an explicit receiver installs a getter" {
     const new_args = arena.alloc(ast.Node, 1);
     new_args[0] = ast.makeInteger(arena, 7);
     const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Box"), "new", new_args, null);
-    const getter_call = ast.makeCall(arena, new_call, "value", &.{}, null);
+    const getter_call = ast.makeCall(arena, new_call, "value", &.{} , null);
 
     try std.testing.expectEqual(@as(i64, 7), (try eval(getter_call, &env, alloc, &w)).integer);
+}
+
+//------------------------------------------------------------------------------
+// Array builtins
+//
+// Runtime values are backed by an ArenaAllocator: array storage is
+// heap-allocated and shared by reference, and `Value` has no `deinit`, so
+// the arena reclaims everything in one shot.
+//------------------------------------------------------------------------------
+
+/// Allocate a single-element node slice for hand-built call/array nodes.
+fn oneNode(arena: ast.AstArena, node: ast.Node) []ast.Node {
+    const slice = arena.alloc(ast.Node, 1);
+    slice[0] = node;
+    return slice;
+}
+
+test "eval: array literal evaluates its elements" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = arena_impl.allocator();
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    const elements = arena.alloc(ast.Node, 3);
+    elements[0] = ast.makeInteger(arena, 1);
+    elements[1] = ast.makeBinary(arena, .add, ast.makeInteger(arena, 1), ast.makeInteger(arena, 1));
+    elements[2] = ast.makeString(arena, "three");
+
+    const result = try eval(ast.makeArray(arena, elements), &env, alloc, &w);
+    try std.testing.expectEqual(@as(usize, 3), result.array.items.len);
+    try std.testing.expectEqual(@as(i64, 1), result.array.items[0].integer);
+    try std.testing.expectEqual(@as(i64, 2), result.array.items[1].integer);
+    try std.testing.expectEqualStrings("three", result.array.items[2].string);
+}
+
+test "acceptance: array indexing, assignment, and out-of-bounds" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = arena_impl.allocator();
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // arr = [1, 2, 3]
+    const elements = arena.alloc(ast.Node, 3);
+    elements[0] = ast.makeInteger(arena, 1);
+    elements[1] = ast.makeInteger(arena, 2);
+    elements[2] = ast.makeInteger(arena, 3);
+    _ = try eval(ast.makeLocalVarWrite(arena, "arr", ast.makeArray(arena, elements)), &env, alloc, &w);
+
+    // arr[0] / arr[-1] / arr[9]
+    const read0 = ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "[]", oneNode(arena, ast.makeInteger(arena, 0)), null);
+    try std.testing.expectEqual(@as(i64, 1), (try eval(read0, &env, alloc, &w)).integer);
+    const read_neg = ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "[]", oneNode(arena, ast.makeInteger(arena, -1)), null);
+    try std.testing.expectEqual(@as(i64, 3), (try eval(read_neg, &env, alloc, &w)).integer);
+    const read_oob = ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "[]", oneNode(arena, ast.makeInteger(arena, 9)), null);
+    try std.testing.expect((try eval(read_oob, &env, alloc, &w)) == .nil);
+
+    // arr[1] = 9; arr[4] = 5 (grows with a nil hole)
+    const write_args = arena.alloc(ast.Node, 2);
+    write_args[0] = ast.makeInteger(arena, 1);
+    write_args[1] = ast.makeInteger(arena, 9);
+    const write = ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "[]=", write_args, null);
+    try std.testing.expectEqual(@as(i64, 9), (try eval(write, &env, alloc, &w)).integer);
+
+    const grow_args = arena.alloc(ast.Node, 2);
+    grow_args[0] = ast.makeInteger(arena, 4);
+    grow_args[1] = ast.makeInteger(arena, 5);
+    const grow = ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "[]=", grow_args, null);
+    _ = try eval(grow, &env, alloc, &w);
+
+    const arr = env.get("arr").?.array;
+    try std.testing.expectEqual(@as(usize, 5), arr.items.len);
+    try std.testing.expectEqual(@as(i64, 1), arr.items[0].integer);
+    try std.testing.expectEqual(@as(i64, 9), arr.items[1].integer);
+    try std.testing.expectEqual(@as(i64, 3), arr.items[2].integer);
+    try std.testing.expect(arr.items[3] == .nil);
+    try std.testing.expectEqual(@as(i64, 5), arr.items[4].integer);
+}
+
+test "acceptance: push, <<, pop, shift, unshift mutate the shared list" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = arena_impl.allocator();
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // arr = [2]; arr.push(3); arr << 4; arr.unshift(1)
+    _ = try eval(ast.makeLocalVarWrite(arena, "arr", ast.makeArray(arena, oneNode(arena, ast.makeInteger(arena, 2)))), &env, alloc, &w);
+    const push_args = arena.alloc(ast.Node, 1);
+    push_args[0] = ast.makeInteger(arena, 3);
+    _ = try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "push", push_args, null), &env, alloc, &w);
+    _ = try eval(ast.makeBinary(arena, .lshift, ast.makeLocalVarRead(arena, "arr"), ast.makeInteger(arena, 4)), &env, alloc, &w);
+    const unshift_args = arena.alloc(ast.Node, 1);
+    unshift_args[0] = ast.makeInteger(arena, 1);
+    _ = try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "unshift", unshift_args, null), &env, alloc, &w);
+
+    // alias = arr; alias.push(5) — mutation is visible through the alias.
+    _ = try eval(ast.makeLocalVarWrite(arena, "alias", ast.makeLocalVarRead(arena, "arr")), &env, alloc, &w);
+    const alias_args = arena.alloc(ast.Node, 1);
+    alias_args[0] = ast.makeInteger(arena, 5);
+    _ = try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "alias"), "push", alias_args, null), &env, alloc, &w);
+
+    const arr = env.get("arr").?.array;
+    try std.testing.expectEqual(@as(usize, 5), arr.items.len);
+    for (arr.items, 0..) |item, i| {
+        try std.testing.expectEqual(@as(i64, @intCast(i + 1)), item.integer);
+    }
+
+    // arr.pop / arr.shift
+    const popped = try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "pop", &.{}, null), &env, alloc, &w);
+    try std.testing.expectEqual(@as(i64, 5), popped.integer);
+    const shifted = try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "shift", &.{}, null), &env, alloc, &w);
+    try std.testing.expectEqual(@as(i64, 1), shifted.integer);
+    try std.testing.expectEqual(@as(usize, 3), arr.items.len);
+}
+
+test "acceptance: map, select, and reduce iterate with a block" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = arena_impl.allocator();
+
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    // arr = [1, 2, 3, 4]
+    const elements = arena.alloc(ast.Node, 4);
+    for (elements, 0..) |*el, i| el.* = ast.makeInteger(arena, @intCast(i + 1));
+    _ = try eval(ast.makeLocalVarWrite(arena, "arr", ast.makeArray(arena, elements)), &env, alloc, &w);
+
+    // arr.map { |n| n * 2 }
+    const map_params = arena.alloc(ast.ParameterNode, 1);
+    map_params[0] = .{ .loc = ast.Location.none(), .name = "n", .default_value = null, .kind = .positional };
+    const map_block = ast.makeBlock(arena, map_params, ast.makeBinary(arena, .mul, ast.makeLocalVarRead(arena, "n"), ast.makeInteger(arena, 2)));
+    const mapped = try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "map", &.{}, map_block), &env, alloc, &w);
+    try std.testing.expectEqual(@as(usize, 4), mapped.array.items.len);
+    for (mapped.array.items, 0..) |item, i| {
+        try std.testing.expectEqual(@as(i64, @intCast((i + 1) * 2)), item.integer);
+    }
+
+    // arr.select { |n| n > 2 }
+    const gt_params = arena.alloc(ast.ParameterNode, 1);
+    gt_params[0] = .{ .loc = ast.Location.none(), .name = "n", .default_value = null, .kind = .positional };
+    const gt_block = ast.makeBlock(arena, gt_params, ast.makeBinary(arena, .gt, ast.makeLocalVarRead(arena, "n"), ast.makeInteger(arena, 2)));
+    const selected = try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "select", &.{}, gt_block), &env, alloc, &w);
+    try std.testing.expectEqual(@as(usize, 2), selected.array.items.len);
+    try std.testing.expectEqual(@as(i64, 3), selected.array.items[0].integer);
+    try std.testing.expectEqual(@as(i64, 4), selected.array.items[1].integer);
+
+    // arr.reduce(0) { |acc, n| acc + n }
+    const reduce_params = arena.alloc(ast.ParameterNode, 2);
+    reduce_params[0] = .{ .loc = ast.Location.none(), .name = "acc", .default_value = null, .kind = .positional };
+    reduce_params[1] = .{ .loc = ast.Location.none(), .name = "n", .default_value = null, .kind = .positional };
+    const reduce_block = ast.makeBlock(arena, reduce_params, ast.makeBinary(arena, .add, ast.makeLocalVarRead(arena, "acc"), ast.makeLocalVarRead(arena, "n")));
+    const sum_args = arena.alloc(ast.Node, 1);
+    sum_args[0] = ast.makeInteger(arena, 0);
+    const sum = try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "reduce", sum_args, reduce_block), &env, alloc, &w);
+    try std.testing.expectEqual(@as(i64, 10), sum.integer);
 }
