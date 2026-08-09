@@ -644,10 +644,16 @@ fn translateCallNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const call = @as(*prism.pm_call_node_t, @ptrCast(@alignCast(node)));
     var message = prism.slice(ctx.source, call.message_loc);
 
-    // Attribute writes (`recv.attr = value`, `self.attr = value`) are CallNodes
-    // whose `message_loc` covers just the read name while `equal_loc` marks the
-    // `=`. Append it so the call resolves to the `attr=` setter method.
-    if (call.equal_loc.length > 0) {
+    // Index reads/writes (`recv[i]`, `recv[i] = value`) arrive with a
+    // `message_loc` spanning the bracketed index (e.g. `[i]`); normalize to
+    // the `[]` / `[]=` method names and let the arguments carry the index.
+    if (message.len > 0 and message[0] == '[') {
+        message = if (call.equal_loc.length > 0) "[]=" else "[]";
+    } else if (call.equal_loc.length > 0) {
+        // Attribute writes (`recv.attr = value`, `self.attr = value`) are
+        // CallNodes whose `message_loc` covers just the read name while
+        // `equal_loc` marks the `=`. Append it so the call resolves to the
+        // `attr=` setter method.
         const buf = ctx.arena.alloc(u8, message.len + 1);
         @memcpy(buf[0..message.len], message);
         buf[message.len] = '=';
