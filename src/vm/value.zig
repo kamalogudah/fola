@@ -88,6 +88,16 @@ pub const BuiltinFunction = *const fn (allocator: std.mem.Allocator, args: []con
 /// matching Ruby.
 pub const Array = std.ArrayList(Value);
 
+/// Heap-allocated hash map storage. Hashes are reference types: a `*Hash`
+/// is shared by every `Value` copy that mentions it, so in-place mutation
+/// (`[]=`, `delete`, `clear`, `merge!`, …) is visible through all aliases,
+/// matching Ruby. Keys are stored as type-preserving encoded byte strings
+/// (see `hash.zig`) and `StringArrayHashMap` preserves insertion order, like
+/// Ruby's `Hash`.
+pub const Hash = struct {
+    entries: std.StringArrayHashMapUnmanaged(Value) = .empty,
+};
+
 pub const Value = union(enum) {
     integer: i64,
     float: f64,
@@ -96,7 +106,7 @@ pub const Value = union(enum) {
     boolean: bool,
     nil,
     array: *Array,
-    hash: std.StringHashMapUnmanaged(Value),
+    hash: *Hash,
     object: *Object,
     class: *Class,
     function: *UserFunction,
@@ -385,7 +395,10 @@ pub const Value = union(enum) {
                 .array => |b| a == b,
                 else => false,
             },
-            .hash => false,
+            .hash => |a| switch (other) {
+                .hash => |b| a == b,
+                else => false,
+            },
         };
     }
 
@@ -413,13 +426,14 @@ pub const Value = union(enum) {
 
 test "isTruthy: only false and nil are falsy" {
     var list: Array = .empty;
+    var hash: Hash = .{};
     try std.testing.expect(!(Value{ .boolean = false }).isTruthy());
     try std.testing.expect(!(Value{ .nil = {} }).isTruthy());
     try std.testing.expect((Value{ .boolean = true }).isTruthy());
     try std.testing.expect((Value{ .integer = 0 }).isTruthy());
     try std.testing.expect((Value{ .string = "" }).isTruthy());
     try std.testing.expect((Value{ .array = &list }).isTruthy());
-    try std.testing.expect((Value{ .hash = .empty }).isTruthy());
+    try std.testing.expect((Value{ .hash = &hash }).isTruthy());
 }
 
 test "typeName: all variants" {
@@ -440,9 +454,10 @@ test "typeName: all variants" {
     try std.testing.expectEqualStrings("Symbol", (Value{ .symbol = "s" }).typeName());
     try std.testing.expectEqualStrings("Boolean", (Value{ .boolean = true }).typeName());
     var list: Array = .empty;
+    var hash: Hash = .{};
     try std.testing.expectEqualStrings("NilClass", (Value{ .nil = {} }).typeName());
     try std.testing.expectEqualStrings("Array", (Value{ .array = &list }).typeName());
-    try std.testing.expectEqualStrings("Hash", (Value{ .hash = .empty }).typeName());
+    try std.testing.expectEqualStrings("Hash", (Value{ .hash = &hash }).typeName());
     try std.testing.expectEqualStrings("Widget", (Value{ .object = &object }).typeName());
     try std.testing.expectEqualStrings("Class", (Value{ .class = &class }).typeName());
     try std.testing.expectEqualStrings("Proc", (Value{ .function = &func }).typeName());

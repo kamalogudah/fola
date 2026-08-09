@@ -19,6 +19,9 @@ pub const env = @import("vm/env.zig");
 /// Pure Array operations backing the Array builtin methods.
 pub const array = @import("vm/array.zig");
 
+/// Pure Hash operations backing the Hash builtin methods.
+pub const hash = @import("vm/hash.zig");
+
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
 
@@ -1213,6 +1216,196 @@ test "e2e: Week 8 milestone — select/map/join chaining" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings(
         "9, 16, 25\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+//------------------------------------------------------------------------------
+// Standard Types & Operations: Hashes
+//
+// Hash values share the same reference-semantics story as arrays: the backing
+// map is heap-allocated and shared by `Value` copies, and the runtime arena
+// (freed by the caller) reclaims it in one shot.
+//------------------------------------------------------------------------------
+
+test "e2e: hash literals, indexing, and element assignment" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {a: 1, "b" => 2}
+        \\puts h[:a]
+        \\puts h["b"]
+        \\puts h[:z]
+        \\h[:c] = 3
+        \\puts h[:c]
+        \\h["b"] = 20
+        \\puts h["b"]
+        \\puts h.length
+        \\puts h.size
+        \\puts h.empty?
+        \\e = {}
+        \\puts e.empty?
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "1\n2\n\n3\n20\n3\n3\nfalse\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash keys, values, to_a, to_h, and each family with blocks" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {a: 1, b: 2}
+        \\puts h.keys
+        \\puts h.values
+        \\puts h.to_a
+        \\puts h.keys.length
+        \\puts h.to_h.length
+        \\out = []
+        \\h.each { |k, v| out.push(k); out.push(v) }
+        \\puts out
+        \\ks = []
+        \\h.each_key { |k| ks.push(k) }
+        \\puts ks
+        \\vs = []
+        \\h.each_value { |v| vs.push(v) }
+        \\puts vs
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[:a, :b]\n[1, 2]\n[[:a, 1], [:b, 2]]\n2\n2\n[:a, 1, :b, 2]\n[:a, :b]\n[1, 2]\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash has_key?, has_value?, and delete" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {a: 1, b: 2}
+        \\puts h.has_key?(:a)
+        \\puts h.has_key?(:z)
+        \\puts h.key?(:b)
+        \\puts h.has_value?(1)
+        \\puts h.has_value?(9)
+        \\puts h.value?(2)
+        \\puts h.delete(:a)
+        \\puts h.delete(:z)
+        \\puts h
+        \\puts h.length
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nfalse\ntrue\ntrue\nfalse\ntrue\n1\n\n{:b=>2}\n1\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash merge, merge!, and clear" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\a = {x: 1, y: 2}
+        \\b = {y: 20, z: 3}
+        \\puts a.merge(b)
+        \\puts a
+        \\puts a.merge({x: 9}, {w: 4})
+        \\puts a.merge(b) { |k, old, new| old + new }
+        \\puts a.merge!(b)
+        \\puts a
+        \\puts a.merge!({y: 100}) { |k, old, new| old + new }
+        \\puts a
+        \\a.clear
+        \\puts a
+        \\puts a.empty?
+        \\puts a.length
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "{:x=>1, :y=>20, :z=>3}\n{:x=>1, :y=>2}\n{:x=>9, :y=>2, :w=>4}\n{:x=>1, :y=>22, :z=>3}\n{:x=>1, :y=>20, :z=>3}\n{:x=>1, :y=>20, :z=>3}\n{:x=>1, :y=>120, :z=>3}\n{:x=>1, :y=>120, :z=>3}\n{}\ntrue\n0\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash fetch with defaults and block fallback" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {a: 1}
+        \\puts h.fetch(:a)
+        \\puts h.fetch(:z, 99)
+        \\puts h.fetch(:z, 100) { |k| k }
+        \\puts h.fetch(:z) { |k| k }
+        \\puts h.fetch("a", 7)
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "1\n99\nz\nz\n7\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash dig descends nested hashes, missing steps are nil" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {a: {b: {c: 42}}}
+        \\puts h.dig(:a, :b, :c)
+        \\puts h.dig(:a, :b)
+        \\puts h.dig(:a, :b, :nope)
+        \\puts h.dig(:a, :nope)
+        \\puts h.dig(:nope, :b)
+        \\puts h
+        \\nested = {a: {b: 1}, c: [1, 2]}
+        \\puts nested
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "42\n{:c=>42}\n\n\n\n{:a=>{:b=>{:c=>42}}}\n{:a=>{:b=>1}, :c=>[1, 2]}\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash iteration accumulation and combined methods" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {b: 2, a: 1, c: 3}
+        \\out = []
+        \\h.each { |k, v| out.push(v) }
+        \\puts out
+        \\puts out.reduce(0) { |acc, v| acc + v }
+        \\puts h.keys.length + h.values.length
+        \\puts h.merge({d: 4}).length
+        \\puts h.has_key?(:a)
+        \\puts h.has_value?(3)
+        \\
+    ;
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[2, 1, 3]\n6\n6\n4\ntrue\ntrue\n",
         try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
     );
 }

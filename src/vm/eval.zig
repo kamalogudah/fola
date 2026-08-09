@@ -20,6 +20,7 @@ const std = @import("std");
 const ast = @import("ast");
 const value = @import("value.zig");
 const array = @import("array.zig");
+const hash = @import("hash.zig");
 const env_mod = @import("env.zig");
 
 const Value = value.Value;
@@ -33,6 +34,7 @@ pub const EvalError = error{
     UnknownMethod,
     ArgumentError,
     IndexError,
+    KeyError,
     NoBlockGiven,
     UnsupportedNode,
     OutOfMemory,
@@ -82,6 +84,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .binary => |n| evalBinary(n, env, allocator, writer),
         .call => |n| evalCall(n, env, allocator, writer),
         .array_literal => |n| evalArrayLiteral(n, env, allocator, writer),
+        .hash_literal => |n| evalHashLiteral(n, env, allocator, writer),
 
         .if_node => |n| evalIf(n, env, allocator, writer),
         .unless_node => |n| evalUnless(n, env, allocator, writer),
@@ -115,6 +118,20 @@ fn evalArrayLiteral(n: *ast.ArrayLiteralNode, env: *Environment, allocator: std.
         list.append(allocator, val) catch return error.OutOfMemory;
     }
     return .{ .array = list };
+}
+
+/// Evaluate a hash literal (e.g. `{a: 1, "b" => 2}`): a fresh heap-allocated
+/// `value.Hash` holding each key/value pair's evaluated values. Keys must be
+/// scalar runtime values (symbol, string, integer, float, boolean, nil);
+/// anything else (e.g. an array or hash key) is a `TypeMismatch`.
+fn evalHashLiteral(n: *ast.HashLiteralNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const table = hash.create(allocator) catch return error.OutOfMemory;
+    for (n.elements) |pair| {
+        const key = try eval(pair.key, env, allocator, writer);
+        const val = try eval(pair.value, env, allocator, writer);
+        _ = hash.set(table, allocator, key, val) catch |err| return mapHashError(err);
+    }
+    return .{ .hash = table };
 }
 
 fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -444,6 +461,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
         },
         .array => |list| return evalArrayCall(list, n, block, env, allocator, writer),
+        .hash => |table| return evalHashCall(table, n, block, env, allocator, writer),
         else => return error.UnknownMethod,
     }
 }
@@ -803,6 +821,258 @@ fn sortWithBlock(items: []Value, closure: *value.Closure, allocator: std.mem.All
     }
 }
 
+//------------------------------------------------------------------------------
+// Hash builtins
+//------------------------------------------------------------------------------
+
+/// The Hash builtin methods, dispatched by `evalHashCall`. Together these are
+/// the 20 core Hash methods (see `fola_plan.md` Week 8).
+const HashMethod = enum {
+    index_read, // []
+    index_write, // []=
+    keys,
+    values,
+    each,
+    each_key,
+    each_value,
+    has_key, // has_key? / key?
+    has_value, // has_value? / value?
+    delete,
+    clear,
+    merge,
+    merge_in_place, // merge!
+    to_a,
+    to_h,
+    length, // length / size
+    empty, // empty?
+    fetch,
+    dig,
+};
+
+fn hashMethod(name: []const u8) ?HashMethod {
+    const map = .{
+        .{ "[]", HashMethod.index_read },
+        .{ "[]=", HashMethod.index_write },
+        .{ "keys", HashMethod.keys },
+        .{ "values", HashMethod.values },
+        .{ "each", HashMethod.each },
+        .{ "each_key", HashMethod.each_key },
+        .{ "each_value", HashMethod.each_value },
+        .{ "has_key?", HashMethod.has_key },
+        .{ "key?", HashMethod.has_key },
+        .{ "has_value?", HashMethod.has_value },
+        .{ "value?", HashMethod.has_value },
+        .{ "delete", HashMethod.delete },
+        .{ "clear", HashMethod.clear },
+        .{ "merge", HashMethod.merge },
+        .{ "merge!", HashMethod.merge_in_place },
+        .{ "to_a", HashMethod.to_a },
+        .{ "to_h", HashMethod.to_h },
+        .{ "length", HashMethod.length },
+        .{ "size", HashMethod.length },
+        .{ "empty?", HashMethod.empty },
+        .{ "fetch", HashMethod.fetch },
+        .{ "dig", HashMethod.dig },
+    };
+    inline for (map) |entry| {
+        if (std.mem.eql(u8, name, entry[0])) return entry[1];
+    }
+    return null;
+}
+
+/// Translate a helper error from `hash.zig` (`hash.Error`) into the
+/// evaluator's `EvalError` so it can propagate to the caller.
+fn mapHashError(err: hash.Error) EvalError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TypeMismatch => error.TypeMismatch,
+        error.ArgumentError => error.ArgumentError,
+        error.KeyError => error.KeyError,
+        error.IndexError => error.IndexError,
+    };
+}
+
+/// Dispatch a Hash builtin method call (`h[:key]`, `h.keys`, `h.each { … }`,
+/// `h.merge(other)`, …). Mutating methods (`[]=`, `delete`, `clear`, `merge!`)
+/// operate on the shared backing map in place — visible through every alias,
+/// matching Ruby. Pure operations (`keys`, `values`, `merge`, `to_a`, …)
+/// return freshly allocated values. Blocks arrive as closures captured at the
+/// call site and are invoked per entry via `invokeClosureValues`.
+fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const method = hashMethod(n.method) orelse return error.UnknownMethod;
+    switch (method) {
+        .index_read => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const key = try eval(n.args[0], env, allocator, writer);
+            const val = hash.get(table, allocator, key) catch |err| return mapHashError(err);
+            return val orelse .{ .nil = {} };
+        },
+        .index_write => {
+            if (n.args.len != 2) return error.ArgumentError;
+            const key = try eval(n.args[0], env, allocator, writer);
+            const val = try eval(n.args[1], env, allocator, writer);
+            return hash.set(table, allocator, key, val) catch |err| return mapHashError(err);
+        },
+        .keys => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .array = hash.keys(allocator, table) catch return error.OutOfMemory };
+        },
+        .values => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .array = hash.values(allocator, table) catch return error.OutOfMemory };
+        },
+        .each => {
+            const b = block orelse return error.NoBlockGiven;
+            for (table.entries.keys(), table.entries.values()) |encoded, val| {
+                _ = try invokeClosureValues(b, &.{ hash.decodeKey(encoded), val }, allocator, writer);
+            }
+            return .{ .hash = table };
+        },
+        .each_key => {
+            const b = block orelse return error.NoBlockGiven;
+            for (table.entries.keys()) |encoded| {
+                _ = try invokeClosureValues(b, &.{hash.decodeKey(encoded)}, allocator, writer);
+            }
+            return .{ .hash = table };
+        },
+        .each_value => {
+            const b = block orelse return error.NoBlockGiven;
+            for (table.entries.values()) |val| {
+                _ = try invokeClosureValues(b, &.{val}, allocator, writer);
+            }
+            return .{ .hash = table };
+        },
+        .has_key => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const key = try eval(n.args[0], env, allocator, writer);
+            return .{ .boolean = hash.hasKey(table, allocator, key) catch |err| return mapHashError(err) };
+        },
+        .has_value => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const needle = try eval(n.args[0], env, allocator, writer);
+            return .{ .boolean = hash.hasValue(table, needle) };
+        },
+        .delete => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const key = try eval(n.args[0], env, allocator, writer);
+            const val = hash.delete(table, allocator, key) catch |err| return mapHashError(err);
+            return val orelse .{ .nil = {} };
+        },
+        .clear => {
+            if (n.args.len != 0) return error.ArgumentError;
+            hash.clear(table, allocator);
+            return .{ .hash = table };
+        },
+        .merge => {
+            if (n.args.len == 0) return error.ArgumentError;
+            if (block) |b| {
+                if (n.args.len != 1) return error.ArgumentError;
+                return hashMergeWithBlock(table, n.args[0], b, env, allocator, writer);
+            }
+            var result: ?*value.Hash = null;
+            for (n.args) |arg_node| {
+                const other = switch (try eval(arg_node, env, allocator, writer)) {
+                    .hash => |t| t,
+                    else => return error.TypeMismatch,
+                };
+                if (result) |r| {
+                    result = hash.merge(allocator, r, other) catch return error.OutOfMemory;
+                } else {
+                    result = hash.merge(allocator, table, other) catch return error.OutOfMemory;
+                }
+            }
+            return .{ .hash = result.? };
+        },
+        .merge_in_place => {
+            if (n.args.len == 0) return error.ArgumentError;
+            if (block) |b| {
+                if (n.args.len != 1) return error.ArgumentError;
+                try hashMergeInPlaceWithBlock(table, n.args[0], b, env, allocator, writer);
+                return .{ .hash = table };
+            }
+            for (n.args) |arg_node| {
+                const other = switch (try eval(arg_node, env, allocator, writer)) {
+                    .hash => |t| t,
+                    else => return error.TypeMismatch,
+                };
+                hash.mergeInPlace(table, allocator, other) catch return error.OutOfMemory;
+            }
+            return .{ .hash = table };
+        },
+        .to_a => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .array = hash.toArray(allocator, table) catch return error.OutOfMemory };
+        },
+        .to_h => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .hash = table };
+        },
+        .length => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .integer = @intCast(hash.length(table)) };
+        },
+        .empty => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = hash.isEmpty(table) };
+        },
+        .fetch => {
+            if (n.args.len == 0 or n.args.len > 2) return error.ArgumentError;
+            const key = try eval(n.args[0], env, allocator, writer);
+            const found = hash.get(table, allocator, key) catch |err| return mapHashError(err);
+            if (found) |f| return f;
+            if (block) |b| return invokeClosureValues(b, &.{key}, allocator, writer);
+            if (n.args.len == 2) return try eval(n.args[1], env, allocator, writer);
+            return hash.fetch(table, allocator, key) catch |err| return mapHashError(err);
+        },
+        .dig => {
+            if (n.args.len == 0) return error.ArgumentError;
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            const val = hash.dig(allocator, table, args) catch |err| return mapHashError(err);
+            return val orelse .{ .nil = {} };
+        },
+    }
+}
+
+/// `hash.merge(other) { |key, old, new| … }`: combine the two hashes with a
+/// block that resolves conflicts (the block's result becomes the merged
+/// value). Neither input is modified.
+fn hashMergeWithBlock(table: *value.Hash, other_node: ast.Node, b: *value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const other = switch (try eval(other_node, env, allocator, writer)) {
+        .hash => |t| t,
+        else => return error.TypeMismatch,
+    };
+    const result = hash.create(allocator) catch return error.OutOfMemory;
+    var it = table.entries.iterator();
+    while (it.next()) |entry| {
+        _ = hash.set(result, allocator, hash.decodeKey(entry.key_ptr.*), entry.value_ptr.*) catch |err| return mapHashError(err);
+    }
+    var other_it = other.entries.iterator();
+    while (other_it.next()) |entry| {
+        const key = hash.decodeKey(entry.key_ptr.*);
+        const oldval = hash.get(result, allocator, key) catch |err| return mapHashError(err);
+        const merged = if (oldval) |o| try invokeClosureValues(b, &.{ key, o, entry.value_ptr.* }, allocator, writer) else entry.value_ptr.*;
+        _ = hash.set(result, allocator, key, merged) catch |err| return mapHashError(err);
+    }
+    return .{ .hash = result };
+}
+
+/// `hash.merge!(other) { |key, old, new| … }`: merge `other` into this hash in
+/// place, using the block to resolve conflicts.
+fn hashMergeInPlaceWithBlock(table: *value.Hash, other_node: ast.Node, b: *value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const other = switch (try eval(other_node, env, allocator, writer)) {
+        .hash => |t| t,
+        else => return error.TypeMismatch,
+    };
+    var other_it = other.entries.iterator();
+    while (other_it.next()) |entry| {
+        const key = hash.decodeKey(entry.key_ptr.*);
+        const oldval = hash.get(table, allocator, key) catch |err| return mapHashError(err);
+        const merged = if (oldval) |o| try invokeClosureValues(b, &.{ key, o, entry.value_ptr.* }, allocator, writer) else entry.value_ptr.*;
+        _ = hash.set(table, allocator, key, merged) catch |err| return mapHashError(err);
+    }
+}
+
 fn findSingletonMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
     var current: ?*value.Class = class_obj;
     while (current) |cls| {
@@ -1005,6 +1275,7 @@ fn writeValue(writer: *std.Io.Writer, val: Value) !void {
         .boolean => |v| try writer.writeAll(if (v) "true" else "false"),
         .nil => try writer.writeAll(""),
         .array => |list| try writeArrayValue(writer, list.items),
+        .hash => |table| try writeHashValue(writer, table),
         else => try writer.print("#<{s}>", .{val.typeName()}),
     }
 }
@@ -1027,8 +1298,26 @@ fn writeInspectValue(writer: *std.Io.Writer, val: Value) error{WriteFailed}!void
         .symbol => |v| try writer.print(":{s}", .{v}),
         .nil => try writer.writeAll("nil"),
         .array => |list| try writeArrayValue(writer, list.items),
+        .hash => |table| try writeHashValue(writer, table),
         else => try writeValue(writer, val),
     }
+}
+
+/// Ruby-style hash rendering for `puts`/`print` (e.g. `{:a=>1, "b"=>2}`):
+/// each key and value appears in `inspect` form, pairs joined with `=>`, in
+/// insertion order, with nested hashes/arrays rendered recursively.
+fn writeHashValue(writer: *std.Io.Writer, table: *value.Hash) error{WriteFailed}!void {
+    try writer.writeAll("{");
+    var it = table.entries.iterator();
+    var first = true;
+    while (it.next()) |entry| {
+        if (!first) try writer.writeAll(", ");
+        first = false;
+        try writeInspectValue(writer, hash.decodeKey(entry.key_ptr.*));
+        try writer.writeAll("=>");
+        try writeInspectValue(writer, entry.value_ptr.*);
+    }
+    try writer.writeAll("}");
 }
 
 //------------------------------------------------------------------------------
