@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ElsifBranch helper struct for if/elsif chains
 - Doc-comment documenting the full AST type hierarchy
 - Builtin `Math` module with `Math.sqrt` (int and float arguments)
+- Hash type with 20 core methods: `[]`, `[]=`, `keys`, `values`, `each`,
+  `each_key`, `each_value`, `has_key?`, `has_value?`, `delete`, `clear`,
+  `merge`, `merge!`, `to_a`, `to_h`, `length`, `size`, `empty?`, `fetch`,
+  `dig` (see `src/vm/hash.zig` and the e2e tests in `src/root.zig`)
+- Hash literal evaluation (`{a: 1, "b" => 2}`) and `puts`/`print` hash
+  rendering in `inspect` form (e.g. `{:a=>1, "b"=>2}`)
 
 ### Changed
 - Renamed MethodCallNode to CallNode

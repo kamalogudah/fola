@@ -114,6 +114,7 @@ fn evalErrorMessage(err: eval_mod.EvalError) []const u8 {
         error.UnknownMethod => "undefined method",
         error.ArgumentError => "wrong number of arguments",
         error.IndexError => "index out of bounds",
+        error.KeyError => "key not found",
         error.NoBlockGiven => "no block given (yield)",
         error.UnsupportedNode => "unsupported syntax",
         error.OutOfMemory => "out of memory",
