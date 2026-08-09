@@ -21,6 +21,7 @@ const ast = @import("ast");
 const value = @import("value.zig");
 const array = @import("array.zig");
 const hash = @import("hash.zig");
+const string = @import("string.zig");
 const env_mod = @import("env.zig");
 
 const Value = value.Value;
@@ -141,7 +142,18 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
     return switch (n.op) {
         .add => left.add(right, allocator) catch |err| mapOpError(err),
         .sub => left.sub(right) catch |err| mapOpError(err),
-        .mul => left.mul(right) catch |err| mapOpError(err),
+        // `"ab" * count` repeats the string, matching Ruby; numeric operands
+        // stay multiplication.
+        .mul => blk: {
+            if (left == .string) {
+                const count = switch (right) {
+                    .integer => |v| v,
+                    else => return error.TypeMismatch,
+                };
+                break :blk Value{ .string = string.repeat(allocator, left.string, count) catch |err| return mapStringError(err) };
+            }
+            break :blk left.mul(right) catch |err| mapOpError(err);
+        },
         .div => left.div(right) catch |err| mapOpError(err),
         .mod => left.mod(right) catch |err| mapOpError(err),
         .pow => left.pow(right) catch |err| mapOpError(err),
@@ -149,11 +161,19 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
         .bitwise_or => left.bitwiseOr(right) catch |err| mapOpError(err),
         .bitwise_xor => left.bitwiseXor(right) catch |err| mapOpError(err),
         // `array << value` appends in place and evaluates to the array,
-        // matching Ruby; integer `<<` stays a bitwise shift.
+        // matching Ruby; integer `<<` stays a bitwise shift; `string << s`
+        // appends (immutably, returning a fresh buffer).
         .lshift => blk: {
             if (left == .array) {
                 left.array.append(allocator, right) catch return error.OutOfMemory;
                 break :blk left;
+            }
+            if (left == .string) {
+                const suffix = switch (right) {
+                    .string => |v| v,
+                    else => return error.TypeMismatch,
+                };
+                break :blk Value{ .string = string.concat(allocator, left.string, suffix) catch |err| return mapStringError(err) };
             }
             break :blk left.lshift(right) catch |err| mapOpError(err);
         },
@@ -462,6 +482,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
         },
         .array => |list| return evalArrayCall(list, n, block, env, allocator, writer),
         .hash => |table| return evalHashCall(table, n, block, env, allocator, writer),
+        .string => |s| return evalStringCall(s, n, block, env, allocator, writer),
         else => return error.UnknownMethod,
     }
 }
@@ -1071,6 +1092,305 @@ fn hashMergeInPlaceWithBlock(table: *value.Hash, other_node: ast.Node, b: *value
         const merged = if (oldval) |o| try invokeClosureValues(b, &.{ key, o, entry.value_ptr.* }, allocator, writer) else entry.value_ptr.*;
         _ = hash.set(table, allocator, key, merged) catch |err| return mapHashError(err);
     }
+}
+
+//------------------------------------------------------------------------------
+// String builtins
+//------------------------------------------------------------------------------
+
+/// The String builtin methods, dispatched by `evalStringCall`. Together these
+/// are the 25 core String methods (see `fola_plan.md` Week 8). Strings are
+/// immutable `[]const u8` slices, so every transforming method allocates a
+/// fresh buffer; the `strip` family and `[]` reads return sub-slices.
+const StringMethod = enum {
+    index_read, // []
+    index_write, // []=
+    length, // length / size
+    empty, // empty?
+    upcase,
+    downcase,
+    capitalize,
+    strip,
+    lstrip,
+    rstrip,
+    split,
+    includes, // include?
+    starts_with, // start_with?
+    ends_with, // end_with?
+    gsub,
+    sub,
+    reverse,
+    to_i,
+    to_f,
+    to_s,
+    inspect,
+    intern,
+};
+
+fn stringMethod(name: []const u8) ?StringMethod {
+    const map = .{
+        .{ "[]", StringMethod.index_read },
+        .{ "[]=", StringMethod.index_write },
+        .{ "length", StringMethod.length },
+        .{ "size", StringMethod.length },
+        .{ "empty?", StringMethod.empty },
+        .{ "upcase", StringMethod.upcase },
+        .{ "downcase", StringMethod.downcase },
+        .{ "capitalize", StringMethod.capitalize },
+        .{ "strip", StringMethod.strip },
+        .{ "lstrip", StringMethod.lstrip },
+        .{ "rstrip", StringMethod.rstrip },
+        .{ "split", StringMethod.split },
+        .{ "include?", StringMethod.includes },
+        .{ "start_with?", StringMethod.starts_with },
+        .{ "end_with?", StringMethod.ends_with },
+        .{ "gsub", StringMethod.gsub },
+        .{ "sub", StringMethod.sub },
+        .{ "reverse", StringMethod.reverse },
+        .{ "to_i", StringMethod.to_i },
+        .{ "to_f", StringMethod.to_f },
+        .{ "to_s", StringMethod.to_s },
+        .{ "inspect", StringMethod.inspect },
+        .{ "intern", StringMethod.intern },
+    };
+    inline for (map) |entry| {
+        if (std.mem.eql(u8, name, entry[0])) return entry[1];
+    }
+    return null;
+}
+
+fn mapStringError(err: string.Error) EvalError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TypeMismatch => error.TypeMismatch,
+        error.ArgumentError => error.ArgumentError,
+        error.IndexError => error.IndexError,
+    };
+}
+
+/// Evaluate a string argument, or fail on a non-string value.
+fn evalStringArg(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]const u8 {
+    return switch (try eval(node, env, allocator, writer)) {
+        .string => |s| s,
+        else => error.TypeMismatch,
+    };
+}
+
+/// Dispatch a String builtin method call (`"abc".upcase`, `"a,b".split(",")`,
+/// `s[0]`, `s.gsub("o", "0") { … }`, …). Pure transforms allocate new
+/// buffers; `strip`/`lstrip`/`rstrip` and `[]` reads return sub-slices into
+/// the receiver; `gsub`/`sub` accept a string replacement or a block.
+fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const method = stringMethod(n.method) orelse return error.UnknownMethod;
+    switch (method) {
+        .index_read => {
+            if (n.args.len == 1) {
+                const index = try evalInt(n.args[0], env, allocator, writer);
+                const ch = string.charAt(s, index) orelse return .{ .nil = {} };
+                return .{ .string = ch };
+            }
+            if (n.args.len == 2) {
+                const start = try evalInt(n.args[0], env, allocator, writer);
+                const count = try evalInt(n.args[1], env, allocator, writer);
+                const region = string.slice(s, start, count) orelse return .{ .nil = {} };
+                return .{ .string = region };
+            }
+            return error.ArgumentError;
+        },
+        .index_write => {
+            // `s[i] = v` (2 args) or `s[start, len] = v` (3 args). The
+            // receiver is immutable, so the rebuilt string is discarded and
+            // the expression evaluates to the assigned value, matching Ruby.
+            if (n.args.len == 2) {
+                const index = try evalInt(n.args[0], env, allocator, writer);
+                const val = try evalStringArg(n.args[1], env, allocator, writer);
+                const buf = string.sliceSet(allocator, s, index, 1, val) catch |err| return mapStringError(err);
+                allocator.free(buf);
+                return .{ .string = val };
+            }
+            if (n.args.len == 3) {
+                const start = try evalInt(n.args[0], env, allocator, writer);
+                const count = try evalInt(n.args[1], env, allocator, writer);
+                const val = try evalStringArg(n.args[2], env, allocator, writer);
+                const buf = string.sliceSet(allocator, s, start, count, val) catch |err| return mapStringError(err);
+                allocator.free(buf);
+                return .{ .string = val };
+            }
+            return error.ArgumentError;
+        },
+        .length => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .integer = @intCast(string.length(s)) };
+        },
+        .empty => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = string.isEmpty(s) };
+        },
+        .upcase => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.upcase(allocator, s) catch return error.OutOfMemory };
+        },
+        .downcase => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.downcase(allocator, s) catch return error.OutOfMemory };
+        },
+        .capitalize => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.capitalize(allocator, s) catch return error.OutOfMemory };
+        },
+        .strip => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.strip(s) };
+        },
+        .lstrip => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.lstrip(s) };
+        },
+        .rstrip => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.rstrip(s) };
+        },
+        .split => {
+            if (n.args.len > 2) return error.ArgumentError;
+            var separator: ?[]const u8 = null;
+            if (n.args.len >= 1) {
+                separator = switch (try eval(n.args[0], env, allocator, writer)) {
+                    .string => |sep| sep,
+                    .nil => null,
+                    else => return error.TypeMismatch,
+                };
+            }
+            var limit: i64 = 0;
+            if (n.args.len == 2) {
+                limit = switch (try eval(n.args[1], env, allocator, writer)) {
+                    .integer => |v| v,
+                    else => return error.TypeMismatch,
+                };
+            }
+            const result = string.split(allocator, s, separator, limit) catch |err| return mapStringError(err);
+            return .{ .array = result };
+        },
+        .includes => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const needle = try evalStringArg(n.args[0], env, allocator, writer);
+            return .{ .boolean = string.includes(s, needle) };
+        },
+        .starts_with => {
+            // `"abc".start_with?` (no args) is `false`, matching Ruby.
+            if (n.args.len == 0) return .{ .boolean = false };
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            for (args) |a| {
+                const prefix = switch (a) {
+                    .string => |v| v,
+                    else => return error.TypeMismatch,
+                };
+                if (string.startsWith(s, prefix)) return .{ .boolean = true };
+            }
+            return .{ .boolean = false };
+        },
+        .ends_with => {
+            if (n.args.len == 0) return .{ .boolean = false };
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            for (args) |a| {
+                const suffix = switch (a) {
+                    .string => |v| v,
+                    else => return error.TypeMismatch,
+                };
+                if (string.endsWith(s, suffix)) return .{ .boolean = true };
+            }
+            return .{ .boolean = false };
+        },
+        .gsub => {
+            if (n.args.len == 0 or n.args.len > 2) return error.ArgumentError;
+            const pattern = try evalStringArg(n.args[0], env, allocator, writer);
+            if (block) |b| return gsubWithBlock(s, pattern, b, allocator, writer);
+            if (n.args.len != 2) return error.ArgumentError;
+            const replacement = try evalStringArg(n.args[1], env, allocator, writer);
+            const buf = string.gsub(allocator, s, pattern, replacement) catch |err| return mapStringError(err);
+            return .{ .string = buf };
+        },
+        .sub => {
+            if (n.args.len == 0 or n.args.len > 2) return error.ArgumentError;
+            const pattern = try evalStringArg(n.args[0], env, allocator, writer);
+            if (block) |b| return subWithBlock(s, pattern, b, allocator, writer);
+            if (n.args.len != 2) return error.ArgumentError;
+            const replacement = try evalStringArg(n.args[1], env, allocator, writer);
+            const buf = string.sub(allocator, s, pattern, replacement) catch |err| return mapStringError(err);
+            return .{ .string = buf };
+        },
+        .reverse => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.reverse(allocator, s) catch return error.OutOfMemory };
+        },
+        .to_i => {
+            if (n.args.len > 1) return error.ArgumentError;
+            var base: ?i64 = null;
+            if (n.args.len == 1) {
+                base = switch (try eval(n.args[0], env, allocator, writer)) {
+                    .integer => |v| v,
+                    else => return error.TypeMismatch,
+                };
+                if (base.? < 0 or base.? > 36) return error.ArgumentError;
+            }
+            return .{ .integer = string.toInt(s, base) };
+        },
+        .to_f => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .float = string.toFloat(s) };
+        },
+        .to_s => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = s };
+        },
+        .inspect => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.inspect(allocator, s) catch return error.OutOfMemory };
+        },
+        .intern => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .symbol = s };
+        },
+    }
+}
+
+/// `s.gsub(pattern) { |m| … }`: replace every occurrence of the literal
+/// `pattern` with the block's (string) result.
+fn gsubWithBlock(s: []const u8, pattern: []const u8, b: *value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (pattern.len == 0) return error.ArgumentError;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, s, start, pattern)) |found| {
+        out.writer.writeAll(s[start..found]) catch return error.OutOfMemory;
+        const rep = try invokeClosureValues(b, &.{.{ .string = s[found .. found + pattern.len] }}, allocator, writer);
+        const rep_s: []const u8 = switch (rep) {
+            .string => |v| v,
+            else => return error.TypeMismatch,
+        };
+        out.writer.writeAll(rep_s) catch return error.OutOfMemory;
+        start = found + pattern.len;
+    }
+    out.writer.writeAll(s[start..]) catch return error.OutOfMemory;
+    const buf = out.toOwnedSlice() catch return error.OutOfMemory;
+    return .{ .string = buf };
+}
+
+/// `s.sub(pattern) { |m| … }`: replace only the first occurrence with the
+/// block's (string) result. No match leaves the receiver untouched.
+fn subWithBlock(s: []const u8, pattern: []const u8, b: *value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (pattern.len == 0) return error.ArgumentError;
+    const found = std.mem.indexOf(u8, s, pattern) orelse return .{ .string = s };
+    const rep = try invokeClosureValues(b, &.{.{ .string = s[found .. found + pattern.len] }}, allocator, writer);
+    const rep_s: []const u8 = switch (rep) {
+        .string => |v| v,
+        else => return error.TypeMismatch,
+    };
+    const buf = try allocator.alloc(u8, s.len - pattern.len + rep_s.len);
+    @memcpy(buf[0..found], s[0..found]);
+    @memcpy(buf[found .. found + rep_s.len], rep_s);
+    @memcpy(buf[found + rep_s.len ..], s[found + pattern.len ..]);
+    return .{ .string = buf };
 }
 
 fn findSingletonMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
@@ -2757,7 +3077,7 @@ test "eval: self.attr_reader with an explicit receiver installs a getter" {
     const new_args = arena.alloc(ast.Node, 1);
     new_args[0] = ast.makeInteger(arena, 7);
     const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Box"), "new", new_args, null);
-    const getter_call = ast.makeCall(arena, new_call, "value", &.{} , null);
+    const getter_call = ast.makeCall(arena, new_call, "value", &.{}, null);
 
     try std.testing.expectEqual(@as(i64, 7), (try eval(getter_call, &env, alloc, &w)).integer);
 }
