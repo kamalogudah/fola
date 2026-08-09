@@ -766,3 +766,111 @@ test "e2e: method resolution dispatches to the receiver's class" {
     _ = try eval.eval(fola_ast, &environment, gpa, &w);
     try std.testing.expectEqualStrings("alpha\nbeta\n", w.buffered());
 }
+
+//------------------------------------------------------------------------------
+// Objects & Classes — Part 2: inheritance and method resolution
+//------------------------------------------------------------------------------
+
+test "e2e: child method overrides an inherited method" {
+    const gpa = std.testing.allocator;
+    const source = "class Animal\n  def speak\n    \"some sound\"\n  end\nend\n" ++
+        "class Dog < Animal\n  def speak\n    \"woof\"\n  end\nend\n" ++
+        "dog = Dog.new\ndog.speak\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const result = try eval.eval(fola_ast, &environment, gpa, &w);
+
+    try std.testing.expectEqualStrings("woof", result.string);
+    const animal = environment.getConstant("Animal") orelse return error.TestUnexpectedResult;
+    const dog_class = environment.getConstant("Dog") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(dog_class.class.superclass == animal.class);
+}
+
+test "e2e: MRO selects nearest method and inherits initialize" {
+    const gpa = std.testing.allocator;
+    const source = "class Grandparent\n  def initialize(name)\n    @name = name\n  end\n" ++
+        "  def label\n    \"grandparent\"\n  end\nend\n" ++
+        "class Parent < Grandparent\n  def label\n    \"parent\"\n  end\nend\n" ++
+        "class Child < Parent\nend\nchild = Child.new(\"Rex\")\nchild.label\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    const result = try eval.eval(fola_ast, &environment, gpa, &w);
+
+    try std.testing.expectEqualStrings("parent", result.string);
+    const child = environment.get("child") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Rex", child.object.ivars.get("@name").?.string);
+}
+
+test "e2e: invalid superclass definitions report errors" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { source: []const u8, expected: eval.EvalError }{
+        .{ .source = "class Child < Missing\nend\n", .expected = error.UndefinedConstant },
+        .{ .source = "class Child < 1\nend\n", .expected = error.TypeMismatch },
+    };
+
+    for (cases) |case| {
+        var fola_ast_obj = ast.Ast.init(gpa);
+        defer fola_ast_obj.deinit();
+        const prism_arena = prism.pm_arena_new();
+        defer prism.pm_arena_free(prism_arena);
+        const root = prism.parse(prism_arena, case.source);
+        var trans = translator.Translator.init(gpa, &fola_ast_obj, case.source);
+        defer trans.deinit();
+        const fola_ast = translator.translate(&trans, root);
+        try std.testing.expect(!trans.hasErrors());
+
+        var environment = env.Environment.init(gpa, null);
+        defer environment.deinit();
+        var buf: [128]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try std.testing.expectError(case.expected, eval.eval(fola_ast, &environment, gpa, &w));
+        try std.testing.expect(environment.getConstant("Child") == null);
+    }
+}
+
+test "e2e: unknown method errors after exhausting inheritance chain" {
+    const gpa = std.testing.allocator;
+    const source = "class Parent\nend\nclass Child < Parent\nend\nChild.new.missing\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(gpa, null);
+    defer environment.deinit();
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try std.testing.expectError(error.UnknownMethod, eval.eval(fola_ast, &environment, gpa, &w));
+}
