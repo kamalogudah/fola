@@ -321,6 +321,13 @@ pub fn build(b: *std.Build) void {
     const string_tests = b.addTest(.{ .root_module = string_test_mod });
     const run_string_tests = b.addRunArtifact(string_tests);
 
+    const instructions_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/instructions.zig"),
+        .target = target,
+    });
+    const instructions_tests = b.addTest(.{ .root_module = instructions_test_mod });
+    const run_instructions_tests = b.addRunArtifact(instructions_tests);
+
     // A top level step for running all tests. dependOn can be called multiple
     // times and since the run steps do not depend on one another, this will
     // make them run in parallel.
@@ -336,6 +343,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_array_tests.step);
     test_step.dependOn(&run_hash_tests.step);
     test_step.dependOn(&run_string_tests.step);
+    test_step.dependOn(&run_instructions_tests.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
