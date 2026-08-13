@@ -123,13 +123,6 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
 
     return switch (n.op) {
         .add => left.add(right, allocator) catch |err| mapOpError(err),
-<<<<<<< Updated upstream
-        .sub => left.sub(right) catch |err| mapOpError(err),
-        .mul => left.mul(right) catch |err| mapOpError(err),
-        .div => left.div(right) catch |err| mapOpError(err),
-        .mod => left.mod(right) catch |err| mapOpError(err),
-        .pow => left.pow(right) catch |err| mapOpError(err),
-=======
         .sub => left.sub(right, allocator) catch |err| mapOpError(err),
         // `"ab" * count` repeats the string, matching Ruby; numeric operands
         // stay multiplication.
@@ -146,7 +139,6 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
         .div => left.div(right, allocator) catch |err| mapOpError(err),
         .mod => left.mod(right, allocator) catch |err| mapOpError(err),
         .pow => left.pow(right, allocator) catch |err| mapOpError(err),
->>>>>>> Stashed changes
         .bitwise_and => left.bitwiseAnd(right) catch |err| mapOpError(err),
         .bitwise_or => left.bitwiseOr(right) catch |err| mapOpError(err),
         .bitwise_xor => left.bitwiseXor(right) catch |err| mapOpError(err),
@@ -1028,12 +1020,8 @@ fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) 
         .symbol => |v| try writer.writeAll(v),
         .boolean => |v| try writer.writeAll(if (v) "true" else "false"),
         .nil => try writer.writeAll(""),
-<<<<<<< Updated upstream
-        .array => |list| try writeArrayValue(writer, list.items),
-=======
         .array => |list| try writeArrayValue(writer, list.items, allocator),
         .hash => |table| try writeHashValue(writer, table, allocator),
->>>>>>> Stashed changes
         else => try writer.print("#<{s}>", .{val.typeName()}),
     }
 }
@@ -1055,13 +1043,6 @@ fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allo
         .string => |v| try writer.print("\"{s}\"", .{v}),
         .symbol => |v| try writer.print(":{s}", .{v}),
         .nil => try writer.writeAll("nil"),
-<<<<<<< Updated upstream
-        .array => |list| try writeArrayValue(writer, list.items),
-        else => try writeValue(writer, val),
-    }
-}
-
-=======
         .array => |list| try writeArrayValue(writer, list.items, allocator),
         .hash => |table| try writeHashValue(writer, table, allocator),
         else => try writeValue(writer, val, allocator),
@@ -1085,7 +1066,6 @@ fn writeHashValue(writer: *std.Io.Writer, table: *value.Hash, allocator: std.mem
     try writer.writeAll("}");
 }
 
->>>>>>> Stashed changes
 //------------------------------------------------------------------------------
 // Tests
 //------------------------------------------------------------------------------
