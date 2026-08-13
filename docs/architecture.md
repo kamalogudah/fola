@@ -52,9 +52,10 @@ how the pieces fit together.
           |
           v
 +--------------------------------------------+
-| 5. Bytecode compiler     (planned)         |
-|    Emits a custom stack-based instruction  |
-|    set (40+ opcodes), then optimizes it.   |
+| 5. Bytecode compiler     (implemented)     |
+|    Lowers the Fola AST to a stack-based    |
+|    instruction set (43 opcodes) plus a     |
+|    constant pool, into a `Chunk`.          |
 +---------+----------------------------------+
           |
           v
@@ -62,8 +63,23 @@ how the pieces fit together.
 | 6. VM / runtime          (planned)         |
 |    Executes bytecode: mark-and-sweep GC,   |
 |    inline caches, FFI hooks, threading.    |
+|    Only a bare operand-stack primitive     |
+|    exists so far (no dispatch loop yet).   |
 +--------------------------------------------+
 ```
+
+Stage 5 in more detail: Prism source text is parsed and translated (stages
+1-3) into a Fola `ast.Node` tree, which `Compiler.compileProgram` (stage 5,
+`src/compiler/compiler.zig`) walks to emit bytes into a `Chunk` — a bytecode
+buffer (`chunk.code: []u8`) plus a deduplicated `ConstantPool`
+(`src/vm/constant_pool.zig`) of interned literals and method names. Each
+opcode's mnemonic and operand layout is defined once in
+`src/vm/instructions.zig` and consumed both by the compiler (to emit) and by
+`src/compiler/disassembler.zig` (to print `Chunk`s back out as human-readable
+text, e.g. `0000 push_const 0 ; 1`) — there is no separate optimizer pass.
+Stage 6 (the VM that actually executes a `Chunk`) has not been built yet;
+today the pipeline's output is verified by disassembling it back to text
+(see `src/compiler/e2e_test.zig` for source-text-to-disassembly-text tests).
 
 ### Stage status
 
@@ -74,8 +90,8 @@ how the pieces fit together.
 | 2. Translator | `src/compiler/translator.zig` | **Partial** — literals, variables, and control-flow structure translate; a handful of clauses (e.g. `rescue`/`ensure` details, `for` loop variables) are still simplified and fall back to `NoOp`/empty results. See [translation-pipeline.md](translation-pipeline.md) |
 | 3. Fola AST | `src/compiler/ast.zig` | **Implemented** — full node set, arena wrapper, pretty-printer |
 | 4. Type checker | `src/compiler/type_checker.zig` | Planned |
-| 5. Bytecode compiler | `src/compiler/bytecode.zig`, `compiler.zig`, `optimizer.zig` | Planned |
-| 6. VM / runtime | `src/vm/*` | Planned |
+| 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Implemented** — literals, binary/unary operators, local variables, method calls without blocks, and `if`/`unless`/`while` control flow; `def`/`class_def`/ivars/globals/blocks compile to `error.UnsupportedNode` for now |
+| 6. VM / runtime | `src/vm/stack.zig` (operand-stack primitive only) | Planned — no execution loop/dispatch yet |
 
 ---
 
@@ -195,10 +211,17 @@ fola/
 │       ├── ast.zig               # Fola AST node definitions + pretty-printer
 │       ├── translator.zig        # Prism AST -> Fola AST
 │       ├── type_checker.zig      # (planned)
-│       ├── bytecode.zig          # (planned)
-│       ├── compiler.zig          # (planned) AST -> bytecode
-│       └── optimizer.zig         # (planned)
-│   ├── vm/                       # (planned) VM core, values, objects, GC, frames
+│       ├── compiler.zig          # AST -> bytecode (Chunk, Compiler)
+│       ├── disassembler.zig      # Chunk -> human-readable text
+│       └── e2e_test.zig          # source text -> disassembly text tests
+│   ├── vm/                       # VM core: instruction set, constants,
+│   │                             # operand stack, runtime Value (execution
+│   │                             # loop, GC, frames still planned)
+│   │   ├── instructions.zig      # OpCode enum + operand layout (the ISA)
+│   │   ├── constant_pool.zig     # ConstantPool (interned literals/names)
+│   │   ├── stack.zig             # operand-stack primitive (no VM loop yet)
+│   │   ├── value.zig             # runtime Value tagged union
+│   │   └── eval.zig              # separate tree-walking interpreter (pre-existing, unrelated to the bytecode path)
 │   ├── stdlib/                   # (planned) Zig-implemented stdlib pieces
 │   ├── tools/                    # (planned) REPL, debugger, profiler
 │   └── util/                     # (planned) string interner, error reporter
@@ -240,17 +263,20 @@ vendor/prism/src/*.c
         |                   |                   |
         v                   v                   v
   fola module         fola CLI            test binaries
-  (src/root.zig)      (src/main.zig)      (per-module: root, main,
-        |             zig-out/bin/fola     prism, ast, translator)
+  (src/root.zig)      (src/main.zig)      (one per module, see below)
+        |             zig-out/bin/fola
         v
   libfola.a (static, for native embedding)
 ```
 
 - `zig build` — builds all three artifacts into `zig-out/`
 - `zig build run` — builds and runs the CLI (args after `--` are forwarded)
-- `zig build test` — runs five test binaries in parallel: the library module
-  tests, the CLI module tests, and one test binary each for `prism.zig`,
-  `ast.zig`, and `translator.zig`
+- `zig build test` — runs one test binary per module in parallel, including
+  the library and CLI modules, `prism.zig`, `ast.zig`, `translator.zig`, the
+  `vm/` modules (`value`, `env`, `eval`, `array`, `hash`, `string`,
+  `instructions`, `constant_pool`, `stack`), `compiler.zig`,
+  `disassembler.zig`, and `e2e_test.zig` (see `build.zig` for the full,
+  authoritative list)
 
 ---
 
