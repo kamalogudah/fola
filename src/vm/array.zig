@@ -145,19 +145,19 @@ pub fn flattenInto(dest: *List, allocator: std.mem.Allocator, items: []const Val
 pub fn join(allocator: std.mem.Allocator, items: []const Value, separator: []const u8) Error!Value {
     var out: std.Io.Writer.Allocating = .init(allocator);
     var first = true;
-    joinInto(&out.writer, items, separator, &first) catch return error.OutOfMemory;
+    joinInto(&out.writer, items, separator, &first, allocator) catch return error.OutOfMemory;
     const s = out.toOwnedSlice() catch return error.OutOfMemory;
     return .{ .string = s };
 }
 
-fn joinInto(writer: *std.Io.Writer, items: []const Value, separator: []const u8, first: *bool) error{WriteFailed}!void {
+fn joinInto(writer: *std.Io.Writer, items: []const Value, separator: []const u8, first: *bool, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
     for (items) |item| {
         switch (item) {
-            .array => |inner| try joinInto(writer, inner.items, separator, first),
+            .array => |inner| try joinInto(writer, inner.items, separator, first, allocator),
             else => {
                 if (!first.*) try writer.writeAll(separator);
                 first.* = false;
-                try writeToS(writer, item);
+                try writeToS(writer, item, allocator);
             },
         }
     }
@@ -188,9 +188,14 @@ pub fn split(allocator: std.mem.Allocator, items: []const Value, separator: Valu
 
 /// Render a scalar in `to_s` form (used by `join`): strings and symbols raw,
 /// `nil` empty, other values as `#<TypeName>`.
-pub fn writeToS(writer: *std.Io.Writer, val: Value) error{WriteFailed}!void {
+pub fn writeToS(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
     switch (val) {
         .integer => |v| try writer.print("{d}", .{v}),
+        .big_integer => |v| {
+            const s = v.managed.toString(allocator, 10, .lower) catch return error.OutOfMemory;
+            defer allocator.free(s);
+            try writer.writeAll(s);
+        },
         .float => |v| try writer.print("{d}", .{v}),
         .string => |v| try writer.writeAll(v),
         .symbol => |v| try writer.writeAll(v),
@@ -417,10 +422,10 @@ test "split: chunks between separators, trailing empties dropped" {
 test "writeToS: scalar rendering for join" {
     var buf: [64]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try writeToS(&w, .{ .integer = 42 });
-    try writeToS(&w, .{ .string = "ab" });
-    try writeToS(&w, .{ .symbol = "c" });
-    try writeToS(&w, .{ .boolean = true });
-    try writeToS(&w, .{ .nil = {} });
+    try writeToS(&w, .{ .integer = 42 }, std.testing.allocator);
+    try writeToS(&w, .{ .string = "ab" }, std.testing.allocator);
+    try writeToS(&w, .{ .symbol = "c" }, std.testing.allocator);
+    try writeToS(&w, .{ .boolean = true }, std.testing.allocator);
+    try writeToS(&w, .{ .nil = {} }, std.testing.allocator);
     try std.testing.expectEqualStrings("42abctrue", w.buffered());
 }

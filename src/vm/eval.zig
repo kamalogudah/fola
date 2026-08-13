@@ -141,7 +141,7 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
 
     return switch (n.op) {
         .add => left.add(right, allocator) catch |err| mapOpError(err),
-        .sub => left.sub(right) catch |err| mapOpError(err),
+        .sub => left.sub(right, allocator) catch |err| mapOpError(err),
         // `"ab" * count` repeats the string, matching Ruby; numeric operands
         // stay multiplication.
         .mul => blk: {
@@ -152,11 +152,11 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
                 };
                 break :blk Value{ .string = string.repeat(allocator, left.string, count) catch |err| return mapStringError(err) };
             }
-            break :blk left.mul(right) catch |err| mapOpError(err);
+            break :blk left.mul(right, allocator) catch |err| mapOpError(err);
         },
-        .div => left.div(right) catch |err| mapOpError(err),
-        .mod => left.mod(right) catch |err| mapOpError(err),
-        .pow => left.pow(right) catch |err| mapOpError(err),
+        .div => left.div(right, allocator) catch |err| mapOpError(err),
+        .mod => left.mod(right, allocator) catch |err| mapOpError(err),
+        .pow => left.pow(right, allocator) catch |err| mapOpError(err),
         .bitwise_and => left.bitwiseAnd(right) catch |err| mapOpError(err),
         .bitwise_or => left.bitwiseOr(right) catch |err| mapOpError(err),
         .bitwise_xor => left.bitwiseXor(right) catch |err| mapOpError(err),
@@ -402,7 +402,7 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
         }
         for (n.args) |arg_node| {
             const arg_val = try eval(arg_node, env, allocator, writer);
-            writeValue(writer, arg_val) catch return error.WriteFailed;
+            writeValue(writer, arg_val, allocator) catch return error.WriteFailed;
             if (newline) writer.writeAll("\n") catch return error.WriteFailed;
         }
         return .{ .nil = {} };
@@ -1586,16 +1586,21 @@ fn invokeClosureValues(closure: *value.Closure, args: []const Value, allocator: 
     return eval(closure.body, &block_env, allocator, writer);
 }
 
-fn writeValue(writer: *std.Io.Writer, val: Value) !void {
+fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) !void {
     switch (val) {
         .integer => |v| try writer.print("{d}", .{v}),
+        .big_integer => |v| {
+            const s = v.managed.toString(allocator, 10, .lower) catch return error.OutOfMemory;
+            defer allocator.free(s);
+            try writer.writeAll(s);
+        },
         .float => |v| try writer.print("{d}", .{v}),
         .string => |v| try writer.writeAll(v),
         .symbol => |v| try writer.writeAll(v),
         .boolean => |v| try writer.writeAll(if (v) "true" else "false"),
         .nil => try writer.writeAll(""),
-        .array => |list| try writeArrayValue(writer, list.items),
-        .hash => |table| try writeHashValue(writer, table),
+        .array => |list| try writeArrayValue(writer, list.items, allocator),
+        .hash => |table| try writeHashValue(writer, table, allocator),
         else => try writer.print("#<{s}>", .{val.typeName()}),
     }
 }
@@ -1603,39 +1608,39 @@ fn writeValue(writer: *std.Io.Writer, val: Value) !void {
 /// Ruby-style array rendering for `puts`/`print` (e.g. `[1, "a", nil]`):
 /// elements appear in `inspect` form — strings quoted, symbols
 /// colon-prefixed, `nil` spelled out, nested arrays recursive.
-fn writeArrayValue(writer: *std.Io.Writer, items: []const Value) error{WriteFailed}!void {
+fn writeArrayValue(writer: *std.Io.Writer, items: []const Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
     try writer.writeAll("[");
     for (items, 0..) |item, i| {
         if (i > 0) try writer.writeAll(", ");
-        try writeInspectValue(writer, item);
+        try writeInspectValue(writer, item, allocator);
     }
     try writer.writeAll("]");
 }
 
-fn writeInspectValue(writer: *std.Io.Writer, val: Value) error{WriteFailed}!void {
+fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
     switch (val) {
         .string => |v| try writer.print("\"{s}\"", .{v}),
         .symbol => |v| try writer.print(":{s}", .{v}),
         .nil => try writer.writeAll("nil"),
-        .array => |list| try writeArrayValue(writer, list.items),
-        .hash => |table| try writeHashValue(writer, table),
-        else => try writeValue(writer, val),
+        .array => |list| try writeArrayValue(writer, list.items, allocator),
+        .hash => |table| try writeHashValue(writer, table, allocator),
+        else => try writeValue(writer, val, allocator),
     }
 }
 
 /// Ruby-style hash rendering for `puts`/`print` (e.g. `{:a=>1, "b"=>2}`):
 /// each key and value appears in `inspect` form, pairs joined with `=>`, in
-/// insertion order, with nested hashes/arrays rendered recursively.
-fn writeHashValue(writer: *std.Io.Writer, table: *value.Hash) error{WriteFailed}!void {
+/// insertion order, with nested hashes/arrays rendering recursively.
+fn writeHashValue(writer: *std.Io.Writer, table: *value.Hash, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
     try writer.writeAll("{");
     var it = table.entries.iterator();
     var first = true;
     while (it.next()) |entry| {
         if (!first) try writer.writeAll(", ");
         first = false;
-        try writeInspectValue(writer, hash.decodeKey(entry.key_ptr.*));
+        try writeInspectValue(writer, hash.decodeKey(entry.key_ptr.*), allocator);
         try writer.writeAll("=>");
-        try writeInspectValue(writer, entry.value_ptr.*);
+        try writeInspectValue(writer, entry.value_ptr.*, allocator);
     }
     try writer.writeAll("}");
 }
