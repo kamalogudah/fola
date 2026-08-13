@@ -112,6 +112,18 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    // `compiler.zig` needs `ConstantPool` by name (not a relative import),
+    // since it's the type of `Chunk.constants`. It's declared as its own
+    // named module, like `instructions_mod`, so every consumer agrees on
+    // its identity.
+    const constant_pool_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/constant_pool.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "value", .module = value_mod },
+        },
+    });
+
     // This creates a module, which represents a collection of source files alongside
     // some compilation options, such as optimization mode and linked system libraries.
     // Zig modules are the preferred way of making Zig code available to consumers.
@@ -139,6 +151,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ast", .module = ast_mod },
             .{ .name = "value", .module = value_mod },
             .{ .name = "instructions", .module = instructions_mod },
+            .{ .name = "constant_pool", .module = constant_pool_mod },
         },
     });
 
@@ -363,12 +376,52 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ast", .module = ast_mod },
             .{ .name = "value", .module = value_mod },
             .{ .name = "instructions", .module = instructions_mod },
+            .{ .name = "constant_pool", .module = constant_pool_mod },
         },
     });
     compiler_test_mod.linkLibrary(prism_lib);
     compiler_test_mod.addIncludePath(b.path("vendor/prism/include"));
     const compiler_tests = b.addTest(.{ .root_module = compiler_test_mod });
     const run_compiler_tests = b.addRunArtifact(compiler_tests);
+
+    const constant_pool_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/constant_pool.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "value", .module = value_mod },
+        },
+    });
+    const constant_pool_tests = b.addTest(.{ .root_module = constant_pool_test_mod });
+    const run_constant_pool_tests = b.addRunArtifact(constant_pool_tests);
+
+    const stack_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/stack.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "value", .module = value_mod },
+        },
+    });
+    const stack_tests = b.addTest(.{ .root_module = stack_test_mod });
+    const run_stack_tests = b.addRunArtifact(stack_tests);
+
+    // `disassembler.zig` relatively imports `compiler.zig` (a sibling file in
+    // `src/compiler/`), so this test module needs the same imports and Prism
+    // linkage as `compiler_test_mod` for that file to compile.
+    const disassembler_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/compiler/disassembler.zig"),
+        .target = target,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
+            .{ .name = "instructions", .module = instructions_mod },
+            .{ .name = "constant_pool", .module = constant_pool_mod },
+        },
+    });
+    disassembler_test_mod.linkLibrary(prism_lib);
+    disassembler_test_mod.addIncludePath(b.path("vendor/prism/include"));
+    const disassembler_tests = b.addTest(.{ .root_module = disassembler_test_mod });
+    const run_disassembler_tests = b.addRunArtifact(disassembler_tests);
 
     // A top level step for running all tests. dependOn can be called multiple
     // times and since the run steps do not depend on one another, this will
@@ -387,6 +440,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_string_tests.step);
     test_step.dependOn(&run_instructions_tests.step);
     test_step.dependOn(&run_compiler_tests.step);
+    test_step.dependOn(&run_constant_pool_tests.step);
+    test_step.dependOn(&run_stack_tests.step);
+    test_step.dependOn(&run_disassembler_tests.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //

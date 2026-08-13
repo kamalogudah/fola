@@ -34,6 +34,16 @@ pub const instructions = @import("instructions");
 /// AST -> bytecode compiler.
 pub const compiler = @import("compiler/compiler.zig");
 
+/// Constant pool backing `Chunk.constants` (interns strings/symbols).
+pub const constant_pool = @import("constant_pool");
+
+/// Bytecode disassembler for debugging compiled `Chunk`s.
+pub const disassembler = @import("compiler/disassembler.zig");
+
+/// Minimal operand stack over `Value`, verifying push/pop/dup/swap
+/// semantics ahead of the Week 10 VM execution loop.
+pub const stack = @import("vm/stack.zig");
+
 /// Basic math helper (placeholder from scaffold).
 pub fn add(a: i32, b: i32) i32 {
     return a + b;
