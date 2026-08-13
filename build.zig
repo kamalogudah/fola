@@ -423,6 +423,26 @@ pub fn build(b: *std.Build) void {
     const disassembler_tests = b.addTest(.{ .root_module = disassembler_test_mod });
     const run_disassembler_tests = b.addRunArtifact(disassembler_tests);
 
+    // `e2e_test.zig` relatively imports `prism.zig`, `translator.zig`,
+    // `compiler.zig`, and `disassembler.zig` (all siblings in
+    // `src/compiler/`), so it needs the same imports and Prism linkage as
+    // `compiler_test_mod`/`disassembler_test_mod` to compile.
+    const e2e_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/compiler/e2e_test.zig"),
+        .target = target,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
+            .{ .name = "instructions", .module = instructions_mod },
+            .{ .name = "constant_pool", .module = constant_pool_mod },
+        },
+    });
+    e2e_test_mod.linkLibrary(prism_lib);
+    e2e_test_mod.addIncludePath(b.path("vendor/prism/include"));
+    const e2e_tests = b.addTest(.{ .root_module = e2e_test_mod });
+    const run_e2e_tests = b.addRunArtifact(e2e_tests);
+
     // A top level step for running all tests. dependOn can be called multiple
     // times and since the run steps do not depend on one another, this will
     // make them run in parallel.
@@ -443,6 +463,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_constant_pool_tests.step);
     test_step.dependOn(&run_stack_tests.step);
     test_step.dependOn(&run_disassembler_tests.step);
+    test_step.dependOn(&run_e2e_tests.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
