@@ -19,6 +19,12 @@ pub const env = @import("vm/env.zig");
 /// Pure Array operations backing the Array builtin methods.
 pub const array = @import("vm/array.zig");
 
+/// Pure Hash operations backing the Hash builtin methods.
+pub const hash = @import("vm/hash.zig");
+
+/// Pure String operations backing the String builtin methods.
+pub const string = @import("vm/string.zig");
+
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
 
@@ -1213,6 +1219,455 @@ test "e2e: Week 8 milestone — select/map/join chaining" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings(
         "9, 16, 25\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+//------------------------------------------------------------------------------
+// Standard Types & Operations: Hashes
+//
+// Hash values share the same reference-semantics story as arrays: the backing
+// map is heap-allocated and shared by `Value` copies, and the runtime arena
+// (freed by the caller) reclaims it in one shot.
+//------------------------------------------------------------------------------
+
+test "e2e: hash literals, indexing, and element assignment" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {a: 1, "b" => 2}
+        \\puts h[:a]
+        \\puts h["b"]
+        \\puts h[:z]
+        \\h[:c] = 3
+        \\puts h[:c]
+        \\h["b"] = 20
+        \\puts h["b"]
+        \\puts h.length
+        \\puts h.size
+        \\puts h.empty?
+        \\e = {}
+        \\puts e.empty?
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "1\n2\n\n3\n20\n3\n3\nfalse\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash keys, values, to_a, to_h, and each family with blocks" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {a: 1, b: 2}
+        \\puts h.keys
+        \\puts h.values
+        \\puts h.to_a
+        \\puts h.keys.length
+        \\puts h.to_h.length
+        \\out = []
+        \\h.each { |k, v| out.push(k); out.push(v) }
+        \\puts out
+        \\ks = []
+        \\h.each_key { |k| ks.push(k) }
+        \\puts ks
+        \\vs = []
+        \\h.each_value { |v| vs.push(v) }
+        \\puts vs
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[:a, :b]\n[1, 2]\n[[:a, 1], [:b, 2]]\n2\n2\n[:a, 1, :b, 2]\n[:a, :b]\n[1, 2]\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash has_key?, has_value?, and delete" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {a: 1, b: 2}
+        \\puts h.has_key?(:a)
+        \\puts h.has_key?(:z)
+        \\puts h.key?(:b)
+        \\puts h.has_value?(1)
+        \\puts h.has_value?(9)
+        \\puts h.value?(2)
+        \\puts h.delete(:a)
+        \\puts h.delete(:z)
+        \\puts h
+        \\puts h.length
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nfalse\ntrue\ntrue\nfalse\ntrue\n1\n\n{:b=>2}\n1\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash merge, merge!, and clear" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\a = {x: 1, y: 2}
+        \\b = {y: 20, z: 3}
+        \\puts a.merge(b)
+        \\puts a
+        \\puts a.merge({x: 9}, {w: 4})
+        \\puts a.merge(b) { |k, old, new| old + new }
+        \\puts a.merge!(b)
+        \\puts a
+        \\puts a.merge!({y: 100}) { |k, old, new| old + new }
+        \\puts a
+        \\a.clear
+        \\puts a
+        \\puts a.empty?
+        \\puts a.length
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "{:x=>1, :y=>20, :z=>3}\n{:x=>1, :y=>2}\n{:x=>9, :y=>2, :w=>4}\n{:x=>1, :y=>22, :z=>3}\n{:x=>1, :y=>20, :z=>3}\n{:x=>1, :y=>20, :z=>3}\n{:x=>1, :y=>120, :z=>3}\n{:x=>1, :y=>120, :z=>3}\n{}\ntrue\n0\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash fetch with defaults and block fallback" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {a: 1}
+        \\puts h.fetch(:a)
+        \\puts h.fetch(:z, 99)
+        \\puts h.fetch(:z, 100) { |k| k }
+        \\puts h.fetch(:z) { |k| k }
+        \\puts h.fetch("a", 7)
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "1\n99\nz\nz\n7\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash dig descends nested hashes, missing steps are nil" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {a: {b: {c: 42}}}
+        \\puts h.dig(:a, :b, :c)
+        \\puts h.dig(:a, :b)
+        \\puts h.dig(:a, :b, :nope)
+        \\puts h.dig(:a, :nope)
+        \\puts h.dig(:nope, :b)
+        \\puts h
+        \\nested = {a: {b: 1}, c: [1, 2]}
+        \\puts nested
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "42\n{:c=>42}\n\n\n\n{:a=>{:b=>{:c=>42}}}\n{:a=>{:b=>1}, :c=>[1, 2]}\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash iteration accumulation and combined methods" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {b: 2, a: 1, c: 3}
+        \\out = []
+        \\h.each { |k, v| out.push(v) }
+        \\puts out
+        \\puts out.reduce(0) { |acc, v| acc + v }
+        \\puts h.keys.length + h.values.length
+        \\puts h.merge({d: 4}).length
+        \\puts h.has_key?(:a)
+        \\puts h.has_value?(3)
+        \\
+    ;
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[2, 1, 3]\n6\n6\n4\ntrue\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: hash merge and access chained in a single pipeline" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\prices = {apple: 1, banana: 2}
+        \\updated = prices.merge({cherry: 3, apple: 10})
+        \\puts updated.keys
+        \\puts updated.values
+        \\puts updated.to_a.select { |pair| pair[1] > 2 }.map { |pair| pair[0] }
+        \\puts updated.fetch(:banana) + updated.fetch(:cherry)
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[:apple, :banana, :cherry]\n[10, 2, 3]\n[:apple, :cherry]\n5\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+//------------------------------------------------------------------------------
+// Standard Types & Operations: Strings
+//
+// Strings are immutable `[]const u8` slices (see src/vm/string.zig), so every
+// transform below returns a fresh buffer or a sub-slice; the runtime arena
+// reclaims them in one shot.
+//------------------------------------------------------------------------------
+
+test "e2e: string concatenation, repetition, and append" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "foo" + "bar"
+        \\puts "ab" * 3
+        \\puts "ab" * 0
+        \\puts "foo" << "bar"
+        \\puts "x" * 2 + "y" * 2
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "foobar\nababab\n\nfoobar\nxxyy\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string upcase, downcase, capitalize, length, and empty" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "Hello World".upcase
+        \\puts "Hello World".downcase
+        \\puts "hELLO world".capitalize
+        \\puts "ups".length
+        \\puts "ups".size
+        \\puts "".empty?
+        \\puts "x".empty?
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "HELLO WORLD\nhello world\nHello world\n3\n3\ntrue\nfalse\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string strip, lstrip, and rstrip" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "  hi  ".strip
+        \\puts "  hi  ".lstrip
+        \\puts "  hi  ".rstrip
+        \\
+    ;
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "hi\nhi  \n  hi\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string indexing, slicing, and element assignment" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "hello"[1]
+        \\puts "hello"[-1]
+        \\puts "hello"[9]
+        \\puts "hello"[1, 3]
+        \\puts "hello"[-2, 2]
+        \\puts "hello"[4, 0]
+        \\puts "hello"[9, 3]
+        \\s = "hello"
+        \\puts(s[1] = "E")
+        \\puts(s[0, 2] = "XX")
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "e\no\n\nell\nlo\n\n\nE\nXX\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string split with separators, whitespace, and limits" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "a,b,c".split(",")
+        \\puts "a,b,,c,".split(",")
+        \\puts "  a b c ".split
+        \\puts "a,b,c".split(",", 2)
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[\"a\", \"b\", \"c\"]\n[\"a\", \"b\", \"\", \"c\"]\n[\"a\", \"b\", \"c\"]\n[\"a\", \"b,c\"]\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string include?, start_with?, and end_with?" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "hello world".include?("lo w")
+        \\puts "hello world".include?("xyz")
+        \\puts "hello".start_with?("he")
+        \\puts "hello".start_with?("lo")
+        \\puts "hello".start_with?("h", "x")
+        \\puts "hello".end_with?("llo")
+        \\puts "hello".end_with?("lo")
+        \\puts "hello".end_with?("x", "lo")
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nfalse\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string gsub and sub with string and block replacements" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "bob and bob".gsub("bob", "Rob")
+        \\puts "bob and bob".sub("bob", "Rob")
+        \\puts "abc".gsub("x", "-")
+        \\puts "one two two three".gsub("two") { |m| m.upcase }
+        \\puts "bob".sub("b") { |m| m.upcase }
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "Rob and Rob\nRob and bob\nabc\none TWO TWO three\nBob\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string reverse, to_i, to_f, to_s, inspect, and intern" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "hello".reverse
+        \\puts "42abc".to_i
+        \\puts "-42".to_i
+        \\puts "abc".to_i
+        \\puts "0x1A".to_i(0)
+        \\puts "11".to_i(2)
+        \\puts "3.14xyz".to_f
+        \\puts "-2.5".to_f
+        \\puts "5".to_f
+        \\puts "abc".to_f
+        \\puts "hi".to_s
+        \\puts "hi".inspect
+        \\puts "a\nb".inspect
+        \\puts "name".intern == :name
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "olleh\n42\n-42\n0\n26\n3\n3.14\n-2.5\n5\n0\nhi\n\"hi\"\n\"a\\nb\"\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: string manipulation pipeline — chained transforms" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts "  Hello World  ".strip.downcase.gsub("o", "0").reverse
+        \\puts "the quick brown fox".split(" ").map { |w| w.capitalize }.join(" ")
+        \\puts "a-b-c".split("-").map { |s| s.upcase }.join("_")
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "dlr0w 0lleh\nThe Quick Brown Fox\nA_B_C\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+//------------------------------------------------------------------------------
+// Standard Types & Operations: Symbols
+//
+// Symbols are interned identifiers (`Value.symbol`, a `[]const u8`). They
+// support literal creation, structural equality, and use as Hash keys, but
+// — unlike Array/Hash/String — have no method dispatch yet: `eval.zig`'s
+// receiver switch only special-cases array/hash/string/object/class, so a
+// call like `:x.to_s` raises `UnknownMethod`. This test covers what's
+// actually implemented today.
+//------------------------------------------------------------------------------
+
+test "e2e: symbol literals, equality, and hash keys" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts :name
+        \\puts [:name]
+        \\puts :name == :name
+        \\puts :name == :other
+        \\puts :name == "name"
+        \\puts :name == "name".intern
+        \\h = {name: "Ada", role: :engineer}
+        \\puts h[:name]
+        \\puts h[:role]
+        \\puts h.keys
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "name\n[:name]\ntrue\nfalse\nfalse\ntrue\nAda\nengineer\n[:name, :role]\n",
         try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
     );
 }

@@ -20,6 +20,8 @@ const std = @import("std");
 const ast = @import("ast");
 const value = @import("value.zig");
 const array = @import("array.zig");
+const hash = @import("hash.zig");
+const string = @import("string.zig");
 const env_mod = @import("env.zig");
 
 const Value = value.Value;
@@ -33,6 +35,7 @@ pub const EvalError = error{
     UnknownMethod,
     ArgumentError,
     IndexError,
+    KeyError,
     NoBlockGiven,
     UnsupportedNode,
     OutOfMemory,
@@ -82,6 +85,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .binary => |n| evalBinary(n, env, allocator, writer),
         .call => |n| evalCall(n, env, allocator, writer),
         .array_literal => |n| evalArrayLiteral(n, env, allocator, writer),
+        .hash_literal => |n| evalHashLiteral(n, env, allocator, writer),
 
         .if_node => |n| evalIf(n, env, allocator, writer),
         .unless_node => |n| evalUnless(n, env, allocator, writer),
@@ -117,6 +121,20 @@ fn evalArrayLiteral(n: *ast.ArrayLiteralNode, env: *Environment, allocator: std.
     return .{ .array = list };
 }
 
+/// Evaluate a hash literal (e.g. `{a: 1, "b" => 2}`): a fresh heap-allocated
+/// `value.Hash` holding each key/value pair's evaluated values. Keys must be
+/// scalar runtime values (symbol, string, integer, float, boolean, nil);
+/// anything else (e.g. an array or hash key) is a `TypeMismatch`.
+fn evalHashLiteral(n: *ast.HashLiteralNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const table = hash.create(allocator) catch return error.OutOfMemory;
+    for (n.elements) |pair| {
+        const key = try eval(pair.key, env, allocator, writer);
+        const val = try eval(pair.value, env, allocator, writer);
+        _ = hash.set(table, allocator, key, val) catch |err| return mapHashError(err);
+    }
+    return .{ .hash = table };
+}
+
 fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const left = try eval(n.left, env, allocator, writer);
     const right = try eval(n.right, env, allocator, writer);
@@ -143,11 +161,19 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
         .bitwise_or => left.bitwiseOr(right) catch |err| mapOpError(err),
         .bitwise_xor => left.bitwiseXor(right) catch |err| mapOpError(err),
         // `array << value` appends in place and evaluates to the array,
-        // matching Ruby; integer `<<` stays a bitwise shift.
+        // matching Ruby; integer `<<` stays a bitwise shift; `string << s`
+        // appends (immutably, returning a fresh buffer).
         .lshift => blk: {
             if (left == .array) {
                 left.array.append(allocator, right) catch return error.OutOfMemory;
                 break :blk left;
+            }
+            if (left == .string) {
+                const suffix = switch (right) {
+                    .string => |v| v,
+                    else => return error.TypeMismatch,
+                };
+                break :blk Value{ .string = string.concat(allocator, left.string, suffix) catch |err| return mapStringError(err) };
             }
             break :blk left.lshift(right) catch |err| mapOpError(err);
         },
@@ -455,6 +481,8 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
         },
         .array => |list| return evalArrayCall(list, n, block, env, allocator, writer),
+        .hash => |table| return evalHashCall(table, n, block, env, allocator, writer),
+        .string => |s| return evalStringCall(s, n, block, env, allocator, writer),
         else => return error.UnknownMethod,
     }
 }
@@ -812,6 +840,557 @@ fn sortWithBlock(items: []Value, closure: *value.Closure, allocator: std.mem.All
         }
         items[j] = key;
     }
+}
+
+//------------------------------------------------------------------------------
+// Hash builtins
+//------------------------------------------------------------------------------
+
+/// The Hash builtin methods, dispatched by `evalHashCall`. Together these are
+/// the 20 core Hash methods (see `fola_plan.md` Week 8).
+const HashMethod = enum {
+    index_read, // []
+    index_write, // []=
+    keys,
+    values,
+    each,
+    each_key,
+    each_value,
+    has_key, // has_key? / key?
+    has_value, // has_value? / value?
+    delete,
+    clear,
+    merge,
+    merge_in_place, // merge!
+    to_a,
+    to_h,
+    length, // length / size
+    empty, // empty?
+    fetch,
+    dig,
+};
+
+fn hashMethod(name: []const u8) ?HashMethod {
+    const map = .{
+        .{ "[]", HashMethod.index_read },
+        .{ "[]=", HashMethod.index_write },
+        .{ "keys", HashMethod.keys },
+        .{ "values", HashMethod.values },
+        .{ "each", HashMethod.each },
+        .{ "each_key", HashMethod.each_key },
+        .{ "each_value", HashMethod.each_value },
+        .{ "has_key?", HashMethod.has_key },
+        .{ "key?", HashMethod.has_key },
+        .{ "has_value?", HashMethod.has_value },
+        .{ "value?", HashMethod.has_value },
+        .{ "delete", HashMethod.delete },
+        .{ "clear", HashMethod.clear },
+        .{ "merge", HashMethod.merge },
+        .{ "merge!", HashMethod.merge_in_place },
+        .{ "to_a", HashMethod.to_a },
+        .{ "to_h", HashMethod.to_h },
+        .{ "length", HashMethod.length },
+        .{ "size", HashMethod.length },
+        .{ "empty?", HashMethod.empty },
+        .{ "fetch", HashMethod.fetch },
+        .{ "dig", HashMethod.dig },
+    };
+    inline for (map) |entry| {
+        if (std.mem.eql(u8, name, entry[0])) return entry[1];
+    }
+    return null;
+}
+
+/// Translate a helper error from `hash.zig` (`hash.Error`) into the
+/// evaluator's `EvalError` so it can propagate to the caller.
+fn mapHashError(err: hash.Error) EvalError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TypeMismatch => error.TypeMismatch,
+        error.ArgumentError => error.ArgumentError,
+        error.KeyError => error.KeyError,
+        error.IndexError => error.IndexError,
+    };
+}
+
+/// Dispatch a Hash builtin method call (`h[:key]`, `h.keys`, `h.each { … }`,
+/// `h.merge(other)`, …). Mutating methods (`[]=`, `delete`, `clear`, `merge!`)
+/// operate on the shared backing map in place — visible through every alias,
+/// matching Ruby. Pure operations (`keys`, `values`, `merge`, `to_a`, …)
+/// return freshly allocated values. Blocks arrive as closures captured at the
+/// call site and are invoked per entry via `invokeClosureValues`.
+fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const method = hashMethod(n.method) orelse return error.UnknownMethod;
+    switch (method) {
+        .index_read => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const key = try eval(n.args[0], env, allocator, writer);
+            const val = hash.get(table, allocator, key) catch |err| return mapHashError(err);
+            return val orelse .{ .nil = {} };
+        },
+        .index_write => {
+            if (n.args.len != 2) return error.ArgumentError;
+            const key = try eval(n.args[0], env, allocator, writer);
+            const val = try eval(n.args[1], env, allocator, writer);
+            return hash.set(table, allocator, key, val) catch |err| return mapHashError(err);
+        },
+        .keys => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .array = hash.keys(allocator, table) catch return error.OutOfMemory };
+        },
+        .values => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .array = hash.values(allocator, table) catch return error.OutOfMemory };
+        },
+        .each => {
+            const b = block orelse return error.NoBlockGiven;
+            for (table.entries.keys(), table.entries.values()) |encoded, val| {
+                _ = try invokeClosureValues(b, &.{ hash.decodeKey(encoded), val }, allocator, writer);
+            }
+            return .{ .hash = table };
+        },
+        .each_key => {
+            const b = block orelse return error.NoBlockGiven;
+            for (table.entries.keys()) |encoded| {
+                _ = try invokeClosureValues(b, &.{hash.decodeKey(encoded)}, allocator, writer);
+            }
+            return .{ .hash = table };
+        },
+        .each_value => {
+            const b = block orelse return error.NoBlockGiven;
+            for (table.entries.values()) |val| {
+                _ = try invokeClosureValues(b, &.{val}, allocator, writer);
+            }
+            return .{ .hash = table };
+        },
+        .has_key => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const key = try eval(n.args[0], env, allocator, writer);
+            return .{ .boolean = hash.hasKey(table, allocator, key) catch |err| return mapHashError(err) };
+        },
+        .has_value => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const needle = try eval(n.args[0], env, allocator, writer);
+            return .{ .boolean = hash.hasValue(table, needle) };
+        },
+        .delete => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const key = try eval(n.args[0], env, allocator, writer);
+            const val = hash.delete(table, allocator, key) catch |err| return mapHashError(err);
+            return val orelse .{ .nil = {} };
+        },
+        .clear => {
+            if (n.args.len != 0) return error.ArgumentError;
+            hash.clear(table, allocator);
+            return .{ .hash = table };
+        },
+        .merge => {
+            if (n.args.len == 0) return error.ArgumentError;
+            if (block) |b| {
+                if (n.args.len != 1) return error.ArgumentError;
+                return hashMergeWithBlock(table, n.args[0], b, env, allocator, writer);
+            }
+            var result: ?*value.Hash = null;
+            for (n.args) |arg_node| {
+                const other = switch (try eval(arg_node, env, allocator, writer)) {
+                    .hash => |t| t,
+                    else => return error.TypeMismatch,
+                };
+                if (result) |r| {
+                    result = hash.merge(allocator, r, other) catch return error.OutOfMemory;
+                } else {
+                    result = hash.merge(allocator, table, other) catch return error.OutOfMemory;
+                }
+            }
+            return .{ .hash = result.? };
+        },
+        .merge_in_place => {
+            if (n.args.len == 0) return error.ArgumentError;
+            if (block) |b| {
+                if (n.args.len != 1) return error.ArgumentError;
+                try hashMergeInPlaceWithBlock(table, n.args[0], b, env, allocator, writer);
+                return .{ .hash = table };
+            }
+            for (n.args) |arg_node| {
+                const other = switch (try eval(arg_node, env, allocator, writer)) {
+                    .hash => |t| t,
+                    else => return error.TypeMismatch,
+                };
+                hash.mergeInPlace(table, allocator, other) catch return error.OutOfMemory;
+            }
+            return .{ .hash = table };
+        },
+        .to_a => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .array = hash.toArray(allocator, table) catch return error.OutOfMemory };
+        },
+        .to_h => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .hash = table };
+        },
+        .length => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .integer = @intCast(hash.length(table)) };
+        },
+        .empty => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = hash.isEmpty(table) };
+        },
+        .fetch => {
+            if (n.args.len == 0 or n.args.len > 2) return error.ArgumentError;
+            const key = try eval(n.args[0], env, allocator, writer);
+            const found = hash.get(table, allocator, key) catch |err| return mapHashError(err);
+            if (found) |f| return f;
+            if (block) |b| return invokeClosureValues(b, &.{key}, allocator, writer);
+            if (n.args.len == 2) return try eval(n.args[1], env, allocator, writer);
+            return hash.fetch(table, allocator, key) catch |err| return mapHashError(err);
+        },
+        .dig => {
+            if (n.args.len == 0) return error.ArgumentError;
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            const val = hash.dig(allocator, table, args) catch |err| return mapHashError(err);
+            return val orelse .{ .nil = {} };
+        },
+    }
+}
+
+/// `hash.merge(other) { |key, old, new| … }`: combine the two hashes with a
+/// block that resolves conflicts (the block's result becomes the merged
+/// value). Neither input is modified.
+fn hashMergeWithBlock(table: *value.Hash, other_node: ast.Node, b: *value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const other = switch (try eval(other_node, env, allocator, writer)) {
+        .hash => |t| t,
+        else => return error.TypeMismatch,
+    };
+    const result = hash.create(allocator) catch return error.OutOfMemory;
+    var it = table.entries.iterator();
+    while (it.next()) |entry| {
+        _ = hash.set(result, allocator, hash.decodeKey(entry.key_ptr.*), entry.value_ptr.*) catch |err| return mapHashError(err);
+    }
+    var other_it = other.entries.iterator();
+    while (other_it.next()) |entry| {
+        const key = hash.decodeKey(entry.key_ptr.*);
+        const oldval = hash.get(result, allocator, key) catch |err| return mapHashError(err);
+        const merged = if (oldval) |o| try invokeClosureValues(b, &.{ key, o, entry.value_ptr.* }, allocator, writer) else entry.value_ptr.*;
+        _ = hash.set(result, allocator, key, merged) catch |err| return mapHashError(err);
+    }
+    return .{ .hash = result };
+}
+
+/// `hash.merge!(other) { |key, old, new| … }`: merge `other` into this hash in
+/// place, using the block to resolve conflicts.
+fn hashMergeInPlaceWithBlock(table: *value.Hash, other_node: ast.Node, b: *value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const other = switch (try eval(other_node, env, allocator, writer)) {
+        .hash => |t| t,
+        else => return error.TypeMismatch,
+    };
+    var other_it = other.entries.iterator();
+    while (other_it.next()) |entry| {
+        const key = hash.decodeKey(entry.key_ptr.*);
+        const oldval = hash.get(table, allocator, key) catch |err| return mapHashError(err);
+        const merged = if (oldval) |o| try invokeClosureValues(b, &.{ key, o, entry.value_ptr.* }, allocator, writer) else entry.value_ptr.*;
+        _ = hash.set(table, allocator, key, merged) catch |err| return mapHashError(err);
+    }
+}
+
+//------------------------------------------------------------------------------
+// String builtins
+//------------------------------------------------------------------------------
+
+/// The String builtin methods, dispatched by `evalStringCall`. Together these
+/// are the 25 core String methods (see `fola_plan.md` Week 8). Strings are
+/// immutable `[]const u8` slices, so every transforming method allocates a
+/// fresh buffer; the `strip` family and `[]` reads return sub-slices.
+const StringMethod = enum {
+    index_read, // []
+    index_write, // []=
+    length, // length / size
+    empty, // empty?
+    upcase,
+    downcase,
+    capitalize,
+    strip,
+    lstrip,
+    rstrip,
+    split,
+    includes, // include?
+    starts_with, // start_with?
+    ends_with, // end_with?
+    gsub,
+    sub,
+    reverse,
+    to_i,
+    to_f,
+    to_s,
+    inspect,
+    intern,
+};
+
+fn stringMethod(name: []const u8) ?StringMethod {
+    const map = .{
+        .{ "[]", StringMethod.index_read },
+        .{ "[]=", StringMethod.index_write },
+        .{ "length", StringMethod.length },
+        .{ "size", StringMethod.length },
+        .{ "empty?", StringMethod.empty },
+        .{ "upcase", StringMethod.upcase },
+        .{ "downcase", StringMethod.downcase },
+        .{ "capitalize", StringMethod.capitalize },
+        .{ "strip", StringMethod.strip },
+        .{ "lstrip", StringMethod.lstrip },
+        .{ "rstrip", StringMethod.rstrip },
+        .{ "split", StringMethod.split },
+        .{ "include?", StringMethod.includes },
+        .{ "start_with?", StringMethod.starts_with },
+        .{ "end_with?", StringMethod.ends_with },
+        .{ "gsub", StringMethod.gsub },
+        .{ "sub", StringMethod.sub },
+        .{ "reverse", StringMethod.reverse },
+        .{ "to_i", StringMethod.to_i },
+        .{ "to_f", StringMethod.to_f },
+        .{ "to_s", StringMethod.to_s },
+        .{ "inspect", StringMethod.inspect },
+        .{ "intern", StringMethod.intern },
+    };
+    inline for (map) |entry| {
+        if (std.mem.eql(u8, name, entry[0])) return entry[1];
+    }
+    return null;
+}
+
+fn mapStringError(err: string.Error) EvalError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TypeMismatch => error.TypeMismatch,
+        error.ArgumentError => error.ArgumentError,
+        error.IndexError => error.IndexError,
+    };
+}
+
+/// Evaluate a string argument, or fail on a non-string value.
+fn evalStringArg(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]const u8 {
+    return switch (try eval(node, env, allocator, writer)) {
+        .string => |s| s,
+        else => error.TypeMismatch,
+    };
+}
+
+/// Dispatch a String builtin method call (`"abc".upcase`, `"a,b".split(",")`,
+/// `s[0]`, `s.gsub("o", "0") { … }`, …). Pure transforms allocate new
+/// buffers; `strip`/`lstrip`/`rstrip` and `[]` reads return sub-slices into
+/// the receiver; `gsub`/`sub` accept a string replacement or a block.
+fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const method = stringMethod(n.method) orelse return error.UnknownMethod;
+    switch (method) {
+        .index_read => {
+            if (n.args.len == 1) {
+                const index = try evalInt(n.args[0], env, allocator, writer);
+                const ch = string.charAt(s, index) orelse return .{ .nil = {} };
+                return .{ .string = ch };
+            }
+            if (n.args.len == 2) {
+                const start = try evalInt(n.args[0], env, allocator, writer);
+                const count = try evalInt(n.args[1], env, allocator, writer);
+                const region = string.slice(s, start, count) orelse return .{ .nil = {} };
+                return .{ .string = region };
+            }
+            return error.ArgumentError;
+        },
+        .index_write => {
+            // `s[i] = v` (2 args) or `s[start, len] = v` (3 args). The
+            // receiver is immutable, so the rebuilt string is discarded and
+            // the expression evaluates to the assigned value, matching Ruby.
+            if (n.args.len == 2) {
+                const index = try evalInt(n.args[0], env, allocator, writer);
+                const val = try evalStringArg(n.args[1], env, allocator, writer);
+                const buf = string.sliceSet(allocator, s, index, 1, val) catch |err| return mapStringError(err);
+                allocator.free(buf);
+                return .{ .string = val };
+            }
+            if (n.args.len == 3) {
+                const start = try evalInt(n.args[0], env, allocator, writer);
+                const count = try evalInt(n.args[1], env, allocator, writer);
+                const val = try evalStringArg(n.args[2], env, allocator, writer);
+                const buf = string.sliceSet(allocator, s, start, count, val) catch |err| return mapStringError(err);
+                allocator.free(buf);
+                return .{ .string = val };
+            }
+            return error.ArgumentError;
+        },
+        .length => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .integer = @intCast(string.length(s)) };
+        },
+        .empty => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = string.isEmpty(s) };
+        },
+        .upcase => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.upcase(allocator, s) catch return error.OutOfMemory };
+        },
+        .downcase => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.downcase(allocator, s) catch return error.OutOfMemory };
+        },
+        .capitalize => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.capitalize(allocator, s) catch return error.OutOfMemory };
+        },
+        .strip => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.strip(s) };
+        },
+        .lstrip => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.lstrip(s) };
+        },
+        .rstrip => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.rstrip(s) };
+        },
+        .split => {
+            if (n.args.len > 2) return error.ArgumentError;
+            var separator: ?[]const u8 = null;
+            if (n.args.len >= 1) {
+                separator = switch (try eval(n.args[0], env, allocator, writer)) {
+                    .string => |sep| sep,
+                    .nil => null,
+                    else => return error.TypeMismatch,
+                };
+            }
+            var limit: i64 = 0;
+            if (n.args.len == 2) {
+                limit = switch (try eval(n.args[1], env, allocator, writer)) {
+                    .integer => |v| v,
+                    else => return error.TypeMismatch,
+                };
+            }
+            const result = string.split(allocator, s, separator, limit) catch |err| return mapStringError(err);
+            return .{ .array = result };
+        },
+        .includes => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const needle = try evalStringArg(n.args[0], env, allocator, writer);
+            return .{ .boolean = string.includes(s, needle) };
+        },
+        .starts_with => {
+            // `"abc".start_with?` (no args) is `false`, matching Ruby.
+            if (n.args.len == 0) return .{ .boolean = false };
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            for (args) |a| {
+                const prefix = switch (a) {
+                    .string => |v| v,
+                    else => return error.TypeMismatch,
+                };
+                if (string.startsWith(s, prefix)) return .{ .boolean = true };
+            }
+            return .{ .boolean = false };
+        },
+        .ends_with => {
+            if (n.args.len == 0) return .{ .boolean = false };
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            for (args) |a| {
+                const suffix = switch (a) {
+                    .string => |v| v,
+                    else => return error.TypeMismatch,
+                };
+                if (string.endsWith(s, suffix)) return .{ .boolean = true };
+            }
+            return .{ .boolean = false };
+        },
+        .gsub => {
+            if (n.args.len == 0 or n.args.len > 2) return error.ArgumentError;
+            const pattern = try evalStringArg(n.args[0], env, allocator, writer);
+            if (block) |b| return gsubWithBlock(s, pattern, b, allocator, writer);
+            if (n.args.len != 2) return error.ArgumentError;
+            const replacement = try evalStringArg(n.args[1], env, allocator, writer);
+            const buf = string.gsub(allocator, s, pattern, replacement) catch |err| return mapStringError(err);
+            return .{ .string = buf };
+        },
+        .sub => {
+            if (n.args.len == 0 or n.args.len > 2) return error.ArgumentError;
+            const pattern = try evalStringArg(n.args[0], env, allocator, writer);
+            if (block) |b| return subWithBlock(s, pattern, b, allocator, writer);
+            if (n.args.len != 2) return error.ArgumentError;
+            const replacement = try evalStringArg(n.args[1], env, allocator, writer);
+            const buf = string.sub(allocator, s, pattern, replacement) catch |err| return mapStringError(err);
+            return .{ .string = buf };
+        },
+        .reverse => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.reverse(allocator, s) catch return error.OutOfMemory };
+        },
+        .to_i => {
+            if (n.args.len > 1) return error.ArgumentError;
+            var base: ?i64 = null;
+            if (n.args.len == 1) {
+                base = switch (try eval(n.args[0], env, allocator, writer)) {
+                    .integer => |v| v,
+                    else => return error.TypeMismatch,
+                };
+                if (base.? < 0 or base.? > 36) return error.ArgumentError;
+            }
+            return .{ .integer = string.toInt(s, base) };
+        },
+        .to_f => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .float = string.toFloat(s) };
+        },
+        .to_s => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = s };
+        },
+        .inspect => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.inspect(allocator, s) catch return error.OutOfMemory };
+        },
+        .intern => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .symbol = s };
+        },
+    }
+}
+
+/// `s.gsub(pattern) { |m| … }`: replace every occurrence of the literal
+/// `pattern` with the block's (string) result.
+fn gsubWithBlock(s: []const u8, pattern: []const u8, b: *value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (pattern.len == 0) return error.ArgumentError;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, s, start, pattern)) |found| {
+        out.writer.writeAll(s[start..found]) catch return error.OutOfMemory;
+        const rep = try invokeClosureValues(b, &.{.{ .string = s[found .. found + pattern.len] }}, allocator, writer);
+        const rep_s: []const u8 = switch (rep) {
+            .string => |v| v,
+            else => return error.TypeMismatch,
+        };
+        out.writer.writeAll(rep_s) catch return error.OutOfMemory;
+        start = found + pattern.len;
+    }
+    out.writer.writeAll(s[start..]) catch return error.OutOfMemory;
+    const buf = out.toOwnedSlice() catch return error.OutOfMemory;
+    return .{ .string = buf };
+}
+
+/// `s.sub(pattern) { |m| … }`: replace only the first occurrence with the
+/// block's (string) result. No match leaves the receiver untouched.
+fn subWithBlock(s: []const u8, pattern: []const u8, b: *value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (pattern.len == 0) return error.ArgumentError;
+    const found = std.mem.indexOf(u8, s, pattern) orelse return .{ .string = s };
+    const rep = try invokeClosureValues(b, &.{.{ .string = s[found .. found + pattern.len] }}, allocator, writer);
+    const rep_s: []const u8 = switch (rep) {
+        .string => |v| v,
+        else => return error.TypeMismatch,
+    };
+    const buf = try allocator.alloc(u8, s.len - pattern.len + rep_s.len);
+    @memcpy(buf[0..found], s[0..found]);
+    @memcpy(buf[found .. found + rep_s.len], rep_s);
+    @memcpy(buf[found + rep_s.len ..], s[found + pattern.len ..]);
+    return .{ .string = buf };
 }
 
 fn findSingletonMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
@@ -2503,7 +3082,7 @@ test "eval: self.attr_reader with an explicit receiver installs a getter" {
     const new_args = arena.alloc(ast.Node, 1);
     new_args[0] = ast.makeInteger(arena, 7);
     const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Box"), "new", new_args, null);
-    const getter_call = ast.makeCall(arena, new_call, "value", &.{} , null);
+    const getter_call = ast.makeCall(arena, new_call, "value", &.{}, null);
 
     try std.testing.expectEqual(@as(i64, 7), (try eval(getter_call, &env, alloc, &w)).integer);
 }
