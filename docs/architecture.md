@@ -208,14 +208,20 @@ fola/
     └── prism/                    # Prism parser (git submodule, pinned)
 ```
 
-### Planned bytecode instruction set (40+ opcodes)
+### Bytecode instruction set (43 opcodes)
 
-- **Stack**: `PUSH_CONST`, `PUSH_LOCAL`, `POP`, `DUP`, `SWAP`
-- **Arithmetic**: `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `POW`
-- **Comparison**: `EQ`, `NEQ`, `LT`, `GT`, `LEQ`, `GEQ`
-- **Control flow**: `JUMP`, `JUMP_IF_FALSE`, `RETURN`
-- **Calls**: `CALL`, `YIELD`, `RETURN_BLOCK`
-- **Variables**: `SET_LOCAL`, `GET_IVAR`, `SET_IVAR`
+Defined in `src/vm/instructions.zig` (`OpCode` enum, 1-byte opcode + `u8`/`u16`
+operands per instruction; see `operands()` for the per-opcode layout and
+`mnemonic()` for debug string names):
+
+- **Stack**: `push_const`, `push_local`, `push_global`, `push_self`, `push_nil`, `push_true`, `push_false`, `pop`, `dup`, `swap`
+- **Arithmetic**: `add`, `sub`, `mul`, `div`, `mod`, `pow`, `negate`
+- **Comparison**: `eq`, `neq`, `lt`, `gt`, `leq`, `geq`
+- **Logical**: `and_op`, `or_op`, `not_op`
+- **Bitwise**: `bit_and`, `bit_or`, `bit_xor`, `lshift`, `rshift`
+- **Control flow**: `jump`, `jump_if_false`, `jump_if_true`, `return_op`
+- **Variables**: `set_local`, `set_global`, `get_ivar`, `set_ivar`
+- **Calls**: `call`, `call_method`, `yield_op`, `return_block`
 
 ---
 
