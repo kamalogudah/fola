@@ -7,6 +7,14 @@
 const std = @import("std");
 const ast = @import("ast");
 
+/// Heap-allocated arbitrary-precision integer. Stored by pointer so that `Value`
+/// copies remain cheap and the backing `std.math.big.int.Managed` is not
+/// bitwise-duplicated. Lifetimes are tied to the arena allocator used by the
+/// evaluator, so individual `Value` copies do not manage the pointer.
+pub const BigInteger = struct {
+    managed: std.math.big.int.Managed,
+};
+
 pub const Class = struct {
     name: []const u8,
     is_module: bool = false,
@@ -90,6 +98,7 @@ pub const Array = std.ArrayList(Value);
 
 pub const Value = union(enum) {
     integer: i64,
+    big_integer: *BigInteger,
     float: f64,
     string: []const u8,
     symbol: []const u8,
@@ -114,7 +123,7 @@ pub const Value = union(enum) {
 
     pub fn typeName(self: Value) []const u8 {
         return switch (self) {
-            .integer => "Integer",
+            .integer, .big_integer => "Integer",
             .float => "Float",
             .string => "String",
             .symbol => "Symbol",
@@ -132,17 +141,73 @@ pub const Value = union(enum) {
 
     pub const OpError = error{ TypeMismatch, DivisionByZero, OutOfMemory };
 
+    /// Helpers for arbitrary-precision integer arithmetic. Big integers are
+    /// allocated from the supplied allocator and returned as `Value.big_integer`.
+    fn createBigInt(allocator: std.mem.Allocator, value: i64) OpError!*BigInteger {
+        const big = try allocator.create(BigInteger);
+        errdefer allocator.destroy(big);
+        big.managed = std.math.big.int.Managed.initSet(allocator, value) catch return error.OutOfMemory;
+        return big;
+    }
+
+    fn createBigIntEmpty(allocator: std.mem.Allocator) OpError!*BigInteger {
+        const big = try allocator.create(BigInteger);
+        errdefer allocator.destroy(big);
+        big.managed = std.math.big.int.Managed.init(allocator) catch return error.OutOfMemory;
+        return big;
+    }
+
     /// Numeric addition (with int->float promotion) or string concatenation.
     /// String concatenation allocates a new buffer via `allocator`.
+    /// Integer overflow promotes to an arbitrary-precision integer instead of
+    /// panicking.
     pub fn add(self: Value, other: Value, allocator: std.mem.Allocator) OpError!Value {
         switch (self) {
             .integer => |a| switch (other) {
-                .integer => |b| return .{ .integer = a + b },
+                .integer => |b| {
+                    const result, const overflow = @addWithOverflow(a, b);
+                    if (overflow != 0) {
+                        const big_a = try createBigInt(allocator, a);
+                        var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
+                        defer temp.deinit();
+                        try big_a.managed.add(&big_a.managed, &temp);
+                        return .{ .big_integer = big_a };
+                    }
+                    return .{ .integer = result };
+                },
+                .big_integer => |b| {
+                    const big_a = try createBigInt(allocator, a);
+                    try big_a.managed.add(&big_a.managed, &b.managed);
+                    return .{ .big_integer = big_a };
+                },
                 .float => |b| return .{ .float = @as(f64, @floatFromInt(a)) + b },
+                else => return error.TypeMismatch,
+            },
+            .big_integer => |a| switch (other) {
+                .integer => |b| {
+                    const result = try createBigIntEmpty(allocator);
+                    var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
+                    defer temp.deinit();
+                    try result.managed.add(&a.managed, &temp);
+                    return .{ .big_integer = result };
+                },
+                .big_integer => |b| {
+                    const result = try createBigIntEmpty(allocator);
+                    try result.managed.add(&a.managed, &b.managed);
+                    return .{ .big_integer = result };
+                },
+                .float => |b| {
+                    const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                    return .{ .float = a_float + b };
+                },
                 else => return error.TypeMismatch,
             },
             .float => |a| switch (other) {
                 .integer => |b| return .{ .float = a + @as(f64, @floatFromInt(b)) },
+                .big_integer => |b| {
+                    const b_float, _ = b.managed.toFloat(f64, .nearest_even);
+                    return .{ .float = a + b_float };
+                },
                 .float => |b| return .{ .float = a + b },
                 else => return error.TypeMismatch,
             },
@@ -160,15 +225,57 @@ pub const Value = union(enum) {
     }
 
     /// Numeric subtraction, with int->float promotion.
-    pub fn sub(self: Value, other: Value) OpError!Value {
+    /// Integer overflow promotes to an arbitrary-precision integer instead of
+    /// panicking.
+    pub fn sub(self: Value, other: Value, allocator: std.mem.Allocator) OpError!Value {
         switch (self) {
             .integer => |a| switch (other) {
-                .integer => |b| return .{ .integer = a - b },
+                .integer => |b| {
+                    const result, const overflow = @subWithOverflow(a, b);
+                    if (overflow != 0) {
+                        const big_a = try createBigInt(allocator, a);
+                        var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
+                        defer temp.deinit();
+                        try big_a.managed.sub(&big_a.managed, &temp);
+                        return .{ .big_integer = big_a };
+                    }
+                    return .{ .integer = result };
+                },
+                .big_integer => |b| {
+                    const result = try createBigIntEmpty(allocator);
+                    var temp = std.math.big.int.Managed.initSet(allocator, a) catch return error.OutOfMemory;
+                    defer temp.deinit();
+                    try result.managed.sub(&temp, &b.managed);
+                    return .{ .big_integer = result };
+                },
                 .float => |b| return .{ .float = @as(f64, @floatFromInt(a)) - b },
+                else => return error.TypeMismatch,
+            },
+            .big_integer => |a| switch (other) {
+                .integer => |b| {
+                    const result = try createBigIntEmpty(allocator);
+                    var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
+                    defer temp.deinit();
+                    try result.managed.sub(&a.managed, &temp);
+                    return .{ .big_integer = result };
+                },
+                .big_integer => |b| {
+                    const result = try createBigIntEmpty(allocator);
+                    try result.managed.sub(&a.managed, &b.managed);
+                    return .{ .big_integer = result };
+                },
+                .float => |b| {
+                    const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                    return .{ .float = a_float - b };
+                },
                 else => return error.TypeMismatch,
             },
             .float => |a| switch (other) {
                 .integer => |b| return .{ .float = a - @as(f64, @floatFromInt(b)) },
+                .big_integer => |b| {
+                    const b_float, _ = b.managed.toFloat(f64, .nearest_even);
+                    return .{ .float = a - b_float };
+                },
                 .float => |b| return .{ .float = a - b },
                 else => return error.TypeMismatch,
             },
@@ -177,15 +284,55 @@ pub const Value = union(enum) {
     }
 
     /// Numeric multiplication, with int->float promotion.
-    pub fn mul(self: Value, other: Value) OpError!Value {
+    /// Integer overflow promotes to an arbitrary-precision integer instead of
+    /// panicking.
+    pub fn mul(self: Value, other: Value, allocator: std.mem.Allocator) OpError!Value {
         switch (self) {
             .integer => |a| switch (other) {
-                .integer => |b| return .{ .integer = a * b },
+                .integer => |b| {
+                    const result, const overflow = @mulWithOverflow(a, b);
+                    if (overflow != 0) {
+                        const big_a = try createBigInt(allocator, a);
+                        var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
+                        defer temp.deinit();
+                        try big_a.managed.mul(&big_a.managed, &temp);
+                        return .{ .big_integer = big_a };
+                    }
+                    return .{ .integer = result };
+                },
+                .big_integer => |b| {
+                    const big_a = try createBigInt(allocator, a);
+                    try big_a.managed.mul(&big_a.managed, &b.managed);
+                    return .{ .big_integer = big_a };
+                },
                 .float => |b| return .{ .float = @as(f64, @floatFromInt(a)) * b },
+                else => return error.TypeMismatch,
+            },
+            .big_integer => |a| switch (other) {
+                .integer => |b| {
+                    const result = try createBigIntEmpty(allocator);
+                    var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
+                    defer temp.deinit();
+                    try result.managed.mul(&a.managed, &temp);
+                    return .{ .big_integer = result };
+                },
+                .big_integer => |b| {
+                    const result = try createBigIntEmpty(allocator);
+                    try result.managed.mul(&a.managed, &b.managed);
+                    return .{ .big_integer = result };
+                },
+                .float => |b| {
+                    const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                    return .{ .float = a_float * b };
+                },
                 else => return error.TypeMismatch,
             },
             .float => |a| switch (other) {
                 .integer => |b| return .{ .float = a * @as(f64, @floatFromInt(b)) },
+                .big_integer => |b| {
+                    const b_float, _ = b.managed.toFloat(f64, .nearest_even);
+                    return .{ .float = a * b_float };
+                },
                 .float => |b| return .{ .float = a * b },
                 else => return error.TypeMismatch,
             },
@@ -195,13 +342,28 @@ pub const Value = union(enum) {
 
     /// Numeric division, with int->float promotion. Division by zero is a
     /// `DivisionByZero` error for both integer and float operands, rather
-    /// than silently producing an IEEE infinity/NaN.
-    pub fn div(self: Value, other: Value) OpError!Value {
+    /// than silently producing an IEEE infinity/NaN. Integer overflow
+    /// (`i64.MIN / -1`) promotes to an arbitrary-precision integer.
+    pub fn div(self: Value, other: Value, allocator: std.mem.Allocator) OpError!Value {
         switch (self) {
             .integer => |a| switch (other) {
                 .integer => |b| {
                     if (b == 0) return error.DivisionByZero;
+                    if (a == std.math.minInt(i64) and b == -1) {
+                        const big_a = try createBigInt(allocator, a);
+                        var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
+                        defer temp.deinit();
+                        try big_a.managed.divTrunc(&big_a.managed, &temp, &big_a.managed);
+                        return .{ .big_integer = big_a };
+                    }
                     return .{ .integer = @divTrunc(a, b) };
+                },
+                .big_integer => |b| {
+                    const result = try createBigIntEmpty(allocator);
+                    var temp = std.math.big.int.Managed.initSet(allocator, a) catch return error.OutOfMemory;
+                    defer temp.deinit();
+                    try result.managed.divTrunc(&temp, &b.managed, &result.managed);
+                    return .{ .big_integer = result };
                 },
                 .float => |b| {
                     if (b == 0) return error.DivisionByZero;
@@ -209,10 +371,36 @@ pub const Value = union(enum) {
                 },
                 else => return error.TypeMismatch,
             },
+            .big_integer => |a| switch (other) {
+                .integer => |b| {
+                    if (b == 0) return error.DivisionByZero;
+                    const result = try createBigIntEmpty(allocator);
+                    var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
+                    defer temp.deinit();
+                    try result.managed.divTrunc(&a.managed, &temp, &result.managed);
+                    return .{ .big_integer = result };
+                },
+                .big_integer => |b| {
+                    const result = try createBigIntEmpty(allocator);
+                    try result.managed.divTrunc(&a.managed, &b.managed, &result.managed);
+                    return .{ .big_integer = result };
+                },
+                .float => |b| {
+                    if (b == 0) return error.DivisionByZero;
+                    const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                    return .{ .float = a_float / b };
+                },
+                else => return error.TypeMismatch,
+            },
             .float => |a| switch (other) {
                 .integer => |b| {
                     if (b == 0) return error.DivisionByZero;
                     return .{ .float = a / @as(f64, @floatFromInt(b)) };
+                },
+                .big_integer => |b| {
+                    if (b.managed.eqlZero()) return error.DivisionByZero;
+                    const b_float, _ = b.managed.toFloat(f64, .nearest_even);
+                    return .{ .float = a / b_float };
                 },
                 .float => |b| {
                     if (b == 0) return error.DivisionByZero;
@@ -225,13 +413,32 @@ pub const Value = union(enum) {
     }
 
     /// Numeric modulo, with int->float promotion. Division by zero is a
-    /// `DivisionByZero` error.
-    pub fn mod(self: Value, other: Value) OpError!Value {
+    /// `DivisionByZero` error. Integer overflow (`i64.MIN % -1`) promotes to
+    /// an arbitrary-precision integer.
+    pub fn mod(self: Value, other: Value, allocator: std.mem.Allocator) OpError!Value {
         switch (self) {
             .integer => |a| switch (other) {
                 .integer => |b| {
                     if (b == 0) return error.DivisionByZero;
+                    if (a == std.math.minInt(i64) and b == -1) {
+                        const big_a = try createBigInt(allocator, a);
+                        var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
+                        defer temp.deinit();
+                        var quotient = try std.math.big.int.Managed.init(allocator);
+                        defer quotient.deinit();
+                        try big_a.managed.divTrunc(&quotient, &temp, &big_a.managed);
+                        return .{ .big_integer = big_a };
+                    }
                     return .{ .integer = @mod(a, b) };
+                },
+                .big_integer => |b| {
+                    const result = try createBigIntEmpty(allocator);
+                    var temp = std.math.big.int.Managed.initSet(allocator, a) catch return error.OutOfMemory;
+                    defer temp.deinit();
+                    var quotient = try std.math.big.int.Managed.init(allocator);
+                    defer quotient.deinit();
+                    try result.managed.divTrunc(&quotient, &temp, &b.managed);
+                    return .{ .big_integer = result };
                 },
                 .float => |b| {
                     if (b == 0) return error.DivisionByZero;
@@ -239,10 +446,40 @@ pub const Value = union(enum) {
                 },
                 else => return error.TypeMismatch,
             },
+            .big_integer => |a| switch (other) {
+                .integer => |b| {
+                    if (b == 0) return error.DivisionByZero;
+                    const result = try createBigIntEmpty(allocator);
+                    var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
+                    defer temp.deinit();
+                    var quotient = try std.math.big.int.Managed.init(allocator);
+                    defer quotient.deinit();
+                    try result.managed.divTrunc(&quotient, &a.managed, &temp);
+                    return .{ .big_integer = result };
+                },
+                .big_integer => |b| {
+                    const result = try createBigIntEmpty(allocator);
+                    var quotient = try std.math.big.int.Managed.init(allocator);
+                    defer quotient.deinit();
+                    try result.managed.divTrunc(&quotient, &a.managed, &b.managed);
+                    return .{ .big_integer = result };
+                },
+                .float => |b| {
+                    if (b == 0) return error.DivisionByZero;
+                    const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                    return .{ .float = @mod(a_float, b) };
+                },
+                else => return error.TypeMismatch,
+            },
             .float => |a| switch (other) {
                 .integer => |b| {
                     if (b == 0) return error.DivisionByZero;
                     return .{ .float = @mod(a, @as(f64, @floatFromInt(b))) };
+                },
+                .big_integer => |b| {
+                    if (b.managed.eqlZero()) return error.DivisionByZero;
+                    const b_float, _ = b.managed.toFloat(f64, .nearest_even);
+                    return .{ .float = @mod(a, b_float) };
                 },
                 .float => |b| {
                     if (b == 0) return error.DivisionByZero;
@@ -255,28 +492,127 @@ pub const Value = union(enum) {
     }
 
     /// Exponentiation. Integer base raised to a non-negative integer exponent
-    /// stays an integer; any float operand or a negative integer exponent
-    /// promotes the whole computation to float.
-    pub fn pow(self: Value, other: Value) OpError!Value {
+    /// stays an integer; any float operand, a negative integer exponent, or
+    /// integer overflow promotes to an arbitrary-precision integer (or float
+    /// for very large exponents).
+    pub fn pow(self: Value, other: Value, allocator: std.mem.Allocator) OpError!Value {
         switch (self) {
             .integer => |a| switch (other) {
                 .integer => |b| {
                     if (b < 0) return .{ .float = std.math.pow(f64, @floatFromInt(a), @floatFromInt(b)) };
                     var result: i64 = 1;
                     var exp = b;
-                    while (exp > 0) : (exp -= 1) result *= a;
+                    while (exp > 0) : (exp -= 1) {
+                        const new_result, const overflow = @mulWithOverflow(result, a);
+                        if (overflow != 0) {
+                            const big_a = try createBigInt(allocator, a);
+                            const exp_usize = std.math.cast(usize, b) orelse {
+                                const a_float, _ = big_a.managed.toFloat(f64, .nearest_even);
+                                return .{ .float = std.math.pow(f64, a_float, @floatFromInt(b)) };
+                            };
+                            try bigIntPow(&big_a.managed, exp_usize);
+                            return .{ .big_integer = big_a };
+                        }
+                        result = new_result;
+                    }
                     return .{ .integer = result };
+                },
+                .big_integer => |b| {
+                    const exp_i64 = b.managed.toInt(i64) catch {
+                        const a_float, _ = b.managed.toFloat(f64, .nearest_even);
+                        return .{ .float = std.math.pow(f64, @floatFromInt(a), a_float) };
+                    };
+                    if (exp_i64 < 0) return .{ .float = std.math.pow(f64, @floatFromInt(a), @floatFromInt(exp_i64)) };
+                    const exp_usize = std.math.cast(usize, exp_i64) orelse {
+                        const a_float, _ = b.managed.toFloat(f64, .nearest_even);
+                        return .{ .float = std.math.pow(f64, @floatFromInt(a), a_float) };
+                    };
+                    const big_a = try createBigInt(allocator, a);
+                    try bigIntPow(&big_a.managed, exp_usize);
+                    return .{ .big_integer = big_a };
                 },
                 .float => |b| return .{ .float = std.math.pow(f64, @floatFromInt(a), b) },
                 else => return error.TypeMismatch,
             },
+            .big_integer => |a| switch (other) {
+                .integer => |b| {
+                    if (b < 0) {
+                        const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                        return .{ .float = std.math.pow(f64, a_float, @floatFromInt(b)) };
+                    }
+                    const exp_usize = std.math.cast(usize, b) orelse {
+                        const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                        return .{ .float = std.math.pow(f64, a_float, @floatFromInt(b)) };
+                    };
+                    const result = try createBigIntEmpty(allocator);
+                    try result.managed.copy(a.managed.toConst());
+                    try bigIntPow(&result.managed, exp_usize);
+                    return .{ .big_integer = result };
+                },
+                .big_integer => |b| {
+                    const exp_i64 = b.managed.toInt(i64) catch {
+                        const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                        const b_float, _ = b.managed.toFloat(f64, .nearest_even);
+                        return .{ .float = std.math.pow(f64, a_float, b_float) };
+                    };
+                    if (exp_i64 < 0) {
+                        const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                        const b_float, _ = b.managed.toFloat(f64, .nearest_even);
+                        return .{ .float = std.math.pow(f64, a_float, b_float) };
+                    }
+                    const exp_usize = std.math.cast(usize, exp_i64) orelse {
+                        const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                        const b_float, _ = b.managed.toFloat(f64, .nearest_even);
+                        return .{ .float = std.math.pow(f64, a_float, b_float) };
+                    };
+                    const result = try createBigIntEmpty(allocator);
+                    try result.managed.copy(a.managed.toConst());
+                    try bigIntPow(&result.managed, exp_usize);
+                    return .{ .big_integer = result };
+                },
+                .float => |b| {
+                    const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                    return .{ .float = std.math.pow(f64, a_float, b) };
+                },
+                else => return error.TypeMismatch,
+            },
             .float => |a| switch (other) {
                 .integer => |b| return .{ .float = std.math.pow(f64, a, @floatFromInt(b)) },
+                .big_integer => |b| {
+                    const b_float, _ = b.managed.toFloat(f64, .nearest_even);
+                    return .{ .float = std.math.pow(f64, a, b_float) };
+                },
                 .float => |b| return .{ .float = std.math.pow(f64, a, b) },
                 else => return error.TypeMismatch,
             },
             else => return error.TypeMismatch,
         }
+    }
+
+    /// Compute `base` raised to `exp` in place using binary exponentiation.
+    /// `base` must already be initialized and will hold the result.
+    fn bigIntPow(base: *std.math.big.int.Managed, exp: usize) OpError!void {
+        if (exp == 0) {
+            try base.set(1);
+            return;
+        }
+        var result = std.math.big.int.Managed.init(base.allocator) catch return error.OutOfMemory;
+        defer result.deinit();
+        try result.set(1);
+        var base_copy = std.math.big.int.Managed.init(base.allocator) catch return error.OutOfMemory;
+        defer base_copy.deinit();
+        try base_copy.copy(base.toConst());
+        var e = exp;
+        while (e > 0) {
+            if (e & 1 == 1) {
+                try result.mul(&result, &base_copy);
+            }
+            e >>= 1;
+            if (e > 0) {
+                try base_copy.mul(&base_copy, &base_copy);
+            }
+        }
+        try base.copy(result.toConst());
     }
 
     /// Bitwise AND. Integers only.
@@ -340,11 +676,25 @@ pub const Value = union(enum) {
         return switch (self) {
             .integer => |a| switch (other) {
                 .integer => |b| a == b,
+                .big_integer => |b| b.managed.toConst().orderAgainstScalar(a) == .eq,
                 .float => |b| @as(f64, @floatFromInt(a)) == b,
+                else => false,
+            },
+            .big_integer => |a| switch (other) {
+                .integer => |b| a.managed.toConst().orderAgainstScalar(b) == .eq,
+                .big_integer => |b| a.managed.eql(b.managed),
+                .float => |b| {
+                    const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                    return a_float == b;
+                },
                 else => false,
             },
             .float => |a| switch (other) {
                 .integer => |b| a == @as(f64, @floatFromInt(b)),
+                .big_integer => |b| {
+                    const b_float, _ = b.managed.toFloat(f64, .nearest_even);
+                    return a == b_float;
+                },
                 .float => |b| a == b,
                 else => false,
             },
@@ -394,11 +744,25 @@ pub const Value = union(enum) {
         switch (self) {
             .integer => |a| switch (other) {
                 .integer => |b| return std.math.order(a, b),
+                .big_integer => |b| return b.managed.toConst().orderAgainstScalar(a).invert(),
                 .float => |b| return std.math.order(@as(f64, @floatFromInt(a)), b),
+                else => return error.Incomparable,
+            },
+            .big_integer => |a| switch (other) {
+                .integer => |b| return a.managed.toConst().orderAgainstScalar(b),
+                .big_integer => |b| return a.managed.order(b.managed),
+                .float => |b| {
+                    const a_float, _ = a.managed.toFloat(f64, .nearest_even);
+                    return std.math.order(a_float, b);
+                },
                 else => return error.Incomparable,
             },
             .float => |a| switch (other) {
                 .integer => |b| return std.math.order(a, @as(f64, @floatFromInt(b))),
+                .big_integer => |b| {
+                    const b_float, _ = b.managed.toFloat(f64, .nearest_even);
+                    return std.math.order(a, b_float);
+                },
                 .float => |b| return std.math.order(a, b),
                 else => return error.Incomparable,
             },
@@ -471,33 +835,33 @@ test "add: mismatched types return TypeMismatch" {
 }
 
 test "sub: integer - integer and integer - float promotion" {
-    try std.testing.expectEqual(@as(i64, 2), (try (Value{ .integer = 5 }).sub(.{ .integer = 3 })).integer);
-    try std.testing.expectEqual(@as(f64, 3.5), (try (Value{ .integer = 5 }).sub(.{ .float = 1.5 })).float);
+    try std.testing.expectEqual(@as(i64, 2), (try (Value{ .integer = 5 }).sub(.{ .integer = 3 }, std.testing.allocator)).integer);
+    try std.testing.expectEqual(@as(f64, 3.5), (try (Value{ .integer = 5 }).sub(.{ .float = 1.5 }, std.testing.allocator)).float);
 }
 
 test "mul: integer * integer and integer * float promotion" {
-    try std.testing.expectEqual(@as(i64, 15), (try (Value{ .integer = 5 }).mul(.{ .integer = 3 })).integer);
-    try std.testing.expectEqual(@as(f64, 7.5), (try (Value{ .integer = 5 }).mul(.{ .float = 1.5 })).float);
+    try std.testing.expectEqual(@as(i64, 15), (try (Value{ .integer = 5 }).mul(.{ .integer = 3 }, std.testing.allocator)).integer);
+    try std.testing.expectEqual(@as(f64, 7.5), (try (Value{ .integer = 5 }).mul(.{ .float = 1.5 }, std.testing.allocator)).float);
 }
 
 test "div: integer / integer truncates, promotes with float operand" {
-    try std.testing.expectEqual(@as(i64, 2), (try (Value{ .integer = 7 }).div(.{ .integer = 3 })).integer);
-    try std.testing.expectEqual(@as(f64, 2.0), (try (Value{ .integer = 5 }).div(.{ .float = 2.5 })).float);
+    try std.testing.expectEqual(@as(i64, 2), (try (Value{ .integer = 7 }).div(.{ .integer = 3 }, std.testing.allocator)).integer);
+    try std.testing.expectEqual(@as(f64, 2.0), (try (Value{ .integer = 5 }).div(.{ .float = 2.5 }, std.testing.allocator)).float);
 }
 
 test "div: division by zero returns DivisionByZero" {
-    try std.testing.expectError(error.DivisionByZero, (Value{ .integer = 1 }).div(.{ .integer = 0 }));
-    try std.testing.expectError(error.DivisionByZero, (Value{ .float = 1.0 }).div(.{ .float = 0.0 }));
+    try std.testing.expectError(error.DivisionByZero, (Value{ .integer = 1 }).div(.{ .integer = 0 }, std.testing.allocator));
+    try std.testing.expectError(error.DivisionByZero, (Value{ .float = 1.0 }).div(.{ .float = 0.0 }, std.testing.allocator));
 }
 
 test "mod: integer % integer, and mod by zero returns DivisionByZero" {
-    try std.testing.expectEqual(@as(i64, 1), (try (Value{ .integer = 7 }).mod(.{ .integer = 3 })).integer);
-    try std.testing.expectError(error.DivisionByZero, (Value{ .integer = 1 }).mod(.{ .integer = 0 }));
+    try std.testing.expectEqual(@as(i64, 1), (try (Value{ .integer = 7 }).mod(.{ .integer = 3 }, std.testing.allocator)).integer);
+    try std.testing.expectError(error.DivisionByZero, (Value{ .integer = 1 }).mod(.{ .integer = 0 }, std.testing.allocator));
 }
 
 test "pow: integer ** integer stays integer, negative/float promotes" {
-    try std.testing.expectEqual(@as(i64, 8), (try (Value{ .integer = 2 }).pow(.{ .integer = 3 })).integer);
-    try std.testing.expectEqual(@as(f64, 0.5), (try (Value{ .integer = 2 }).pow(.{ .integer = -1 })).float);
+    try std.testing.expectEqual(@as(i64, 8), (try (Value{ .integer = 2 }).pow(.{ .integer = 3 }, std.testing.allocator)).integer);
+    try std.testing.expectEqual(@as(f64, 0.5), (try (Value{ .integer = 2 }).pow(.{ .integer = -1 }, std.testing.allocator)).float);
 }
 
 test "bitwise ops: and/or/xor/shifts on integers, TypeMismatch otherwise" {
