@@ -15,9 +15,11 @@ const std = @import("std");
 const ast = @import("ast");
 const instructions = @import("instructions");
 const value = @import("value");
+const constant_pool = @import("constant_pool");
 
 const OpCode = instructions.OpCode;
 const Value = value.Value;
+const ConstantPool = constant_pool.ConstantPool;
 
 /// Errors the compiler can produce while lowering AST to bytecode.
 pub const CompileError = error{
@@ -40,7 +42,7 @@ pub const CompileError = error{
 /// `push_const`/`call_method` index into.
 pub const Chunk = struct {
     code: std.ArrayListUnmanaged(u8) = .empty,
-    constants: std.ArrayListUnmanaged(Value) = .empty,
+    constants: ConstantPool = .{},
 
     pub fn deinit(self: *Chunk, allocator: std.mem.Allocator) void {
         self.code.deinit(allocator);
@@ -82,13 +84,16 @@ pub const Compiler = struct {
         try self.emitByte(@intCast(v & 0xff));
     }
 
-    /// Appends `v` to the constant pool, returning its index.
+    /// Adds `v` to the constant pool, returning its index. Strings and
+    /// symbols (which cover method names) are interned by `ConstantPool`.
     fn addConstant(self: *Compiler, v: Value) CompileError!u16 {
-        if (self.chunk.constants.items.len > std.math.maxInt(u16))
-            return error.TooManyConstants;
-        const idx: u16 = @intCast(self.chunk.constants.items.len);
-        try self.chunk.constants.append(self.allocator, v);
-        return idx;
+        return switch (v) {
+            .integer => |i| self.chunk.constants.addInteger(self.allocator, i),
+            .float => |f| self.chunk.constants.addFloat(self.allocator, f),
+            .string => |s| self.chunk.constants.addString(self.allocator, s),
+            .symbol => |s| self.chunk.constants.addSymbol(self.allocator, s),
+            else => unreachable, // compiler never adds other Value kinds as constants
+        };
     }
 
     /// Emits `push_const` for `v`, adding it to the constant pool first.
@@ -352,8 +357,8 @@ test "literal: integer compiles to a single push_const" {
     try testing.expectEqualSlices(u8, &.{
         @intFromEnum(OpCode.push_const), 0x00, 0x00,
     }, c.chunk.code.items);
-    try testing.expectEqual(@as(usize, 1), c.chunk.constants.items.len);
-    try testing.expectEqual(@as(i64, 42), c.chunk.constants.items[0].integer);
+    try testing.expectEqual(@as(usize, 1), c.chunk.constants.count());
+    try testing.expectEqual(@as(i64, 42), c.chunk.constants.get(0).integer);
 }
 
 test "acceptance: \"1 + 2\" compiles to push_const, push_const, add" {
@@ -373,9 +378,9 @@ test "acceptance: \"1 + 2\" compiles to push_const, push_const, add" {
         @intFromEnum(OpCode.push_const), 0x00, 0x01,
         @intFromEnum(OpCode.add),
     }, c.chunk.code.items);
-    try testing.expectEqual(@as(usize, 2), c.chunk.constants.items.len);
-    try testing.expectEqual(@as(i64, 1), c.chunk.constants.items[0].integer);
-    try testing.expectEqual(@as(i64, 2), c.chunk.constants.items[1].integer);
+    try testing.expectEqual(@as(usize, 2), c.chunk.constants.count());
+    try testing.expectEqual(@as(i64, 1), c.chunk.constants.get(0).integer);
+    try testing.expectEqual(@as(i64, 2), c.chunk.constants.get(1).integer);
 }
 
 test "singleton literals emit their dedicated no-operand opcodes" {
@@ -398,7 +403,7 @@ test "singleton literals emit their dedicated no-operand opcodes" {
         @intFromEnum(OpCode.push_false), @intFromEnum(OpCode.pop),
         @intFromEnum(OpCode.push_nil),
     }, c.chunk.code.items);
-    try testing.expectEqual(@as(usize, 0), c.chunk.constants.items.len);
+    try testing.expectEqual(@as(usize, 0), c.chunk.constants.count());
 }
 
 test "local variable: write then read resolves to the same slot" {
@@ -457,7 +462,7 @@ test "bare call compiles with an implicit push_self receiver" {
         @intFromEnum(OpCode.push_const), 0x00, 0x00,
         @intFromEnum(OpCode.call_method), 0x00, 0x01, 0x01,
     }, c.chunk.code.items);
-    try testing.expectEqualStrings("puts", c.chunk.constants.items[1].symbol);
+    try testing.expectEqualStrings("puts", c.chunk.constants.get(1).symbol);
 }
 
 test "a call carrying a block is unsupported (no has_block operand in this ISA)" {
@@ -505,8 +510,8 @@ test "if/else: false branch jumps over the then-branch to the else-branch" {
     try testing.expectEqual(@as(usize, else_target), 10);
     try testing.expectEqual(@intFromEnum(OpCode.push_const), code[10]);
     try testing.expectEqual(@as(usize, end_target), code.len);
-    try testing.expectEqual(@as(i64, 1), c.chunk.constants.items[0].integer);
-    try testing.expectEqual(@as(i64, 2), c.chunk.constants.items[1].integer);
+    try testing.expectEqual(@as(i64, 1), c.chunk.constants.get(0).integer);
+    try testing.expectEqual(@as(i64, 2), c.chunk.constants.get(1).integer);
 }
 
 test "while: condition re-checked each iteration, body value discarded, loop yields nil" {
@@ -580,5 +585,41 @@ test "leak stress: a long statement list of arithmetic compiles without leaking"
         );
     }
     try c.compileProgram(ast.makeProgram(arena, statements));
-    try testing.expectEqual(@as(usize, 2 * n), c.chunk.constants.items.len);
+    try testing.expectEqual(@as(usize, 2 * n), c.chunk.constants.count());
+}
+
+test "interning: repeated string/symbol literals reuse the same constant slot" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+
+    const statements = arena.alloc(ast.Node, 4);
+    statements[0] = ast.makeString(arena, "x");
+    statements[1] = ast.makeString(arena, "x");
+    statements[2] = ast.makeInteger(arena, 1);
+    statements[3] = ast.makeInteger(arena, 1);
+    try c.compileProgram(ast.makeProgram(arena, statements));
+
+    // Two identical strings intern to one slot; two identical integers do not.
+    try testing.expectEqual(@as(usize, 3), c.chunk.constants.count());
+    try testing.expectEqualStrings("x", c.chunk.constants.get(0).string);
+    try testing.expectEqual(@as(i64, 1), c.chunk.constants.get(1).integer);
+    try testing.expectEqual(@as(i64, 1), c.chunk.constants.get(2).integer);
+
+    const code = c.chunk.code.items;
+    // push_const 0 (x); pop; push_const 0 (x, interned); pop;
+    // push_const 1 (1); pop; push_const 2 (1)
+    try testing.expectEqualSlices(u8, &.{
+        @intFromEnum(OpCode.push_const), 0x00, 0x00,
+        @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.push_const), 0x00, 0x00,
+        @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.push_const), 0x00, 0x01,
+        @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.push_const), 0x00, 0x02,
+    }, code);
 }
