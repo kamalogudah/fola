@@ -18,7 +18,7 @@
 
 const std = @import("std");
 const ast = @import("ast");
-const value = @import("value.zig");
+const value = @import("value");
 const array = @import("array.zig");
 const hash = @import("hash.zig");
 const string = @import("string.zig");

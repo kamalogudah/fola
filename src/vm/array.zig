@@ -9,7 +9,7 @@
 //! directly from this file.
 
 const std = @import("std");
-const value = @import("value.zig");
+const value = @import("value");
 
 const Value = value.Value;
 const List = value.Array;
