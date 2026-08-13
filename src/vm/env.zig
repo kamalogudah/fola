@@ -5,7 +5,7 @@
 //! `get()` walks to resolve names declared in an outer scope.
 
 const std = @import("std");
-const value = @import("value.zig");
+const value = @import("value");
 const Value = value.Value;
 
 pub const Environment = struct {

@@ -92,6 +92,26 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    // Likewise shared by name: `src/compiler/compiler.zig` (outside
+    // `src/vm/`) needs `Value`/`OpCode`, and so do the VM files that live
+    // alongside them (`eval.zig`, `env.zig`, `array.zig`, `hash.zig`,
+    // `string.zig`). A single physical file can only belong to one module
+    // per compilation, so once anything outside `src/vm/` needs these, every
+    // consumer — including the `src/vm/*.zig` files that used to reach them
+    // via a same-directory relative import — must go through the same named
+    // module, or the build fails with "file exists in modules X and Y".
+    const value_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/value.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+        },
+    });
+    const instructions_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/instructions.zig"),
+        .target = target,
+    });
+
     // This creates a module, which represents a collection of source files alongside
     // some compilation options, such as optimization mode and linked system libraries.
     // Zig modules are the preferred way of making Zig code available to consumers.
@@ -117,6 +137,8 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
+            .{ .name = "instructions", .module = instructions_mod },
         },
     });
 
@@ -276,6 +298,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .imports = &.{
             .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
         },
     });
     const env_tests = b.addTest(.{ .root_module = env_test_mod });
@@ -286,6 +309,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .imports = &.{
             .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
         },
     });
     const eval_tests = b.addTest(.{ .root_module = eval_test_mod });
@@ -296,6 +320,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .imports = &.{
             .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
         },
     });
     const array_tests = b.addTest(.{ .root_module = array_test_mod });
@@ -306,6 +331,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .imports = &.{
             .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
         },
     });
     const hash_tests = b.addTest(.{ .root_module = hash_test_mod });
@@ -316,6 +342,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .imports = &.{
             .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
         },
     });
     const string_tests = b.addTest(.{ .root_module = string_test_mod });
@@ -327,6 +354,21 @@ pub fn build(b: *std.Build) void {
     });
     const instructions_tests = b.addTest(.{ .root_module = instructions_test_mod });
     const run_instructions_tests = b.addRunArtifact(instructions_tests);
+
+    const compiler_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/compiler/compiler.zig"),
+        .target = target,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
+            .{ .name = "instructions", .module = instructions_mod },
+        },
+    });
+    compiler_test_mod.linkLibrary(prism_lib);
+    compiler_test_mod.addIncludePath(b.path("vendor/prism/include"));
+    const compiler_tests = b.addTest(.{ .root_module = compiler_test_mod });
+    const run_compiler_tests = b.addRunArtifact(compiler_tests);
 
     // A top level step for running all tests. dependOn can be called multiple
     // times and since the run steps do not depend on one another, this will
@@ -344,6 +386,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_hash_tests.step);
     test_step.dependOn(&run_string_tests.step);
     test_step.dependOn(&run_instructions_tests.step);
+    test_step.dependOn(&run_compiler_tests.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //

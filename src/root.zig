@@ -11,7 +11,7 @@ pub const ast = @import("ast");
 pub const translator = @import("compiler/translator.zig");
 
 /// Runtime value system for the tree-walking interpreter.
-pub const value = @import("vm/value.zig");
+pub const value = @import("value");
 
 /// Environment/scope management for the tree-walking interpreter.
 pub const env = @import("vm/env.zig");
@@ -27,6 +27,12 @@ pub const string = @import("vm/string.zig");
 
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
+
+/// Bytecode instruction set for the Fola VM.
+pub const instructions = @import("instructions");
+
+/// AST -> bytecode compiler.
+pub const compiler = @import("compiler/compiler.zig");
 
 /// Basic math helper (placeholder from scaffold).
 pub fn add(a: i32, b: i32) i32 {

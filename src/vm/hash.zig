@@ -15,7 +15,7 @@
 //! directly from this file.
 
 const std = @import("std");
-const value = @import("value.zig");
+const value = @import("value");
 const array = @import("array.zig");
 
 const Value = value.Value;
