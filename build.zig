@@ -423,6 +423,31 @@ pub fn build(b: *std.Build) void {
     const disassembler_tests = b.addTest(.{ .root_module = disassembler_test_mod });
     const run_disassembler_tests = b.addRunArtifact(disassembler_tests);
 
+    // `vm.zig` relatively imports `../compiler/compiler.zig` (for `Chunk`)
+    // and `stack.zig` (a sibling in `src/vm/`). Its dedicated test module is
+    // rooted at `src/vm_test_entry.zig` rather than `src/vm/vm.zig` itself:
+    // rooting directly at `vm.zig` would make `src/vm/` the module's
+    // boundary, and `vm.zig`'s `../compiler/compiler.zig` import would then
+    // reach outside it. `src/vm_test_entry.zig` just re-imports `vm.zig`
+    // under a `test {}` block so its tests still get discovered. Same
+    // reasoning as `disassembler_test_mod` above for the imports/Prism
+    // linkage `compiler.zig`'s own inline tests need.
+    const vm_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm_test_entry.zig"),
+        .target = target,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
+            .{ .name = "instructions", .module = instructions_mod },
+            .{ .name = "constant_pool", .module = constant_pool_mod },
+        },
+    });
+    vm_test_mod.linkLibrary(prism_lib);
+    vm_test_mod.addIncludePath(b.path("vendor/prism/include"));
+    const vm_tests = b.addTest(.{ .root_module = vm_test_mod });
+    const run_vm_tests = b.addRunArtifact(vm_tests);
+
     // `e2e_test.zig` relatively imports `prism.zig`, `translator.zig`,
     // `compiler.zig`, and `disassembler.zig` (all siblings in
     // `src/compiler/`), so it needs the same imports and Prism linkage as
@@ -462,6 +487,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_compiler_tests.step);
     test_step.dependOn(&run_constant_pool_tests.step);
     test_step.dependOn(&run_stack_tests.step);
+    test_step.dependOn(&run_vm_tests.step);
     test_step.dependOn(&run_disassembler_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
 
