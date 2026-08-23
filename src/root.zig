@@ -47,7 +47,8 @@ pub const stack = @import("vm/stack.zig");
 /// Call frame representation (function, ip, bp, block, self).
 pub const frame = @import("vm/frame.zig");
 
-/// VM frame stack and bp-relative local variable storage.
+/// VM frame stack, bp-relative local variable storage, and the bytecode
+/// execution engine that runs a compiled `Chunk` on a `Stack`.
 pub const vm = @import("vm/vm.zig");
 
 /// Basic math helper (placeholder from scaffold).
