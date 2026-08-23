@@ -404,6 +404,30 @@ pub fn build(b: *std.Build) void {
     const stack_tests = b.addTest(.{ .root_module = stack_test_mod });
     const run_stack_tests = b.addRunArtifact(stack_tests);
 
+    const frame_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/frame.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
+        },
+    });
+    const frame_tests = b.addTest(.{ .root_module = frame_test_mod });
+    const run_frame_tests = b.addRunArtifact(frame_tests);
+
+    // `vm.zig` relatively imports `stack.zig` and `frame.zig` (siblings in
+    // `src/vm/`), so it needs the same named imports those files require.
+    const vm_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/vm.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
+        },
+    });
+    const vm_tests = b.addTest(.{ .root_module = vm_test_mod });
+    const run_vm_tests = b.addRunArtifact(vm_tests);
+
     // `disassembler.zig` relatively imports `compiler.zig` (a sibling file in
     // `src/compiler/`), so this test module needs the same imports and Prism
     // linkage as `compiler_test_mod` for that file to compile.
@@ -462,6 +486,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_compiler_tests.step);
     test_step.dependOn(&run_constant_pool_tests.step);
     test_step.dependOn(&run_stack_tests.step);
+    test_step.dependOn(&run_frame_tests.step);
+    test_step.dependOn(&run_vm_tests.step);
     test_step.dependOn(&run_disassembler_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
 

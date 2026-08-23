@@ -44,6 +44,12 @@ pub const disassembler = @import("compiler/disassembler.zig");
 /// semantics ahead of the Week 10 VM execution loop.
 pub const stack = @import("vm/stack.zig");
 
+/// Call frame representation (function, ip, bp, block, self).
+pub const frame = @import("vm/frame.zig");
+
+/// VM frame stack and bp-relative local variable storage.
+pub const vm = @import("vm/vm.zig");
+
 /// Basic math helper (placeholder from scaffold).
 pub fn add(a: i32, b: i32) i32 {
     return a + b;
