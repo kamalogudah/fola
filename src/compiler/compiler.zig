@@ -57,6 +57,12 @@ pub const Compiler = struct {
     allocator: std.mem.Allocator,
     chunk: Chunk = .{},
     locals: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// Top-level `def`s compiled so far, mapping name -> the constant-pool
+    /// index of its `.function` constant. Lets a later call to that name
+    /// resolve directly to a `push_const` + `call` (bypassing the
+    /// name-dispatch `call_method` path) instead of unresolved method
+    /// dispatch, which this compiler doesn't implement yet.
+    top_level_functions: std.StringHashMapUnmanaged(u16) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Compiler {
         return .{ .allocator = allocator };
@@ -65,6 +71,7 @@ pub const Compiler = struct {
     pub fn deinit(self: *Compiler) void {
         self.chunk.deinit(self.allocator);
         self.locals.deinit(self.allocator);
+        self.top_level_functions.deinit(self.allocator);
     }
 
     //--------------------------------------------------------------------
@@ -190,6 +197,7 @@ pub const Compiler = struct {
             .local_variable_write => |n| try self.compileLocalWrite(n),
 
             .call => |n| try self.compileCall(n),
+            .def => |n| try self.compileDef(n),
 
             .if_node => |n| try self.compileIf(n),
             .unless_node => |n| try self.compileUnless(n),
@@ -238,6 +246,23 @@ pub const Compiler = struct {
         // closure/upvalue support that doesn't exist in this ISA revision.
         if (n.block != null) return error.UnsupportedNode;
 
+        // A bare call to an already-compiled top-level `def` resolves
+        // directly to its function constant (`call`), rather than going
+        // through name-based `call_method` dispatch (which this compiler
+        // doesn't implement beyond the `puts`/`print` builtins).
+        if (n.receiver == null) {
+            if (self.top_level_functions.get(n.method)) |func_idx| {
+                if (n.args.len > std.math.maxInt(u8)) return error.UnsupportedNode;
+                try self.emitOp(.push_const);
+                try self.emitU16(func_idx);
+                for (n.args) |arg| try self.compileNode(arg);
+                try self.emitOp(.call);
+                try self.emitByte(@intCast(n.args.len));
+                try self.emitByte(0); // has_block
+                return;
+            }
+        }
+
         if (n.receiver) |receiver| {
             try self.compileNode(receiver);
         } else {
@@ -251,6 +276,52 @@ pub const Compiler = struct {
         try self.emitOp(.call_method);
         try self.emitU16(name_idx);
         try self.emitByte(@intCast(n.args.len));
+    }
+
+    /// Compiles a top-level `def name(params) body end`. The body is
+    /// emitted inline in the same chunk, guarded by a `jump` so normal
+    /// top-level execution steps over it, and closed off with an explicit
+    /// `return_op` so the VM's `call` opcode has a fixed entry point to jump
+    /// to. Params get their own fresh locals table (slots 0..params.len-1)
+    /// so the function's locals don't collide with the enclosing scope's.
+    ///
+    /// Only plain required (`positional`, no default) params are supported;
+    /// singleton defs (`def self.foo`), defaults, splats, keywords, and
+    /// blocks are out of scope for this ISA revision.
+    fn compileDef(self: *Compiler, n: *ast.DefNode) CompileError!void {
+        if (n.kind != .instance) return error.UnsupportedNode;
+        for (n.params) |p| {
+            if (p.kind != .positional or p.default_value != null) return error.UnsupportedNode;
+        }
+        if (n.params.len > std.math.maxInt(u8)) return error.UnsupportedNode;
+
+        const skip_jump = try self.emitJump(.jump);
+        const start_ip = self.chunk.code.items.len;
+
+        const saved_locals = self.locals;
+        self.locals = .empty;
+        defer {
+            self.locals.deinit(self.allocator);
+            self.locals = saved_locals;
+        }
+        for (n.params) |p| _ = try self.declareLocal(p.name);
+
+        try self.compileNode(n.body);
+        try self.emitOp(.return_op);
+
+        try self.patchJump(skip_jump);
+
+        const func_idx = try self.chunk.constants.addFunction(self.allocator, .{
+            .name = n.name,
+            .params = n.params,
+            .body = undefined, // interpreted only by the tree-walker; the VM jumps to bytecode_start
+            .bytecode_start = start_ip,
+        });
+        try self.top_level_functions.put(self.allocator, n.name, func_idx);
+
+        // `def` is itself an expression in Ruby, evaluating to a symbol of
+        // the method name.
+        try self.emitConstant(.{ .symbol = n.name });
     }
 
     fn compileIf(self: *Compiler, n: *ast.IfNode) CompileError!void {

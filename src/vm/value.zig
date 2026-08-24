@@ -74,6 +74,10 @@ pub const UserFunction = struct {
     body: ast.Node,
     owner: ?*Class = null,
     kind: ast.MethodKind = .instance,
+    /// Bytecode entry point for a VM-compiled function: an offset into its
+    /// `Chunk`'s code buffer where `call` should jump. `null` for
+    /// tree-walker functions, whose `body` is interpreted directly instead.
+    bytecode_start: ?usize = null,
 };
 
 /// A block/closure passed to a method call (e.g. `foo { |x| x * 2 }`).

@@ -22,11 +22,16 @@ pub const ConstantPool = struct {
     items: std.ArrayListUnmanaged(Value) = .empty,
     strings: std.StringHashMapUnmanaged(u16) = .empty,
     symbols: std.StringHashMapUnmanaged(u16) = .empty,
+    /// `*UserFunction`s allocated by `addFunction`, owned by the pool so
+    /// they can be freed on `deinit` alongside the constants that reference them.
+    functions: std.ArrayListUnmanaged(*value.UserFunction) = .empty,
 
     pub fn deinit(self: *ConstantPool, allocator: std.mem.Allocator) void {
         self.items.deinit(allocator);
         self.strings.deinit(allocator);
         self.symbols.deinit(allocator);
+        for (self.functions.items) |f| allocator.destroy(f);
+        self.functions.deinit(allocator);
     }
 
     /// Number of constants currently in the pool.
@@ -70,6 +75,17 @@ pub const ConstantPool = struct {
         const idx = try self.appendRaw(allocator, .{ .symbol = s });
         try self.symbols.put(allocator, s, idx);
         return idx;
+    }
+
+    /// Heap-allocates `func` (owned by the pool, freed on `deinit`) and adds
+    /// it as a `.function` constant. Not interned/deduped: every `def`
+    /// compiles its own function.
+    pub fn addFunction(self: *ConstantPool, allocator: std.mem.Allocator, func: value.UserFunction) Error!u16 {
+        const ptr = allocator.create(value.UserFunction) catch return error.OutOfMemory;
+        errdefer allocator.destroy(ptr);
+        ptr.* = func;
+        try self.functions.append(allocator, ptr);
+        return self.appendRaw(allocator, .{ .function = ptr });
     }
 };
 
