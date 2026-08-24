@@ -6,27 +6,39 @@
 //! of the opcode set — stack operations (`push_const`, `push_local`,
 //! `set_local`, `pop`, `dup`, `swap`), `add`, and `return_op`. Every other
 //! valid `OpCode` is not yet implemented and reports `error.InvalidOpcode`,
-//! same as a raw byte that doesn't decode to any opcode at all; call frames,
-//! method dispatch, jumps, globals, and ivars land in Week 10 Part 2 / Week 11
-//! (see `fola_plan.md`).
+//! same as a raw byte that doesn't decode to any opcode at all; method
+//! dispatch, jumps, and globals land in later weeks (see `fola_plan.md`).
+//!
+//! Locals for every in-flight call live in the same operand stack (see
+//! `stack.zig`), each call claiming a window starting at its `CallFrame.bp`
+//! (base pointer). `pushFrame`/`popFrame` open and close that window:
+//! pushing captures the current stack depth as the new frame's `bp`;
+//! popping discards everything from `bp` onward, so a callee's locals never
+//! leak into its caller and are cleaned up automatically on return. `run()`
+//! pushes an implicit top-level frame (bp = 0) before executing any
+//! bytecode, since `call`/`return_block` aren't implemented yet and every
+//! `push_local`/`set_local` needs an active frame to resolve against.
 
 const std = @import("std");
 const value = @import("value");
 const instructions = @import("instructions");
 const compiler = @import("../compiler/compiler.zig");
 const stack_mod = @import("stack.zig");
+const frame_mod = @import("frame.zig");
 
 const Value = value.Value;
 const OpCode = instructions.OpCode;
 const Chunk = compiler.Chunk;
 const Stack = stack_mod.Stack;
+pub const CallFrame = frame_mod.CallFrame;
 
-pub const Error = error{
-    OutOfMemory,
-    StackUnderflow,
+pub const Error = stack_mod.Error || error{
     InvalidOpcode,
-    UndefinedLocal,
     TypeMismatch,
+    /// `popFrame` called with no frames on the frame stack.
+    FrameUnderflow,
+    /// A local was accessed with no active call frame.
+    NoActiveFrame,
 };
 
 pub const VM = struct {
@@ -34,7 +46,8 @@ pub const VM = struct {
     chunk: *const Chunk,
     ip: usize = 0,
     stack: Stack = .{},
-    locals: std.ArrayListUnmanaged(Value) = .empty,
+    frames: std.ArrayListUnmanaged(CallFrame) = .empty,
+    globals: std.StringHashMapUnmanaged(Value) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, chunk: *const Chunk) VM {
         return .{ .allocator = allocator, .chunk = chunk };
@@ -42,7 +55,75 @@ pub const VM = struct {
 
     pub fn deinit(self: *VM) void {
         self.stack.deinit(self.allocator);
-        self.locals.deinit(self.allocator);
+        self.frames.deinit(self.allocator);
+        self.globals.deinit(self.allocator);
+    }
+
+    /// Push a new call frame, opening a fresh local-variable window at the
+    /// current top of the operand stack.
+    pub fn pushFrame(
+        self: *VM,
+        allocator: std.mem.Allocator,
+        function: ?*value.UserFunction,
+        block: ?*value.Closure,
+        self_value: Value,
+    ) Error!void {
+        self.frames.append(allocator, .{
+            .function = function,
+            .bp = self.stack.len(),
+            .block = block,
+            .self = self_value,
+        }) catch return error.OutOfMemory;
+    }
+
+    /// Pop the current call frame, discarding its local-variable window
+    /// (everything on the operand stack from its `bp` onward) so the
+    /// caller's stack depth is restored exactly as it was before the call.
+    pub fn popFrame(self: *VM) Error!CallFrame {
+        const frame = self.frames.pop() orelse return error.FrameUnderflow;
+        self.stack.items.shrinkRetainingCapacity(frame.bp);
+        return frame;
+    }
+
+    /// The currently executing frame, or `null` if the frame stack is empty.
+    pub fn currentFrame(self: *const VM) ?*const CallFrame {
+        if (self.frames.items.len == 0) return null;
+        return &self.frames.items[self.frames.items.len - 1];
+    }
+
+    /// Read local slot `slot` of the current frame (`bp + slot` in the
+    /// operand stack). A slot never written this call reads as `nil`,
+    /// matching an uninitialized Ruby local.
+    pub fn getLocal(self: *const VM, slot: u16) Value {
+        const frame = self.currentFrame() orelse return .{ .nil = {} };
+        const idx = frame.bp + slot;
+        if (idx >= self.stack.len()) return .{ .nil = {} };
+        return self.stack.items.items[idx];
+    }
+
+    /// Write local slot `slot` of the current frame, growing the operand
+    /// stack (padding intervening slots with `nil`) if this is the first
+    /// write to a slot beyond the stack's current depth.
+    pub fn setLocal(self: *VM, allocator: std.mem.Allocator, slot: u16, val: Value) Error!void {
+        const frame = self.currentFrame() orelse return error.NoActiveFrame;
+        const idx = frame.bp + slot;
+        while (self.stack.len() <= idx) {
+            try self.stack.push(allocator, .{ .nil = {} });
+        }
+        self.stack.items.items[idx] = val;
+    }
+
+    /// Execute `push_local slot`: push the current frame's local `slot`
+    /// onto the top of the operand stack.
+    pub fn execGetLocal(self: *VM, allocator: std.mem.Allocator, slot: u16) Error!void {
+        try self.stack.push(allocator, self.getLocal(slot));
+    }
+
+    /// Execute `set_local slot`: pop the top of the operand stack and store
+    /// it into the current frame's local `slot`.
+    pub fn execSetLocal(self: *VM, allocator: std.mem.Allocator, slot: u16) Error!void {
+        const v = try self.stack.pop();
+        try self.setLocal(allocator, slot, v);
     }
 
     fn readByte(self: *VM) u8 {
@@ -57,23 +138,14 @@ pub const VM = struct {
         return (@as(u16, hi) << 8) | lo;
     }
 
-    fn setLocal(self: *VM, slot: u16, v: Value) Error!void {
-        if (slot >= self.locals.items.len) {
-            try self.locals.resize(self.allocator, @as(usize, slot) + 1);
-        }
-        self.locals.items[slot] = v;
-    }
-
-    fn getLocal(self: *VM, slot: u16) Error!Value {
-        if (slot >= self.locals.items.len) return error.UndefinedLocal;
-        return self.locals.items[slot];
-    }
-
     /// Runs the chunk to completion, returning the value left on top of the
     /// stack (or `nil` if the stack ended up empty), matching how a
     /// top-level program's compiled statement list always leaves exactly
     /// one value on the stack (see `compiler.zig`'s `compileStatements`).
     pub fn run(self: *VM) Error!Value {
+        try self.pushFrame(self.allocator, null, null, .{ .nil = {} });
+        defer _ = self.popFrame() catch {};
+
         while (self.ip < self.chunk.code.items.len) {
             const byte = self.readByte();
             if (byte >= std.meta.fields(OpCode).len) return error.InvalidOpcode;
@@ -85,12 +157,11 @@ pub const VM = struct {
                 },
                 .push_local => {
                     const slot = self.readU16();
-                    try self.stack.push(self.allocator, try self.getLocal(slot));
+                    try self.execGetLocal(self.allocator, slot);
                 },
                 .set_local => {
                     const slot = self.readU16();
-                    const v = try self.stack.pop();
-                    try self.setLocal(slot, v);
+                    try self.execSetLocal(self.allocator, slot);
                 },
                 .pop => _ = try self.stack.pop(),
                 .dup => try self.stack.dup(self.allocator),
@@ -249,7 +320,7 @@ test "set_local then push_local round-trips through the same slot" {
     try testing.expectEqual(@as(i64, 9), result.integer);
 }
 
-test "push_local on an unset slot reports UndefinedLocal" {
+test "push_local on an unset slot yields nil" {
     const gpa = testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
@@ -260,7 +331,8 @@ test "push_local on an unset slot reports UndefinedLocal" {
     var vm = VM.init(gpa, &chunk);
     defer vm.deinit();
 
-    try testing.expectError(error.UndefinedLocal, vm.run());
+    const result = try vm.run();
+    try testing.expect(result == .nil);
 }
 
 test "dup duplicates the top of stack" {
@@ -369,4 +441,187 @@ test "running on an empty chunk returns nil" {
 
     const result = try vm.run();
     try testing.expectEqual(Value{ .nil = {} }, result);
+}
+
+test "pushFrame: captures the current stack depth as bp" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var vm = VM.init(gpa, &chunk);
+    defer vm.deinit();
+
+    try vm.stack.push(gpa, .{ .integer = 1 });
+    try vm.stack.push(gpa, .{ .integer = 2 });
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+
+    try testing.expectEqual(@as(usize, 2), vm.currentFrame().?.bp);
+}
+
+test "popFrame: returns the frame and restores stack depth to its bp" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var vm = VM.init(gpa, &chunk);
+    defer vm.deinit();
+
+    try vm.stack.push(gpa, .{ .integer = 1 });
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.stack.push(gpa, .{ .integer = 2 });
+    try vm.stack.push(gpa, .{ .integer = 3 });
+
+    const popped = try vm.popFrame();
+    try testing.expectEqual(@as(usize, 1), popped.bp);
+    try testing.expectEqual(@as(usize, 1), vm.stack.len());
+    try testing.expectEqual(@as(usize, 0), vm.frames.items.len);
+}
+
+test "popFrame: underflow on an empty frame stack" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var vm = VM.init(gpa, &chunk);
+    defer vm.deinit();
+
+    try testing.expectError(error.FrameUnderflow, vm.popFrame());
+}
+
+test "getLocal: an unwritten slot within the current frame reads as nil" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var vm = VM.init(gpa, &chunk);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try testing.expect(vm.getLocal(0) == .nil);
+}
+
+test "setLocal/getLocal: round-trips a value through the current frame" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var vm = VM.init(gpa, &chunk);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 0, .{ .integer = 42 });
+
+    try testing.expectEqual(@as(i64, 42), vm.getLocal(0).integer);
+}
+
+test "setLocal: writing a slot past the stack depth pads intervening slots with nil" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var vm = VM.init(gpa, &chunk);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 2, .{ .integer = 9 });
+
+    try testing.expectEqual(@as(usize, 3), vm.stack.len());
+    try testing.expect(vm.getLocal(0) == .nil);
+    try testing.expect(vm.getLocal(1) == .nil);
+    try testing.expectEqual(@as(i64, 9), vm.getLocal(2).integer);
+}
+
+test "execGetLocal/execSetLocal: GET_LOCAL/SET_LOCAL opcode semantics" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var vm = VM.init(gpa, &chunk);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+
+    // SET_LOCAL 0: push a value, then pop it into local slot 0.
+    try vm.stack.push(gpa, .{ .integer = 7 });
+    try vm.execSetLocal(gpa, 0);
+    try testing.expectEqual(@as(usize, 1), vm.stack.len());
+    try testing.expectEqual(@as(i64, 7), vm.getLocal(0).integer);
+
+    // GET_LOCAL 0: push local slot 0 back onto the operand stack.
+    try vm.execGetLocal(gpa, 0);
+    try testing.expectEqual(@as(usize, 2), vm.stack.len());
+    try testing.expectEqual(@as(i64, 7), (try vm.stack.pop()).integer);
+}
+
+test "nested calls: each frame's locals are isolated from its caller's" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var vm = VM.init(gpa, &chunk);
+    defer vm.deinit();
+
+    // Caller frame: local 0 = 100.
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 0, .{ .integer = 100 });
+
+    // Callee frame (simulating a nested call): local 0 = 999 must not
+    // clobber the caller's local 0.
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 0, .{ .integer = 999 });
+    try testing.expectEqual(@as(i64, 999), vm.getLocal(0).integer);
+
+    _ = try vm.popFrame();
+    try testing.expectEqual(@as(i64, 100), vm.getLocal(0).integer);
+}
+
+test "nested calls: three levels deep push/pop correctly and isolate locals" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var vm = VM.init(gpa, &chunk);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 0, .{ .integer = 1 });
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 0, .{ .integer = 2 });
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 0, .{ .integer = 3 });
+    try testing.expectEqual(@as(usize, 3), vm.frames.items.len);
+    try testing.expectEqual(@as(i64, 3), vm.getLocal(0).integer);
+
+    _ = try vm.popFrame();
+    try testing.expectEqual(@as(i64, 2), vm.getLocal(0).integer);
+
+    _ = try vm.popFrame();
+    try testing.expectEqual(@as(i64, 1), vm.getLocal(0).integer);
+
+    _ = try vm.popFrame();
+    try testing.expectEqual(@as(usize, 0), vm.frames.items.len);
+    try testing.expectEqual(@as(usize, 0), vm.stack.len());
+}
+
+test "pushFrame: carries function, block, and self through to the frame" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var vm = VM.init(gpa, &chunk);
+    defer vm.deinit();
+
+    var func = value.UserFunction{ .name = "f", .params = &.{}, .body = undefined };
+    var closure = value.Closure{ .params = &.{}, .body = undefined, .env = undefined };
+    const self_val = Value{ .integer = 5 };
+
+    try vm.pushFrame(gpa, &func, &closure, self_val);
+
+    const frame = vm.currentFrame().?;
+    try testing.expectEqual(&func, frame.function.?);
+    try testing.expectEqual(&closure, frame.block.?);
+    try testing.expectEqual(@as(i64, 5), frame.self.integer);
+}
+
+test "getLocal/setLocal: NoActiveFrame when no frame is pushed" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var vm = VM.init(gpa, &chunk);
+    defer vm.deinit();
+
+    try testing.expect(vm.getLocal(0) == .nil);
+    try testing.expectError(error.NoActiveFrame, vm.setLocal(gpa, 0, .{ .integer = 1 }));
 }

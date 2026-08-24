@@ -44,7 +44,11 @@ pub const disassembler = @import("compiler/disassembler.zig");
 /// semantics ahead of the Week 10 VM execution loop.
 pub const stack = @import("vm/stack.zig");
 
-/// Bytecode execution engine: runs a compiled `Chunk` on a `Stack`.
+/// Call frame representation (function, ip, bp, block, self).
+pub const frame = @import("vm/frame.zig");
+
+/// VM frame stack, bp-relative local variable storage, and the bytecode
+/// execution engine that runs a compiled `Chunk` on a `Stack`.
 pub const vm = @import("vm/vm.zig");
 
 /// Basic math helper (placeholder from scaffold).
