@@ -24,6 +24,12 @@ pub const CallFrame = struct {
     bp: usize,
     /// The block (if any) passed to this call, available to `yield`.
     block: ?*value.Closure = null,
+    /// Set when this frame is a block body invoked via `yield` (as opposed
+    /// to a method call or the top-level frame): the closure it's
+    /// executing. Distinguishes `return_block`'s target from `return_op`'s
+    /// — a block frame must resume its yielding caller, never terminate
+    /// `VM.run()` the way returning from the top-level frame does.
+    closure: ?*value.Closure = null,
     /// The method receiver (`self`) for this call.
     self: Value = .{ .nil = {} },
 };
