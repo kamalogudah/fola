@@ -8,4 +8,5 @@
 
 test {
     _ = @import("vm/vm.zig");
+    _ = @import("vm/vm_e2e_test.zig");
 }
