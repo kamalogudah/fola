@@ -166,14 +166,25 @@ pub const Compiler = struct {
     /// Compiles a statement list, discarding the value of every statement
     /// but the last (`pop` after each non-final statement) so only the
     /// block's final expression value remains on the stack.
+    ///
+    /// A statement that declares a brand-new local is the exception: since
+    /// locals live directly in the operand stack (see `vm.zig`'s module
+    /// doc), that statement's leftover value on top of the stack *is* the
+    /// local's permanent storage slot, not a discardable temporary — popping
+    /// it would erase the local. Comparing `self.locals`'s length before and
+    /// after the statement detects this (a plain reassignment of an
+    /// already-declared local doesn't grow it, and still gets popped, since
+    /// `compileLocalWrite`'s `dup` leaves a genuine spare copy above it).
     fn compileStatements(self: *Compiler, statements: []const ast.Node) CompileError!void {
         if (statements.len == 0) {
             try self.emitOp(.push_nil);
             return;
         }
         for (statements, 0..) |stmt, i| {
+            const locals_before = self.locals.items.len;
             try self.compileNode(stmt);
-            if (i != statements.len - 1) try self.emitOp(.pop);
+            const declared_new_local = self.locals.items.len > locals_before;
+            if (i != statements.len - 1 and !declared_new_local) try self.emitOp(.pop);
         }
     }
 
@@ -495,7 +506,6 @@ test "local variable: write then read resolves to the same slot" {
         @intFromEnum(OpCode.push_const), 0x00, 0x00,
         @intFromEnum(OpCode.dup),
         @intFromEnum(OpCode.set_local), 0x00, 0x00,
-        @intFromEnum(OpCode.pop),
         @intFromEnum(OpCode.push_local), 0x00, 0x00,
     }, c.chunk.code.items);
 }

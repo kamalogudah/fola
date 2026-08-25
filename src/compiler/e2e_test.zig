@@ -60,8 +60,7 @@ test "e2e: variable assignment and access \"x = 9\\nx\" disassembles correctly" 
         \\0000 push_const 0 ; 9
         \\0003 dup
         \\0004 set_local 0
-        \\0007 pop
-        \\0008 push_local 0
+        \\0007 push_local 0
         \\
     , text);
 }
