@@ -133,6 +133,45 @@ pub const OpCode = enum(u8) {
     yield_op,
     /// Pop the return value and return from the current block frame. No operand.
     return_block,
+
+    // -- Exceptions --
+    //
+    // Not part of fola_plan.md's Week 9 spec (hence past the original 43
+    // opcodes) — added for Week 11's exception-handling slice. A `begin`
+    // block's protected region is preceded by one `push_handler` per
+    // `rescue` clause (in reverse source order, so the first-written clause
+    // ends up nearest the top of the handler stack and is tried first) and
+    // closed by one matching `pop_handler` per clause on the region's
+    // normal-completion path. `ensure` is not a separate opcode: it's
+    // compiled as a `push_handler` with a sentinel "catch everything" class
+    // (see `VM.CATCH_ALL_CLASS`) whose handler body runs the `ensure` code
+    // then re-`raise`s the same exception, plus a duplicate of that same
+    // body inlined on the normal-completion path.
+
+    /// Pop the top of stack as an exception value and unwind to the
+    /// nearest handler (pushed by `push_handler`) whose class matches —
+    /// walking the exception's class/superclass chain — discarding
+    /// non-matching handlers along the way. Restores the operand stack and
+    /// call-frame stack to their depths when that handler's `push_handler`
+    /// ran, then pushes the exception value back and jumps to the
+    /// handler's body. No operand. If no handler matches, the VM reports
+    /// `error.UncaughtException`.
+    raise,
+    /// Register an exception handler for the protected region starting
+    /// right after this instruction (operands: u16 class-pool index —
+    /// `VM.CATCH_ALL_CLASS` matches any exception — and u16 absolute
+    /// bytecode offset of the handler body).
+    push_handler,
+    /// Discard the nearest-pushed handler still on the handler stack (used
+    /// on a protected region's normal-completion path, once its `rescue`
+    /// clauses no longer apply). No operand.
+    pop_handler,
+    /// Re-enter the nearest handler's protected region from the top:
+    /// restores the operand/frame stacks to that handler's entry depth,
+    /// re-registers it, and jumps to its `push_handler`-time bytecode
+    /// offset. No operand. Reports `error.InvalidRetry` outside a handler
+    /// body.
+    retry_op,
 };
 
 /// Width of a single operand value.
@@ -158,6 +197,8 @@ pub fn operands(op: OpCode) []const OperandKind {
 
         .call => &.{ .u8, .u8 }, // argc, has_block
         .call_method => &.{ .u16, .u8 }, // name_idx, argc
+
+        .push_handler => &.{ .u16, .u16 }, // class_idx, handler_ip
 
         .push_self,
         .push_nil,
@@ -189,6 +230,9 @@ pub fn operands(op: OpCode) []const OperandKind {
         .rshift,
         .return_op,
         .return_block,
+        .raise,
+        .pop_handler,
+        .retry_op,
         => &.{},
     };
 }
@@ -239,5 +283,20 @@ test "opcode fits in one byte and every variant has an operand layout" {
 }
 
 test "instruction count: 43 opcodes transcribed from fola_plan.md's Week 9 spec" {
-    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len);
+    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 4);
+}
+
+test "instruction count: 4 exception-handling opcodes added for Week 11" {
+    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len);
+}
+
+test "operands: push_handler takes a u16 class index and u16 handler offset" {
+    const kinds = operands(.push_handler);
+    try std.testing.expectEqualSlices(OperandKind, &.{ .u16, .u16 }, kinds);
+}
+
+test "operands: raise/pop_handler/retry_op take no operands" {
+    try std.testing.expectEqual(@as(usize, 0), operands(.raise).len);
+    try std.testing.expectEqual(@as(usize, 0), operands(.pop_handler).len);
+    try std.testing.expectEqual(@as(usize, 0), operands(.retry_op).len);
 }

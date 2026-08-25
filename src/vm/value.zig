@@ -90,6 +90,11 @@ pub const Closure = struct {
     params: []const ast.ParameterNode,
     body: ast.Node,
     env: *anyopaque,
+    /// Bytecode entry point for a VM-compiled block: an offset into its
+    /// `Chunk`'s code buffer where `yield` should jump. `null` for
+    /// tree-walker closures, whose `body`/`env` are interpreted directly
+    /// instead. Mirrors `UserFunction.bytecode_start`.
+    bytecode_start: ?usize = null,
 };
 
 pub const BuiltinFunction = *const fn (allocator: std.mem.Allocator, args: []const Value) anyerror!Value;
