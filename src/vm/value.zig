@@ -1,8 +1,9 @@
 //! Runtime value system for the Fola tree-walking interpreter.
 //!
 //! `Value` is the tagged union every expression evaluates to. `Object`/`Class`
-//! are intentionally minimal placeholders until `object.zig`/`gc.zig` exist —
-//! they carry just enough (`class`, `ivars`) for `typeName()` to work.
+//! are intentionally minimal placeholders until `object.zig` exists — they
+//! carry just enough (`class`, `ivars`, and, on `Object`, `marked` for
+//! `gc.zig`) for `typeName()` to work.
 
 const std = @import("std");
 const ast = @import("ast");
@@ -62,6 +63,10 @@ pub const Class = struct {
 pub const Object = struct {
     class: *Class,
     ivars: std.StringHashMapUnmanaged(Value) = .empty,
+    /// Set by `gc.GC`'s mark phase while an object is reachable from a
+    /// root; cleared again by the sweep phase once it's used (see
+    /// `gc.zig`). Always `false` outside of a collection in progress.
+    marked: bool = false,
 
     pub fn deinit(self: *Object, allocator: std.mem.Allocator) void {
         self.ivars.deinit(allocator);

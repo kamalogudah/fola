@@ -2,14 +2,23 @@
 //!
 //! `VM.run()` walks a compiled `Chunk`'s instruction stream (see
 //! `compiler.zig`), dispatching each opcode via a `switch` and operating on
-//! a `Stack` of `Value`s (see `stack.zig`). This is Week 10 Part 1's slice
-//! of the opcode set — stack operations (`push_const`, `push_local`,
-//! `push_self`, `set_local`, `pop`, `dup`, `swap`), `add`, method invocation
-//! (`call`, `return_op`), and `puts`/`print` (via `call_method`). Every other valid
-//! `OpCode` is not yet implemented and reports `error.InvalidOpcode`, same
-//! as a raw byte that doesn't decode to any opcode at all; class-based
-//! method dispatch, jumps, and globals land in later weeks (see
-//! `fola_plan.md`).
+//! a `Stack` of `Value`s (see `stack.zig`): stack operations (`push_const`,
+//! `push_local`, `push_self`, `set_local`, `pop`, `dup`, `swap`), literals
+//! (`push_nil`/`push_true`/`push_false`), arithmetic/comparison/logical
+//! binary ops, `negate`/`not_op`, conditional/unconditional jumps
+//! (`jump`, `jump_if_false`, `jump_if_true` — control flow for `if`,
+//! `unless`, `while`), method invocation (`call`, `return_op`), and
+//! `puts`/`print` (via `call_method`). `push_global`/`set_global` report
+//! `error.InvalidOpcode`, same as a raw byte that doesn't decode to any
+//! opcode at all: globals aren't compiled yet (`compiler.zig` still returns
+//! `error.UnsupportedNode` for them), so there's nothing that should ever
+//! emit these. `mul`/`lshift` only implement the numeric paths here
+//! (`Value.mul`/`Value.lshift`); the tree-walker's extra sugar for those
+//! two ops (`"ab" * 3` string-repeat, `array << x` in-place append,
+//! `"a" << "b"` string-concat — see `eval.zig`'s `evalBinary`) isn't
+//! replicated, so those specific operand types fail `TypeMismatch` here
+//! instead of doing what Ruby does; class-based method dispatch lands in
+//! later weeks (see `fola_plan.md`).
 //!
 //! Locals for every in-flight call live in the same operand stack (see
 //! `stack.zig`), each call claiming a window starting at its `CallFrame.bp`
@@ -37,6 +46,9 @@ const instructions = @import("instructions");
 const compiler = @import("../compiler/compiler.zig");
 const stack_mod = @import("stack.zig");
 const frame_mod = @import("frame.zig");
+const gc_mod = @import("gc.zig");
+const intern_mod = @import("intern.zig");
+const inline_cache_mod = @import("inline_cache.zig");
 
 const Value = value.Value;
 const OpCode = instructions.OpCode;
@@ -47,6 +59,8 @@ pub const CallFrame = frame_mod.CallFrame;
 pub const Error = stack_mod.Error || error{
     InvalidOpcode,
     TypeMismatch,
+    /// `div`/`mod` by zero.
+    DivisionByZero,
     /// `popFrame` called with no frames on the frame stack.
     FrameUnderflow,
     /// A local was accessed with no active call frame.
@@ -120,6 +134,26 @@ pub const VM = struct {
     /// `deinit` just frees everything unconditionally, standing in for a
     /// collection that never runs early.
     allocated_objects: std.ArrayListUnmanaged(*value.Object) = .empty,
+    /// The mark-and-sweep collector (see `gc.zig`) that keeps
+    /// `allocated_objects` from growing unbounded. `allocateObject` checks
+    /// in with it before every allocation.
+    gc: gc_mod.GC = .{},
+    /// Runtime string interning table (see `intern.zig`): dedupes strings
+    /// produced after compilation (concatenation, `upcase`, etc.), on top
+    /// of `ConstantPool`'s compile-time literal interning. Use
+    /// `internString` rather than reaching in here directly.
+    strings: intern_mod.Interner = .{},
+    /// Runtime symbol table (see `intern.zig`): assigns each distinct
+    /// symbol name a stable `u32` id for fast (integer, not string)
+    /// comparison. Use `internSymbol`/`symbolName` rather than reaching in
+    /// here directly.
+    symbols: intern_mod.SymbolTable = .{},
+    /// Per-call-site polymorphic inline caches for `call_method` dispatch
+    /// (see `inline_cache.zig`), keyed by the call site's bytecode offset
+    /// (stable for the lifetime of `chunk`, since it never mutates once
+    /// compiled). Populated lazily by `execCallMethod` on its first visit
+    /// to each call site.
+    inline_caches: std.AutoHashMapUnmanaged(usize, inline_cache_mod.InlineCache) = .empty,
     /// Output sink for builtins (`puts`/`print`).
     writer: *std.Io.Writer,
 
@@ -143,17 +177,46 @@ pub const VM = struct {
             self.allocator.destroy(obj);
         }
         self.allocated_objects.deinit(self.allocator);
+        self.gc.deinit(self.allocator);
+        self.strings.deinit(self.allocator);
+        self.symbols.deinit(self.allocator);
+        self.inline_caches.deinit(self.allocator);
+    }
+
+    /// Deduplicate `s` against every runtime string seen so far, returning
+    /// the shared canonical copy (see `intern.Interner`). Intended for
+    /// runtime string-producing sites (concatenation, `upcase`, `gsub`, …)
+    /// that want repeated identical results to share memory instead of
+    /// each allocating their own copy.
+    pub fn internString(self: *VM, s: []const u8) Error![]const u8 {
+        return self.strings.intern(self.allocator, s) catch return error.OutOfMemory;
+    }
+
+    /// Resolve `s` to its stable symbol id, assigning one on first sight
+    /// (see `intern.SymbolTable`). Callers that hold onto the id can
+    /// compare two symbols with `==` instead of `std.mem.eql`.
+    pub fn internSymbol(self: *VM, s: []const u8) Error!u32 {
+        return self.symbols.idFor(self.allocator, s) catch return error.OutOfMemory;
+    }
+
+    /// The name registered for a symbol id previously returned by
+    /// `internSymbol`.
+    pub fn symbolName(self: *const VM, id: u32) []const u8 {
+        return self.symbols.nameFor(id);
     }
 
     /// Allocate a new, empty (no ivars set) `Object` of `class`, registering
-    /// it in `allocated_objects` so `deinit` (standing in for a sweep — see
-    /// that field's doc comment) frees it later. The single allocation
-    /// choke-point every VM-created object passes through — e.g. the `new`
-    /// builtin in `execCallMethod`.
+    /// it in `allocated_objects` so a future collection (or `deinit`, for
+    /// whatever's still live when the VM shuts down) frees it. Checks in
+    /// with `gc` first, which may run a collection to make room. The single
+    /// allocation choke-point every VM-created object passes through — e.g.
+    /// the `new` builtin in `execCallMethod`.
     pub fn allocateObject(self: *VM, class: *value.Class) Error!*value.Object {
+        try self.gc.maybeCollect(self);
         const obj = self.allocator.create(value.Object) catch return error.OutOfMemory;
         obj.* = .{ .class = class };
         self.allocated_objects.append(self.allocator, obj) catch return error.OutOfMemory;
+        self.gc.recordAlloc();
         return obj;
     }
 
@@ -373,7 +436,17 @@ pub const VM = struct {
     /// the original arguments; if that's not defined either, reports
     /// `error.UnknownMethod`. Any other receiver type (still Week 11 scope
     /// for built-in-type methods) reports `InvalidOpcode`.
+    ///
+    /// Real (non-builtin, non-`method_missing`) resolution is backed by a
+    /// per-call-site `InlineCache` (see `inline_cache.zig`): `call_site` is
+    /// this instruction's bytecode offset, captured before its operands
+    /// are consumed, which stays fixed for the lifetime of `chunk` and so
+    /// uniquely identifies this `call_method` among every other one. A
+    /// cache hit on the receiver's class skips `findInstanceMethod`/
+    /// `findSingletonMethod` entirely; a miss falls through to the full
+    /// walk and then records the result for next time.
     fn execCallMethod(self: *VM) Error!void {
+        const call_site = self.ip;
         const name_idx = self.readU16();
         const argc: usize = self.readByte();
         const method_name = self.chunk.constants.get(name_idx).symbol;
@@ -427,13 +500,18 @@ pub const VM = struct {
             else => return error.InvalidOpcode,
         };
 
-        const found: ?*value.UserFunction = switch (receiver) {
+        const cache_gop = self.inline_caches.getOrPut(self.allocator, call_site) catch return error.OutOfMemory;
+        if (!cache_gop.found_existing) cache_gop.value_ptr.* = .{};
+        const cache = cache_gop.value_ptr;
+
+        const found: ?*value.UserFunction = cache.lookup(class_obj) orelse switch (receiver) {
             .object => findInstanceMethod(class_obj, method_name),
             .class => findSingletonMethod(class_obj, method_name),
             else => unreachable,
         };
 
         if (found) |func| {
+            cache.insert(class_obj, func);
             // `call_method` carries no `has_block` operand (see
             // `instructions.zig`) — block-passing method calls aren't part
             // of this ISA slice yet, only bare `call`s (see `execCall`).
@@ -620,6 +698,41 @@ pub const VM = struct {
         return (@as(u16, hi) << 8) | lo;
     }
 
+    /// Pops `b` then `a`, applies an allocator-taking `Value.OpError`-
+    /// returning binary op (`sub`/`mul`/`div`/`mod`/`pow`), and pushes the
+    /// result. Shared by every arithmetic opcode whose Zig signature takes
+    /// an allocator (mirrors `.add`'s inline handling above, minus the
+    /// `unreachable` on `DivisionByZero` that only `add` can claim).
+    fn execBinaryOpValue(
+        self: *VM,
+        comptime op: fn (Value, Value, std.mem.Allocator) Value.OpError!Value,
+    ) Error!void {
+        const b = try self.stack.pop();
+        const a = try self.stack.pop();
+        const result = op(a, b, self.allocator) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TypeMismatch => error.TypeMismatch,
+            error.DivisionByZero => error.DivisionByZero,
+        };
+        try self.stack.push(self.allocator, result);
+    }
+
+    /// Same as `execBinaryOpValue`, for the bitwise/shift ops, whose Zig
+    /// signature doesn't take an allocator (they never allocate).
+    fn execBinaryOpBitwise(
+        self: *VM,
+        comptime op: fn (Value, Value) Value.OpError!Value,
+    ) Error!void {
+        const b = try self.stack.pop();
+        const a = try self.stack.pop();
+        const result = op(a, b) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TypeMismatch => error.TypeMismatch,
+            error.DivisionByZero => unreachable, // bitwise/shift ops never divide
+        };
+        try self.stack.push(self.allocator, result);
+    }
+
     /// Runs the chunk to completion, returning the value left on top of the
     /// stack (or `nil` if the stack ended up empty), matching how a
     /// top-level program's compiled statement list always leaves exactly
@@ -659,6 +772,78 @@ pub const VM = struct {
                     };
                     try self.stack.push(self.allocator, result);
                 },
+                .sub => try self.execBinaryOpValue(Value.sub),
+                .mul => try self.execBinaryOpValue(Value.mul),
+                .div => try self.execBinaryOpValue(Value.div),
+                .mod => try self.execBinaryOpValue(Value.mod),
+                .pow => try self.execBinaryOpValue(Value.pow),
+                .bit_and => try self.execBinaryOpBitwise(Value.bitwiseAnd),
+                .bit_or => try self.execBinaryOpBitwise(Value.bitwiseOr),
+                .bit_xor => try self.execBinaryOpBitwise(Value.bitwiseXor),
+                .lshift => try self.execBinaryOpBitwise(Value.lshift),
+                .rshift => try self.execBinaryOpBitwise(Value.rshift),
+
+                .eq => {
+                    const b = try self.stack.pop();
+                    const a = try self.stack.pop();
+                    try self.stack.push(self.allocator, .{ .boolean = a.equals(b) });
+                },
+                .neq => {
+                    const b = try self.stack.pop();
+                    const a = try self.stack.pop();
+                    try self.stack.push(self.allocator, .{ .boolean = !a.equals(b) });
+                },
+                .lt, .gt, .leq, .geq => {
+                    const b = try self.stack.pop();
+                    const a = try self.stack.pop();
+                    const order = a.compare(b) catch return error.TypeMismatch;
+                    const result = switch (op) {
+                        .lt => order == .lt,
+                        .gt => order == .gt,
+                        .leq => order != .gt,
+                        .geq => order != .lt,
+                        else => unreachable,
+                    };
+                    try self.stack.push(self.allocator, .{ .boolean = result });
+                },
+                .and_op => {
+                    const b = try self.stack.pop();
+                    const a = try self.stack.pop();
+                    try self.stack.push(self.allocator, .{ .boolean = a.isTruthy() and b.isTruthy() });
+                },
+                .or_op => {
+                    const b = try self.stack.pop();
+                    const a = try self.stack.pop();
+                    try self.stack.push(self.allocator, .{ .boolean = a.isTruthy() or b.isTruthy() });
+                },
+                .not_op => {
+                    const a = try self.stack.pop();
+                    try self.stack.push(self.allocator, .{ .boolean = !a.isTruthy() });
+                },
+                .negate => {
+                    const a = try self.stack.pop();
+                    const result: Value = switch (a) {
+                        .integer => |n| .{ .integer = -n },
+                        .float => |f| .{ .float = -f },
+                        else => return error.TypeMismatch,
+                    };
+                    try self.stack.push(self.allocator, result);
+                },
+
+                .push_nil => try self.stack.push(self.allocator, .{ .nil = {} }),
+                .push_true => try self.stack.push(self.allocator, .{ .boolean = true }),
+                .push_false => try self.stack.push(self.allocator, .{ .boolean = false }),
+
+                .jump_if_false => {
+                    const target = self.readU16();
+                    const cond = try self.stack.pop();
+                    if (!cond.isTruthy()) self.ip = target;
+                },
+                .jump_if_true => {
+                    const target = self.readU16();
+                    const cond = try self.stack.pop();
+                    if (cond.isTruthy()) self.ip = target;
+                },
 
                 .return_op => {
                     const result = try self.stack.pop();
@@ -695,31 +880,6 @@ pub const VM = struct {
                 .jump => self.ip = self.readU16(),
 
                 .push_global,
-                .push_nil,
-                .push_true,
-                .push_false,
-                .sub,
-                .mul,
-                .div,
-                .mod,
-                .pow,
-                .negate,
-                .eq,
-                .neq,
-                .lt,
-                .gt,
-                .leq,
-                .geq,
-                .and_op,
-                .or_op,
-                .not_op,
-                .bit_and,
-                .bit_or,
-                .bit_xor,
-                .lshift,
-                .rshift,
-                .jump_if_false,
-                .jump_if_true,
                 .set_global,
                 => return error.InvalidOpcode,
             }
@@ -1017,7 +1177,7 @@ test "an unimplemented (but valid) opcode reports InvalidOpcode" {
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
 
-    try emitOp(&chunk, gpa, .push_nil);
+    try emitOp(&chunk, gpa, .push_global);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = VM.init(gpa, &chunk, &discard.writer);
@@ -2860,4 +3020,215 @@ test "acceptance: \"def add(a, b)\\n a + b\\nend\\nputs add(3, 4)\" compiles and
     const result = try machine.run();
     try testing.expect(result == .nil); // `puts`'s return value, matching Ruby
     try testing.expectEqualStrings("7\n", out.written());
+}
+
+//------------------------------------------------------------------------------
+// Inline caches for call_method dispatch (issue #12)
+//------------------------------------------------------------------------------
+
+test "execCallMethod: a fresh call site's cache starts uninitialized" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const greet_idx = try emitFunction(&chunk, gpa, "greet", &.{}, &.{
+        .{ .op = .push_self },
+        .{ .op = .return_op },
+    });
+
+    var class_obj = value.Class{ .name = "Widget" };
+    defer class_obj.methods.deinit(gpa);
+    try class_obj.methods.put(gpa, "greet", chunk.constants.get(greet_idx).function);
+
+    var obj = value.Object{ .class = &class_obj };
+    defer obj.deinit(gpa);
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "greet");
+    const call_site = chunk.code.items.len + 1; // past the call_method opcode byte
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0); // argc
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectEqual(@as(usize, 0), vm.inline_caches.count());
+
+    try vm.frames.append(gpa, .{ .bp = 0 });
+    try vm.stack.push(gpa, .{ .object = &obj });
+    vm.ip = call_site;
+    try vm.execCallMethod();
+
+    const cache = vm.inline_caches.get(call_site).?;
+    try testing.expectEqual(inline_cache_mod.State.monomorphic, cache.state());
+    try testing.expectEqual(@as(usize, 1), cache.misses);
+    try testing.expectEqual(@as(usize, 0), cache.hits);
+}
+
+test "execCallMethod: repeated calls at the same call site hit the inline cache after the first miss" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const greet_idx = try emitFunction(&chunk, gpa, "greet", &.{}, &.{
+        .{ .op = .push_self },
+        .{ .op = .return_op },
+    });
+
+    var class_obj = value.Class{ .name = "Widget" };
+    defer class_obj.methods.deinit(gpa);
+    try class_obj.methods.put(gpa, "greet", chunk.constants.get(greet_idx).function);
+
+    var obj = value.Object{ .class = &class_obj };
+    defer obj.deinit(gpa);
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "greet");
+    const call_site = chunk.code.items.len + 1;
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0); // argc
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    // Mirrors the implicit top-level frame `run()` pushes before executing
+    // any bytecode — needed since we're calling `execCallMethod` directly
+    // rather than through `run()`'s dispatch loop, to hammer one call site
+    // repeatedly without building a real bytecode loop.
+    try vm.frames.append(gpa, .{ .bp = 0 });
+
+    const repeats = 5;
+    var i: usize = 0;
+    while (i < repeats) : (i += 1) {
+        try vm.stack.push(gpa, .{ .object = &obj });
+        vm.ip = call_site;
+        try vm.execCallMethod();
+    }
+
+    const cache = vm.inline_caches.get(call_site).?;
+    try testing.expectEqual(inline_cache_mod.State.monomorphic, cache.state());
+    try testing.expectEqual(@as(usize, 1), cache.misses);
+    try testing.expectEqual(@as(usize, repeats - 1), cache.hits);
+}
+
+test "execCallMethod: distinct classes at the same call site make its cache polymorphic, then megamorphic" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const greet_idx = try emitFunction(&chunk, gpa, "greet", &.{}, &.{
+        .{ .op = .push_self },
+        .{ .op = .return_op },
+    });
+    const func = chunk.constants.get(greet_idx).function;
+
+    const class_count = inline_cache_mod.max_entries + 2;
+    var classes: [class_count]value.Class = undefined;
+    for (&classes) |*c| {
+        c.* = .{ .name = "Widget" };
+        try c.methods.put(gpa, "greet", func);
+    }
+    defer for (&classes) |*c| c.methods.deinit(gpa);
+
+    var objs: [class_count]value.Object = undefined;
+    for (&objs, 0..) |*o, idx| o.* = .{ .class = &classes[idx] };
+    defer for (&objs) |*o| o.deinit(gpa);
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "greet");
+    const call_site = chunk.code.items.len + 1;
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0); // argc
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+    try vm.frames.append(gpa, .{ .bp = 0 });
+
+    for (&objs) |*o| {
+        try vm.stack.push(gpa, .{ .object = o });
+        vm.ip = call_site;
+        try vm.execCallMethod();
+    }
+
+    const cache = vm.inline_caches.get(call_site).?;
+    try testing.expectEqual(inline_cache_mod.State.megamorphic, cache.state());
+}
+
+/// Monotonic nanosecond timestamp for the benchmark below. `std.time` in
+/// this Zig version no longer exposes a `Timer`/`Instant` (moved behind
+/// the new async `Io` interface), so this reaches straight for libc's
+/// `clock_gettime` instead — simplest thing that works without pulling in
+/// an `Io` implementation just to time a loop.
+fn nowNs() i128 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+// Benchmark: prints how much faster a cache hit resolves a method than a
+// full `findInstanceMethod` walk, on a superclass chain deep enough that
+// the walk isn't free. Not a correctness test on its own (see the
+// `execCallMethod` tests above for that) — this is the "with/without
+// caching" measurement the inline-cache task asked for; it prints its
+// numbers rather than asserting a hard speedup ratio, since wall-clock
+// timing under `zig build test` is too noisy (shared CI runners, thermal
+// throttling, etc.) to make a strict threshold reliable.
+test "benchmark: inline cache hit vs. full method resolution on a deep superclass chain" {
+    const gpa = testing.allocator;
+
+    const depth = 8;
+    var classes: [depth]value.Class = undefined;
+    for (&classes, 0..) |*c, i| {
+        c.* = .{ .name = "C", .superclass = if (i == 0) null else &classes[i - 1] };
+    }
+    defer classes[0].methods.deinit(gpa);
+
+    var func = value.UserFunction{ .name = "value", .params = &.{}, .body = undefined };
+    try classes[0].methods.put(gpa, "value", &func);
+    const leaf = &classes[depth - 1];
+
+    const iterations = 200_000;
+
+    const start_uncached = nowNs();
+    var i: usize = 0;
+    var uncached_found: ?*value.UserFunction = null;
+    while (i < iterations) : (i += 1) {
+        uncached_found = VM.findInstanceMethod(leaf, "value");
+        std.mem.doNotOptimizeAway(uncached_found);
+    }
+    const uncached_ns = nowNs() - start_uncached;
+
+    var cache: inline_cache_mod.InlineCache = .{};
+    cache.insert(leaf, &func);
+
+    const start_cached = nowNs();
+    i = 0;
+    var cached_found: ?*value.UserFunction = null;
+    while (i < iterations) : (i += 1) {
+        cached_found = cache.lookup(leaf);
+        std.mem.doNotOptimizeAway(cached_found);
+    }
+    const cached_ns = nowNs() - start_cached;
+
+    std.debug.print(
+        "\n[inline cache benchmark] {d} iterations, superclass depth {d}: " ++
+            "uncached={d}ns ({d:.1}ns/call) cached={d}ns ({d:.1}ns/call), {d:.2}x faster\n",
+        .{
+            iterations,
+            depth,
+            uncached_ns,
+            @as(f64, @floatFromInt(uncached_ns)) / iterations,
+            cached_ns,
+            @as(f64, @floatFromInt(cached_ns)) / iterations,
+            @as(f64, @floatFromInt(uncached_ns)) / @as(f64, @floatFromInt(@max(cached_ns, 1))),
+        },
+    );
+
+    // Both paths must still agree on the answer — a "faster but wrong"
+    // cache would defeat the point.
+    try testing.expectEqual(@as(?*value.UserFunction, &func), uncached_found);
+    try testing.expectEqual(@as(?*value.UserFunction, &func), cached_found);
 }
