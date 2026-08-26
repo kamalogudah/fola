@@ -22,6 +22,7 @@ const value = @import("value");
 const array = @import("array.zig");
 const hash = @import("hash.zig");
 const string = @import("string.zig");
+const kernel = @import("kernel.zig");
 const env_mod = @import("env.zig");
 
 const Value = value.Value;
@@ -44,6 +45,14 @@ pub const EvalError = error{
     /// enclosing method call (`callFunction`) and never observed by
     /// `eval`'s callers. See `Environment.return_slot`.
     Return,
+    /// Raised by `raise`/`fail`. `begin`/`rescue` isn't wired into this
+    /// evaluator yet, so this always propagates out to `eval`'s caller; see
+    /// `Environment.pending_exception` for the raised value.
+    RaisedException,
+    /// Raised by `throw`. Caught by the innermost enclosing `catch` whose
+    /// tag matches (see `evalCatch`); otherwise propagates like any other
+    /// error. See `Environment.pending_throw_tag`/`pending_throw_value`.
+    Thrown,
 };
 
 /// Evaluate `node` against `env`, using `allocator` for any heap allocation
@@ -408,6 +417,8 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
         return .{ .nil = {} };
     }
 
+    if (try evalKernelBuiltin(n, env, allocator, writer)) |result| return result;
+
     // A user-defined top-level function registered with `def name ... end`.
     if (env.getFunction(n.method)) |func| {
         var closure: value.Closure = undefined;
@@ -425,6 +436,262 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
     }
 
     return error.UnknownMethod;
+}
+
+/// Dispatch table for the bare (no-receiver) `Kernel` builtins added past
+/// `puts`/`print` — `p`/`pp`, `sprintf`/`format`, `raise`/`fail`,
+/// `exit`/`abort`, `rand`/`srand`, `warn`, and `catch`/`throw`. Returns
+/// `null` when `n.method` doesn't name one of these, so `evalCall` falls
+/// through to user-defined function lookup and implicit-`self` dispatch.
+fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const m = n.method;
+    if (std.mem.eql(u8, m, "p") or std.mem.eql(u8, m, "pp")) return try evalP(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "sprintf") or std.mem.eql(u8, m, "format")) return try evalSprintf(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "raise") or std.mem.eql(u8, m, "fail")) return try evalRaise(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "exit")) return try evalExitOrAbort(n, env, allocator, writer, false);
+    if (std.mem.eql(u8, m, "abort")) return try evalExitOrAbort(n, env, allocator, writer, true);
+    if (std.mem.eql(u8, m, "rand")) return try evalRand(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "srand")) return try evalSrand(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "warn")) return try evalWarn(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "catch")) return try evalCatch(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "throw")) return try evalThrow(n, env, allocator, writer);
+    return null;
+}
+
+/// `Kernel#p`/`Kernel#pp`: like `puts`, but each argument is written in
+/// `inspect` form (quoted strings, `:`-prefixed symbols) rather than `to_s`
+/// form. Returns `nil` for zero arguments, the argument itself for one, and
+/// an array of them for more than one — matching Ruby's `p`.
+fn evalP(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len == 0) return .{ .nil = {} };
+    const results = allocator.alloc(Value, n.args.len) catch return error.OutOfMemory;
+    defer allocator.free(results);
+    for (n.args, 0..) |arg_node, i| {
+        results[i] = try eval(arg_node, env, allocator, writer);
+        writeInspectValue(writer, results[i], allocator) catch return error.WriteFailed;
+        writer.writeAll("\n") catch return error.WriteFailed;
+    }
+    if (results.len == 1) return results[0];
+    const list = array.copy(allocator, results) catch return error.OutOfMemory;
+    return .{ .array = list };
+}
+
+/// `Kernel#sprintf`/`Kernel#format`: renders its first (string) argument as
+/// a format string against the rest. See `kernel.zig` for the supported
+/// directive subset.
+fn evalSprintf(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len == 0) return error.ArgumentError;
+    const fmt_val = try eval(n.args[0], env, allocator, writer);
+    const fmt = switch (fmt_val) {
+        .string => |s| s,
+        else => return error.TypeMismatch,
+    };
+    const rest = allocator.alloc(Value, n.args.len - 1) catch return error.OutOfMemory;
+    defer allocator.free(rest);
+    for (n.args[1..], 0..) |arg_node, i| rest[i] = try eval(arg_node, env, allocator, writer);
+    const formatted = kernel.sprintf(allocator, fmt, rest) catch |err| return switch (err) {
+        error.ArgumentError => error.ArgumentError,
+        error.TypeMismatch => error.TypeMismatch,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    return .{ .string = formatted };
+}
+
+/// `Kernel#raise`/`Kernel#fail` (`fail` is a plain alias): builds an
+/// exception object from 0-2 arguments — no args defaults to a
+/// `RuntimeError` with a generic message; a `String` wraps it in a
+/// `RuntimeError` with that message; a `Class` allocates a bare instance
+/// (message defaults to the class name); a `Class` plus a `String` allocates
+/// an instance with that message; an already-built exception object is
+/// raised as-is — records it on the root scope, and unwinds via
+/// `error.RaisedException`. `begin`/`rescue` isn't wired into this evaluator
+/// yet, so every raise is currently uncaught (see `EvalError.RaisedException`).
+fn evalRaise(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len > 2) return error.ArgumentError;
+    const exc: Value = switch (n.args.len) {
+        0 => try buildException(env, allocator, null, "unhandled exception"),
+        1 => blk: {
+            const arg = try eval(n.args[0], env, allocator, writer);
+            break :blk switch (arg) {
+                .string => |s| try buildException(env, allocator, null, s),
+                .class => |c| try buildException(env, allocator, c, c.name),
+                .object => arg,
+                else => return error.TypeMismatch,
+            };
+        },
+        2 => blk: {
+            const class_arg = try eval(n.args[0], env, allocator, writer);
+            const msg_arg = try eval(n.args[1], env, allocator, writer);
+            const class_obj = switch (class_arg) {
+                .class => |c| c,
+                else => return error.TypeMismatch,
+            };
+            const msg = switch (msg_arg) {
+                .string => |s| s,
+                else => return error.TypeMismatch,
+            };
+            break :blk try buildException(env, allocator, class_obj, msg);
+        },
+        else => unreachable,
+    };
+    env.root().pending_exception = exc;
+    return error.RaisedException;
+}
+
+/// Allocate an exception instance of `class_obj` (or a lazily-created,
+/// shared `RuntimeError` when `null`) with its `@message` ivar set.
+fn buildException(env: *Environment, allocator: std.mem.Allocator, class_obj: ?*value.Class, message: []const u8) EvalError!Value {
+    const root = env.root();
+    const cls = class_obj orelse (root.runtime_error_class orelse blk: {
+        const c = allocator.create(value.Class) catch return error.OutOfMemory;
+        c.* = .{ .name = "RuntimeError" };
+        root.classes.append(allocator, c) catch return error.OutOfMemory;
+        root.runtime_error_class = c;
+        break :blk c;
+    });
+    const obj = allocator.create(value.Object) catch return error.OutOfMemory;
+    obj.* = .{ .class = cls, .ivars = .empty };
+    root.objects.append(allocator, obj) catch return error.OutOfMemory;
+    obj.ivars.put(allocator, "@message", .{ .string = message }) catch return error.OutOfMemory;
+    return .{ .object = obj };
+}
+
+/// `Kernel#exit`/`Kernel#abort`: flush the interpreter's output and
+/// terminate the process immediately (no `at_exit` hooks, and — since
+/// `begin`/`rescue` can't catch it anyway yet — no `SystemExit` exception
+/// object). `exit(n)` takes an integer status (default 0) or a boolean
+/// (`true` -> 0, `false` -> 1); `abort(msg)` takes an optional message
+/// (written before exiting) and always exits 1.
+fn evalExitOrAbort(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, comptime is_abort: bool) EvalError!Value {
+    if (n.args.len > 1) return error.ArgumentError;
+    var status: u8 = if (is_abort) 1 else 0;
+    if (n.args.len == 1) {
+        const arg = try eval(n.args[0], env, allocator, writer);
+        if (is_abort) {
+            const msg = switch (arg) {
+                .string => |s| s,
+                else => return error.TypeMismatch,
+            };
+            writer.writeAll(msg) catch {};
+            writer.writeAll("\n") catch {};
+        } else {
+            status = switch (arg) {
+                .integer => |i| if (i < 0 or i > 255) 1 else @intCast(i),
+                .boolean => |b| if (b) 0 else 1,
+                else => return error.TypeMismatch,
+            };
+        }
+    }
+    writer.flush() catch {};
+    std.process.exit(status);
+}
+
+/// Single process-wide RNG backing `Kernel#rand`/`Kernel#srand`. `eval()`
+/// has no `std.Io` handle to draw a time- or OS-entropy-based seed from, so
+/// the default seed is a bumped counter rather than Ruby's true random
+/// seeding — deterministic across runs unless `srand(n)` is called
+/// explicitly. Module-level state is safe here since the evaluator is
+/// single-threaded.
+var rand_state: ?std.Random.DefaultPrng = null;
+var rand_last_seed: i64 = 0;
+var rand_default_seed_counter: i64 = 0;
+
+fn getRandom() std.Random {
+    if (rand_state == null) {
+        rand_default_seed_counter += 1;
+        rand_last_seed = rand_default_seed_counter;
+        rand_state = std.Random.DefaultPrng.init(@bitCast(rand_last_seed));
+    }
+    return rand_state.?.random();
+}
+
+/// `Kernel#rand`: no args -> a `Float` in `[0, 1)`; an `Integer` `n` -> an
+/// `Integer` in `[0, n)`; a `Float` `n` -> a `Float` in `[0, n)`.
+fn evalRand(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len > 1) return error.ArgumentError;
+    const r = getRandom();
+    if (n.args.len == 0) return .{ .float = r.float(f64) };
+    const arg = try eval(n.args[0], env, allocator, writer);
+    return switch (arg) {
+        .integer => |limit| if (limit <= 0) .{ .float = r.float(f64) } else .{ .integer = r.intRangeLessThan(i64, 0, limit) },
+        .float => |limit| .{ .float = r.float(f64) * limit },
+        else => error.TypeMismatch,
+    };
+}
+
+/// `Kernel#srand`: reseeds the shared RNG (from the given integer, or a
+/// bumped default counter if omitted — see `getRandom`) and returns the
+/// previous seed, matching Ruby.
+fn evalSrand(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len > 1) return error.ArgumentError;
+    rand_default_seed_counter += 1;
+    var seed: i64 = rand_default_seed_counter;
+    if (n.args.len == 1) {
+        const arg = try eval(n.args[0], env, allocator, writer);
+        seed = switch (arg) {
+            .integer => |i| i,
+            else => return error.TypeMismatch,
+        };
+    }
+    const previous = rand_last_seed;
+    rand_last_seed = seed;
+    rand_state = std.Random.DefaultPrng.init(@bitCast(seed));
+    return .{ .integer = previous };
+}
+
+/// `Kernel#warn`: writes each argument's `to_s` form followed by a newline.
+/// Ruby sends this to `STDERR`; since `eval()` only has the one output
+/// writer available to it, this writes to the same stream as `puts`.
+fn evalWarn(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    for (n.args) |arg_node| {
+        const v = try eval(arg_node, env, allocator, writer);
+        writeValue(writer, v, allocator) catch return error.WriteFailed;
+        writer.writeAll("\n") catch return error.WriteFailed;
+    }
+    return .{ .nil = {} };
+}
+
+/// `Kernel#catch(tag) { ... }`: runs the block, returning its normal result
+/// unless a `throw` executed inside it (however deeply nested) names this
+/// same `tag` (by `Value.equals`) — in which case `catch` returns `throw`'s
+/// value instead. A `throw` with a different tag propagates past this
+/// `catch` unchanged, for an outer one (or the top level) to handle.
+/// Ruby's tag-less `catch { ... }` form (a fresh unique tag per call) isn't
+/// supported yet — `tag` is required.
+fn evalCatch(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len != 1) return error.ArgumentError;
+    const tag = try eval(n.args[0], env, allocator, writer);
+    const block_node = n.block orelse return error.NoBlockGiven;
+    if (block_node != .block) return error.UnsupportedNode;
+    var closure = value.Closure{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
+
+    return invokeClosureValues(&closure, &.{}, allocator, writer) catch |err| {
+        if (err == error.Thrown) {
+            const root = env.root();
+            if (root.pending_throw_tag) |thrown_tag| {
+                if (thrown_tag.equals(tag)) {
+                    const val = root.pending_throw_value;
+                    root.pending_throw_tag = null;
+                    root.pending_throw_value = .{ .nil = {} };
+                    return val;
+                }
+            }
+        }
+        return err;
+    };
+}
+
+/// `Kernel#throw(tag, value = nil)`: records `tag`/`value` on the root scope
+/// and unwinds via `error.Thrown` to the innermost enclosing `catch` whose
+/// tag matches (see `evalCatch`).
+fn evalThrow(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len < 1 or n.args.len > 2) return error.ArgumentError;
+    const tag = try eval(n.args[0], env, allocator, writer);
+    const val = if (n.args.len == 2) try eval(n.args[1], env, allocator, writer) else Value{ .nil = {} };
+    const root = env.root();
+    root.pending_throw_tag = tag;
+    root.pending_throw_value = val;
+    return error.Thrown;
 }
 
 /// Implement the builtin `Math` module. Currently only `sqrt` is supported

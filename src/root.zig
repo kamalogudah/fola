@@ -25,6 +25,9 @@ pub const hash = @import("vm/hash.zig");
 /// Pure String operations backing the String builtin methods.
 pub const string = @import("vm/string.zig");
 
+/// Pure `Kernel#sprintf`/`Kernel#format` implementation.
+pub const kernel = @import("vm/kernel.zig");
+
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
 
@@ -1693,4 +1696,278 @@ test "e2e: symbol literals, equality, and hash keys" {
         "name\n[:name]\ntrue\nfalse\nfalse\ntrue\nAda\nengineer\n[:name, :role]\n",
         try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
     );
+}
+
+//------------------------------------------------------------------------------
+// Kernel module (issue #101): p/pp, sprintf/format, raise/fail, exit/abort,
+// rand/srand, warn, catch/throw. Available in any scope without explicit
+// import, matching `puts`/`print`'s existing bare-call dispatch in
+// `evalCall`. `loop`, `open`, `sleep`, `eval`, `binding`, and `caller` are
+// tracked separately (issue #198) — they need infrastructure (a `break`/
+// iteration protocol, file I/O, runtime compilation, call-frame source
+// tracking) this evaluator doesn't have yet.
+//------------------------------------------------------------------------------
+
+test "e2e: p prints inspect form and returns its argument(s)" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\p nil
+        \\p "hi"
+        \\x = p(42)
+        \\puts x
+        \\y = p(1, "two")
+        \\puts y
+        \\
+    ;
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        // `p(1, "two")` itself prints each argument's inspect form on its
+        // own line ("1", "\"two\"") before `puts y` prints the array it
+        // returned in bracketed form.
+        "nil\n\"hi\"\n42\n42\n1\n\"two\"\n[1, \"two\"]\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: pp behaves like p" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\pp :sym
+        \\
+    ;
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(":sym\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: sprintf and format render a formatted string" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts sprintf("%s is %d", "Ada", 36)
+        \\puts format("%.2f", 3.14159)
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "Ada is 36\n3.14\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: raise with a String propagates a RuntimeError with that message" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source = "raise \"boom\"\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root_node = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root_node);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(runtime_arena.allocator(), null);
+    defer environment.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    try std.testing.expectError(error.RaisedException, eval.eval(fola_ast, &environment, runtime_arena.allocator(), &w));
+    try std.testing.expectEqualStrings("RuntimeError", environment.pending_exception.object.class.name);
+    try std.testing.expectEqualStrings("boom", environment.pending_exception.object.ivars.get("@message").?.string);
+}
+
+test "e2e: raise with a custom exception class carries the given message" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source = "class MyError\nend\nraise MyError, \"custom\"\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root_node = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root_node);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(runtime_arena.allocator(), null);
+    defer environment.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    try std.testing.expectError(error.RaisedException, eval.eval(fola_ast, &environment, runtime_arena.allocator(), &w));
+    try std.testing.expectEqualStrings("MyError", environment.pending_exception.object.class.name);
+    try std.testing.expectEqualStrings("custom", environment.pending_exception.object.ivars.get("@message").?.string);
+}
+
+test "e2e: raise with just a class defaults the message to the class name" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source = "class MyError\nend\nraise MyError\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root_node = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root_node);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(runtime_arena.allocator(), null);
+    defer environment.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    try std.testing.expectError(error.RaisedException, eval.eval(fola_ast, &environment, runtime_arena.allocator(), &w));
+    try std.testing.expectEqualStrings("MyError", environment.pending_exception.object.ivars.get("@message").?.string);
+}
+
+test "e2e: fail is a plain alias for raise" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source = "fail \"nope\"\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root_node = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root_node);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(runtime_arena.allocator(), null);
+    defer environment.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    try std.testing.expectError(error.RaisedException, eval.eval(fola_ast, &environment, runtime_arena.allocator(), &w));
+    try std.testing.expectEqualStrings("nope", environment.pending_exception.object.ivars.get("@message").?.string);
+}
+
+test "e2e: rand(n) stays within [0, n) and srand reseeds deterministically" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\srand(42)
+        \\a = rand(100)
+        \\srand(42)
+        \\b = rand(100)
+        \\puts a == b
+        \\puts a >= 0
+        \\puts a < 100
+        \\
+    ;
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\ntrue\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: warn writes its arguments like puts" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source = "warn \"careful\"\n";
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("careful\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: catch/throw with a matching tag returns the thrown value" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\result = catch(:done) do
+        \\  throw(:done, 42)
+        \\  99
+        \\end
+        \\puts result
+        \\
+    ;
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("42\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: catch with no throw returns the block's normal result" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\result = catch(:tag) do
+        \\  1 + 1
+        \\end
+        \\puts result
+        \\
+    ;
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("2\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: throw with a non-matching tag propagates past an inner catch to an outer one" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\result = catch(:outer) do
+        \\  catch(:inner) do
+        \\    throw(:outer, "escaped")
+        \\  end
+        \\  "unreached"
+        \\end
+        \\puts result
+        \\
+    ;
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("escaped\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: throw with no enclosing catch reports Thrown" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source = "throw(:nobody_listening)\n";
+
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root_node = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root_node);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(runtime_arena.allocator(), null);
+    defer environment.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+
+    try std.testing.expectError(error.Thrown, eval.eval(fola_ast, &environment, runtime_arena.allocator(), &w));
 }
