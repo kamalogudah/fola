@@ -328,6 +328,24 @@ pub fn build(b: *std.Build) void {
     const eval_tests = b.addTest(.{ .root_module = eval_test_mod });
     const run_eval_tests = b.addRunArtifact(eval_tests);
 
+    const intern_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/intern.zig"),
+        .target = target,
+    });
+    const intern_tests = b.addTest(.{ .root_module = intern_test_mod });
+    const run_intern_tests = b.addRunArtifact(intern_tests);
+
+    const inline_cache_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/inline_cache.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
+        },
+    });
+    const inline_cache_tests = b.addTest(.{ .root_module = inline_cache_test_mod });
+    const run_inline_cache_tests = b.addRunArtifact(inline_cache_tests);
+
     const array_test_mod = b.createModule(.{
         .root_source_file = b.path("src/vm/array.zig"),
         .target = target,
@@ -491,6 +509,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_value_tests.step);
     test_step.dependOn(&run_env_tests.step);
     test_step.dependOn(&run_eval_tests.step);
+    test_step.dependOn(&run_intern_tests.step);
+    test_step.dependOn(&run_inline_cache_tests.step);
     test_step.dependOn(&run_array_tests.step);
     test_step.dependOn(&run_hash_tests.step);
     test_step.dependOn(&run_string_tests.step);
