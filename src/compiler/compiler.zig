@@ -309,6 +309,22 @@ pub const Compiler = struct {
         const skip_jump = try self.emitJump(.jump);
         const start_ip = self.chunk.code.items.len;
 
+        // Registered before the body compiles (rather than after, as the
+        // constant itself is still filled in below) so a call to this name
+        // from inside its own body -- direct self-recursion, e.g.
+        // `factorial` calling `factorial` -- resolves through the fast
+        // `push_const`/`call` path in `compileCall` instead of falling
+        // through to `call_method`, which this compiler only wires up for
+        // a handful of builtins and would misresolve at top level (no
+        // class/`self` backs a plain top-level function name).
+        const func_idx = try self.chunk.constants.addFunction(self.allocator, .{
+            .name = n.name,
+            .params = n.params,
+            .body = undefined, // interpreted only by the tree-walker; the VM jumps to bytecode_start
+            .bytecode_start = start_ip,
+        });
+        try self.top_level_functions.put(self.allocator, n.name, func_idx);
+
         const saved_locals = self.locals;
         self.locals = .empty;
         defer {
@@ -321,14 +337,6 @@ pub const Compiler = struct {
         try self.emitOp(.return_op);
 
         try self.patchJump(skip_jump);
-
-        const func_idx = try self.chunk.constants.addFunction(self.allocator, .{
-            .name = n.name,
-            .params = n.params,
-            .body = undefined, // interpreted only by the tree-walker; the VM jumps to bytecode_start
-            .bytecode_start = start_ip,
-        });
-        try self.top_level_functions.put(self.allocator, n.name, func_idx);
 
         // `def` is itself an expression in Ruby, evaluating to a symbol of
         // the method name.

@@ -477,6 +477,35 @@ pub fn build(b: *std.Build) void {
     const vm_tests = b.addTest(.{ .root_module = vm_test_mod });
     const run_vm_tests = b.addRunArtifact(vm_tests);
 
+    // `bench_e2e.zig` (VM-vs-tree-walker benchmarks) shares `vm_test_mod`'s
+    // reasoning for being rooted outside `src/vm/`, but gets its own module
+    // rather than folding into `vm_test_mod` for two reasons: it needs
+    // `.optimize = optimize` explicitly set (the other test modules here
+    // don't forward `-Doptimize`, which would leave benchmark numbers
+    // meaningless in Debug), and its run step is wired to a separate `bench`
+    // step below rather than the default `test` step, since fibonacci(35)
+    // alone is ~29.8M recursive calls and would make `zig build test`
+    // unacceptably slow.
+    const bench_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/bench_test_entry.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
+            .{ .name = "instructions", .module = instructions_mod },
+            .{ .name = "constant_pool", .module = constant_pool_mod },
+        },
+    });
+    bench_test_mod.linkLibrary(prism_lib);
+    bench_test_mod.addIncludePath(b.path("vendor/prism/include"));
+    const bench_tests = b.addTest(.{ .root_module = bench_test_mod });
+    const run_bench_tests = b.addRunArtifact(bench_tests);
+    run_bench_tests.has_side_effects = true; // always rerun; these print timings each time
+    const bench_step = b.step("bench", "Run VM vs tree-walker benchmarks (pass -Doptimize=ReleaseFast for meaningful numbers)");
+    bench_step.dependOn(&run_bench_tests.step);
+
     // `e2e_test.zig` relatively imports `prism.zig`, `translator.zig`,
     // `compiler.zig`, and `disassembler.zig` (all siblings in
     // `src/compiler/`), so it needs the same imports and Prism linkage as
