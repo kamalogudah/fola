@@ -48,6 +48,22 @@ pub const Environment = struct {
     /// unwinds through any intermediate method calls (e.g. the method that
     /// yielded to the block) rather than stopping at the first one.
     pending_return_target: ?*Value = null,
+    /// The exception object built by `raise`/`fail`, set on the root scope
+    /// right before returning `error.RaisedException`. Since `begin`/`rescue`
+    /// isn't wired into this evaluator yet (see `eval.zig`'s `evalRaise`),
+    /// every raise is currently uncaught: this is read back by the caller
+    /// (e.g. `main.zig`) once the error has propagated all the way out.
+    pending_exception: Value = .{ .nil = {} },
+    /// Set by `throw` right before returning `error.Thrown`: the tag it was
+    /// thrown with and the value to deliver. Read (and cleared) by the
+    /// innermost enclosing `catch` whose tag matches; a non-matching `catch`
+    /// leaves these untouched and re-propagates the error for an outer one.
+    pending_throw_tag: ?Value = null,
+    pending_throw_value: Value = .{ .nil = {} },
+    /// Lazily-created `RuntimeError` class backing a bare `raise "message"`
+    /// or a no-argument `raise`. Owned by the root scope's `classes` list
+    /// like any other runtime class, so it's freed by `deinit()`.
+    runtime_error_class: ?*value.Class = null,
 
     pub fn init(allocator: std.mem.Allocator, parent: ?*Environment) Environment {
         return .{ .allocator = allocator, .parent = parent, .vars = .empty, .functions = .empty };

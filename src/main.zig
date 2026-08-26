@@ -92,7 +92,20 @@ pub fn main(init: std.process.Init) !void {
 
         _ = eval_mod.eval(fola_ast, &env, gpa, stdout) catch |err| {
             try stdout.flush();
-            try stderr.print("{s}: {s}\n", .{ file_path, evalErrorMessage(err) });
+            switch (err) {
+                error.RaisedException => {
+                    const message = switch (env.pending_exception) {
+                        .object => |o| if (o.ivars.get("@message")) |m| switch (m) {
+                            .string => |s| s,
+                            else => o.class.name,
+                        } else o.class.name,
+                        else => "unhandled exception",
+                    };
+                    try stderr.print("{s}: {s}\n", .{ file_path, message });
+                },
+                error.Thrown => try stderr.print("{s}: uncaught throw\n", .{file_path}),
+                else => try stderr.print("{s}: {s}\n", .{ file_path, evalErrorMessage(err) }),
+            }
             try stderr.flush();
             return err;
         };
@@ -120,6 +133,8 @@ fn evalErrorMessage(err: eval_mod.EvalError) []const u8 {
         error.OutOfMemory => "out of memory",
         error.WriteFailed => "write failed",
         error.Return => "unexpected return",
+        error.RaisedException => "unhandled exception",
+        error.Thrown => "uncaught throw",
     };
 }
 
