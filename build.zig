@@ -259,11 +259,30 @@ pub fn build(b: *std.Build) void {
     // A run step that will run the test executable.
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
+    // Exposes the compiled `fola` executable's path to its own tests (as
+    // `@import("build_options").fola_exe_path`) so they can spawn it as a
+    // subprocess — e.g. to check `Kernel#exit`/`abort`'s real process exit
+    // codes, which bypass the normal in-process `eval()` return path.
+    const exe_options = b.addOptions();
+    exe_options.addOptionPath("fola_exe_path", exe.getEmittedBin());
+
     // Creates an executable that will run `test` blocks from the executable's
     // root module. Note that test executables only test one module at a time,
-    // hence why we have to create two separate ones.
+    // hence why we have to create two separate ones. This uses its own module
+    // (rather than reusing `exe.root_module` directly) so it can import
+    // `build_options` above without creating a build-graph cycle back onto
+    // `exe` itself.
     const exe_tests = b.addTest(.{
-        .root_module = exe.root_module,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "fola", .module = mod },
+                .{ .name = "build_options", .module = exe_options.createModule() },
+            },
+        }),
     });
 
     // A run step that will run the second test executable.
