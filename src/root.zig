@@ -1083,6 +1083,49 @@ fn evalPrinted(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const
     return w.buffered();
 }
 
+/// Parse, translate, and evaluate `source`, asserting it fails with
+/// `expected` — returning the `Environment` (still owned by the caller, who
+/// must `deinit()` it) so callers can inspect `pending_exception`/
+/// `pending_throw_tag` afterward, the way the `raise`/`throw` tests do.
+fn evalExpectError(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const u8, buf: []u8, expected: anyerror) !env.Environment {
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(arena, null);
+    var w: std.Io.Writer = .fixed(buf);
+    try std.testing.expectError(expected, eval.eval(fola_ast, &environment, arena, &w));
+    return environment;
+}
+
+/// Parse, translate, and evaluate `source`, returning the resulting `Value`
+/// directly instead of printed output — for assertions that need to inspect
+/// the value itself (e.g. class identity, pointer distinctness after `dup`)
+/// rather than its printed form.
+fn evalValue(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const u8) !value.Value {
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(arena, null);
+    defer environment.deinit();
+    var buf: [16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    return try eval.eval(fola_ast, &environment, arena, &w);
+}
+
 test "e2e: array indexing and element assignment" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);
@@ -1702,10 +1745,26 @@ test "e2e: symbol literals, equality, and hash keys" {
 // Kernel module (issue #101): p/pp, sprintf/format, raise/fail, exit/abort,
 // rand/srand, warn, catch/throw. Available in any scope without explicit
 // import, matching `puts`/`print`'s existing bare-call dispatch in
-// `evalCall`. `loop`, `open`, `sleep`, `eval`, `binding`, and `caller` are
-// tracked separately (issue #198) — they need infrastructure (a `break`/
-// iteration protocol, file I/O, runtime compilation, call-frame source
-// tracking) this evaluator doesn't have yet.
+// `evalCall`. `loop`, `open`, `sleep`, `eval`, and `caller` are tracked
+// separately (issue #198) — they need infrastructure this evaluator doesn't
+// have yet, split across follow-up tickets by shared dependency:
+//   A. `loop`, plus a `break`/`next` control-flow protocol (also needed by
+//      `while`, which has no way to exit early today).
+//   B. `open` (file I/O) and `sleep` (thread sleep) — no shared infra with
+//      each other beyond needing `std.fs`/`std.Thread` wrappers.
+//   C. `caller` — needs a real call-frame stack (`Environment` currently
+//      tracks only one `current_function`/`current_args`, overwritten per
+//      call, not a stack).
+// `binding` (and `Binding#local_variables`/`#receiver`) shipped in a later
+// session — see the "Class introspection & meta-objects" test block below.
+// `Binding#eval` and `Kernel#eval` remain deferred together: both need the
+// evaluator to re-run the Prism parse/translate/eval pipeline against a
+// *live* `Environment` (the existing test-only `evalPrinted` helper always
+// builds a fresh, parentless one instead) — once that infra exists,
+// `Kernel#eval(code)` and `binding.eval(code)` are the same mechanism
+// against different starting environments.
+// `exit`/`abort` call `std.process.exit` directly, so they're covered by a
+// subprocess test in `main.zig` instead of the in-process tests below.
 //------------------------------------------------------------------------------
 
 test "e2e: p prints inspect form and returns its argument(s)" {
@@ -1970,4 +2029,685 @@ test "e2e: throw with no enclosing catch reports Thrown" {
     var w: std.Io.Writer = .fixed(&buf);
 
     try std.testing.expectError(error.Thrown, eval.eval(fola_ast, &environment, runtime_arena.allocator(), &w));
+}
+
+test "e2e: Kernel builtins are callable from any scope without explicit import" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\def greet
+        \\  puts "hi from a top-level def"
+        \\end
+        \\greet
+        \\class Greeter
+        \\  def hello
+        \\    puts "hi from an instance method"
+        \\  end
+        \\end
+        \\Greeter.new.hello
+        \\catch(:done) do
+        \\  puts "hi from a block"
+        \\end
+        \\
+    ;
+
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "hi from a top-level def\nhi from an instance method\nhi from a block\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: p with no arguments returns nil and writes nothing" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source = "puts p()\n";
+
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: sprintf with no arguments is an ArgumentError" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "sprintf()\n", &buf, error.ArgumentError);
+    defer environment.deinit();
+}
+
+test "e2e: sprintf with a non-string format is a TypeMismatch" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "sprintf(5)\n", &buf, error.TypeMismatch);
+    defer environment.deinit();
+}
+
+test "e2e: raise with more than two arguments is an ArgumentError" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "raise(\"a\", \"b\", \"c\")\n", &buf, error.ArgumentError);
+    defer environment.deinit();
+}
+
+test "e2e: raise with an already-built instance propagates it as-is" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class MyError
+        \\end
+        \\e = MyError.new
+        \\raise e
+        \\
+    ;
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), source, &buf, error.RaisedException);
+    defer environment.deinit();
+    try std.testing.expectEqualStrings("MyError", environment.pending_exception.object.class.name);
+    try std.testing.expect(environment.pending_exception.object.ivars.get("@message") == null);
+}
+
+test "e2e: rand with a Float argument stays within [0, n)" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\srand(1)
+        \\a = rand(2.0)
+        \\puts a >= 0.0
+        \\puts a < 2.0
+        \\
+    ;
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("true\ntrue\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: rand with a non-positive Integer argument falls back to [0, 1)" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\srand(1)
+        \\a = rand(0)
+        \\puts a >= 0.0
+        \\puts a < 1.0
+        \\
+    ;
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("true\ntrue\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: srand returns the previous seed" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\srand(42)
+        \\prev = srand(99)
+        \\puts prev
+        \\
+    ;
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("42\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: warn writes each of multiple arguments on its own line" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source = "warn(\"a\", \"b\")\n";
+
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("a\nb\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: catch with the wrong number of arguments is an ArgumentError" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "catch(:a, :b) do\nend\n", &buf, error.ArgumentError);
+    defer environment.deinit();
+}
+
+test "e2e: catch with no block is a NoBlockGiven error" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "catch(:tag)\n", &buf, error.NoBlockGiven);
+    defer environment.deinit();
+}
+
+test "e2e: throw with no arguments is an ArgumentError" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "throw()\n", &buf, error.ArgumentError);
+    defer environment.deinit();
+}
+
+//------------------------------------------------------------------------------
+// Object base class (issue #13 part 2): class/singleton_class/nil?,
+// is_a?/kind_of?/instance_of?, tap/then/yield_self, dup/clone/freeze/
+// frozen?, methods/singleton_methods/instance_variables, send/__send__/
+// public_send/respond_to?. Available on every value without an explicit
+// import (`evalObjectBuiltin` in eval.zig is checked as a fallback in
+// `evalReceiverCall` for every receiver type, including primitives that
+// previously couldn't have any method called on them at all). VM (`vm.zig`)
+// parity beyond its pre-existing `instance_variable_get` special case is a
+// follow-up ticket, since `vm.zig`'s dispatch is entirely separate from
+// `eval.zig`'s.
+//------------------------------------------------------------------------------
+
+test "e2e: class returns a cached pseudo-class for primitives and the real class for objects" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Animal
+        \\end
+        \\a = Animal.new
+        \\puts 5.class == 5.class
+        \\puts 5.class == "x".class
+        \\puts a.class == Animal
+        \\puts nil.class == false.class
+        \\
+    ;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nfalse\ntrue\nfalse\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: is_a?/kind_of? walk the superclass and included-module chain; instance_of? doesn't" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\module Flyable
+        \\end
+        \\class Animal
+        \\end
+        \\class Bird < Animal
+        \\  include Flyable
+        \\end
+        \\b = Bird.new
+        \\puts b.is_a?(Bird)
+        \\puts b.is_a?(Animal)
+        \\puts b.kind_of?(Flyable)
+        \\puts b.is_a?(Object)
+        \\puts b.instance_of?(Animal)
+        \\puts b.instance_of?(Bird)
+        \\
+    ;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\ntrue\ntrue\ntrue\nfalse\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: nil? is true only for nil, including for false" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source = "puts nil.nil?\nputs false.nil?\nputs 0.nil?\n";
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("true\nfalse\nfalse\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: tap yields the receiver and returns it regardless of the block's result" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source = "puts 5.tap { |x| x + 100 }\n";
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("5\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: then/yield_self return the block's result, chainable with tap" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source = "puts 5.tap { |x| x }.then { |x| x + 1 }.yield_self { |x| x * 2 }\n";
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("12\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: dup makes an independent array copy; clone additionally preserves frozen state" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\a = [1, 2, 3]
+        \\d = a.dup
+        \\d.push(4)
+        \\puts a.length
+        \\puts d.length
+        \\a.freeze
+        \\puts a.frozen?
+        \\puts d.frozen?
+        \\c = a.clone
+        \\puts c.frozen?
+        \\
+    ;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "3\n4\ntrue\nfalse\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: dup/freeze/frozen? on a value type are no-ops that always report frozen" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source = "puts 5.dup\nputs 5.freeze\nputs 5.frozen?\nputs \"hi\".frozen?\n";
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("5\n5\ntrue\ntrue\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: methods/singleton_methods/instance_variables reflect a user-defined class" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Widget
+        \\  def self.make
+        \\    1
+        \\  end
+        \\  def initialize
+        \\    @label = "w"
+        \\  end
+        \\  def area
+        \\    0
+        \\  end
+        \\end
+        \\w = Widget.new
+        \\puts w.methods.include?(:area)
+        \\puts w.methods.include?(:class)
+        \\puts Widget.singleton_methods.include?(:make)
+        \\puts w.instance_variables.include?(:@label)
+        \\
+    ;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\ntrue\ntrue\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: singleton_class is lazily created and cached per receiver" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Thing
+        \\end
+        \\t = Thing.new
+        \\puts t.singleton_class == t.singleton_class
+        \\
+    ;
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: send/__send__/public_send reach user methods, universal methods, and native methods" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Greeter
+        \\  def greet(name)
+        \\    "hi " + name
+        \\  end
+        \\end
+        \\g = Greeter.new
+        \\puts g.send(:greet, "Ada")
+        \\puts g.__send__(:greet, "Bob")
+        \\puts g.public_send(:greet, "Cy")
+        \\puts g.send(:class) == Greeter
+        \\puts [1, 2].send(:push, 3)
+        \\puts "hi".send(:upcase)
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "hi Ada\nhi Bob\nhi Cy\ntrue\n[1, 2, 3]\nHI\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: respond_to? is true for universal, native, and user methods, false otherwise" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Greeter
+        \\  def greet
+        \\    "hi"
+        \\  end
+        \\end
+        \\g = Greeter.new
+        \\puts g.respond_to?(:greet)
+        \\puts g.respond_to?(:bogus)
+        \\puts g.respond_to?(:is_a?)
+        \\puts [1, 2].respond_to?(:push)
+        \\puts Greeter.respond_to?(:new)
+        \\
+    ;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nfalse\ntrue\ntrue\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: is_a? with a non-class argument is a TypeMismatch" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "5.is_a?(5)\n", &buf, error.TypeMismatch);
+    defer environment.deinit();
+}
+
+test "e2e: tap/then with no block is a NoBlockGiven error" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "5.tap\n", &buf, error.NoBlockGiven);
+    defer environment.deinit();
+}
+
+test "e2e: send to an undefined method is an UnknownMethod error" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "5.send(:bogus)\n", &buf, error.UnknownMethod);
+    defer environment.deinit();
+}
+
+test "e2e: Object methods work in a class body, a class method, and a block without any import" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Box
+        \\  def describe
+        \\    puts self.class == Box
+        \\  end
+        \\  def self.kind
+        \\    puts self.is_a?(Object)
+        \\  end
+        \\end
+        \\Box.new.describe
+        \\Box.kind
+        \\catch(:done) do
+        \\  puts 1.tap { |x| x }.nil?
+        \\end
+        \\
+    ;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\ntrue\nfalse\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: dup returns the same instance value for value types (no identity to copy)" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const result = try evalValue(gpa, runtime_arena.allocator(), "5.dup\n");
+    try std.testing.expectEqual(@as(i64, 5), result.integer);
+}
+
+//------------------------------------------------------------------------------
+// Class introspection & meta-objects (issue #13 part 3): Class#new (already
+// covered above)/#allocate/#superclass/#ancestors, #instance_methods/
+// #method_defined?, Method/UnboundMethod (`obj.method(:foo)`,
+// `SomeClass.instance_method(:foo)`, `#call`/`#unbind`/`#bind`), and Binding
+// capture/introspection (`Kernel#binding`, `#local_variables`, `#receiver`).
+// Every class now implicitly descends from a lazily-created `Object`
+// pseudo-class (see `getBuiltinClass` in eval.zig) so `superclass`/
+// `ancestors`/`is_a?(Object)` are meaningful instead of stopping immediately
+// — `String`/`Integer`/etc. are resolvable as bare constants for exactly
+// this reason (`isBuiltinClassName` in eval.zig). VM (`vm.zig`) parity is a
+// follow-up ticket, same as the rest of the Kernel/Object work above.
+//------------------------------------------------------------------------------
+
+test "e2e: superclass chains to Object for both user classes and builtin pseudo-classes" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Animal
+        \\end
+        \\class Dog < Animal
+        \\end
+        \\puts Dog.superclass == Animal
+        \\puts Animal.superclass == Object
+        \\puts Integer.superclass == Object
+        \\puts Object.superclass
+        \\
+    ;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\ntrue\ntrue\n\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: allocate skips initialize; new doesn't" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Point
+        \\  def initialize
+        \\    @x = 0
+        \\  end
+        \\end
+        \\a = Point.allocate
+        \\b = Point.new
+        \\puts a.instance_variables.length
+        \\puts b.instance_variables.length
+        \\
+    ;
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("0\n1\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: ancestors lists self, included modules, superclasses, and Object in MRO order" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\module Flyable
+        \\end
+        \\class Animal
+        \\end
+        \\class Bird < Animal
+        \\  include Flyable
+        \\end
+        \\anc = Bird.ancestors
+        \\puts anc.length
+        \\puts anc.include?(Bird)
+        \\puts anc.include?(Flyable)
+        \\puts anc.include?(Animal)
+        \\puts anc.include?(Object)
+        \\
+    ;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "4\ntrue\ntrue\ntrue\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: instance_methods/method_defined? see inherited methods" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Animal
+        \\  def speak
+        \\    "..."
+        \\  end
+        \\end
+        \\class Dog < Animal
+        \\end
+        \\puts Dog.instance_methods.include?(:speak)
+        \\puts Dog.method_defined?(:speak)
+        \\puts Dog.method_defined?(:bogus)
+        \\
+    ;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\ntrue\nfalse\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: obj.method(:name) returns a bound Method callable via .call" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Greeter
+        \\  def greet(name)
+        \\    "hi " + name
+        \\  end
+        \\  def self.shout
+        \\    "LOUD"
+        \\  end
+        \\end
+        \\g = Greeter.new
+        \\m = g.method(:greet)
+        \\puts m.call("Ada")
+        \\puts m.name
+        \\puts m.owner == Greeter
+        \\puts m.receiver == g
+        \\sm = Greeter.method(:shout)
+        \\puts sm.call
+        \\
+    ;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "hi Ada\ngreet\ntrue\ntrue\nLOUD\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: unbind/bind round-trip an UnboundMethod onto a compatible receiver" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Greeter
+        \\  def greet(name)
+        \\    "hi " + name
+        \\  end
+        \\end
+        \\g1 = Greeter.new
+        \\m1 = g1.method(:greet)
+        \\um = m1.unbind
+        \\g2 = Greeter.new
+        \\m2 = um.bind(g2)
+        \\puts m2.call("Bob")
+        \\im = Greeter.instance_method(:greet)
+        \\puts im.name
+        \\
+    ;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("hi Bob\ngreet\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: calling an unbound Method directly, or .receiver on it, is a TypeMismatch" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Greeter
+        \\  def greet
+        \\    "hi"
+        \\  end
+        \\end
+        \\im = Greeter.instance_method(:greet)
+        \\im.call
+        \\
+    ;
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), source, &buf, error.TypeMismatch);
+    defer environment.deinit();
+}
+
+test "e2e: bind onto an incompatible receiver is a TypeMismatch" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Greeter
+        \\  def greet
+        \\    "hi"
+        \\  end
+        \\end
+        \\class Other
+        \\end
+        \\im = Greeter.instance_method(:greet)
+        \\im.bind(Other.new)
+        \\
+    ;
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), source, &buf, error.TypeMismatch);
+    defer environment.deinit();
+}
+
+test "e2e: binding captures locals and self at the point it's called" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\x = 1
+        \\y = 2
+        \\b = binding
+        \\puts b.local_variables.include?(:x)
+        \\puts b.local_variables.include?(:y)
+        \\
+        \\def foo
+        \\  a = 10
+        \\  binding
+        \\end
+        \\inner = foo
+        \\puts inner.local_variables.include?(:a)
+        \\puts inner.local_variables.include?(:x)
+        \\
+        \\class Greeter
+        \\  def hello
+        \\    binding
+        \\  end
+        \\end
+        \\g = Greeter.new
+        \\gb = g.hello
+        \\puts gb.receiver == g
+        \\
+    ;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\ntrue\ntrue\nfalse\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
 }

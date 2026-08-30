@@ -34,6 +34,11 @@ pub const Class = struct {
     accessor_bodies: std.ArrayListUnmanaged(ast.Node) = .empty,
     /// Parameter slices for synthesized setter methods. Freed in `deinit()`.
     accessor_params: std.ArrayListUnmanaged([]ast.ParameterNode) = .empty,
+    /// Lazily created by `Object#singleton_class` (introspection only — there
+    /// is no `def SomeClass.singleton_class.foo` syntax to populate it).
+    /// Owned by the root scope's `classes` list like any other runtime
+    /// class, so it's freed by `Environment.deinit()`, not by `Class.deinit`.
+    singleton_class: ?*Class = null,
 
     /// Free the accessor support allocations, then the method table,
     /// including every `*UserFunction` it owns.
@@ -67,6 +72,10 @@ pub const Object = struct {
     /// root; cleared again by the sweep phase once it's used (see
     /// `gc.zig`). Always `false` outside of a collection in progress.
     marked: bool = false,
+    /// Lazily created by `Object#singleton_class` (introspection only, see
+    /// `Class.singleton_class`). Owned by the root scope's `classes` list;
+    /// freed by `Environment.deinit()`, not by `Object.deinit`.
+    singleton_class: ?*Class = null,
 
     pub fn deinit(self: *Object, allocator: std.mem.Allocator) void {
         self.ivars.deinit(allocator);
@@ -104,6 +113,25 @@ pub const Closure = struct {
 
 pub const BuiltinFunction = *const fn (allocator: std.mem.Allocator, args: []const Value) anyerror!Value;
 
+/// A `Method` (bound, `receiver` present) or `UnboundMethod` (`receiver ==
+/// null`) object, e.g. from `obj.method(:foo)` or `SomeClass.instance_method
+/// (:foo)`. `unbind`/`bind` convert between the two by copying this struct
+/// with `receiver` cleared/set.
+pub const MethodObject = struct {
+    func: *UserFunction,
+    owner: *Class,
+    receiver: ?Value = null,
+};
+
+/// An execution-context capture from `Kernel#binding`. `env` is the
+/// `env.Environment` active at the point `binding` was called, stored as
+/// `*anyopaque` to avoid a circular import between this module and
+/// `env.zig`, exactly like `Closure.env` above; callers cast it back via
+/// `@ptrCast`/`@alignCast`.
+pub const BindingObject = struct {
+    env: *anyopaque,
+};
+
 /// Heap-allocated array element storage. Arrays are reference types: a
 /// `*Array` is shared by every `Value` copy that mentions it, so in-place
 /// mutation (`push`, `[]=`, `shift`, …) is visible through all aliases,
@@ -135,6 +163,8 @@ pub const Value = union(enum) {
     function: *UserFunction,
     closure: *Closure,
     builtin: BuiltinFunction,
+    method: *MethodObject,
+    binding: *BindingObject,
 
     /// Ruby-like truthiness: only `false` and `nil` are falsy.
     pub fn isTruthy(self: Value) bool {
@@ -160,6 +190,8 @@ pub const Value = union(enum) {
             .function => "Proc",
             .closure => "Proc",
             .builtin => "Builtin",
+            .method => |m| if (m.receiver == null) "UnboundMethod" else "Method",
+            .binding => "Binding",
         };
     }
 
@@ -761,6 +793,14 @@ pub const Value = union(enum) {
             },
             .hash => |a| switch (other) {
                 .hash => |b| a == b,
+                else => false,
+            },
+            .method => |a| switch (other) {
+                .method => |b| a == b,
+                else => false,
+            },
+            .binding => |a| switch (other) {
+                .binding => |b| a == b,
                 else => false,
             },
         };

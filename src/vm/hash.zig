@@ -228,8 +228,8 @@ pub fn merge(allocator: std.mem.Allocator, table: *const Table, other: *const Ta
     const result = try create(allocator);
     var iter = table.entries.iterator();
     while (iter.next()) |entry| {
-        const copy = try cloneKey(allocator, entry.key_ptr.*);
-        result.entries.put(allocator, copy, entry.value_ptr.*) catch return error.OutOfMemory;
+        const key_copy = try cloneKey(allocator, entry.key_ptr.*);
+        result.entries.put(allocator, key_copy, entry.value_ptr.*) catch return error.OutOfMemory;
     }
     var other_iter = other.entries.iterator();
     while (other_iter.next()) |entry| {
@@ -239,8 +239,20 @@ pub fn merge(allocator: std.mem.Allocator, table: *const Table, other: *const Ta
             existing.* = entry.value_ptr.*;
             continue;
         }
-        const copy = try cloneKey(allocator, entry.key_ptr.*);
-        result.entries.put(allocator, copy, entry.value_ptr.*) catch return error.OutOfMemory;
+        const key_copy = try cloneKey(allocator, entry.key_ptr.*);
+        result.entries.put(allocator, key_copy, entry.value_ptr.*) catch return error.OutOfMemory;
+    }
+    return result;
+}
+
+/// `Object#dup`/`#clone` for a Hash: a new hash with the same entries,
+/// independent of `table` — mutating one afterward doesn't affect the other.
+pub fn copy(allocator: std.mem.Allocator, table: *const Table) Error!*Table {
+    const result = try create(allocator);
+    var iter = table.entries.iterator();
+    while (iter.next()) |entry| {
+        const key_copy = try cloneKey(allocator, entry.key_ptr.*);
+        result.entries.put(allocator, key_copy, entry.value_ptr.*) catch return error.OutOfMemory;
     }
     return result;
 }
@@ -254,8 +266,8 @@ pub fn mergeInPlace(table: *Table, allocator: std.mem.Allocator, other: *const T
             existing.* = entry.value_ptr.*;
             continue;
         }
-        const copy = try cloneKey(allocator, entry.key_ptr.*);
-        table.entries.put(allocator, copy, entry.value_ptr.*) catch return error.OutOfMemory;
+        const key_copy = try cloneKey(allocator, entry.key_ptr.*);
+        table.entries.put(allocator, key_copy, entry.value_ptr.*) catch return error.OutOfMemory;
     }
 }
 

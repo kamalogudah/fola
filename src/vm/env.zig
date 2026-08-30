@@ -64,6 +64,16 @@ pub const Environment = struct {
     /// or a no-argument `raise`. Owned by the root scope's `classes` list
     /// like any other runtime class, so it's freed by `deinit()`.
     runtime_error_class: ?*value.Class = null,
+    /// Lazily-created pseudo-classes backing `Object#class` for receivers
+    /// with no real `*Class` of their own (e.g. `5.class` -> a cached
+    /// "Integer" class), keyed by `Value.typeName()`. Owned by the root
+    /// scope like `runtime_error_class`; freed by `deinit()`.
+    builtin_classes: std.StringHashMapUnmanaged(*value.Class) = .empty,
+    /// Set of `Object#freeze`d values, keyed by their heap pointer
+    /// (`*Array`/`*Hash`/`*Object`/`*Class`, cast to `usize`). Only
+    /// meaningful on the root scope. Value types have no entry here — they
+    /// report `frozen?` as always `true` instead (see `eval.zig`).
+    frozen: std.AutoHashMapUnmanaged(usize, void) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, parent: ?*Environment) Environment {
         return .{ .allocator = allocator, .parent = parent, .vars = .empty, .functions = .empty };
@@ -85,6 +95,8 @@ pub const Environment = struct {
             self.allocator.destroy(o);
         }
         self.objects.deinit(self.allocator);
+        self.builtin_classes.deinit(self.allocator);
+        self.frozen.deinit(self.allocator);
     }
 
     /// Define/overwrite a binding in this scope only (does not touch parents).

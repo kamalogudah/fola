@@ -142,9 +142,74 @@ fn evalErrorMessage(err: eval_mod.EvalError) []const u8 {
 // Tests
 //------------------------------------------------------------------------------
 
-test "CLI argument parsing placeholder" {
-    // Real CLI tests would use std.process.Child; kept minimal for now.
-    try std.testing.expect(true);
+const build_options = @import("build_options");
+
+/// Writes `source` to a temp `.fola` file, runs it via `fola run <file>`
+/// through the actual compiled executable (`build_options.fola_exe_path`),
+/// and returns the resulting `std.process.RunResult` (stdout/stderr owned by
+/// the caller; free with `gpa`). Used to check `Kernel#exit`/`abort`, which
+/// call `std.process.exit` directly and so bypass the normal in-process
+/// `eval()` return path exercised by the rest of the test suite.
+fn runFolaScript(gpa: std.mem.Allocator, source: []const u8) !std.process.RunResult {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "script.fola", .data = source });
+
+    // `build_options.fola_exe_path` is relative to the build root (the cwd
+    // `zig build test` runs from), so the script path must be too — spawning
+    // with a `cwd` override would break the exe path's own resolution.
+    const script_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/script.fola", .{tmp_dir.sub_path});
+    defer gpa.free(script_path);
+
+    return std.process.run(gpa, std.testing.io, .{
+        .argv = &.{ build_options.fola_exe_path, "run", script_path },
+    });
+}
+
+fn exitCode(term: std.process.Child.Term) !u8 {
+    return switch (term) {
+        .exited => |code| code,
+        else => error.UnexpectedTermination,
+    };
+}
+
+test "CLI: exit with no arguments exits 0" {
+    const gpa = std.testing.allocator;
+    const result = try runFolaScript(gpa, "exit\n");
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqual(@as(u8, 0), try exitCode(result.term));
+}
+
+test "CLI: exit(n) exits with status n" {
+    const gpa = std.testing.allocator;
+    const result = try runFolaScript(gpa, "exit(3)\n");
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqual(@as(u8, 3), try exitCode(result.term));
+}
+
+test "CLI: exit(true) exits 0 and exit(false) exits 1" {
+    const gpa = std.testing.allocator;
+
+    const result_true = try runFolaScript(gpa, "exit(true)\n");
+    defer gpa.free(result_true.stdout);
+    defer gpa.free(result_true.stderr);
+    try std.testing.expectEqual(@as(u8, 0), try exitCode(result_true.term));
+
+    const result_false = try runFolaScript(gpa, "exit(false)\n");
+    defer gpa.free(result_false.stdout);
+    defer gpa.free(result_false.stderr);
+    try std.testing.expectEqual(@as(u8, 1), try exitCode(result_false.term));
+}
+
+test "CLI: abort(msg) exits 1 and writes the message" {
+    const gpa = std.testing.allocator;
+    const result = try runFolaScript(gpa, "abort(\"bye\")\n");
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqual(@as(u8, 1), try exitCode(result.term));
+    try std.testing.expectEqualStrings("bye\n", result.stdout);
 }
 
 test "fuzz example" {

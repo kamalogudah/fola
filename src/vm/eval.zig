@@ -76,7 +76,12 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
             env.set(n.name, val) catch return error.OutOfMemory;
             break :blk val;
         },
-        .constant_read => |n| env.getConstant(n.name) orelse error.UndefinedConstant,
+        .constant_read => |n| if (env.getConstant(n.name)) |v|
+            v
+        else if (isBuiltinClassName(n.name))
+            .{ .class = try getBuiltinClass(env.root(), allocator, n.name) }
+        else
+            error.UndefinedConstant,
         .self => env.findSelf() orelse error.UnsupportedNode,
         .instance_variable_read => |n| evalIvarRead(n, env),
         .instance_variable_write => |n| evalIvarWrite(n, env, allocator, writer),
@@ -283,6 +288,11 @@ fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allo
             .class => |superclass| if (!superclass.is_module) superclass else return error.TypeMismatch,
             else => return error.TypeMismatch,
         };
+    } else if (!std.mem.eql(u8, n.name, "Object")) {
+        // Every class implicitly descends from Object, matching Ruby, so
+        // `superclass`/`ancestors`/`is_a?(Object)` are meaningful instead of
+        // stopping immediately. See `getBuiltinClass`.
+        class_obj.superclass = try getBuiltinClass(env.root(), allocator, "Object");
     }
 
     // Evaluate the body in a transient scope that routes `def` to the class
@@ -455,6 +465,7 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
     if (std.mem.eql(u8, m, "warn")) return try evalWarn(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "catch")) return try evalCatch(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "throw")) return try evalThrow(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "binding")) return try evalKernelBinding(env, allocator);
     return null;
 }
 
@@ -741,17 +752,113 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
                 if (class_obj.is_module) return error.UnknownMethod;
                 return evalNew(class_obj, n, env, block, allocator, writer);
             }
+            if (try evalClassIntrospection(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
             return error.UnknownMethod;
         },
         .object => |obj| {
-            const func = findMethod(obj.class, n.method) orelse return error.UnknownMethod;
-            return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
+            if (findMethod(obj.class, n.method)) |func| {
+                return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
+            }
+            if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+            return error.UnknownMethod;
         },
-        .array => |list| return evalArrayCall(list, n, block, env, allocator, writer),
-        .hash => |table| return evalHashCall(table, n, block, env, allocator, writer),
-        .string => |s| return evalStringCall(s, n, block, env, allocator, writer),
-        else => return error.UnknownMethod,
+        .array => |list| return evalArrayCall(list, n, block, env, allocator, writer) catch |err| {
+            if (err == error.UnknownMethod) {
+                if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+            }
+            return err;
+        },
+        .hash => |table| return evalHashCall(table, n, block, env, allocator, writer) catch |err| {
+            if (err == error.UnknownMethod) {
+                if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+            }
+            return err;
+        },
+        .string => |s| return evalStringCall(s, n, block, env, allocator, writer) catch |err| {
+            if (err == error.UnknownMethod) {
+                if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+            }
+            return err;
+        },
+        .method => |m| return evalMethodObjectCall(m, n, block, env, allocator, writer) catch |err| {
+            if (err == error.UnknownMethod) {
+                if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+            }
+            return err;
+        },
+        .binding => |b| return evalBindingCall(b, n, allocator) catch |err| {
+            if (err == error.UnknownMethod) {
+                if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+            }
+            return err;
+        },
+        else => {
+            if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+            return error.UnknownMethod;
+        },
     }
+}
+
+/// `Class` introspection special forms (`allocate`, `superclass`,
+/// `ancestors`, `instance_method`, `instance_methods`, `method_defined?`) —
+/// alongside `new`/`include`/`attr_*` in `evalReceiverCall`'s `.class`
+/// branch, since (unlike the universal `Object` methods) these only make
+/// sense on a class receiver. Returns `null` when `n.method` doesn't name one
+/// of them.
+fn evalClassIntrospection(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const m = n.method;
+    if (std.mem.eql(u8, m, "allocate")) {
+        return .{ .object = try allocateInstance(class_obj, env, allocator) };
+    }
+    if (std.mem.eql(u8, m, "superclass")) {
+        return if (class_obj.superclass) |sup| .{ .class = sup } else .{ .nil = {} };
+    }
+    if (std.mem.eql(u8, m, "ancestors")) {
+        const list = array.create(allocator) catch return error.OutOfMemory;
+        collectAncestors(class_obj, list, allocator) catch return error.OutOfMemory;
+        return .{ .array = list };
+    }
+    if (std.mem.eql(u8, m, "instance_method")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const name = switch (try eval(n.args[0], env, allocator, writer)) {
+            .string => |s| s,
+            .symbol => |s| s,
+            else => return error.TypeMismatch,
+        };
+        const func = findMethod(class_obj, name) orelse return error.UnknownMethod;
+        const mo = allocator.create(value.MethodObject) catch return error.OutOfMemory;
+        mo.* = .{ .func = func, .owner = class_obj, .receiver = null };
+        return .{ .method = mo };
+    }
+    if (std.mem.eql(u8, m, "instance_methods")) {
+        return .{ .array = try instanceMethodNames(class_obj, allocator) };
+    }
+    if (std.mem.eql(u8, m, "method_defined?")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const name = switch (try eval(n.args[0], env, allocator, writer)) {
+            .string => |s| s,
+            .symbol => |s| s,
+            else => return error.TypeMismatch,
+        };
+        return .{ .boolean = findMethod(class_obj, name) != null or isObjectMethodName(name) };
+    }
+    return null;
+}
+
+/// Collect `class_obj`'s ancestors in method-resolution order (self, then
+/// `included_modules` in reverse-append order, then `superclass`,
+/// recursively — matching `findMethod`'s traversal), skipping a class
+/// already present (diamond re-inclusion).
+fn collectAncestors(class_obj: *value.Class, list: *value.Array, allocator: std.mem.Allocator) !void {
+    for (list.items) |item| if (item.class == class_obj) return;
+    try list.append(allocator, .{ .class = class_obj });
+    var i = class_obj.included_modules.items.len;
+    while (i > 0) {
+        i -= 1;
+        try collectAncestors(class_obj.included_modules.items[i], list, allocator);
+    }
+    if (class_obj.superclass) |sup| try collectAncestors(sup, list, allocator);
 }
 
 /// Look up `name` using single-inheritance method resolution order: the
@@ -803,6 +910,517 @@ fn containsModule(container: *value.Class, sought: *value.Class) bool {
         if (included == sought or containsModule(included, sought)) return true;
     }
     return false;
+}
+
+//------------------------------------------------------------------------------
+// Object base class (issue #13 part 2): universal methods available on every
+// value — `class`, `singleton_class`, `nil?`, `is_a?`/`kind_of?`/
+// `instance_of?`, `tap`/`then`/`yield_self`, `dup`/`clone`/`freeze`/
+// `frozen?`, `methods`/`singleton_methods`/`instance_variables`, `send`/
+// `__send__`/`public_send`/`respond_to?`. Checked in `evalReceiverCall` as a
+// fallback after each receiver type's own native/user method lookup fails,
+// so a real method of the same name always wins (matching Ruby, where these
+// can be overridden). VM (`vm.zig`) parity beyond its pre-existing
+// `instance_variable_get` special case is left for a follow-up ticket, since
+// `vm.zig`'s dispatch is entirely separate from this file's.
+//------------------------------------------------------------------------------
+
+const object_method_names: []const []const u8 = &.{
+    "class",     "singleton_class", "nil?",
+    "is_a?",     "kind_of?",        "instance_of?",
+    "tap",       "then",            "yield_self",
+    "dup",       "clone",           "freeze",
+    "frozen?",   "methods",         "singleton_methods",
+    "instance_variables", "send",   "__send__",
+    "public_send", "respond_to?",   "method",
+};
+
+fn isObjectMethodName(name: []const u8) bool {
+    for (object_method_names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
+/// Dispatch table for the 20 universal Object methods. Returns `null` when
+/// `n.method` doesn't name one of them, so callers fall through to
+/// `error.UnknownMethod`.
+fn evalObjectBuiltin(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const m = n.method;
+    if (std.mem.eql(u8, m, "send") or std.mem.eql(u8, m, "__send__") or std.mem.eql(u8, m, "public_send")) {
+        return try evalSend(receiver, n, env, allocator, writer);
+    }
+    if (std.mem.eql(u8, m, "class")) return try evalClassOf(receiver, env, allocator);
+    if (std.mem.eql(u8, m, "singleton_class")) return try evalSingletonClass(receiver, env, allocator);
+    if (std.mem.eql(u8, m, "nil?")) return .{ .boolean = switch (receiver) {
+        .nil => true,
+        else => false,
+    } };
+    if (std.mem.eql(u8, m, "is_a?") or std.mem.eql(u8, m, "kind_of?")) return try evalIsA(receiver, n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "instance_of?")) return try evalInstanceOf(receiver, n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "tap")) return try evalTap(receiver, n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "then") or std.mem.eql(u8, m, "yield_self")) return try evalThen(receiver, n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "dup")) return try evalDup(receiver, env, allocator, false);
+    if (std.mem.eql(u8, m, "clone")) return try evalDup(receiver, env, allocator, true);
+    if (std.mem.eql(u8, m, "freeze")) return try evalFreeze(receiver, env, allocator);
+    if (std.mem.eql(u8, m, "frozen?")) return .{ .boolean = isFrozen(receiver, env) };
+    if (std.mem.eql(u8, m, "methods")) return try evalMethodsList(receiver, allocator);
+    if (std.mem.eql(u8, m, "singleton_methods")) return try evalSingletonMethodsList(receiver, allocator);
+    if (std.mem.eql(u8, m, "instance_variables")) return try evalInstanceVariablesList(receiver, allocator);
+    if (std.mem.eql(u8, m, "respond_to?")) return try evalRespondTo(receiver, n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "method")) return try evalMethodOf(receiver, n, env, allocator, writer);
+    return null;
+}
+
+/// `Object#method(:name)`: a bound `Method` wrapping the receiver's instance
+/// method (`.object`) or the class's singleton method (`.class`, e.g.
+/// `SomeClass.method(:some_class_method)`). Native Array/Hash/String methods
+/// and operators aren't backed by a `UserFunction`, so they can't be wrapped
+/// this way — `method` on any other receiver is an `UnknownMethod`.
+fn evalMethodOf(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len != 1) return error.ArgumentError;
+    const name = switch (try eval(n.args[0], env, allocator, writer)) {
+        .string => |s| s,
+        .symbol => |s| s,
+        else => return error.TypeMismatch,
+    };
+    const found = switch (receiver) {
+        .object => |o| .{ findMethod(o.class, name), o.class },
+        .class => |c| .{ findSingletonMethod(c, name), c },
+        else => return error.UnknownMethod,
+    };
+    const func = found[0] orelse return error.UnknownMethod;
+    const mo = allocator.create(value.MethodObject) catch return error.OutOfMemory;
+    mo.* = .{ .func = func, .owner = found[1], .receiver = receiver };
+    return .{ .method = mo };
+}
+
+/// Dispatch a method call on a `Method`/`UnboundMethod` value (`m.receiver ==
+/// null` for the latter): `call`, `unbind`, `bind`, `name`, `owner`,
+/// `receiver`. Returns `error.UnknownMethod` for anything else, so
+/// `evalReceiverCall` falls back to `evalObjectBuiltin` (letting `.class`/
+/// `.is_a?`/etc. still work on a Method value).
+fn evalMethodObjectCall(m: *value.MethodObject, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (std.mem.eql(u8, n.method, "call")) {
+        const bound_receiver = m.receiver orelse return error.TypeMismatch;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        return invokeFunctionValues(m.func, args, block, bound_receiver, env, allocator, writer);
+    }
+    if (std.mem.eql(u8, n.method, "unbind")) {
+        const mo = allocator.create(value.MethodObject) catch return error.OutOfMemory;
+        mo.* = .{ .func = m.func, .owner = m.owner, .receiver = null };
+        return .{ .method = mo };
+    }
+    if (std.mem.eql(u8, n.method, "bind")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const obj = switch (try eval(n.args[0], env, allocator, writer)) {
+            .object => |o| o,
+            else => return error.TypeMismatch,
+        };
+        if (!classIsA(obj.class, m.owner)) return error.TypeMismatch;
+        const mo = allocator.create(value.MethodObject) catch return error.OutOfMemory;
+        mo.* = .{ .func = m.func, .owner = m.owner, .receiver = .{ .object = obj } };
+        return .{ .method = mo };
+    }
+    if (std.mem.eql(u8, n.method, "name")) return .{ .symbol = m.func.name };
+    if (std.mem.eql(u8, n.method, "owner")) return .{ .class = m.owner };
+    if (std.mem.eql(u8, n.method, "receiver")) return m.receiver orelse error.TypeMismatch;
+    return error.UnknownMethod;
+}
+
+/// `Kernel#binding`: captures the current scope into a new `Binding` value.
+/// A `Binding` is meant to escape its capturing call (returned, stored, used
+/// later) — but a method call's `Environment` (`invokeFunctionValues`'s
+/// `call_env`) lives on that call's stack frame and is destroyed the moment
+/// the call returns, so capturing a live pointer to it would dangle the
+/// instant `binding`'s enclosing method returns. Instead this snapshots the
+/// local variable names/values and `self` into a fresh, heap-allocated
+/// `Environment` that outlives the call — a deliberate simplification
+/// (mutations to locals after the snapshot aren't reflected back).
+fn evalKernelBinding(env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const snapshot = allocator.create(Environment) catch return error.OutOfMemory;
+    snapshot.* = Environment.init(allocator, null);
+    var it = env.vars.iterator();
+    while (it.next()) |entry| snapshot.set(entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
+    snapshot.current_self = env.findSelf();
+
+    const b = allocator.create(value.BindingObject) catch return error.OutOfMemory;
+    b.* = .{ .env = @ptrCast(snapshot) };
+    return .{ .binding = b };
+}
+
+/// Dispatch a method call on a `Binding` value: `local_variables` (the names
+/// defined directly in the captured scope — not the full lexical parent
+/// chain, since method-call scopes are parented on the root rather than the
+/// caller's scope, so walking it would leak unrelated top-level variables
+/// into a binding captured inside a method; a deliberate simplification) and
+/// `receiver` (`self` at the point `binding` was called). Returns
+/// `error.UnknownMethod` for anything else, falling back to
+/// `evalObjectBuiltin`.
+fn evalBindingCall(b: *value.BindingObject, n: *ast.CallNode, allocator: std.mem.Allocator) EvalError!Value {
+    const captured: *Environment = @ptrCast(@alignCast(b.env));
+    if (std.mem.eql(u8, n.method, "local_variables")) {
+        const list = array.create(allocator) catch return error.OutOfMemory;
+        var it = captured.vars.keyIterator();
+        while (it.next()) |k| list.append(allocator, .{ .symbol = k.* }) catch return error.OutOfMemory;
+        return .{ .array = list };
+    }
+    if (std.mem.eql(u8, n.method, "receiver")) return captured.findSelf() orelse .{ .nil = {} };
+    return error.UnknownMethod;
+}
+
+/// `Object#class`: the receiver's real class for `.object`; a lazily-created,
+/// cached pseudo-class (keyed by `Value.typeName()`) for everything else —
+/// there is no actual `Class` object backing `Integer`/`String`/etc. today.
+fn evalClassOf(receiver: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    return switch (receiver) {
+        .object => |o| .{ .class = o.class },
+        else => .{ .class = try getBuiltinClass(env.root(), allocator, receiver.typeName()) },
+    };
+}
+
+/// Lazily create (and cache, keyed by name) a pseudo-class for a builtin type
+/// that has no real `*Class` of its own. Every pseudo-class other than
+/// `"Object"` itself chains its `superclass` to the (also lazily-created)
+/// Object pseudo-class, so `5.class.superclass`/`String.ancestors`/
+/// `is_a?(Object)` are meaningful instead of stopping immediately.
+fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!*value.Class {
+    if (root.builtin_classes.get(name)) |c| return c;
+    const c = allocator.create(value.Class) catch return error.OutOfMemory;
+    c.* = .{ .name = name };
+    if (!std.mem.eql(u8, name, "Object")) {
+        c.superclass = try getBuiltinClass(root, allocator, "Object");
+    }
+    root.classes.append(allocator, c) catch return error.OutOfMemory;
+    root.builtin_classes.put(allocator, name, c) catch return error.OutOfMemory;
+    return c;
+}
+
+/// Every name `Value.typeName()` can produce, plus `"Object"` — the set of
+/// bare constants that resolve to a lazily-created `getBuiltinClass` pseudo-
+/// class instead of a user-defined one (e.g. `String.ancestors`,
+/// `Integer.superclass`), checked by `.constant_read` in `eval()` after a
+/// real constant lookup finds nothing.
+fn isBuiltinClassName(name: []const u8) bool {
+    const names: []const []const u8 = &.{
+        "Object", "Integer", "Float",  "String", "Symbol", "Boolean",
+        "NilClass", "Array", "Hash",   "Class",  "Module", "Proc",
+        "Builtin",
+    };
+    for (names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
+/// `Object#singleton_class`: introspection only — there's no `def
+/// obj.method` syntax to populate it, so this just returns a lazily-created,
+/// cached class whose superclass is the receiver's own class. Primitive
+/// types have no per-value identity to cache against, so they fall back to
+/// `class`.
+fn evalSingletonClass(receiver: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const root = env.root();
+    switch (receiver) {
+        .object => |o| {
+            if (o.singleton_class) |sc| return .{ .class = sc };
+            const sc = allocator.create(value.Class) catch return error.OutOfMemory;
+            sc.* = .{ .name = o.class.name, .superclass = o.class };
+            root.classes.append(allocator, sc) catch return error.OutOfMemory;
+            o.singleton_class = sc;
+            return .{ .class = sc };
+        },
+        .class => |c| {
+            if (c.singleton_class) |sc| return .{ .class = sc };
+            const sc = allocator.create(value.Class) catch return error.OutOfMemory;
+            sc.* = .{ .name = c.name, .superclass = c.superclass };
+            root.classes.append(allocator, sc) catch return error.OutOfMemory;
+            c.singleton_class = sc;
+            return .{ .class = sc };
+        },
+        else => return evalClassOf(receiver, env, allocator),
+    }
+}
+
+/// `Object#is_a?`/`#kind_of?`: true for the receiver's own class, any of its
+/// superclasses, or any included module. Every class's (and pseudo-class's)
+/// `superclass` chain terminates at Object (see `getBuiltinClass`), so this
+/// naturally covers `is_a?(Object)` for every value without a special case.
+fn evalIsA(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len != 1) return error.ArgumentError;
+    const target = switch (try eval(n.args[0], env, allocator, writer)) {
+        .class => |c| c,
+        else => return error.TypeMismatch,
+    };
+    const own = switch (receiver) {
+        .object => |o| o.class,
+        else => switch (try evalClassOf(receiver, env, allocator)) {
+            .class => |c| c,
+            else => unreachable,
+        },
+    };
+    return .{ .boolean = classIsA(own, target) };
+}
+
+fn classIsA(class_obj: *value.Class, target: *value.Class) bool {
+    if (class_obj == target) return true;
+    for (class_obj.included_modules.items) |m| {
+        if (m == target or classIsA(m, target)) return true;
+    }
+    return if (class_obj.superclass) |sup| classIsA(sup, target) else false;
+}
+
+/// `Object#instance_of?`: exact class match only, no ancestry walk.
+fn evalInstanceOf(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len != 1) return error.ArgumentError;
+    const target = switch (try eval(n.args[0], env, allocator, writer)) {
+        .class => |c| c,
+        else => return error.TypeMismatch,
+    };
+    const own = switch (try evalClassOf(receiver, env, allocator)) {
+        .class => |c| c,
+        else => unreachable,
+    };
+    return .{ .boolean = own == target };
+}
+
+/// `Object#tap`: yields the receiver to the (required) block, discards the
+/// block's result, and returns the receiver.
+fn evalTap(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const block_node = n.block orelse return error.NoBlockGiven;
+    if (block_node != .block) return error.UnsupportedNode;
+    var closure = value.Closure{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
+    _ = try invokeClosureValues(&closure, &.{receiver}, allocator, writer);
+    return receiver;
+}
+
+/// `Object#then`/`#yield_self`: yields the receiver to the (required) block
+/// and returns the block's result.
+fn evalThen(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const block_node = n.block orelse return error.NoBlockGiven;
+    if (block_node != .block) return error.UnsupportedNode;
+    var closure = value.Closure{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
+    return try invokeClosureValues(&closure, &.{receiver}, allocator, writer);
+}
+
+/// `Object#dup`/`#clone`: value types (integers, strings, symbols, …) aren't
+/// reference-shared, so a "copy" is a no-op returning the receiver itself,
+/// matching Ruby's real behavior for immediates. `.array`/`.hash`/`.object`
+/// allocate an independent shallow copy. `clone` additionally preserves
+/// frozen status onto the copy; `dup` never does.
+fn evalDup(receiver: Value, env: *Environment, allocator: std.mem.Allocator, preserve_frozen: bool) EvalError!Value {
+    const root = env.root();
+    const copy_val: Value = switch (receiver) {
+        .array => |list| .{ .array = array.copy(allocator, list.items) catch return error.OutOfMemory },
+        .hash => |table| .{ .hash = hash.copy(allocator, table) catch return error.OutOfMemory },
+        .object => |o| blk: {
+            const new_obj = allocator.create(value.Object) catch return error.OutOfMemory;
+            new_obj.* = .{ .class = o.class, .ivars = .empty };
+            var it = o.ivars.iterator();
+            while (it.next()) |entry| new_obj.ivars.put(allocator, entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
+            root.objects.append(allocator, new_obj) catch return error.OutOfMemory;
+            break :blk .{ .object = new_obj };
+        },
+        else => receiver,
+    };
+    if (preserve_frozen and isFrozen(receiver, env)) {
+        markFrozen(copy_val, root, allocator) catch return error.OutOfMemory;
+    }
+    return copy_val;
+}
+
+/// The heap pointer backing `receiver`'s identity for `freeze`/`frozen?`
+/// tracking, or `null` for value types (which report `frozen?` as always
+/// `true` instead — see `isFrozen`).
+fn frozenKey(v: Value) ?usize {
+    return switch (v) {
+        .array => |p| @intFromPtr(p),
+        .hash => |p| @intFromPtr(p),
+        .object => |p| @intFromPtr(p),
+        .class => |p| @intFromPtr(p),
+        else => null,
+    };
+}
+
+fn isFrozen(v: Value, env: *Environment) bool {
+    if (frozenKey(v)) |key| return env.root().frozen.contains(key);
+    return true;
+}
+
+fn markFrozen(v: Value, root: *Environment, allocator: std.mem.Allocator) !void {
+    if (frozenKey(v)) |key| try root.frozen.put(allocator, key, {});
+}
+
+/// `Object#freeze`: marks the receiver frozen (a no-op for value types,
+/// which are already conceptually frozen in Ruby) and returns it.
+fn evalFreeze(receiver: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    markFrozen(receiver, env.root(), allocator) catch return error.OutOfMemory;
+    return receiver;
+}
+
+/// The Array/Hash/String builtin method surface names, transcribed from
+/// `arrayMethod`/`hashMethod`/`stringMethod`'s lookup tables — used only by
+/// `Object#methods` to list them, since those functions take a name and
+/// return an enum rather than exposing an enumerable name list.
+const array_method_surface_names: []const []const u8 = &.{
+    "[]",  "[]=",     "push",   "pop",     "shift",  "unshift", "length",
+    "size", "empty?", "each",   "map",     "select", "reject",  "find",
+    "include?", "index", "sort", "reverse", "uniq",  "join",    "split",
+    "first", "last",  "compact", "reduce", "inject", "flatten",
+};
+const hash_method_surface_names: []const []const u8 = &.{
+    "[]",       "[]=",        "keys",     "values",    "each",
+    "each_key", "each_value", "has_key?", "key?",      "has_value?",
+    "value?",   "delete",     "clear",    "merge",     "merge!",
+    "to_a",     "to_h",       "length",   "size",      "empty?",
+    "fetch",    "dig",
+};
+const string_method_surface_names: []const []const u8 = &.{
+    "[]",     "[]=",     "length",      "size",        "empty?",
+    "upcase", "downcase", "capitalize", "strip",       "lstrip",
+    "rstrip", "split",   "include?",    "start_with?", "end_with?",
+    "gsub",   "sub",     "reverse",     "to_i",        "to_f",
+    "to_s",   "inspect", "intern",
+};
+
+/// The instance methods callable on an instance of `class_obj` — its own
+/// method table, its included modules', and its ancestors', unioned with the
+/// 20 universal Object methods — as an array of symbols. Shared by
+/// `Object#methods` (for `.object` receivers) and `Class#instance_methods`.
+fn instanceMethodNames(class_obj: *value.Class, allocator: std.mem.Allocator) EvalError!*value.Array {
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    defer names.deinit(allocator);
+    collectMethods(class_obj, &names, allocator) catch return error.OutOfMemory;
+    for (object_method_names) |nm| names.put(allocator, nm, {}) catch return error.OutOfMemory;
+
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    var it = names.keyIterator();
+    while (it.next()) |k| list.append(allocator, .{ .symbol = k.* }) catch return error.OutOfMemory;
+    return list;
+}
+
+/// `Object#methods`: the receiver's callable method names (native + user +
+/// universal), as an array of symbols.
+fn evalMethodsList(receiver: Value, allocator: std.mem.Allocator) EvalError!Value {
+    if (receiver == .object) {
+        return .{ .array = try instanceMethodNames(receiver.object.class, allocator) };
+    }
+
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    defer names.deinit(allocator);
+    switch (receiver) {
+        .class => |c| {
+            var it = c.singleton_methods.keyIterator();
+            while (it.next()) |k| names.put(allocator, k.*, {}) catch return error.OutOfMemory;
+        },
+        .array => for (array_method_surface_names) |nm| {
+            names.put(allocator, nm, {}) catch return error.OutOfMemory;
+        },
+        .hash => for (hash_method_surface_names) |nm| {
+            names.put(allocator, nm, {}) catch return error.OutOfMemory;
+        },
+        .string => for (string_method_surface_names) |nm| {
+            names.put(allocator, nm, {}) catch return error.OutOfMemory;
+        },
+        else => {},
+    }
+    for (object_method_names) |nm| names.put(allocator, nm, {}) catch return error.OutOfMemory;
+
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    var it = names.keyIterator();
+    while (it.next()) |k| list.append(allocator, .{ .symbol = k.* }) catch return error.OutOfMemory;
+    return .{ .array = list };
+}
+
+fn collectMethods(class_obj: *value.Class, names: *std.StringHashMapUnmanaged(void), allocator: std.mem.Allocator) !void {
+    var it = class_obj.methods.keyIterator();
+    while (it.next()) |k| try names.put(allocator, k.*, {});
+    for (class_obj.included_modules.items) |m| try collectMethods(m, names, allocator);
+    if (class_obj.superclass) |sup| try collectMethods(sup, names, allocator);
+}
+
+/// `Object#singleton_methods`: a class's own `singleton_methods` table keys
+/// only (no ancestor walk); everything else (including `.object`, which has
+/// no per-instance singleton *method* storage — only the introspection-only
+/// `singleton_class` above) returns an empty array.
+fn evalSingletonMethodsList(receiver: Value, allocator: std.mem.Allocator) EvalError!Value {
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    switch (receiver) {
+        .class => |c| {
+            var it = c.singleton_methods.keyIterator();
+            while (it.next()) |k| list.append(allocator, .{ .symbol = k.* }) catch return error.OutOfMemory;
+        },
+        else => {},
+    }
+    return .{ .array = list };
+}
+
+/// `Object#instance_variables`: `.object`'s ivar names (already stored
+/// `@`-prefixed, matching Ruby's `:@name` symbol format) as symbols;
+/// everything else has no ivars, so an empty array.
+fn evalInstanceVariablesList(receiver: Value, allocator: std.mem.Allocator) EvalError!Value {
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    switch (receiver) {
+        .object => |o| {
+            var it = o.ivars.keyIterator();
+            while (it.next()) |k| list.append(allocator, .{ .symbol = k.* }) catch return error.OutOfMemory;
+        },
+        else => {},
+    }
+    return .{ .array = list };
+}
+
+/// `Object#send`/`#__send__`/`#public_send`: dynamically dispatches to any
+/// method — native, user-defined, or universal — by reusing the caller's
+/// real argument *nodes* (not pre-evaluated values) in a synthetic
+/// `CallNode` and recursing into `evalReceiverCall`. This means `send`
+/// automatically reaches everything `evalReceiverCall` can, with no
+/// duplicated dispatch logic. The language has no method-visibility
+/// modifiers, so `__send__`/`public_send` are plain aliases.
+fn evalSend(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len == 0) return error.ArgumentError;
+    const name = switch (try eval(n.args[0], env, allocator, writer)) {
+        .string => |s| s,
+        .symbol => |s| s,
+        else => return error.TypeMismatch,
+    };
+    var synthetic = n.*;
+    synthetic.method = name;
+    synthetic.args = n.args[1..];
+    return evalReceiverCall(receiver, &synthetic, env, allocator, writer);
+}
+
+/// `Object#respond_to?`: true if `name` is a universal method, a native
+/// Array/Hash/String method, a user-defined instance/singleton method, or
+/// one of `Class`'s special forms (`new`/`include`/`attr_*`).
+fn evalRespondTo(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len != 1) return error.ArgumentError;
+    const name = switch (try eval(n.args[0], env, allocator, writer)) {
+        .string => |s| s,
+        .symbol => |s| s,
+        else => return error.TypeMismatch,
+    };
+    if (isObjectMethodName(name)) return .{ .boolean = true };
+    const known = switch (receiver) {
+        .object => |o| findMethod(o.class, name) != null,
+        .class => |c| findSingletonMethod(c, name) != null or
+            std.mem.eql(u8, name, "new") or
+            std.mem.eql(u8, name, "include") or
+            std.mem.eql(u8, name, "attr_reader") or
+            std.mem.eql(u8, name, "attr_writer") or
+            std.mem.eql(u8, name, "attr_accessor") or
+            std.mem.eql(u8, name, "allocate") or
+            std.mem.eql(u8, name, "superclass") or
+            std.mem.eql(u8, name, "ancestors") or
+            std.mem.eql(u8, name, "instance_method") or
+            std.mem.eql(u8, name, "instance_methods") or
+            std.mem.eql(u8, name, "method_defined?"),
+        .array => arrayMethod(name) != null,
+        .hash => hashMethod(name) != null,
+        .string => stringMethod(name) != null,
+        else => false,
+    };
+    return .{ .boolean = known };
 }
 
 //------------------------------------------------------------------------------
@@ -1678,14 +2296,21 @@ fn findMethodByKind(class_obj: *value.Class, name: []const u8, kind: ast.MethodK
 /// the new object. The return value of `initialize` is discarded — `new`
 /// always yields the instance, matching Ruby.
 fn evalNew(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, block: ?*value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    const obj = allocator.create(value.Object) catch return error.OutOfMemory;
-    obj.* = .{ .class = class_obj, .ivars = .empty };
-    env.root().objects.append(allocator, obj) catch return error.OutOfMemory;
-
+    const obj = try allocateInstance(class_obj, env, allocator);
     if (findMethod(class_obj, "initialize")) |init| {
         _ = try invokeFunction(init, n.args, block, .{ .object = obj }, env, allocator, writer);
     }
     return .{ .object = obj };
+}
+
+/// Allocate a bare instance of `class_obj`, owned by the root environment,
+/// without invoking `initialize` — the part of `Class.new` that
+/// `Class.allocate` needs on its own (see `evalClassIntrospection`).
+fn allocateInstance(class_obj: *value.Class, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    const obj = allocator.create(value.Object) catch return error.OutOfMemory;
+    obj.* = .{ .class = class_obj, .ivars = .empty };
+    env.root().objects.append(allocator, obj) catch return error.OutOfMemory;
+    return obj;
 }
 
 /// Implement the `attr_reader`/`attr_writer`/`attr_accessor` macros called on
