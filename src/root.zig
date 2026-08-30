@@ -2500,13 +2500,14 @@ test "e2e: superclass chains to Object for both user classes and builtin pseudo-
         \\end
         \\puts Dog.superclass == Animal
         \\puts Animal.superclass == Object
-        \\puts Integer.superclass == Object
+        \\puts Integer.superclass == Numeric
+        \\puts Numeric.superclass == Object
         \\puts Object.superclass
         \\
     ;
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "true\ntrue\ntrue\n\n",
+        "true\ntrue\ntrue\ntrue\n\n",
         try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
     );
 }
@@ -2708,6 +2709,286 @@ test "e2e: binding captures locals and self at the point it's called" {
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings(
         "true\ntrue\ntrue\nfalse\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+//------------------------------------------------------------------------------
+// Integer & the Numeric hierarchy (issue #14): conversions (`to_i`/`to_f`/
+// `to_s`/`to_sym`/`chr`/`ord`), rounding (`ceil`/`floor`/`truncate`/`round`),
+// predicates (`even?`/`odd?`/`zero?`/`positive?`/`negative?`/…), division
+// family (`divmod`/`fdiv`/`modulo`/`remainder`/`div`/`gcd`/`lcm`), and
+// iteration (`upto`/`downto`/`times`/`step`). `+`/`-`/`*`/`/`/`%`/`**` and
+// the bitwise `<<`/`>>`/`&`/`|`/`^` operators already work as `BinaryNode`s
+// (see `evalBinary` in eval.zig) so they aren't re-tested here. `Integer`
+// now sits under a lazily-created `Numeric` pseudo-class instead of chaining
+// straight to `Object` (see `getBuiltinClass`).
+//------------------------------------------------------------------------------
+
+test "e2e: Integer conversions - to_i, to_f, to_s, to_s(base), to_sym, chr, ord" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts 5.to_i
+        \\puts 5.to_f
+        \\puts 255.to_s
+        \\puts 255.to_s(16)
+        \\puts 5.to_sym
+        \\puts 65.chr
+        \\puts 65.ord
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "5\n5\n255\nff\n5\nA\n65\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: Integer rounding - ceil, floor, truncate, round with negative ndigits" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts 1234.ceil(-2)
+        \\puts 1234.floor(-2)
+        \\puts 1284.round(-2)
+        \\puts 1234.truncate(-2)
+        \\puts 7.ceil
+        \\puts 7.abs
+        \\n = 0 - 7
+        \\puts n.abs
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "1300\n1200\n1300\n1200\n7\n7\n7\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: Integer predicates - even?, odd?, zero?, nonzero?, positive?, negative?" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts 4.even?
+        \\puts 4.odd?
+        \\puts 0.zero?
+        \\puts 0.nonzero?.nil?
+        \\puts 3.nonzero?
+        \\puts 5.positive?
+        \\puts(-5.negative?)
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nfalse\ntrue\ntrue\n3\ntrue\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: Integer division family - divmod, fdiv, modulo, remainder, div, gcd, lcm" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts 13.divmod(4)
+        \\puts 13.fdiv(4)
+        \\puts(-7.modulo(3))
+        \\puts(-7.remainder(3))
+        \\puts(-7.div(3))
+        \\puts 12.gcd(18)
+        \\puts 4.lcm(6)
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[3, 1]\n3.25\n2\n-1\n-3\n6\n12\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: Integer iteration - upto, downto, times, step" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\up = []
+        \\1.upto(3) { |i| up.push(i) }
+        \\puts up
+        \\
+        \\down = []
+        \\3.downto(1) { |i| down.push(i) }
+        \\puts down
+        \\
+        \\counted = []
+        \\5.times { |i| counted.push(i) }
+        \\puts counted
+        \\
+        \\stepped = []
+        \\0.step(10, 3) { |i| stepped.push(i) }
+        \\puts stepped
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[1, 2, 3]\n[3, 2, 1]\n[0, 1, 2, 3, 4]\n[0, 3, 6, 9]\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: Numeric is Integer's superclass, and Integer bitwise ops still work" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts Integer.superclass == Numeric
+        \\puts 5.is_a?(Numeric)
+        \\puts(6 & 3)
+        \\puts(6 | 1)
+        \\puts(5 ^ 1)
+        \\puts(1 << 4)
+        \\puts(16 >> 2)
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\ntrue\n2\n7\n4\n16\n4\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+//------------------------------------------------------------------------------
+// Float & the Math module (issue #14 part 2): conversions (`to_i`/`to_f`/
+// `to_s`/`to_r`), rounding (`ceil`/`floor`/`truncate`/`round`, including
+// `Float::INFINITY`/`NAN`-adjacent predicates `finite?`/`infinite?`/`nan?`),
+// and `Math`'s constants (`PI`/`E`) and functions (`sqrt`/`cbrt`/`exp`/`log`/
+// trig/hyperbolic/`gamma`/`frexp`/`ldexp`/…). See `evalFloatCall`/
+// `evalMathModuleCall` in eval.zig.
+//------------------------------------------------------------------------------
+
+test "e2e: Float conversions - to_i, to_f, to_s, to_r" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts 3.9.to_i
+        \\puts 3.to_f
+        \\puts 5.0.to_s
+        \\puts 3.14.to_s
+        \\puts 0.5.to_r
+        \\puts 3.5.to_r
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "3\n3\n5.0\n3.14\n[1, 2]\n[7, 2]\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: Float rounding - ceil, floor, truncate, round, abs" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts 3.2.ceil
+        \\puts 3.8.floor
+        \\puts 3.8.truncate
+        \\puts 3.456.round(2)
+        \\puts 3.5.round
+        \\n = 0.0 - 2.5
+        \\puts n.abs
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "4\n3\n3\n3.46\n4\n2.5\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: Float predicates - finite?, infinite?, nan?, zero?, positive?, negative?" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts 1.0.finite?
+        \\big = 10.0 ** 400
+        \\puts big.infinite?
+        \\puts big.finite?
+        \\nan = big - big
+        \\puts nan.nan?
+        \\puts 0.0.zero?
+        \\puts 2.5.positive?
+        \\n = 0.0 - 2.5
+        \\puts n.negative?
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\n1\nfalse\ntrue\ntrue\ntrue\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: Float division family - divmod, modulo, quo/fdiv" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts 7.5.divmod(2)
+        \\puts 7.5.modulo(2)
+        \\puts 7.5.quo(2)
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[3, 1.5]\n1.5\n3.75\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "acceptance: Math.sqrt(16) returns 4.0 and Math.sin(Math.PI/2) returns 1.0" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts Math.sqrt(16) == 4.0
+        \\puts Math.sin(Math.PI / 2) == 1.0
+        \\
+    ;
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: Math constants and functions - PI, E, sqrt, cbrt, exp, log, trig" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts Math.PI
+        \\puts Math.E
+        \\puts Math.sqrt(16)
+        \\puts Math.cbrt(27)
+        \\puts Math.exp(0)
+        \\puts Math.log(1)
+        \\puts Math.log(8, 2)
+        \\puts Math.log2(8)
+        \\puts Math.log10(100)
+        \\puts Math.cos(0)
+        \\puts Math.hypot(3, 4)
+        \\puts Math.atan2(0, 1)
+        \\
+    ;
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "3.141592653589793\n2.718281828459045\n4\n3\n1\n0\n3\n3\n2\n1\n5\n0\n",
         try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
     );
 }

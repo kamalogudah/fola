@@ -709,18 +709,111 @@ fn evalThrow(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, 
 /// (e.g. `Math.sqrt(9)`); the receiver node is the `Math` constant and the
 /// single argument is evaluated against `env`. Only callable methods
 /// dispatched from `evalCall` — `Math` is not a registered constant.
+/// Evaluate a call node's argument as a number (Integer or Float), widening
+/// to `f64`. Used throughout `evalMathModuleCall`/`evalFloatCall` since every
+/// `Math` function and most `Float` methods accept either.
+fn evalNumericArg(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!f64 {
+    return switch (try eval(node, env, allocator, writer)) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => error.TypeMismatch,
+    };
+}
+
+/// Abramowitz & Stegun 7.1.26: a maximum-error-1.5e-7 rational
+/// approximation of the error function. `std` has no `erf`/`erfc`, and
+/// Ruby's `Math.erf`/`Math.erfc` don't need more precision than this to be
+/// useful.
+fn erfApprox(x: f64) f64 {
+    const sign: f64 = if (x < 0) -1 else 1;
+    const ax = @abs(x);
+    const a1 = 0.254829592;
+    const a2 = -0.284496736;
+    const a3 = 1.421413741;
+    const a4 = -1.453152027;
+    const a5 = 1.061405429;
+    const p = 0.3275911;
+    const t = 1.0 / (1.0 + p * ax);
+    const poly = ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t;
+    const y = 1.0 - poly * @exp(-ax * ax);
+    return sign * y;
+}
+
+/// `Math.foo(...)`/`Math::PI`-as-a-call dispatch. `Math` has no runtime
+/// `*Class` (see the special case in `evalCall`), so every constant and
+/// function it exposes is handled here directly rather than through a real
+/// method table.
 fn evalMathModuleCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    if (std.mem.eql(u8, n.method, "sqrt")) {
-        if (n.args.len != 1) return error.ArgumentError;
-        const arg = try eval(n.args[0], env, allocator, writer);
-        const arg_num: f64 = switch (arg) {
-            .integer => |i| @floatFromInt(i),
-            .float => |f| f,
-            else => return error.TypeMismatch,
-        };
-        return .{ .float = std.math.sqrt(arg_num) };
+    const m = n.method;
+
+    if (std.mem.eql(u8, m, "PI")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return .{ .float = std.math.pi };
     }
-    return error.UnknownMethod;
+    if (std.mem.eql(u8, m, "E")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return .{ .float = std.math.e };
+    }
+
+    // `atan2(y, x)`/`hypot(x, y)`/`log(x, base)`/`ldexp(fraction, exponent)`
+    // are the only functions that take more than one argument.
+    if (std.mem.eql(u8, m, "atan2") or std.mem.eql(u8, m, "hypot")) {
+        if (n.args.len != 2) return error.ArgumentError;
+        const a = try evalNumericArg(n.args[0], env, allocator, writer);
+        const b = try evalNumericArg(n.args[1], env, allocator, writer);
+        return .{ .float = if (std.mem.eql(u8, m, "atan2")) std.math.atan2(a, b) else std.math.hypot(a, b) };
+    }
+    if (std.mem.eql(u8, m, "log")) {
+        if (n.args.len < 1 or n.args.len > 2) return error.ArgumentError;
+        const x = try evalNumericArg(n.args[0], env, allocator, writer);
+        if (n.args.len == 1) return .{ .float = @log(x) };
+        const base = try evalNumericArg(n.args[1], env, allocator, writer);
+        return .{ .float = std.math.log(f64, base, x) };
+    }
+    if (std.mem.eql(u8, m, "ldexp")) {
+        if (n.args.len != 2) return error.ArgumentError;
+        const fraction = try evalNumericArg(n.args[0], env, allocator, writer);
+        const exponent = try evalNumericArg(n.args[1], env, allocator, writer);
+        return .{ .float = std.math.ldexp(fraction, @intFromFloat(exponent)) };
+    }
+    if (std.mem.eql(u8, m, "frexp")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const x = try evalNumericArg(n.args[0], env, allocator, writer);
+        const fr = std.math.frexp(x);
+        const result = array.create(allocator) catch return error.OutOfMemory;
+        result.append(allocator, .{ .float = fr.significand }) catch return error.OutOfMemory;
+        result.append(allocator, .{ .integer = fr.exponent }) catch return error.OutOfMemory;
+        return .{ .array = result };
+    }
+
+    // Every remaining function takes exactly one numeric argument.
+    if (n.args.len != 1) return error.ArgumentError;
+    const x = try evalNumericArg(n.args[0], env, allocator, writer);
+    const result: f64 = blk: {
+        if (std.mem.eql(u8, m, "sqrt")) break :blk std.math.sqrt(x);
+        if (std.mem.eql(u8, m, "cbrt")) break :blk std.math.cbrt(x);
+        if (std.mem.eql(u8, m, "exp")) break :blk @exp(x);
+        if (std.mem.eql(u8, m, "log2")) break :blk std.math.log2(x);
+        if (std.mem.eql(u8, m, "log10")) break :blk std.math.log10(x);
+        if (std.mem.eql(u8, m, "sin")) break :blk @sin(x);
+        if (std.mem.eql(u8, m, "cos")) break :blk @cos(x);
+        if (std.mem.eql(u8, m, "tan")) break :blk @tan(x);
+        if (std.mem.eql(u8, m, "asin")) break :blk std.math.asin(x);
+        if (std.mem.eql(u8, m, "acos")) break :blk std.math.acos(x);
+        if (std.mem.eql(u8, m, "atan")) break :blk std.math.atan(x);
+        if (std.mem.eql(u8, m, "sinh")) break :blk std.math.sinh(x);
+        if (std.mem.eql(u8, m, "cosh")) break :blk std.math.cosh(x);
+        if (std.mem.eql(u8, m, "tanh")) break :blk std.math.tanh(x);
+        if (std.mem.eql(u8, m, "asinh")) break :blk std.math.asinh(x);
+        if (std.mem.eql(u8, m, "acosh")) break :blk std.math.acosh(x);
+        if (std.mem.eql(u8, m, "atanh")) break :blk std.math.atanh(x);
+        if (std.mem.eql(u8, m, "gamma")) break :blk std.math.gamma(f64, x);
+        if (std.mem.eql(u8, m, "lgamma")) break :blk std.math.lgamma(f64, x);
+        if (std.mem.eql(u8, m, "erf")) break :blk erfApprox(x);
+        if (std.mem.eql(u8, m, "erfc")) break :blk 1.0 - erfApprox(x);
+        return error.UnknownMethod;
+    };
+    return .{ .float = result };
 }
 
 /// Dispatch a method call on an explicit receiver value. Class receivers
@@ -776,6 +869,18 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             return err;
         },
         .string => |s| return evalStringCall(s, n, block, env, allocator, writer) catch |err| {
+            if (err == error.UnknownMethod) {
+                if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+            }
+            return err;
+        },
+        .integer, .big_integer => return evalIntegerCall(receiver, n, block, env, allocator, writer) catch |err| {
+            if (err == error.UnknownMethod) {
+                if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+            }
+            return err;
+        },
+        .float => |v| return evalFloatCall(v, n, env, allocator, writer) catch |err| {
             if (err == error.UnknownMethod) {
                 if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
             }
@@ -1089,7 +1194,11 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
     if (root.builtin_classes.get(name)) |c| return c;
     const c = allocator.create(value.Class) catch return error.OutOfMemory;
     c.* = .{ .name = name };
-    if (!std.mem.eql(u8, name, "Object")) {
+    // `Integer`/`Float` sit under the abstract `Numeric` class, matching
+    // Ruby's numeric tower, rather than chaining straight to `Object`.
+    if (std.mem.eql(u8, name, "Integer") or std.mem.eql(u8, name, "Float")) {
+        c.superclass = try getBuiltinClass(root, allocator, "Numeric");
+    } else if (!std.mem.eql(u8, name, "Object")) {
         c.superclass = try getBuiltinClass(root, allocator, "Object");
     }
     root.classes.append(allocator, c) catch return error.OutOfMemory;
@@ -1104,7 +1213,7 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
 /// real constant lookup finds nothing.
 fn isBuiltinClassName(name: []const u8) bool {
     const names: []const []const u8 = &.{
-        "Object", "Integer", "Float",  "String", "Symbol", "Boolean",
+        "Object", "Numeric", "Integer", "Float",  "String", "Symbol", "Boolean",
         "NilClass", "Array", "Hash",   "Class",  "Module", "Proc",
         "Builtin",
     };
@@ -2276,6 +2385,569 @@ fn subWithBlock(s: []const u8, pattern: []const u8, b: *value.Closure, allocator
     @memcpy(buf[found .. found + rep_s.len], rep_s);
     @memcpy(buf[found + rep_s.len ..], s[found + pattern.len ..]);
     return .{ .string = buf };
+}
+
+const IntegerMethod = enum {
+    to_i,
+    to_f,
+    to_s,
+    to_sym,
+    chr,
+    ord,
+    ceil,
+    floor,
+    truncate,
+    round,
+    abs,
+    even,
+    odd,
+    zero,
+    nonzero,
+    positive,
+    negative,
+    finite,
+    infinite,
+    nan,
+    succ,
+    pred,
+    upto,
+    downto,
+    times,
+    step,
+    gcd,
+    lcm,
+    divmod,
+    fdiv,
+    modulo,
+    remainder,
+    div,
+};
+
+fn integerMethod(name: []const u8) ?IntegerMethod {
+    const map = .{
+        .{ "to_i", IntegerMethod.to_i },
+        .{ "to_int", IntegerMethod.to_i },
+        .{ "to_f", IntegerMethod.to_f },
+        .{ "to_s", IntegerMethod.to_s },
+        .{ "to_sym", IntegerMethod.to_sym },
+        .{ "chr", IntegerMethod.chr },
+        .{ "ord", IntegerMethod.ord },
+        .{ "ceil", IntegerMethod.ceil },
+        .{ "floor", IntegerMethod.floor },
+        .{ "truncate", IntegerMethod.truncate },
+        .{ "round", IntegerMethod.round },
+        .{ "abs", IntegerMethod.abs },
+        .{ "magnitude", IntegerMethod.abs },
+        .{ "even?", IntegerMethod.even },
+        .{ "odd?", IntegerMethod.odd },
+        .{ "zero?", IntegerMethod.zero },
+        .{ "nonzero?", IntegerMethod.nonzero },
+        .{ "positive?", IntegerMethod.positive },
+        .{ "negative?", IntegerMethod.negative },
+        .{ "finite?", IntegerMethod.finite },
+        .{ "infinite?", IntegerMethod.infinite },
+        .{ "nan?", IntegerMethod.nan },
+        .{ "succ", IntegerMethod.succ },
+        .{ "next", IntegerMethod.succ },
+        .{ "pred", IntegerMethod.pred },
+        .{ "upto", IntegerMethod.upto },
+        .{ "downto", IntegerMethod.downto },
+        .{ "times", IntegerMethod.times },
+        .{ "step", IntegerMethod.step },
+        .{ "gcd", IntegerMethod.gcd },
+        .{ "lcm", IntegerMethod.lcm },
+        .{ "divmod", IntegerMethod.divmod },
+        .{ "fdiv", IntegerMethod.fdiv },
+        .{ "modulo", IntegerMethod.modulo },
+        .{ "remainder", IntegerMethod.remainder },
+        .{ "div", IntegerMethod.div },
+    };
+    inline for (map) |entry| {
+        if (std.mem.eql(u8, name, entry[0])) return entry[1];
+    }
+    return null;
+}
+
+const RoundMode = enum { ceil, floor, truncate, round };
+
+/// `ceil`/`floor`/`truncate`/`round` with an optional negative `ndigits`
+/// (e.g. `1234.round(-2) == 1200`). A non-negative `ndigits` is a no-op —
+/// an Integer has no fractional digits to round away.
+fn evalIntegerRound(v: i64, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, mode: RoundMode) EvalError!Value {
+    if (n.args.len > 1) return error.ArgumentError;
+    const ndigits: i64 = if (n.args.len == 1) try evalInt(n.args[0], env, allocator, writer) else 0;
+    if (ndigits >= 0) return .{ .integer = v };
+    const digits: u6 = @intCast(-ndigits);
+    const p = std.math.pow(i64, 10, digits);
+    const q = @divFloor(v, p);
+    const rem = v - q * p; // 0 <= rem < p
+    const result: i64 = switch (mode) {
+        .floor => q * p,
+        .ceil => if (rem == 0) q * p else (q + 1) * p,
+        .truncate => if (v < 0) (if (rem == 0) q * p else (q + 1) * p) else q * p,
+        .round => if (rem * 2 >= p) (q + 1) * p else q * p,
+    };
+    return .{ .integer = result };
+}
+
+/// `to_s`/`to_s(base)`: base defaults to 10 (plain decimal formatting);
+/// any other base 2-36 goes through `intToStringBase`.
+fn evalIntegerToS(v: i64, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len > 1) return error.ArgumentError;
+    const base: u8 = if (n.args.len == 1) blk: {
+        const b = try evalInt(n.args[0], env, allocator, writer);
+        if (b < 2 or b > 36) return error.ArgumentError;
+        break :blk @intCast(b);
+    } else 10;
+    if (base == 10) {
+        const s = std.fmt.allocPrint(allocator, "{d}", .{v}) catch return error.OutOfMemory;
+        return .{ .string = s };
+    }
+    return .{ .string = intToStringBase(allocator, v, base) catch return error.OutOfMemory };
+}
+
+fn intToStringBase(allocator: std.mem.Allocator, v: i64, base: u8) ![]u8 {
+    const digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+    var buf: [70]u8 = undefined;
+    var i: usize = buf.len;
+    var rest: u64 = @abs(v);
+    if (rest == 0) {
+        i -= 1;
+        buf[i] = '0';
+    }
+    while (rest > 0) {
+        i -= 1;
+        buf[i] = digits[rest % base];
+        rest /= base;
+    }
+    if (v < 0) {
+        i -= 1;
+        buf[i] = '-';
+    }
+    return allocator.dupe(u8, buf[i..]);
+}
+
+/// Dispatch an Integer builtin method call (`5.times { … }`, `10.gcd(4)`,
+/// `(-3).abs`, …). `receiver` is either `.integer` or `.big_integer`; the
+/// latter only supports the subset that doesn't need i64-range arithmetic
+/// (see `evalBigIntegerCall`).
+fn evalIntegerCall(receiver: Value, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const method = integerMethod(n.method) orelse return error.UnknownMethod;
+    if (receiver == .big_integer) return evalBigIntegerCall(receiver.big_integer, method, n, allocator);
+    const v = receiver.integer;
+
+    switch (method) {
+        .to_i => return .{ .integer = v },
+        .to_f => return .{ .float = @floatFromInt(v) },
+        .to_s => return evalIntegerToS(v, n, env, allocator, writer),
+        .to_sym => {
+            if (n.args.len != 0) return error.ArgumentError;
+            const s = std.fmt.allocPrint(allocator, "{d}", .{v}) catch return error.OutOfMemory;
+            return .{ .symbol = s };
+        },
+        .chr => {
+            if (n.args.len != 0) return error.ArgumentError;
+            if (v < 0 or v > 255) return error.ArgumentError;
+            const buf = allocator.alloc(u8, 1) catch return error.OutOfMemory;
+            buf[0] = @intCast(v);
+            return .{ .string = buf };
+        },
+        .ord => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .integer = v };
+        },
+        .ceil => return evalIntegerRound(v, n, env, allocator, writer, .ceil),
+        .floor => return evalIntegerRound(v, n, env, allocator, writer, .floor),
+        .truncate => return evalIntegerRound(v, n, env, allocator, writer, .truncate),
+        .round => return evalIntegerRound(v, n, env, allocator, writer, .round),
+        .abs => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .integer = if (v < 0) -v else v };
+        },
+        .even => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = @mod(v, 2) == 0 };
+        },
+        .odd => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = @mod(v, 2) != 0 };
+        },
+        .zero => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = v == 0 };
+        },
+        .nonzero => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return if (v == 0) .{ .nil = {} } else .{ .integer = v };
+        },
+        .positive => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = v > 0 };
+        },
+        .negative => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = v < 0 };
+        },
+        .finite => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = true };
+        },
+        .infinite => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .nil = {} };
+        },
+        .nan => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = false };
+        },
+        .succ => return (Value{ .integer = v }).add(.{ .integer = 1 }, allocator) catch |err| mapOpError(err),
+        .pred => return (Value{ .integer = v }).sub(.{ .integer = 1 }, allocator) catch |err| mapOpError(err),
+        .upto => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const limit = try evalInt(n.args[0], env, allocator, writer);
+            const b = block orelse return error.NoBlockGiven;
+            var i = v;
+            while (i <= limit) : (i += 1) _ = try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer);
+            return .{ .integer = v };
+        },
+        .downto => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const limit = try evalInt(n.args[0], env, allocator, writer);
+            const b = block orelse return error.NoBlockGiven;
+            var i = v;
+            while (i >= limit) : (i -= 1) _ = try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer);
+            return .{ .integer = v };
+        },
+        .times => {
+            if (n.args.len != 0) return error.ArgumentError;
+            const b = block orelse return error.NoBlockGiven;
+            var i: i64 = 0;
+            while (i < v) : (i += 1) _ = try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer);
+            return .{ .integer = v };
+        },
+        .step => {
+            if (n.args.len < 1 or n.args.len > 2) return error.ArgumentError;
+            const limit = try evalInt(n.args[0], env, allocator, writer);
+            const stride: i64 = if (n.args.len == 2) try evalInt(n.args[1], env, allocator, writer) else 1;
+            if (stride == 0) return error.ArgumentError;
+            const b = block orelse return error.NoBlockGiven;
+            var i = v;
+            if (stride > 0) {
+                while (i <= limit) : (i += stride) _ = try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer);
+            } else {
+                while (i >= limit) : (i += stride) _ = try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer);
+            }
+            return .{ .integer = v };
+        },
+        .gcd => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const other = try evalInt(n.args[0], env, allocator, writer);
+            const g: u64 = std.math.gcd(@abs(v), @abs(other));
+            return .{ .integer = @intCast(g) };
+        },
+        .lcm => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const other = try evalInt(n.args[0], env, allocator, writer);
+            if (v == 0 or other == 0) return .{ .integer = 0 };
+            const av: u64 = @abs(v);
+            const ao: u64 = @abs(other);
+            const g: u64 = std.math.gcd(av, ao);
+            return .{ .integer = @intCast((av / g) * ao) };
+        },
+        .divmod => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const other = try evalInt(n.args[0], env, allocator, writer);
+            if (other == 0) return error.DivisionByZero;
+            const q = @divFloor(v, other);
+            const r = @mod(v, other);
+            const result = array.create(allocator) catch return error.OutOfMemory;
+            result.append(allocator, .{ .integer = q }) catch return error.OutOfMemory;
+            result.append(allocator, .{ .integer = r }) catch return error.OutOfMemory;
+            return .{ .array = result };
+        },
+        .fdiv => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const other = try eval(n.args[0], env, allocator, writer);
+            const other_f: f64 = switch (other) {
+                .integer => |o| @floatFromInt(o),
+                .float => |o| o,
+                else => return error.TypeMismatch,
+            };
+            return .{ .float = @as(f64, @floatFromInt(v)) / other_f };
+        },
+        .modulo => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const other = try eval(n.args[0], env, allocator, writer);
+            return (Value{ .integer = v }).mod(other, allocator) catch |err| mapOpError(err);
+        },
+        .remainder => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const other = try evalInt(n.args[0], env, allocator, writer);
+            if (other == 0) return error.DivisionByZero;
+            return .{ .integer = @rem(v, other) };
+        },
+        .div => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const other = try evalInt(n.args[0], env, allocator, writer);
+            if (other == 0) return error.DivisionByZero;
+            return .{ .integer = @divFloor(v, other) };
+        },
+    }
+}
+
+/// The `big_integer` subset of Integer methods: everything that doesn't
+/// require i64-range arithmetic (iteration, bitwise-adjacent helpers like
+/// `chr`/`gcd`/`lcm`, …, which are astronomically unlikely to matter once a
+/// value has overflowed into a bignum). Anything else reports
+/// `UnknownMethod` so `evalReceiverCall` can still fall back to `Object`
+/// builtins.
+fn evalBigIntegerCall(bi: *value.BigInteger, method: IntegerMethod, n: *ast.CallNode, allocator: std.mem.Allocator) EvalError!Value {
+    switch (method) {
+        .to_i => return .{ .big_integer = bi },
+        .to_f => {
+            const f, _ = bi.managed.toFloat(f64, .nearest_even);
+            return .{ .float = f };
+        },
+        .to_s => {
+            if (n.args.len != 0) return error.ArgumentError;
+            const s = bi.managed.toString(allocator, 10, .lower) catch return error.OutOfMemory;
+            return .{ .string = s };
+        },
+        .abs => {
+            if (n.args.len != 0) return error.ArgumentError;
+            const result = allocator.create(value.BigInteger) catch return error.OutOfMemory;
+            result.managed = std.math.big.int.Managed.init(allocator) catch return error.OutOfMemory;
+            result.managed.copy(bi.managed.toConst()) catch return error.OutOfMemory;
+            result.managed.abs();
+            return .{ .big_integer = result };
+        },
+        .even => return .{ .boolean = bi.managed.isEven() },
+        .odd => return .{ .boolean = bi.managed.isOdd() },
+        .zero => return .{ .boolean = bi.managed.eqlZero() },
+        .nonzero => return if (bi.managed.eqlZero()) .{ .nil = {} } else .{ .big_integer = bi },
+        .positive => return .{ .boolean = !bi.managed.eqlZero() and bi.managed.isPositive() },
+        .negative => return .{ .boolean = !bi.managed.eqlZero() and !bi.managed.isPositive() },
+        .finite => return .{ .boolean = true },
+        .infinite => return .{ .nil = {} },
+        .nan => return .{ .boolean = false },
+        .succ => return (Value{ .big_integer = bi }).add(.{ .integer = 1 }, allocator) catch |err| mapOpError(err),
+        .pred => return (Value{ .big_integer = bi }).sub(.{ .integer = 1 }, allocator) catch |err| mapOpError(err),
+        else => return error.UnknownMethod,
+    }
+}
+
+const FloatMethod = enum {
+    to_i,
+    to_f,
+    to_s,
+    to_r,
+    ceil,
+    floor,
+    truncate,
+    round,
+    abs,
+    finite,
+    infinite,
+    nan,
+    zero,
+    nonzero,
+    positive,
+    negative,
+    divmod,
+    modulo,
+    quo,
+};
+
+fn floatMethod(name: []const u8) ?FloatMethod {
+    const map = .{
+        .{ "to_i", FloatMethod.to_i },
+        .{ "to_int", FloatMethod.to_i },
+        .{ "to_f", FloatMethod.to_f },
+        .{ "to_s", FloatMethod.to_s },
+        .{ "to_r", FloatMethod.to_r },
+        .{ "ceil", FloatMethod.ceil },
+        .{ "floor", FloatMethod.floor },
+        .{ "truncate", FloatMethod.truncate },
+        .{ "round", FloatMethod.round },
+        .{ "abs", FloatMethod.abs },
+        .{ "magnitude", FloatMethod.abs },
+        .{ "finite?", FloatMethod.finite },
+        .{ "infinite?", FloatMethod.infinite },
+        .{ "nan?", FloatMethod.nan },
+        .{ "zero?", FloatMethod.zero },
+        .{ "nonzero?", FloatMethod.nonzero },
+        .{ "positive?", FloatMethod.positive },
+        .{ "negative?", FloatMethod.negative },
+        .{ "divmod", FloatMethod.divmod },
+        .{ "modulo", FloatMethod.modulo },
+        .{ "quo", FloatMethod.quo },
+        .{ "fdiv", FloatMethod.quo },
+    };
+    inline for (map) |entry| {
+        if (std.mem.eql(u8, name, entry[0])) return entry[1];
+    }
+    return null;
+}
+
+fn applyRoundMode(x: f64, mode: RoundMode) f64 {
+    return switch (mode) {
+        .ceil => @ceil(x),
+        .floor => @floor(x),
+        .truncate => @trunc(x),
+        .round => @round(x),
+    };
+}
+
+/// `ceil`/`floor`/`truncate`/`round` with an optional `ndigits`. A
+/// non-positive `ndigits` (the default) rounds to a whole number and
+/// returns an `Integer`, matching Ruby; a positive `ndigits` rounds to that
+/// many fractional digits and returns a `Float`.
+fn evalFloatRound(v: f64, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, mode: RoundMode) EvalError!Value {
+    if (n.args.len > 1) return error.ArgumentError;
+    const ndigits: i64 = if (n.args.len == 1) try evalInt(n.args[0], env, allocator, writer) else 0;
+    if (ndigits <= 0) {
+        var scaled = v;
+        if (ndigits < 0) {
+            const p = std.math.pow(f64, 10, @as(f64, @floatFromInt(-ndigits)));
+            scaled = applyRoundMode(v / p, mode) * p;
+        } else {
+            scaled = applyRoundMode(v, mode);
+        }
+        if (!std.math.isFinite(scaled)) return error.TypeMismatch;
+        return .{ .integer = @intFromFloat(@round(scaled)) };
+    }
+    const p = std.math.pow(f64, 10, @as(f64, @floatFromInt(ndigits)));
+    return .{ .float = applyRoundMode(v * p, mode) / p };
+}
+
+/// `to_s`: always includes a decimal point (`5.0`, not `5`, matching Ruby),
+/// with `Infinity`/`-Infinity`/`NaN` for the non-finite cases. `puts`/`print`
+/// go through `writeValue` instead (which prints the shorter `"5"` form) —
+/// see `writeValue` in this file for why that's left alone.
+fn evalFloatToS(v: f64, allocator: std.mem.Allocator) EvalError!Value {
+    if (std.math.isNan(v)) return .{ .string = "NaN" };
+    if (std.math.isPositiveInf(v)) return .{ .string = "Infinity" };
+    if (std.math.isNegativeInf(v)) return .{ .string = "-Infinity" };
+    const digits = std.fmt.allocPrint(allocator, "{d}", .{v}) catch return error.OutOfMemory;
+    if (std.mem.indexOfScalar(u8, digits, '.') != null) return .{ .string = digits };
+    defer allocator.free(digits);
+    return .{ .string = std.fmt.allocPrint(allocator, "{s}.0", .{digits}) catch return error.OutOfMemory };
+}
+
+/// `to_r`: the exact rational equal to `v`'s IEEE-754 bit pattern, as a
+/// 2-element `[numerator, denominator]` `Array` (there's no dedicated
+/// `Rational` value type yet). Every finite `f64` is exactly
+/// `mantissa * 2^exponent` for some integer mantissa and (once reduced)
+/// non-negative power-of-two denominator; `frexp` recovers that
+/// decomposition directly. Denominators requiring more than 62 bits
+/// (subnormal-adjacent values) aren't representable in an `i64` and report
+/// `TypeMismatch`.
+fn evalFloatToR(v: f64, allocator: std.mem.Allocator) EvalError!Value {
+    if (!std.math.isFinite(v)) return error.TypeMismatch;
+    const result = array.create(allocator) catch return error.OutOfMemory;
+    if (v == @trunc(v) and @abs(v) < 9.0e18) {
+        const iv: i64 = @intFromFloat(v);
+        result.append(allocator, .{ .integer = iv }) catch return error.OutOfMemory;
+        result.append(allocator, .{ .integer = 1 }) catch return error.OutOfMemory;
+        return .{ .array = result };
+    }
+    const fr = std.math.frexp(v);
+    var mantissa: i64 = @intFromFloat(fr.significand * @as(f64, @floatFromInt(@as(i64, 1) << 53)));
+    var shift: i64 = 53 - @as(i64, fr.exponent);
+    while (mantissa != 0 and @mod(mantissa, 2) == 0 and shift > 0) {
+        mantissa = @divExact(mantissa, 2);
+        shift -= 1;
+    }
+    if (shift > 62 or shift < 0) return error.TypeMismatch;
+    const denominator: i64 = @as(i64, 1) << @as(u6, @intCast(shift));
+    result.append(allocator, .{ .integer = mantissa }) catch return error.OutOfMemory;
+    result.append(allocator, .{ .integer = denominator }) catch return error.OutOfMemory;
+    return .{ .array = result };
+}
+
+/// Dispatch a Float builtin method call (`3.5.ceil`, `1.0.fdiv(3)`,
+/// `Float::INFINITY.infinite?`, …).
+fn evalFloatCall(v: f64, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const method = floatMethod(n.method) orelse return error.UnknownMethod;
+    switch (method) {
+        .to_i => {
+            if (n.args.len != 0) return error.ArgumentError;
+            if (!std.math.isFinite(v)) return error.TypeMismatch;
+            return .{ .integer = @intFromFloat(@trunc(v)) };
+        },
+        .to_f => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .float = v };
+        },
+        .to_s => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return evalFloatToS(v, allocator);
+        },
+        .to_r => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return evalFloatToR(v, allocator);
+        },
+        .ceil => return evalFloatRound(v, n, env, allocator, writer, .ceil),
+        .floor => return evalFloatRound(v, n, env, allocator, writer, .floor),
+        .truncate => return evalFloatRound(v, n, env, allocator, writer, .truncate),
+        .round => return evalFloatRound(v, n, env, allocator, writer, .round),
+        .abs => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .float = @abs(v) };
+        },
+        .finite => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = std.math.isFinite(v) };
+        },
+        .infinite => {
+            if (n.args.len != 0) return error.ArgumentError;
+            if (std.math.isPositiveInf(v)) return .{ .integer = 1 };
+            if (std.math.isNegativeInf(v)) return .{ .integer = -1 };
+            return .{ .nil = {} };
+        },
+        .nan => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = std.math.isNan(v) };
+        },
+        .zero => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = v == 0 };
+        },
+        .nonzero => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return if (v == 0) .{ .nil = {} } else .{ .float = v };
+        },
+        .positive => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = v > 0 };
+        },
+        .negative => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = v < 0 };
+        },
+        .divmod => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const other = try evalNumericArg(n.args[0], env, allocator, writer);
+            if (other == 0) return error.DivisionByZero;
+            const q = @floor(v / other);
+            const r = v - q * other;
+            const result = array.create(allocator) catch return error.OutOfMemory;
+            result.append(allocator, .{ .integer = @intFromFloat(q) }) catch return error.OutOfMemory;
+            result.append(allocator, .{ .float = r }) catch return error.OutOfMemory;
+            return .{ .array = result };
+        },
+        .modulo => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const other = try eval(n.args[0], env, allocator, writer);
+            return (Value{ .float = v }).mod(other, allocator) catch |err| mapOpError(err);
+        },
+        .quo => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const other = try evalNumericArg(n.args[0], env, allocator, writer);
+            if (other == 0) return error.DivisionByZero;
+            return .{ .float = v / other };
+        },
+    }
 }
 
 fn findSingletonMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
