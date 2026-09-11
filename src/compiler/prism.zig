@@ -84,6 +84,7 @@ pub const PM_INSTANCE_VARIABLE_WRITE_NODE: pm_node_type_t = 82;
 pub const PM_CLASS_VARIABLE_READ_NODE: pm_node_type_t = 30;
 pub const PM_GLOBAL_VARIABLE_READ_NODE: pm_node_type_t = 63;
 pub const PM_CONSTANT_READ_NODE: pm_node_type_t = 42;
+pub const PM_CONSTANT_PATH_NODE: pm_node_type_t = 37;
 pub const PM_SELF_NODE: pm_node_type_t = 134;
 pub const PM_DEF_NODE: pm_node_type_t = 45;
 pub const PM_FORWARDING_SUPER_NODE: pm_node_type_t = 59;
@@ -141,6 +142,14 @@ pub const pm_constant_id_list_t = extern struct {
 
 /// A constant ID (reference into the constant pool).
 pub const pm_constant_id_t = u32;
+
+pub const pm_constant_path_node_t = extern struct {
+    base: pm_node_t,
+    parent: ?*pm_node_t,
+    name: pm_constant_id_t,
+    delimiter_loc: pm_location_t,
+    name_loc: pm_location_t,
+};
 
 /// ProgramNode — the root of every parse tree.
 pub const pm_program_node_t = extern struct {
