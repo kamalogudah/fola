@@ -847,14 +847,14 @@ fn evalComplexConstructor(n: *const ast.CallNode, env: *Environment, allocator: 
 }
 
 fn integerGcd(a0: i64, b0: i64) i64 {
-    var a = if (a0 < 0) -a0 else a0;
-    var b = if (b0 < 0) -b0 else b0;
+    var a: u64 = if (a0 < 0) 0 -% @as(u64, @bitCast(a0)) else @intCast(a0);
+    var b: u64 = if (b0 < 0) 0 -% @as(u64, @bitCast(b0)) else @intCast(b0);
     while (b != 0) {
-        const remainder = @mod(a, b);
+        const remainder = a % b;
         a = b;
         b = remainder;
     }
-    return if (a == 0) 1 else a;
+    return if (a == 0 or a > std.math.maxInt(i64)) 1 else @intCast(a);
 }
 
 fn evalRationalConstructor(n: *const ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -866,9 +866,14 @@ fn evalRationalConstructor(n: *const ast.CallNode, env: *Environment, allocator:
     if (denominator == 0) return error.DivisionByZero;
     const divisor = integerGcd(numerator, denominator);
     const normalized_numerator = @divTrunc(numerator, divisor);
-    const normalized_denominator = @divTrunc(denominator, divisor);
+    var normalized_denominator = @divTrunc(denominator, divisor);
+    var final_numerator = normalized_numerator;
+    if (normalized_denominator < 0) {
+        normalized_denominator = -normalized_denominator;
+        final_numerator = -final_numerator;
+    }
     const object = try specialObject(env.root(), allocator, "Rational");
-    try specialIvar(object, allocator, "numerator", .{ .integer = normalized_numerator });
+    try specialIvar(object, allocator, "numerator", .{ .integer = final_numerator });
     try specialIvar(object, allocator, "denominator", .{ .integer = normalized_denominator });
     return .{ .object = object };
 }
@@ -885,16 +890,19 @@ fn evalSpecialNumericClass(class_obj: *value.Class, n: *const ast.CallNode, env:
             if (env.root().random_default) |object| return .{ .object = object };
             const object = try specialObject(env.root(), allocator, "Random");
             try specialIvar(object, allocator, "state", .{ .integer = 1 });
+            try specialIvar(object, allocator, "seed", .{ .integer = 1 });
             env.root().random_default = object;
             return .{ .object = object };
         }
         if (std.mem.eql(u8, n.method, "new")) {
+            if (n.args.len > 1) return error.ArgumentError;
             const object_value = try evalSpecialNumericClass(class_obj, &ast.CallNode{ .loc = n.loc, .receiver = null, .method = "DEFAULT", .args = &.{}, .block = null }, env, allocator, writer);
             const default_object = object_value.?.object;
             const seed = if (n.args.len == 0) (try specialGet(default_object, "state")) else (try eval(n.args[0], env, allocator, writer));
             if (seed != .integer) return error.TypeMismatch;
             const object = try specialObject(env.root(), allocator, "Random");
             try specialIvar(object, allocator, "state", seed);
+            try specialIvar(object, allocator, "seed", seed);
             return .{ .object = object };
         }
         if (std.mem.eql(u8, n.method, "rand") or std.mem.eql(u8, n.method, "bytes"))
@@ -906,15 +914,18 @@ fn evalSpecialNumericClass(class_obj: *value.Class, n: *const ast.CallNode, env:
 fn evalSpecialNumericObject(object: *value.Object, n: *const ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     if (std.mem.eql(u8, object.class.name, "Random")) {
         var state = switch (try specialGet(object, "state")) { .integer => |v| v, else => return error.TypeMismatch };
+        if (std.mem.eql(u8, n.method, "seed")) {
+            if (n.args.len != 0) return error.ArgumentError;
+            return try specialGet(object, "seed");
+        }
         if (std.mem.eql(u8, n.method, "rand")) {
             if (n.args.len > 1) return error.ArgumentError;
             state = state *% 1103515245 +% 12345;
             try specialIvar(object, allocator, "state", .{ .integer = state });
-            if (n.args.len == 0) { const sample = if (state < 0) -state else state; return .{ .float = @as(f64, @floatFromInt(@mod(sample, 1000000))) / 1000000.0 }; }
+            if (n.args.len == 0) { return .{ .float = @as(f64, @floatFromInt(@as(u64, @bitCast(state)) % 1000000)) / 1000000.0 }; }
             const limit = switch (try eval(n.args[0], env, allocator, writer)) { .integer => |v| v, else => return error.TypeMismatch };
             if (limit <= 0) return error.ArgumentError;
-            const positive = if (state < 0) -state else state;
-            return .{ .integer = @mod(positive, limit) };
+            return .{ .integer = @intCast(@as(u64, @bitCast(state)) % @as(u64, @intCast(limit))) };
         }
         if (std.mem.eql(u8, n.method, "bytes")) {
             if (n.args.len != 1) return error.ArgumentError;
@@ -923,7 +934,7 @@ fn evalSpecialNumericObject(object: *value.Object, n: *const ast.CallNode, env: 
             const bytes = allocator.alloc(u8, std.math.cast(usize, count).?) catch return error.OutOfMemory;
             for (bytes) |*byte| {
                 state = state *% 1103515245 +% 12345;
-                byte.* = std.math.cast(u8, if (state < 0) -state else state).?;
+                byte.* = @truncate(@as(u64, @bitCast(state)));
             }
             try specialIvar(object, allocator, "state", .{ .integer = state });
             return .{ .string = bytes };
@@ -937,7 +948,10 @@ fn evalSpecialNumericObject(object: *value.Object, n: *const ast.CallNode, env: 
         const imag_int = switch (imag) { .integer => |v| v, else => return error.TypeMismatch };
         if (n.args.len == 0 and std.mem.eql(u8, n.method, "real")) return real;
         if (n.args.len == 0 and (std.mem.eql(u8, n.method, "imag") or std.mem.eql(u8, n.method, "imaginary"))) return imag;
-        if (n.args.len == 0 and std.mem.eql(u8, n.method, "to_s")) return .{ .string = try std.fmt.allocPrint(allocator, "{d}+{d}i", .{ real_int, imag_int }) };
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "to_s")) {
+            if (imag_int < 0) return .{ .string = try std.fmt.allocPrint(allocator, "{d}{d}i", .{ real_int, imag_int }) };
+            return .{ .string = try std.fmt.allocPrint(allocator, "{d}+{d}i", .{ real_int, imag_int }) };
+        }
         if (n.args.len != 1) return error.ArgumentError;
         const rhs = try eval(n.args[0], env, allocator, writer);
         if (rhs != .object or !std.mem.eql(u8, rhs.object.class.name, "Complex")) return error.TypeMismatch;
@@ -948,6 +962,7 @@ fn evalSpecialNumericObject(object: *value.Object, n: *const ast.CallNode, env: 
         const c = switch (rr) { .integer => |v| v, else => return error.TypeMismatch };
         const d = switch (ri) { .integer => |v| v, else => return error.TypeMismatch };
         if (std.mem.eql(u8, n.method, "==")) return .{ .boolean = a == c and b == d };
+        if (!std.mem.eql(u8, n.method, "+") and !std.mem.eql(u8, n.method, "-")) return error.UnknownMethod;
         const result = try evalComplexConstructorFromInts(env, allocator, if (std.mem.eql(u8, n.method, "+")) a + c else a - c, if (std.mem.eql(u8, n.method, "+")) b + d else b - d);
         return result;
     }
@@ -1543,9 +1558,11 @@ const hash_method_surface_names: []const []const u8 = &.{
 };
 const string_method_surface_names: []const []const u8 = &.{
     "[]",     "[]=",     "length",      "size",        "empty?",
+    "bytes",  "bytesize",
     "upcase", "downcase", "capitalize", "strip",       "lstrip",
     "rstrip", "split",   "include?",    "start_with?", "end_with?",
     "gsub",   "sub",     "reverse",     "to_i",        "to_f",
+    "clear",  "replace",
     "to_s",   "inspect", "intern",
 };
 
@@ -2258,6 +2275,8 @@ const StringMethod = enum {
     index_write, // []=
     length, // length / size
     empty, // empty?
+    bytes,
+    bytesize,
     upcase,
     downcase,
     capitalize,
@@ -2271,6 +2290,8 @@ const StringMethod = enum {
     gsub,
     sub,
     reverse,
+    clear,
+    replace,
     to_i,
     to_f,
     to_s,
@@ -2285,6 +2306,8 @@ fn stringMethod(name: []const u8) ?StringMethod {
         .{ "length", StringMethod.length },
         .{ "size", StringMethod.length },
         .{ "empty?", StringMethod.empty },
+        .{ "bytes", StringMethod.bytes },
+        .{ "bytesize", StringMethod.bytesize },
         .{ "upcase", StringMethod.upcase },
         .{ "downcase", StringMethod.downcase },
         .{ "capitalize", StringMethod.capitalize },
@@ -2298,6 +2321,8 @@ fn stringMethod(name: []const u8) ?StringMethod {
         .{ "gsub", StringMethod.gsub },
         .{ "sub", StringMethod.sub },
         .{ "reverse", StringMethod.reverse },
+        .{ "clear", StringMethod.clear },
+        .{ "replace", StringMethod.replace },
         .{ "to_i", StringMethod.to_i },
         .{ "to_f", StringMethod.to_f },
         .{ "to_s", StringMethod.to_s },
@@ -2376,6 +2401,15 @@ fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: 
         .empty => {
             if (n.args.len != 0) return error.ArgumentError;
             return .{ .boolean = string.isEmpty(s) };
+        },
+        .bytes => {
+            if (n.args.len != 0) return error.ArgumentError;
+            const result = string.bytes(allocator, s) catch |err| return mapStringError(err);
+            return .{ .array = result };
+        },
+        .bytesize => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .integer = @intCast(string.bytesize(s)) };
         },
         .upcase => {
             if (n.args.len != 0) return error.ArgumentError;
@@ -2474,6 +2508,15 @@ fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: 
         .reverse => {
             if (n.args.len != 0) return error.ArgumentError;
             return .{ .string = string.reverse(allocator, s) catch return error.OutOfMemory };
+        },
+        .clear => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .string = string.clear(s) };
+        },
+        .replace => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const replacement = try evalStringArg(n.args[0], env, allocator, writer);
+            return .{ .string = string.replace(s, replacement) };
         },
         .to_i => {
             if (n.args.len > 1) return error.ArgumentError;

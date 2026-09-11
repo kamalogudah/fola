@@ -60,6 +60,20 @@ pub fn isEmpty(s: []const u8) bool {
     return s.len == 0;
 }
 
+/// `s.bytes`: the string's bytes as integer values.
+pub fn bytes(allocator: std.mem.Allocator, s: []const u8) Error!*List {
+    const result = try array.create(allocator);
+    for (s) |c| {
+        result.append(allocator, .{ .integer = c }) catch return error.OutOfMemory;
+    }
+    return result;
+}
+
+/// `s.bytesize`: the number of bytes in the string.
+pub fn bytesize(s: []const u8) usize {
+    return s.len;
+}
+
 /// `s[i]`: the single byte at Ruby-style index `i` (negative wraps from the
 /// end), or null (→ `nil`) when out of bounds.
 pub fn charAt(s: []const u8, index: i64) ?[]const u8 {
@@ -270,6 +284,20 @@ pub fn reverse(allocator: std.mem.Allocator, s: []const u8) Error![]const u8 {
     return buf;
 }
 
+/// `s.clear`: return an empty string. Strings are immutable in the runtime,
+/// so clearing produces an empty view instead of mutating the receiver.
+pub fn clear(s: []const u8) []const u8 {
+    return s[0..0];
+}
+
+/// `s.replace(other)`: return `other`. Strings are immutable in the runtime,
+/// so replacement is represented by the returned value rather than mutating
+/// the receiver in place.
+pub fn replace(s: []const u8, replacement: []const u8) []const u8 {
+    _ = s;
+    return replacement;
+}
+
 /// `to_i(base)`: parse the leading integer. Leading whitespace and an
 /// optional sign are consumed; digits accumulate in the given base (0-36, the
 /// caller rejects out-of-range bases), underscores between digits are
@@ -432,6 +460,19 @@ test "length/charAt/slice: bounds, clamping, and negative wrap" {
     try std.testing.expectEqualStrings("", slice(s, 5, 0).?);
 }
 
+test "bytes and bytesize: expose the byte representation" {
+    const alloc = std.testing.allocator;
+    const result = try bytes(alloc, "A\xff");
+    defer {
+        result.deinit(alloc);
+        alloc.destroy(result);
+    }
+    try std.testing.expectEqual(@as(usize, 2), bytesize("A\xff"));
+    try std.testing.expectEqual(@as(usize, 2), result.items.len);
+    try std.testing.expectEqual(@as(i64, 65), result.items[0].integer);
+    try std.testing.expectEqual(@as(i64, 255), result.items[1].integer);
+}
+
 test "sliceSet: replaces a region in a fresh buffer; out-of-bounds is an error" {
     const alloc = std.testing.allocator;
     const replaced = try sliceSet(alloc, "hello", 1, 3, "x");
@@ -576,6 +617,11 @@ test "reverse: reverses bytes" {
     const rev = try reverse(alloc, "hello");
     defer alloc.free(rev);
     try std.testing.expectEqualStrings("olleh", rev);
+}
+
+test "clear and replace: return immutable string results" {
+    try std.testing.expectEqualStrings("", clear("hello"));
+    try std.testing.expectEqualStrings("new", replace("old", "new"));
 }
 
 test "toInt: signs, bases, underscores, and parse limits" {
