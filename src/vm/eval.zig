@@ -461,6 +461,8 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
     if (std.mem.eql(u8, m, "exit")) return try evalExitOrAbort(n, env, allocator, writer, false);
     if (std.mem.eql(u8, m, "abort")) return try evalExitOrAbort(n, env, allocator, writer, true);
     if (std.mem.eql(u8, m, "rand")) return try evalRand(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "Complex")) return try evalComplexConstructor(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "Rational")) return try evalRationalConstructor(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "srand")) return try evalSrand(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "warn")) return try evalWarn(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "catch")) return try evalCatch(n, env, allocator, writer);
@@ -816,6 +818,159 @@ fn evalMathModuleCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Al
     return .{ .float = result };
 }
 
+
+fn specialObject(root: *Environment, allocator: std.mem.Allocator, class_name: []const u8) EvalError!*value.Object {
+    const class_obj = try getBuiltinClass(root, allocator, class_name);
+    const object = allocator.create(value.Object) catch return error.OutOfMemory;
+    object.* = .{ .class = class_obj };
+    root.objects.append(allocator, object) catch return error.OutOfMemory;
+    return object;
+}
+
+fn specialIvar(object: *value.Object, allocator: std.mem.Allocator, name: []const u8, val: Value) EvalError!void {
+    object.ivars.put(allocator, name, val) catch return error.OutOfMemory;
+}
+
+fn specialGet(object: *value.Object, name: []const u8) EvalError!Value {
+    return object.ivars.get(name) orelse error.TypeMismatch;
+}
+
+fn evalComplexConstructor(n: *const ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len < 1 or n.args.len > 2) return error.ArgumentError;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    for (args) |arg| switch (arg) { .integer, .float => {}, else => return error.TypeMismatch };
+    const object = try specialObject(env.root(), allocator, "Complex");
+    try specialIvar(object, allocator, "real", args[0]);
+    try specialIvar(object, allocator, "imag", if (args.len == 2) args[1] else .{ .integer = 0 });
+    return .{ .object = object };
+}
+
+fn integerGcd(a0: i64, b0: i64) i64 {
+    var a = if (a0 < 0) -a0 else a0;
+    var b = if (b0 < 0) -b0 else b0;
+    while (b != 0) {
+        const remainder = @mod(a, b);
+        a = b;
+        b = remainder;
+    }
+    return if (a == 0) 1 else a;
+}
+
+fn evalRationalConstructor(n: *const ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len < 1 or n.args.len > 2) return error.ArgumentError;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const numerator = switch (args[0]) { .integer => |v| v, else => return error.TypeMismatch };
+    const denominator = if (args.len == 2) switch (args[1]) { .integer => |v| v, else => return error.TypeMismatch } else 1;
+    if (denominator == 0) return error.DivisionByZero;
+    const divisor = integerGcd(numerator, denominator);
+    const normalized_numerator = @divTrunc(numerator, divisor);
+    const normalized_denominator = @divTrunc(denominator, divisor);
+    const object = try specialObject(env.root(), allocator, "Rational");
+    try specialIvar(object, allocator, "numerator", .{ .integer = normalized_numerator });
+    try specialIvar(object, allocator, "denominator", .{ .integer = normalized_denominator });
+    return .{ .object = object };
+}
+
+fn evalSpecialNumericClass(class_obj: *value.Class, n: *const ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (std.mem.eql(u8, class_obj.name, "Complex")) {
+        if (std.mem.eql(u8, n.method, "new")) return try evalComplexConstructor(n, env, allocator, writer);
+    }
+    if (std.mem.eql(u8, class_obj.name, "Rational") and std.mem.eql(u8, n.method, "new"))
+        return try evalRationalConstructor(n, env, allocator, writer);
+    if (std.mem.eql(u8, class_obj.name, "Random")) {
+        if (std.mem.eql(u8, n.method, "DEFAULT")) {
+            if (n.args.len != 0) return error.ArgumentError;
+            if (env.root().random_default) |object| return .{ .object = object };
+            const object = try specialObject(env.root(), allocator, "Random");
+            try specialIvar(object, allocator, "state", .{ .integer = 1 });
+            env.root().random_default = object;
+            return .{ .object = object };
+        }
+        if (std.mem.eql(u8, n.method, "new")) {
+            const object_value = try evalSpecialNumericClass(class_obj, &ast.CallNode{ .loc = n.loc, .receiver = null, .method = "DEFAULT", .args = &.{}, .block = null }, env, allocator, writer);
+            const default_object = object_value.?.object;
+            const seed = if (n.args.len == 0) (try specialGet(default_object, "state")) else (try eval(n.args[0], env, allocator, writer));
+            if (seed != .integer) return error.TypeMismatch;
+            const object = try specialObject(env.root(), allocator, "Random");
+            try specialIvar(object, allocator, "state", seed);
+            return .{ .object = object };
+        }
+        if (std.mem.eql(u8, n.method, "rand") or std.mem.eql(u8, n.method, "bytes"))
+            return evalSpecialNumericObject((try evalSpecialNumericClass(class_obj, &ast.CallNode{ .loc = n.loc, .receiver = null, .method = "DEFAULT", .args = &.{}, .block = null }, env, allocator, writer)).?.object, n, env, allocator, writer);
+    }
+    return null;
+}
+
+fn evalSpecialNumericObject(object: *value.Object, n: *const ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (std.mem.eql(u8, object.class.name, "Random")) {
+        var state = switch (try specialGet(object, "state")) { .integer => |v| v, else => return error.TypeMismatch };
+        if (std.mem.eql(u8, n.method, "rand")) {
+            if (n.args.len > 1) return error.ArgumentError;
+            state = state *% 1103515245 +% 12345;
+            try specialIvar(object, allocator, "state", .{ .integer = state });
+            if (n.args.len == 0) { const sample = if (state < 0) -state else state; return .{ .float = @as(f64, @floatFromInt(@mod(sample, 1000000))) / 1000000.0 }; }
+            const limit = switch (try eval(n.args[0], env, allocator, writer)) { .integer => |v| v, else => return error.TypeMismatch };
+            if (limit <= 0) return error.ArgumentError;
+            const positive = if (state < 0) -state else state;
+            return .{ .integer = @mod(positive, limit) };
+        }
+        if (std.mem.eql(u8, n.method, "bytes")) {
+            if (n.args.len != 1) return error.ArgumentError;
+            const count = switch (try eval(n.args[0], env, allocator, writer)) { .integer => |v| v, else => return error.TypeMismatch };
+            if (count < 0 or count > std.math.maxInt(usize)) return error.ArgumentError;
+            const bytes = allocator.alloc(u8, std.math.cast(usize, count).?) catch return error.OutOfMemory;
+            for (bytes) |*byte| {
+                state = state *% 1103515245 +% 12345;
+                byte.* = std.math.cast(u8, if (state < 0) -state else state).?;
+            }
+            try specialIvar(object, allocator, "state", .{ .integer = state });
+            return .{ .string = bytes };
+        }
+        return null;
+    }
+    if (std.mem.eql(u8, object.class.name, "Complex")) {
+        const real = try specialGet(object, "real");
+        const imag = try specialGet(object, "imag");
+        const real_int = switch (real) { .integer => |v| v, else => return error.TypeMismatch };
+        const imag_int = switch (imag) { .integer => |v| v, else => return error.TypeMismatch };
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "real")) return real;
+        if (n.args.len == 0 and (std.mem.eql(u8, n.method, "imag") or std.mem.eql(u8, n.method, "imaginary"))) return imag;
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "to_s")) return .{ .string = try std.fmt.allocPrint(allocator, "{d}+{d}i", .{ real_int, imag_int }) };
+        if (n.args.len != 1) return error.ArgumentError;
+        const rhs = try eval(n.args[0], env, allocator, writer);
+        if (rhs != .object or !std.mem.eql(u8, rhs.object.class.name, "Complex")) return error.TypeMismatch;
+        const rr = try specialGet(rhs.object, "real");
+        const ri = try specialGet(rhs.object, "imag");
+        const a = switch (real) { .integer => |v| v, else => return error.TypeMismatch };
+        const b = switch (imag) { .integer => |v| v, else => return error.TypeMismatch };
+        const c = switch (rr) { .integer => |v| v, else => return error.TypeMismatch };
+        const d = switch (ri) { .integer => |v| v, else => return error.TypeMismatch };
+        if (std.mem.eql(u8, n.method, "==")) return .{ .boolean = a == c and b == d };
+        const result = try evalComplexConstructorFromInts(env, allocator, if (std.mem.eql(u8, n.method, "+")) a + c else a - c, if (std.mem.eql(u8, n.method, "+")) b + d else b - d);
+        return result;
+    }
+    if (std.mem.eql(u8, object.class.name, "Rational")) {
+        const numerator = try specialGet(object, "numerator");
+        const denominator = try specialGet(object, "denominator");
+        const numerator_int = switch (numerator) { .integer => |v| v, else => return error.TypeMismatch };
+        const denominator_int = switch (denominator) { .integer => |v| v, else => return error.TypeMismatch };
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "numerator")) return numerator;
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "denominator")) return denominator;
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "to_s")) return .{ .string = try std.fmt.allocPrint(allocator, "{d}/{d}", .{ numerator_int, denominator_int }) };
+        return null;
+    }
+    return null;
+}
+
+fn evalComplexConstructorFromInts(env: *Environment, allocator: std.mem.Allocator, real: i64, imag: i64) EvalError!Value {
+    const object = try specialObject(env.root(), allocator, "Complex");
+    try specialIvar(object, allocator, "real", .{ .integer = real });
+    try specialIvar(object, allocator, "imag", .{ .integer = imag });
+    return .{ .object = object };
+}
+
 /// Dispatch a method call on an explicit receiver value. Class receivers
 /// (`Point.new`) instantiate; object receivers dispatch to an instance
 /// method defined on the object's class (or its ancestors, in a later
@@ -831,6 +986,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
 
     switch (receiver) {
         .class => |class_obj| {
+            if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
             }
@@ -850,6 +1006,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             return error.UnknownMethod;
         },
         .object => |obj| {
+            if (try evalSpecialNumericObject(obj, n, env, allocator, writer)) |result| return result;
             if (findMethod(obj.class, n.method)) |func| {
                 return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
             }
@@ -1196,7 +1353,7 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
     c.* = .{ .name = name };
     // `Integer`/`Float` sit under the abstract `Numeric` class, matching
     // Ruby's numeric tower, rather than chaining straight to `Object`.
-    if (std.mem.eql(u8, name, "Integer") or std.mem.eql(u8, name, "Float")) {
+    if (std.mem.eql(u8, name, "Integer") or std.mem.eql(u8, name, "Float") or std.mem.eql(u8, name, "Complex") or std.mem.eql(u8, name, "Rational")) {
         c.superclass = try getBuiltinClass(root, allocator, "Numeric");
     } else if (!std.mem.eql(u8, name, "Object")) {
         c.superclass = try getBuiltinClass(root, allocator, "Object");
@@ -1215,7 +1372,7 @@ fn isBuiltinClassName(name: []const u8) bool {
     const names: []const []const u8 = &.{
         "Object", "Numeric", "Integer", "Float",  "String", "Symbol", "Boolean",
         "NilClass", "Array", "Hash",   "Class",  "Module", "Proc",
-        "Builtin",
+        "Builtin", "Random", "Complex", "Rational",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;

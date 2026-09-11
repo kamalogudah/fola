@@ -141,6 +141,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_CLASS_VARIABLE_READ_NODE => return translateClassVariableRead(ctx, node),
         prism.PM_GLOBAL_VARIABLE_READ_NODE => return translateGlobalVariableRead(ctx, node),
         prism.PM_CONSTANT_READ_NODE => return translateConstantRead(ctx, node),
+        prism.PM_CONSTANT_PATH_NODE => return translateConstantPath(ctx, node),
         prism.PM_SELF_NODE => return translateSelfNode(ctx, node),
 
         // Methods
@@ -403,6 +404,14 @@ fn translateConstantRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .loc = loc,
         .name = name,
     });
+}
+
+fn translateConstantPath(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const path = @as(*prism.pm_constant_path_node_t, @ptrCast(@alignCast(node)));
+    const name_loc = locationFromPrism(path.name_loc);
+    const name = ctx.source[name_loc.offset..][0..name_loc.length];
+    const receiver = if (path.parent) |parent| translateNode(ctx, parent) else ast.makeNode(ctx.arena, ast.ConstantReadNode{ .loc = name_loc, .name = "Object" });
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = locationFromPrism(node.location), .receiver = receiver, .method = name, .args = &.{}, .block = null });
 }
 
 fn translateSelfNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {

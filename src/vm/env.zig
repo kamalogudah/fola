@@ -28,6 +28,7 @@ pub const Environment = struct {
     /// Owned runtime object instances. Freed (with their ivars) when this
     /// scope's `deinit()` runs.
     objects: std.ArrayList(*value.Object) = .empty,
+    random_default: ?*value.Object = null,
     /// Set on a method call's scope to the slot that should receive the
     /// value of a `return` statement executed anywhere within that call
     /// (including inside a block yielded to from the method body) — this is
