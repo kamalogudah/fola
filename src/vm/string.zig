@@ -276,6 +276,42 @@ pub fn sub(allocator: std.mem.Allocator, s: []const u8, pattern: []const u8, rep
     return buf;
 }
 
+/// `scan(pattern)`: return every non-overlapping literal match as strings.
+pub fn scan(allocator: std.mem.Allocator, s: []const u8, pattern: []const u8) Error!*List {
+    const result = try array.create(allocator);
+    if (pattern.len == 0) { for (s, 0..) |_, i| result.append(allocator, .{ .string = s[i .. i + 1] }) catch return error.OutOfMemory; return result; }
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, s, start, pattern)) |found| { result.append(allocator, .{ .string = s[found .. found + pattern.len] }) catch return error.OutOfMemory; start = found + pattern.len; }
+    return result;
+}
+pub fn match(s: []const u8, pattern: []const u8) ?[]const u8 { if (pattern.len == 0) return s[0..0]; const found = std.mem.indexOf(u8, s, pattern) orelse return null; return s[found .. found + pattern.len]; }
+pub fn matches(s: []const u8, pattern: []const u8) bool { return match(s, pattern) != null; }
+fn trContains(spec: []const u8, c: u8) bool { var i: usize = 0; while (i < spec.len) : (i += 1) { if (i + 2 < spec.len and spec[i + 1] == 45) { if (c >= spec[i] and c <= spec[i + 2]) return true; i += 2; } else if (spec[i] == c) return true; } return false; }
+fn trAt(spec: []const u8, index: usize) u8 { var i: usize = 0; var n: usize = 0; var last: u8 = 0; while (i < spec.len) : (i += 1) { if (i + 2 < spec.len and spec[i + 1] == 45) { var c = spec[i]; while (true) : (c += 1) { if (n == index) return c; last = c; n += 1; if (c == spec[i + 2]) break; } i += 2; } else { if (n == index) return spec[i]; last = spec[i]; n += 1; } } return last; }
+pub fn tr(allocator: std.mem.Allocator, s: []const u8, from: []const u8, to: []const u8) Error![]const u8 { const buf = try allocator.alloc(u8, s.len); for (s, 0..) |c, i| { var pos: usize = 0; var found = false; var j: usize = 0; while (j < from.len) : (j += 1) { if (j + 2 < from.len and from[j + 1] == 45) { if (c >= from[j] and c <= from[j + 2]) { pos += c - from[j]; found = true; break; } pos += from[j + 2] - from[j] + 1; j += 2; } else { if (c == from[j]) { found = true; break; } pos += 1; } } buf[i] = if (found and to.len > 0) trAt(to, pos) else c; } return buf; }
+pub fn squeeze(allocator: std.mem.Allocator, s: []const u8, chars: ?[]const u8) Error![]const u8 { var out: std.Io.Writer.Allocating = .init(allocator); var previous: ?u8 = null; for (s) |c| { const selected = if (chars) |set| trContains(set, c) else isWhitespace(c); if (selected and previous == c) continue; out.writer.writeByte(c) catch return error.OutOfMemory; previous = c; } return out.toOwnedSlice() catch return error.OutOfMemory; }
+
+test "scan, match, and match predicate" {
+    const alloc = std.testing.allocator;
+    const found = try scan(alloc, "banana", "ana");
+    defer { found.deinit(alloc); alloc.destroy(found); }
+    try std.testing.expectEqual(@as(usize, 1), found.items.len);
+    try std.testing.expectEqualStrings("ana", found.items[0].string);
+    try std.testing.expectEqualStrings("ban", match("banana", "ban").?);
+    try std.testing.expect(match("banana", "xyz") == null);
+    try std.testing.expect(matches("banana", "nan"));
+}
+
+test "tr and squeeze transform selected characters" {
+    const alloc = std.testing.allocator;
+    const translated = try tr(alloc, "hello", "a-z", "A-Z");
+    defer alloc.free(translated);
+    try std.testing.expectEqualStrings("HELLO", translated);
+    const squeezed = try squeeze(alloc, "a  b   c", " ");
+    defer alloc.free(squeezed);
+    try std.testing.expectEqualStrings("a b c", squeezed);
+}
+
 /// `reverse`: a fresh buffer with the bytes in reverse order.
 pub fn reverse(allocator: std.mem.Allocator, s: []const u8) Error![]const u8 {
     const buf = try allocator.alloc(u8, s.len);

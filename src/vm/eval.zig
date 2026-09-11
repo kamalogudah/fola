@@ -1561,7 +1561,7 @@ const string_method_surface_names: []const []const u8 = &.{
     "bytes",  "bytesize",
     "upcase", "downcase", "capitalize", "strip",       "lstrip",
     "rstrip", "split",   "include?",    "start_with?", "end_with?",
-    "gsub",   "sub",     "reverse",     "to_i",        "to_f",
+    "gsub",   "sub",     "scan", "match", "match?", "tr", "tr!", "squeeze", "reverse",     "to_i",        "to_f",
     "clear",  "replace",
     "to_s",   "inspect", "intern",
 };
@@ -2289,6 +2289,11 @@ const StringMethod = enum {
     ends_with, // end_with?
     gsub,
     sub,
+    scan,
+    match,
+    matches,
+    tr,
+    squeeze,
     reverse,
     clear,
     replace,
@@ -2320,6 +2325,12 @@ fn stringMethod(name: []const u8) ?StringMethod {
         .{ "end_with?", StringMethod.ends_with },
         .{ "gsub", StringMethod.gsub },
         .{ "sub", StringMethod.sub },
+        .{ "scan", StringMethod.scan },
+        .{ "match", StringMethod.match },
+        .{ "match?", StringMethod.matches },
+        .{ "tr", StringMethod.tr },
+        .{ "tr!", StringMethod.tr },
+        .{ "squeeze", StringMethod.squeeze },
         .{ "reverse", StringMethod.reverse },
         .{ "clear", StringMethod.clear },
         .{ "replace", StringMethod.replace },
@@ -2495,6 +2506,35 @@ fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: 
             const replacement = try evalStringArg(n.args[1], env, allocator, writer);
             const buf = string.gsub(allocator, s, pattern, replacement) catch |err| return mapStringError(err);
             return .{ .string = buf };
+        },
+        .scan => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const pattern = try evalStringArg(n.args[0], env, allocator, writer);
+            const result = string.scan(allocator, s, pattern) catch return error.OutOfMemory;
+            if (block != null) { const b = block.?; var i: usize = 0; while (i < result.items.len) : (i += 1) _ = try invokeClosureValues(b, &.{result.items[i]}, allocator, writer); return .{ .string = s }; }
+            return .{ .array = result };
+        },
+        .match => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const pattern = try evalStringArg(n.args[0], env, allocator, writer);
+            const found = string.match(s, pattern) orelse return .{ .nil = {} };
+            return .{ .string = found };
+        },
+        .matches => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const pattern = try evalStringArg(n.args[0], env, allocator, writer);
+            return .{ .boolean = string.matches(s, pattern) };
+        },
+        .tr => {
+            if (n.args.len != 2) return error.ArgumentError;
+            const from = try evalStringArg(n.args[0], env, allocator, writer);
+            const to = try evalStringArg(n.args[1], env, allocator, writer);
+            return .{ .string = string.tr(allocator, s, from, to) catch return error.OutOfMemory };
+        },
+        .squeeze => {
+            if (n.args.len > 1) return error.ArgumentError;
+            const chars = if (n.args.len == 1) try evalStringArg(n.args[0], env, allocator, writer) else null;
+            return .{ .string = string.squeeze(allocator, s, chars) catch return error.OutOfMemory };
         },
         .sub => {
             if (n.args.len == 0 or n.args.len > 2) return error.ArgumentError;
