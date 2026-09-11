@@ -1046,6 +1046,12 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             }
             return err;
         },
+        .symbol => |s| return evalSymbolCall(s, n) catch |err| {
+            if (err == error.UnknownMethod) {
+                if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+            }
+            return err;
+        },
         .integer, .big_integer => return evalIntegerCall(receiver, n, block, env, allocator, writer) catch |err| {
             if (err == error.UnknownMethod) {
                 if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
@@ -2302,6 +2308,7 @@ const StringMethod = enum {
     to_s,
     inspect,
     intern,
+    to_sym,
 };
 
 fn stringMethod(name: []const u8) ?StringMethod {
@@ -2339,6 +2346,7 @@ fn stringMethod(name: []const u8) ?StringMethod {
         .{ "to_s", StringMethod.to_s },
         .{ "inspect", StringMethod.inspect },
         .{ "intern", StringMethod.intern },
+        .{ "to_sym", StringMethod.to_sym },
     };
     inline for (map) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
@@ -2586,7 +2594,18 @@ fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: 
             if (n.args.len != 0) return error.ArgumentError;
             return .{ .symbol = s };
         },
+        .to_sym => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .symbol = s };
+        },
     }
+}
+
+fn evalSymbolCall(s: []const u8, n: *ast.CallNode) EvalError!Value {
+    if (n.args.len != 0) return error.ArgumentError;
+    if (std.mem.eql(u8, n.method, "to_s") or std.mem.eql(u8, n.method, "to_str")) return .{ .string = s };
+    if (std.mem.eql(u8, n.method, "to_sym") or std.mem.eql(u8, n.method, "intern")) return .{ .symbol = s };
+    return error.UnknownMethod;
 }
 
 /// `s.gsub(pattern) { |m| … }`: replace every occurrence of the literal
