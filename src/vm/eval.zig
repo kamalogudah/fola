@@ -1550,17 +1550,19 @@ fn evalFreeze(receiver: Value, env: *Environment, allocator: std.mem.Allocator) 
 /// `Object#methods` to list them, since those functions take a name and
 /// return an enum rather than exposing an enumerable name list.
 const array_method_surface_names: []const []const u8 = &.{
-    "[]",  "[]=",     "push",   "pop",     "shift",  "unshift", "length",
+    "[]",  "[]=",     "at", "fetch", "push",   "pop",     "shift",  "unshift", "length",
     "size", "empty?", "each",   "map",     "select", "reject",  "find",
-    "include?", "index", "sort", "reverse", "uniq",  "join",    "split",
-    "first", "last",  "compact", "reduce", "inject", "flatten",
+    "include?", "index", "find_index", "sort", "sort!", "reverse", "reverse!", "clear", "uniq",  "join",    "split",
+    "first", "last", "compact", "compact!", "reduce", "inject", "flatten", "flatten!", "uniq!",
+    "intersection", "union", "&", "|", "zip", "product", "permutation", "combination", "sample", "shuffle", "shuffle!",
+    "rotate", "rotate!", "transpose", "sum", "pack",
 };
 const hash_method_surface_names: []const []const u8 = &.{
     "[]",       "[]=",        "keys",     "values",    "each",
     "each_key", "each_value", "has_key?", "key?",      "has_value?",
     "value?",   "delete",     "clear",    "merge",     "merge!",
     "to_a",     "to_h",       "length",   "size",      "empty?",
-    "fetch",    "dig",
+    "fetch",    "dig", "except", "all?", "any?", "none?", "one?", "count", "group_by",
 };
 const string_method_surface_names: []const []const u8 = &.{
     "[]",     "[]=",     "length",      "size",        "empty?",
@@ -1719,6 +1721,8 @@ fn evalRespondTo(receiver: Value, n: *ast.CallNode, env: *Environment, allocator
 /// The Array builtin methods, dispatched by `evalArrayCall`.
 const ArrayMethod = enum {
     index_read, // []
+    at,
+    fetch,
     index_write, // []=
     append, // push
     pop,
@@ -1733,8 +1737,12 @@ const ArrayMethod = enum {
     find,
     includes, // include?
     index,
+    find_index,
     sort,
+    sort_mut,
     reverse,
+    reverse_mut,
+    clear,
     uniq,
     join,
     split,
@@ -1743,11 +1751,17 @@ const ArrayMethod = enum {
     compact,
     reduce, // reduce / inject
     flatten,
+    all, any, none, one, count, group_by,
+    flatten_mut, compact_mut, uniq_mut, intersection, union_op, zip, product,
+    permutation, combination, sample, shuffle, shuffle_mut, rotate, rotate_mut,
+    transpose, sum, pack,
 };
 
 fn arrayMethod(name: []const u8) ?ArrayMethod {
     const map = .{
         .{ "[]", ArrayMethod.index_read },
+        .{ "at", ArrayMethod.at },
+        .{ "fetch", ArrayMethod.fetch },
         .{ "[]=", ArrayMethod.index_write },
         .{ "push", ArrayMethod.append },
         .{ "pop", ArrayMethod.pop },
@@ -1763,8 +1777,12 @@ fn arrayMethod(name: []const u8) ?ArrayMethod {
         .{ "find", ArrayMethod.find },
         .{ "include?", ArrayMethod.includes },
         .{ "index", ArrayMethod.index },
+        .{ "find_index", ArrayMethod.find_index },
         .{ "sort", ArrayMethod.sort },
+        .{ "sort!", ArrayMethod.sort_mut },
         .{ "reverse", ArrayMethod.reverse },
+        .{ "reverse!", ArrayMethod.reverse_mut },
+        .{ "clear", ArrayMethod.clear },
         .{ "uniq", ArrayMethod.uniq },
         .{ "join", ArrayMethod.join },
         .{ "split", ArrayMethod.split },
@@ -1774,6 +1792,31 @@ fn arrayMethod(name: []const u8) ?ArrayMethod {
         .{ "reduce", ArrayMethod.reduce },
         .{ "inject", ArrayMethod.reduce },
         .{ "flatten", ArrayMethod.flatten },
+        .{ "all?", ArrayMethod.all },
+        .{ "any?", ArrayMethod.any },
+        .{ "none?", ArrayMethod.none },
+        .{ "one?", ArrayMethod.one },
+        .{ "count", ArrayMethod.count },
+        .{ "group_by", ArrayMethod.group_by },
+        .{ "flatten!", ArrayMethod.flatten_mut },
+        .{ "compact!", ArrayMethod.compact_mut },
+        .{ "uniq!", ArrayMethod.uniq_mut },
+        .{ "intersection", ArrayMethod.intersection },
+        .{ "&", ArrayMethod.intersection },
+        .{ "union", ArrayMethod.union_op },
+        .{ "|", ArrayMethod.union_op },
+        .{ "zip", ArrayMethod.zip },
+        .{ "product", ArrayMethod.product },
+        .{ "permutation", ArrayMethod.permutation },
+        .{ "combination", ArrayMethod.combination },
+        .{ "sample", ArrayMethod.sample },
+        .{ "shuffle", ArrayMethod.shuffle },
+        .{ "shuffle!", ArrayMethod.shuffle_mut },
+        .{ "rotate", ArrayMethod.rotate },
+        .{ "rotate!", ArrayMethod.rotate_mut },
+        .{ "transpose", ArrayMethod.transpose },
+        .{ "sum", ArrayMethod.sum },
+        .{ "pack", ArrayMethod.pack },
     };
     inline for (map) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
@@ -1789,6 +1832,16 @@ fn evalInt(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writ
     };
 }
 
+fn evalArrayList(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!*value.Array {
+    return switch (try eval(node, env, allocator, writer)) { .array => |a| a, else => error.TypeMismatch };
+}
+
+fn evalArrayLists(nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]*value.Array {
+    const arrays = allocator.alloc(*value.Array, nodes.len) catch return error.OutOfMemory;
+    for (nodes, 0..) |node, i| arrays[i] = try evalArrayList(node, env, allocator, writer);
+    return arrays;
+}
+
 /// Dispatch an Array builtin method call (`arr.push(1)`, `arr.map { … }`,
 /// `arr[0]`, …). Mutating methods (`push`, `[]=`, `shift`, `unshift`)
 /// operate on the shared backing list in place — visible through every
@@ -1801,6 +1854,20 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .index_read => {
             if (n.args.len != 1) return error.ArgumentError;
             return array.at(list.items, try evalInt(n.args[0], env, allocator, writer));
+        },
+        .at => {
+            if (n.args.len != 1) return error.ArgumentError;
+            return array.at(list.items, try evalInt(n.args[0], env, allocator, writer));
+        },
+        .fetch => {
+            if (n.args.len < 1 or n.args.len > 2) return error.ArgumentError;
+            const index = try evalInt(n.args[0], env, allocator, writer);
+            if (array.normalizeIndex(list.items.len, index)) |i| return list.items[i];
+            if (block) |b| {
+                return invokeClosureValues(b, &.{.{ .integer = index }}, allocator, writer);
+            }
+            if (n.args.len == 2) return eval(n.args[1], env, allocator, writer);
+            return error.IndexError;
         },
         .index_write => {
             if (n.args.len != 2) return error.ArgumentError;
@@ -1898,6 +1965,19 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             const i = array.indexOf(list.items, needle) orelse return .{ .nil = {} };
             return .{ .integer = @intCast(i) };
         },
+        .find_index => {
+            if (block) |b| {
+                for (list.items, 0..) |item, i| {
+                    const matches = try invokeClosureValues(b, &.{item}, allocator, writer);
+                    if (matches.isTruthy()) return .{ .integer = @intCast(i) };
+                }
+                return .{ .nil = {} };
+            }
+            if (n.args.len != 1) return error.ArgumentError;
+            const needle = try eval(n.args[0], env, allocator, writer);
+            const i = array.indexOf(list.items, needle) orelse return .{ .nil = {} };
+            return .{ .integer = @intCast(i) };
+        },
         .sort => {
             if (n.args.len != 0) return error.ArgumentError;
             const result = array.copy(allocator, list.items) catch return error.OutOfMemory;
@@ -1908,9 +1988,28 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             }
             return .{ .array = result };
         },
+        .sort_mut => {
+            if (n.args.len != 0) return error.ArgumentError;
+            if (block) |b| {
+                try sortWithBlock(list.items, b, allocator, writer);
+            } else {
+                array.sort(list.items) catch return error.TypeMismatch;
+            }
+            return .{ .array = list };
+        },
         .reverse => {
             if (n.args.len != 0) return error.ArgumentError;
             return .{ .array = array.reverse(allocator, list.items) catch return error.OutOfMemory };
+        },
+        .reverse_mut => {
+            if (n.args.len != 0) return error.ArgumentError;
+            std.mem.reverse(Value, list.items);
+            return .{ .array = list };
+        },
+        .clear => {
+            if (n.args.len != 0) return error.ArgumentError;
+            list.clearRetainingCapacity();
+            return .{ .array = list };
         },
         .uniq => {
             if (n.args.len != 0) return error.ArgumentError;
@@ -1951,21 +2050,89 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             return .{ .array = array.compact(allocator, list.items) catch return error.OutOfMemory };
         },
         .reduce => {
-            const b = block orelse return error.NoBlockGiven;
-            if (n.args.len > 1) return error.ArgumentError;
+            if (block) |b| {
+                if (n.args.len > 1) return error.ArgumentError;
+                var start: usize = 0;
+                var acc: Value = undefined;
+                if (n.args.len == 1) {
+                    acc = try eval(n.args[0], env, allocator, writer);
+                } else {
+                    if (list.items.len == 0) return .{ .nil = {} };
+                    acc = list.items[0];
+                    start = 1;
+                }
+                for (list.items[start..]) |item| acc = try invokeClosureValues(b, &.{ acc, item }, allocator, writer);
+                return acc;
+            }
+
+            if (n.args.len < 1 or n.args.len > 2) return error.ArgumentError;
+            const reducer_node: ast.Node = n.args[n.args.len - 1];
             var start: usize = 0;
             var acc: Value = undefined;
-            if (n.args.len == 1) {
+            if (n.args.len == 2) {
                 acc = try eval(n.args[0], env, allocator, writer);
+                start = 0;
             } else {
                 if (list.items.len == 0) return .{ .nil = {} };
                 acc = list.items[0];
                 start = 1;
             }
-            for (list.items[start..]) |item| {
-                acc = try invokeClosureValues(b, &.{ acc, item }, allocator, writer);
-            }
+            const reducer = switch (try eval(reducer_node, env, allocator, writer)) {
+                .symbol => |name| name,
+                else => return error.TypeMismatch,
+            };
+            for (list.items[start..]) |item| acc = try applySymbolReducer(reducer, acc, item, allocator);
             return acc;
+        },
+        .all => {
+            if (n.args.len != 0) return error.ArgumentError;
+            if (block) |b| { for (list.items) |item| if (!(try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) return .{ .boolean = false }; } else { for (list.items) |item| if (!item.isTruthy()) return .{ .boolean = false }; }
+            return .{ .boolean = true };
+        },
+        .any => {
+            if (n.args.len != 0) return error.ArgumentError;
+            if (block) |b| { for (list.items) |item| if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) return .{ .boolean = true }; } else { for (list.items) |item| if (item.isTruthy()) return .{ .boolean = true }; }
+            return .{ .boolean = false };
+        },
+        .none => {
+            if (n.args.len != 0) return error.ArgumentError;
+            if (block) |b| { for (list.items) |item| if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) return .{ .boolean = false }; } else { for (list.items) |item| if (item.isTruthy()) return .{ .boolean = false }; }
+            return .{ .boolean = true };
+        },
+        .one => {
+            if (n.args.len != 0) return error.ArgumentError;
+            var matches: usize = 0;
+            if (block) |b| { for (list.items) |item| { if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) matches += 1; } } else { for (list.items) |item| { if (item.isTruthy()) matches += 1; } }
+            return .{ .boolean = matches == 1 };
+        },
+        .count => {
+            if (n.args.len > 1) return error.ArgumentError;
+            if (block) |b| {
+                var matches: i64 = 0;
+                for (list.items) |item| { if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) matches += 1; }
+                return .{ .integer = matches };
+            }
+            if (n.args.len == 0) return .{ .integer = @intCast(list.items.len) };
+            const needle = try eval(n.args[0], env, allocator, writer);
+            var matches: i64 = 0;
+            for (list.items) |item| { if (item.equals(needle)) matches += 1; }
+            return .{ .integer = matches };
+        },
+        .group_by => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 0) return error.ArgumentError;
+            const result = hash.create(allocator) catch return error.OutOfMemory;
+            for (list.items) |item| {
+                const key = try invokeClosureValues(b, &.{item}, allocator, writer);
+                if (hash.get(result, allocator, key) catch |err| return mapHashError(err)) |existing| {
+                    existing.array.append(allocator, item) catch return error.OutOfMemory;
+                } else {
+                    const bucket = array.create(allocator) catch return error.OutOfMemory;
+                    bucket.append(allocator, item) catch return error.OutOfMemory;
+                    _ = hash.set(result, allocator, key, .{ .array = bucket }) catch |err| return mapHashError(err);
+                }
+            }
+            return .{ .hash = result };
         },
         .flatten => {
             const depth: i64 = if (n.args.len == 0) -1 else blk: {
@@ -1976,7 +2143,111 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             array.flattenInto(result, allocator, list.items, depth) catch return error.OutOfMemory;
             return .{ .array = result };
         },
+        .flatten_mut => {
+            if (n.args.len > 1) return error.ArgumentError;
+            const depth: i64 = if (n.args.len == 0) -1 else try evalInt(n.args[0], env, allocator, writer);
+            const result = array.create(allocator) catch return error.OutOfMemory;
+            array.flattenInto(result, allocator, list.items, depth) catch return error.OutOfMemory;
+            list.clearRetainingCapacity();
+            list.appendSlice(allocator, result.items) catch return error.OutOfMemory;
+            return .{ .array = list };
+        },
+        .compact_mut => {
+            if (n.args.len != 0) return error.ArgumentError;
+            array.compactInPlace(list);
+            return .{ .array = list };
+        },
+        .uniq_mut => {
+            if (n.args.len != 0) return error.ArgumentError;
+            array.uniqInPlace(list);
+            return .{ .array = list };
+        },
+        .intersection, .union_op => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const other = try evalArrayList(n.args[0], env, allocator, writer);
+            const result = array.setOperation(allocator, list.items, other.items, method == .intersection) catch return error.OutOfMemory;
+            return .{ .array = result };
+        },
+        .zip => {
+            const others = try evalArrayLists(n.args, env, allocator, writer);
+            const result = array.zip(allocator, list.items, others) catch return error.OutOfMemory;
+            return .{ .array = result };
+        },
+        .product => {
+            const others = try evalArrayLists(n.args, env, allocator, writer);
+            const all = allocator.alloc(*value.Array, others.len + 1) catch return error.OutOfMemory;
+            all[0] = list;
+            @memcpy(all[1..], others);
+            const result = array.product(allocator, all) catch return error.OutOfMemory;
+            return .{ .array = result };
+        },
+        .permutation => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .array = array.permutation(allocator, list.items) catch return error.OutOfMemory };
+        },
+        .combination => {
+            if (n.args.len != 1) return error.ArgumentError;
+            return .{ .array = array.combination(allocator, list.items, try evalInt(n.args[0], env, allocator, writer)) catch return error.OutOfMemory };
+        },
+        .sample => {
+            if (n.args.len > 1) return error.ArgumentError;
+            if (n.args.len == 0) {
+                if (list.items.len == 0) return .{ .nil = {} };
+                return list.items[getRandom().intRangeLessThan(usize, 0, list.items.len)];
+            }
+            const count = try evalInt(n.args[0], env, allocator, writer);
+            if (count < 0) return error.ArgumentError;
+            const result = array.copy(allocator, list.items) catch return error.OutOfMemory;
+            getRandom().shuffle(Value, result.items);
+            result.items.len = @min(@as(usize, @intCast(count)), result.items.len);
+            return .{ .array = result };
+        },
+        .shuffle => {
+            if (n.args.len != 0) return error.ArgumentError;
+            const result = array.copy(allocator, list.items) catch return error.OutOfMemory;
+            getRandom().shuffle(Value, result.items);
+            return .{ .array = result };
+        },
+        .shuffle_mut => {
+            if (n.args.len != 0) return error.ArgumentError;
+            getRandom().shuffle(Value, list.items);
+            return .{ .array = list };
+        },
+        .rotate, .rotate_mut => {
+            if (n.args.len > 1) return error.ArgumentError;
+            const count: i64 = if (n.args.len == 0) 1 else try evalInt(n.args[0], env, allocator, writer);
+            if (method == .rotate_mut) {
+                const result = array.rotate(allocator, list.items, count) catch return error.OutOfMemory;
+                list.clearRetainingCapacity();
+                list.appendSlice(allocator, result.items) catch return error.OutOfMemory;
+                return .{ .array = list };
+            }
+            return .{ .array = array.rotate(allocator, list.items, count) catch return error.OutOfMemory };
+        },
+        .transpose => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .array = array.transpose(allocator, list.items) catch |err| return if (err == error.ArgumentError) error.ArgumentError else error.OutOfMemory };
+        },
+        .sum => {
+            if (n.args.len > 1) return error.ArgumentError;
+            var total: Value = if (n.args.len == 1) try eval(n.args[0], env, allocator, writer) else .{ .integer = 0 };
+            for (list.items) |item| total = total.add(item, allocator) catch return error.TypeMismatch;
+            return total;
+        },
+        .pack => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const format = switch (try eval(n.args[0], env, allocator, writer)) { .string => |s| s, else => return error.TypeMismatch };
+            return array.pack(allocator, list.items, format) catch return error.ArgumentError;
+        },
     }
+}
+
+fn applySymbolReducer(name: []const u8, left: Value, right: Value, allocator: std.mem.Allocator) EvalError!Value {
+    if (std.mem.eql(u8, name, "+")) return left.add(right, allocator) catch return error.TypeMismatch;
+    if (std.mem.eql(u8, name, "-")) return left.sub(right, allocator) catch return error.TypeMismatch;
+    if (std.mem.eql(u8, name, "*")) return left.mul(right, allocator) catch return error.TypeMismatch;
+    if (std.mem.eql(u8, name, "/")) return left.div(right, allocator) catch return error.TypeMismatch;
+    return error.UnknownMethod;
 }
 
 /// `first` / `last`: with no argument the single element from that end
@@ -2042,6 +2313,7 @@ const HashMethod = enum {
     empty, // empty?
     fetch,
     dig,
+    except, all, any, none, one, count, group_by,
 };
 
 fn hashMethod(name: []const u8) ?HashMethod {
@@ -2068,6 +2340,13 @@ fn hashMethod(name: []const u8) ?HashMethod {
         .{ "empty?", HashMethod.empty },
         .{ "fetch", HashMethod.fetch },
         .{ "dig", HashMethod.dig },
+        .{ "except", HashMethod.except },
+        .{ "all?", HashMethod.all },
+        .{ "any?", HashMethod.any },
+        .{ "none?", HashMethod.none },
+        .{ "one?", HashMethod.one },
+        .{ "count", HashMethod.count },
+        .{ "group_by", HashMethod.group_by },
     };
     inline for (map) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
@@ -2218,6 +2497,54 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
             if (block) |b| return invokeClosureValues(b, &.{key}, allocator, writer);
             if (n.args.len == 2) return try eval(n.args[1], env, allocator, writer);
             return hash.fetch(table, allocator, key) catch |err| return mapHashError(err);
+        },
+        .except => {
+            const excluded = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(excluded);
+            const result = hash.create(allocator) catch return error.OutOfMemory;
+            for (table.entries.keys(), table.entries.values()) |encoded, val| {
+                const key = hash.decodeKey(encoded);
+                var skip = false;
+                for (excluded) |candidate| if (key.equals(candidate)) { skip = true; break; };
+                if (!skip) _ = hash.set(result, allocator, key, val) catch |err| return mapHashError(err);
+            }
+            return .{ .hash = result };
+        },
+        .all, .any, .none, .one => {
+            if (n.args.len != 0) return error.ArgumentError;
+            if (block) |b| {
+                var matches: usize = 0;
+                for (table.entries.keys(), table.entries.values()) |encoded, val| {
+                    if ((try invokeClosureValues(b, &.{ hash.decodeKey(encoded), val }, allocator, writer)).isTruthy()) matches += 1;
+                }
+                return .{ .boolean = switch (method) { .all => matches == table.entries.count(), .any => matches > 0, .none => matches == 0, .one => matches == 1, else => unreachable } };
+            }
+            return .{ .boolean = switch (method) { .all => true, .any => table.entries.count() > 0, .none => table.entries.count() == 0, .one => table.entries.count() == 1, else => unreachable } };
+        },
+        .count => {
+            if (n.args.len != 0) return error.ArgumentError;
+            if (block) |b| {
+                var matches: i64 = 0;
+                for (table.entries.keys(), table.entries.values()) |encoded, val| { if ((try invokeClosureValues(b, &.{ hash.decodeKey(encoded), val }, allocator, writer)).isTruthy()) matches += 1; }
+                return .{ .integer = matches };
+            }
+            return .{ .integer = @intCast(table.entries.count()) };
+        },
+        .group_by => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 0) return error.ArgumentError;
+            const result = hash.create(allocator) catch return error.OutOfMemory;
+            for (table.entries.keys(), table.entries.values()) |encoded, val| {
+                const key = try invokeClosureValues(b, &.{ hash.decodeKey(encoded), val }, allocator, writer);
+                if (hash.get(result, allocator, key) catch |err| return mapHashError(err)) |existing| {
+                    existing.array.append(allocator, .{ .array = try array.copy(allocator, &.{ hash.decodeKey(encoded), val }) }) catch return error.OutOfMemory;
+                } else {
+                    const bucket = array.create(allocator) catch return error.OutOfMemory;
+                    bucket.append(allocator, .{ .array = try array.copy(allocator, &.{ hash.decodeKey(encoded), val }) }) catch return error.OutOfMemory;
+                    _ = hash.set(result, allocator, key, .{ .array = bucket }) catch |err| return mapHashError(err);
+                }
+            }
+            return .{ .hash = result };
         },
         .dig => {
             if (n.args.len == 0) return error.ArgumentError;
@@ -2376,6 +2703,11 @@ fn evalStringArg(node: ast.Node, env: *Environment, allocator: std.mem.Allocator
 /// buffers; `strip`/`lstrip`/`rstrip` and `[]` reads return sub-slices into
 /// the receiver; `gsub`/`sub` accept a string replacement or a block.
 fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (std.mem.eql(u8, n.method, "<=>")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const other = try eval(n.args[0], env, allocator, writer);
+        return .{ .integer = switch ((Value{ .string = s }).compare(other) catch return error.TypeMismatch) { .lt => -1, .eq => 0, .gt => 1 } };
+    }
     const method = stringMethod(n.method) orelse return error.UnknownMethod;
     switch (method) {
         .index_read => {
@@ -2791,6 +3123,11 @@ fn intToStringBase(allocator: std.mem.Allocator, v: i64, base: u8) ![]u8 {
 /// latter only supports the subset that doesn't need i64-range arithmetic
 /// (see `evalBigIntegerCall`).
 fn evalIntegerCall(receiver: Value, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (std.mem.eql(u8, n.method, "<=>")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const other = try eval(n.args[0], env, allocator, writer);
+        return .{ .integer = switch (receiver.compare(other) catch return error.TypeMismatch) { .lt => -1, .eq => 0, .gt => 1 } };
+    }
     const method = integerMethod(n.method) orelse return error.UnknownMethod;
     if (receiver == .big_integer) return evalBigIntegerCall(receiver.big_integer, method, n, allocator);
     const v = receiver.integer;
@@ -3127,6 +3464,11 @@ fn evalFloatToR(v: f64, allocator: std.mem.Allocator) EvalError!Value {
 /// Dispatch a Float builtin method call (`3.5.ceil`, `1.0.fdiv(3)`,
 /// `Float::INFINITY.infinite?`, …).
 fn evalFloatCall(v: f64, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (std.mem.eql(u8, n.method, "<=>")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const other = try eval(n.args[0], env, allocator, writer);
+        return .{ .integer = switch ((Value{ .float = v }).compare(other) catch return error.TypeMismatch) { .lt => -1, .eq => 0, .gt => 1 } };
+    }
     const method = floatMethod(n.method) orelse return error.UnknownMethod;
     switch (method) {
         .to_i => {
@@ -5081,4 +5423,33 @@ test "acceptance: map, select, and reduce iterate with a block" {
     sum_args[0] = ast.makeInteger(arena, 0);
     const sum = try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "reduce", sum_args, reduce_block), &env, alloc, &w);
     try std.testing.expectEqual(@as(i64, 10), sum.integer);
+}
+
+
+test "eval: symbol reducers" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = ast.AstArena.init(arena_impl.allocator());
+    const alloc = arena_impl.allocator();
+    var env = Environment.init(alloc, null);
+    defer env.deinit();
+    var output: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&output);
+    const elements = arena.alloc(ast.Node, 3);
+    elements[0] = ast.makeInteger(arena, 1);
+    elements[1] = ast.makeInteger(arena, 2);
+    elements[2] = ast.makeInteger(arena, 3);
+    const reducer_args = arena.alloc(ast.Node, 1);
+    reducer_args[0] = ast.makeSymbol(arena, "+");
+    const reduced = try eval(ast.makeCall(arena, ast.makeArray(arena, elements), "reduce", reducer_args, null), &env, alloc, &writer);
+    try std.testing.expectEqual(@as(i64, 6), reduced.integer);
+    const initial_args = arena.alloc(ast.Node, 2);
+    initial_args[0] = ast.makeInteger(arena, 10);
+    initial_args[1] = ast.makeSymbol(arena, "+");
+    const with_initial = try eval(ast.makeCall(arena, ast.makeArray(arena, elements), "reduce", initial_args, null), &env, alloc, &writer);
+    try std.testing.expectEqual(@as(i64, 16), with_initial.integer);
+    const empty_args = arena.alloc(ast.Node, 1);
+    empty_args[0] = ast.makeSymbol(arena, "+");
+    const empty = try eval(ast.makeCall(arena, ast.makeArray(arena, &.{}), "reduce", empty_args, null), &env, alloc, &writer);
+    try std.testing.expect(empty == .nil);
 }

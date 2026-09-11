@@ -186,6 +186,150 @@ pub fn split(allocator: std.mem.Allocator, items: []const Value, separator: Valu
     return result;
 }
 
+/// Mutating filters used by bang variants.
+pub fn compactInPlace(items: *List) void {
+    var write: usize = 0;
+    for (items.items) |item| if (item != .nil) { items.items[write] = item; write += 1; };
+    items.items.len = write;
+}
+
+pub fn flattenInPlace(items: *List, allocator: std.mem.Allocator) Error!void {
+    const result = try create(allocator);
+    try flattenInto(result, allocator, items.items, -1);
+    items.clearRetainingCapacity();
+    items.appendSlice(allocator, result.items) catch return error.OutOfMemory;
+}
+
+pub fn uniqInPlace(items: *List) void {
+    var write: usize = 0;
+    var i: usize = 0;
+    while (i < items.items.len) : (i += 1) {
+        if (indexOf(items.items[0..write], items.items[i]) == null) { items.items[write] = items.items[i]; write += 1; }
+    }
+    items.items.len = write;
+}
+
+pub fn setOperation(allocator: std.mem.Allocator, left: []const Value, right: []const Value, intersection_mode: bool) Error!*List {
+    const result = try create(allocator);
+    if (intersection_mode) {
+        for (left) |item| if (includes(right, item) and !includes(result.items, item)) result.append(allocator, item) catch return error.OutOfMemory;
+    } else {
+        for (left) |item| if (!includes(result.items, item)) result.append(allocator, item) catch return error.OutOfMemory;
+        for (right) |item| if (!includes(result.items, item)) result.append(allocator, item) catch return error.OutOfMemory;
+    }
+    return result;
+}
+
+pub fn rotate(allocator: std.mem.Allocator, items: []const Value, count: i64) Error!*List {
+    const result = try copy(allocator, items);
+    if (result.items.len == 0) return result;
+    const n: i64 = @intCast(result.items.len);
+    const normalized = @mod(count, n);
+    const shift: usize = @intCast(if (normalized < 0) normalized + n else normalized);
+    if (shift != 0) {
+        std.mem.reverse(Value, result.items[0..shift]);
+        std.mem.reverse(Value, result.items[shift..]);
+        std.mem.reverse(Value, result.items);
+    }
+    return result;
+}
+
+pub fn transpose(allocator: std.mem.Allocator, rows: []const Value) Error!*List {
+    if (rows.len == 0) return create(allocator);
+    var width: usize = 0;
+    var initialized = false;
+    for (rows) |row| switch (row) {
+        .array => |a| {
+            if (!initialized) { width = a.items.len; initialized = true; } else if (width != a.items.len) return error.ArgumentError;
+        },
+        else => return error.TypeMismatch,
+    };
+    const result = try create(allocator);
+    for (0..width) |column| {
+        const out = try create(allocator);
+        for (rows) |row| out.append(allocator, row.array.items[column]) catch return error.OutOfMemory;
+        result.append(allocator, .{ .array = out }) catch return error.OutOfMemory;
+    }
+    return result;
+}
+
+fn appendTuple(allocator: std.mem.Allocator, result: *List, tuple: []const Value) Error!void {
+    const copy_tuple = try copy(allocator, tuple);
+    result.append(allocator, .{ .array = copy_tuple }) catch return error.OutOfMemory;
+}
+
+fn combinationsRec(allocator: std.mem.Allocator, result: *List, items: []const Value, choose: usize, start: usize, tuple: *List) Error!void {
+    if (tuple.items.len == choose) return appendTuple(allocator, result, tuple.items);
+    var i = start;
+    while (i < items.len) : (i += 1) { tuple.append(allocator, items[i]) catch return error.OutOfMemory; try combinationsRec(allocator, result, items, choose, i + 1, tuple); _ = tuple.pop(); }
+}
+
+pub fn combination(allocator: std.mem.Allocator, items: []const Value, choose: i64) Error!*List {
+    if (choose < 0) return error.ArgumentError;
+    const k: usize = @intCast(choose);
+    const result = try create(allocator);
+    if (k == 0) { const empty = [_]Value{}; try appendTuple(allocator, result, &empty); return result; }
+    if (k <= items.len) { const tuple = try create(allocator); try combinationsRec(allocator, result, items, k, 0, tuple); }
+    return result;
+}
+
+fn permutationsRec(allocator: std.mem.Allocator, result: *List, items: []const Value, used: []bool, tuple: *List) Error!void {
+    if (tuple.items.len == items.len) return appendTuple(allocator, result, tuple.items);
+    for (items, 0..) |item, i| if (!used[i]) { used[i] = true; tuple.append(allocator, item) catch return error.OutOfMemory; try permutationsRec(allocator, result, items, used, tuple); _ = tuple.pop(); used[i] = false; };
+}
+
+pub fn permutation(allocator: std.mem.Allocator, items: []const Value) Error!*List {
+    const result = try create(allocator);
+    const used = allocator.alloc(bool, items.len) catch return error.OutOfMemory;
+    @memset(used, false);
+    const tuple = try create(allocator);
+    try permutationsRec(allocator, result, items, used, tuple);
+    return result;
+}
+
+pub fn product(allocator: std.mem.Allocator, arrays: []const *List) Error!*List {
+    const result = try create(allocator);
+    const tuple = try create(allocator);
+    const rec = struct { fn go(a: std.mem.Allocator, out: *List, sources: []const *List, level: usize, tuple_: *List) Error!void {
+        if (level == sources.len) return appendTuple(a, out, tuple_.items);
+        for (sources[level].items) |item| { tuple_.append(a, item) catch return error.OutOfMemory; try go(a, out, sources, level + 1, tuple_); _ = tuple_.pop(); }
+    } };
+    try rec.go(allocator, result, arrays, 0, tuple);
+    return result;
+}
+
+pub fn zip(allocator: std.mem.Allocator, items: []const Value, others: []const *List) Error!*List {
+    const result = try create(allocator);
+    for (items, 0..) |item, i| {
+        const row = try create(allocator);
+        row.append(allocator, item) catch return error.OutOfMemory;
+        for (others) |other| row.append(allocator, if (i < other.items.len) other.items[i] else .{ .nil = {} }) catch return error.OutOfMemory;
+        result.append(allocator, .{ .array = row }) catch return error.OutOfMemory;
+    }
+    return result;
+}
+
+pub fn pack(allocator: std.mem.Allocator, items: []const Value, format: []const u8) Error!Value {
+    var out: std.ArrayList(u8) = .empty;
+    var item_index: usize = 0;
+    var i: usize = 0;
+    while (i < format.len) : (i += 1) {
+        const code = format[i];
+        if (code == ' ' or code == '\t' or code == '\n') continue;
+        if (code == 'x') { out.append(allocator, 0) catch return error.OutOfMemory; continue; }
+        if (item_index >= items.len) return error.ArgumentError;
+        const number: i64 = switch (items[item_index]) { .integer => |v| v, else => return error.TypeMismatch };
+        item_index += 1;
+        switch (code) {
+            'C', 'c' => out.append(allocator, @truncate(@as(u64, @bitCast(number)))) catch return error.OutOfMemory,
+            'n' => { out.append(allocator, @truncate(@as(u64, @bitCast(number)) >> 8)) catch return error.OutOfMemory; out.append(allocator, @truncate(@as(u64, @bitCast(number)))) catch return error.OutOfMemory; },
+            'N' => { out.append(allocator, @truncate(@as(u64, @bitCast(number)) >> 24)) catch return error.OutOfMemory; out.append(allocator, @truncate(@as(u64, @bitCast(number)) >> 16)) catch return error.OutOfMemory; out.append(allocator, @truncate(@as(u64, @bitCast(number)) >> 8)) catch return error.OutOfMemory; out.append(allocator, @truncate(@as(u64, @bitCast(number)))) catch return error.OutOfMemory; },
+            else => return error.ArgumentError,
+        }
+    }
+    return .{ .string = out.toOwnedSlice(allocator) catch return error.OutOfMemory };
+}
+
 /// Render a scalar in `to_s` form (used by `join`): strings and symbols raw,
 /// `nil` empty, other values as `#<TypeName>`.
 pub fn writeToS(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
@@ -428,4 +572,29 @@ test "writeToS: scalar rendering for join" {
     try writeToS(&w, .{ .boolean = true }, std.testing.allocator);
     try writeToS(&w, .{ .nil = {} }, std.testing.allocator);
     try std.testing.expectEqualStrings("42abctrue", w.buffered());
+}
+
+
+test "advanced array combinatorics and set operations" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    const inner = try create(allocator);
+    try inner.appendSlice(allocator, &.{ .{ .integer = 2 }, .{ .integer = 3 } });
+    const items = [_]Value{ .{ .integer = 1 }, .{ .array = inner } };
+    const flattened = try create(allocator);
+    try flattenInto(flattened, allocator, &items, -1);
+    try expectElements(&.{ 1, 2, 3 }, flattened);
+
+    const left = [_]Value{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 2 } };
+    const right = [_]Value{ .{ .integer = 2 }, .{ .integer = 3 } };
+    const common = try setOperation(allocator, &left, &right, true);
+    try expectElements(&.{2}, common);
+    const combined = try setOperation(allocator, &left, &right, false);
+    try expectElements(&.{ 1, 2, 3 }, combined);
+
+    const combinations = try combination(allocator, &.{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 3 } }, 2);
+    try std.testing.expectEqual(@as(usize, 3), combinations.items.len);
+    const permutations = try permutation(allocator, &.{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 3 } });
+    try std.testing.expectEqual(@as(usize, 6), permutations.items.len);
 }
