@@ -35,6 +35,10 @@ pub const file = @import("vm/file.zig");
 /// FileUtils, and Tempfile builtins.
 pub const dir = @import("vm/dir.zig");
 
+/// Networking wrappers backing the TCPSocket, TCPServer, UDPSocket, and
+/// Socket builtins.
+pub const socket = @import("vm/socket.zig");
+
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
 
@@ -3786,4 +3790,215 @@ test "e2e: require accepts the builtin file libraries and raises LoadError other
     const exc = environment.pending_exception.object;
     try std.testing.expectEqualStrings("LoadError", exc.class.name);
     try std.testing.expectEqualStrings("cannot load such file -- nokogiri", exc.ivars.get("@message").?.string);
+}
+
+//------------------------------------------------------------------------------
+// Network I/O: TCPSocket, TCPServer, UDPSocket, Socket
+//
+// Every test talks to itself over the loopback interface. The evaluator is
+// single-threaded, so a script connects before it accepts (the kernel
+// completes the handshake from the listen backlog) and writes before the
+// other side reads.
+//------------------------------------------------------------------------------
+
+test "acceptance: a TCP client connects to a TCP server on localhost and exchanges data" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require "socket"
+        \\server = TCPServer.new("localhost", 0)
+        \\client = TCPSocket.new("localhost", server.addr[1])
+        \\conn = server.accept
+        \\client.puts "hello server"
+        \\print conn.gets
+        \\conn.puts "hello client"
+        \\print client.gets
+        \\client.close
+        \\conn.close
+        \\server.close
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("hello server\nhello client\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: TCPSocket reads, writes, addresses, and half-close" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    var buf: [512]u8 = undefined;
+    // The client half-closes before the server reads, so `readlines` and a
+    // bare `read` see the end of the stream instead of blocking.
+    const source =
+        \\server = TCPServer.new("127.0.0.1", 0)
+        \\port = server.addr[1]
+        \\p server.addr[0]
+        \\client = TCPSocket.new("127.0.0.1", port.to_s)
+        \\conn = server.accept
+        \\puts conn.class == TCPSocket
+        \\puts client.peeraddr[1] == port
+        \\puts conn.peeraddr[1] == client.addr[1]
+        \\p conn.peeraddr[2]
+        \\puts client.write("ab")
+        \\client << "cd" << "\n"
+        \\client.print "e", "f\n"
+        \\client.send("line1\nline2\ntail", 0)
+        \\client.close_write
+        \\puts conn.read(3).inspect
+        \\puts conn.readpartial(3).inspect
+        \\puts conn.gets.inspect
+        \\puts conn.readlines.join("|").inspect
+        \\p conn.read
+        \\p conn.read(1)
+        \\p conn.recv(5)
+        \\puts conn.eof?
+        \\conn.puts ["x", "y"]
+        \\conn.shutdown
+        \\lines = []
+        \\client.each_line { |l| lines << l }
+        \\puts lines.join("|").inspect
+        \\client.close
+        \\conn.close
+        \\server.close
+        \\puts client.closed?
+        \\p client.inspect
+        \\
+    ;
+    try std.testing.expectEqualStrings(
+        \\"AF_INET"
+        \\true
+        \\true
+        \\true
+        \\"127.0.0.1"
+        \\2
+        \\"abc"
+        \\"d\ne"
+        \\"f\n"
+        \\"line1\n|line2\n|tail"
+        \\""
+        \\nil
+        \\""
+        \\true
+        \\"x\n|y\n"
+        \\true
+        \\"#<TCPSocket:(closed)>"
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: open and Socket.tcp blocks close the socket afterward" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\server = TCPServer.open(0)
+        \\port = server.addr[1]
+        \\kept = TCPSocket.open("127.0.0.1", port) do |s|
+        \\  s.write("one")
+        \\  s
+        \\end
+        \\puts kept.closed?
+        \\conn = server.accept
+        \\puts conn.read
+        \\conn.close
+        \\reply = Socket.tcp("127.0.0.1", port) do |s|
+        \\  s.puts "two"
+        \\  s.class == Socket
+        \\end
+        \\puts reply
+        \\conn = server.accept
+        \\print conn.gets
+        \\conn.close
+        \\closed_server = TCPServer.open("127.0.0.1", 0) { |srv| srv }
+        \\puts closed_server.closed?
+        \\server.close
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("true\none\ntrue\ntwo\ntrue\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: UDPSocket bind, send, recv, recvfrom, and connect" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\server = UDPSocket.new
+        \\puts server.bind("127.0.0.1", 0)
+        \\port = server.addr[1]
+        \\client = UDPSocket.new(Socket::AF_INET)
+        \\puts client.send("ping", 0, "127.0.0.1", port)
+        \\got = server.recvfrom(16)
+        \\puts got[0]
+        \\sender = got[1]
+        \\p sender[0]
+        \\p sender[2]
+        \\puts sender[1] == client.addr[1]
+        \\server.connect("127.0.0.1", sender[1])
+        \\puts server.peeraddr[1] == client.addr[1]
+        \\server.send("pong!", 0)
+        \\puts client.recv(4)
+        \\client.close
+        \\server.close
+        \\puts client.closed?
+        \\
+    ;
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "0\n4\nping\n\"AF_INET\"\n\"127.0.0.1\"\ntrue\ntrue\npong\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: require \"socket\", the class hierarchy, and Socket constants" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts require("socket")
+        \\puts TCPServer.superclass == TCPSocket
+        \\puts TCPSocket.superclass == IPSocket
+        \\puts UDPSocket.superclass == IPSocket
+        \\puts IPSocket.superclass == BasicSocket
+        \\puts Socket.superclass == BasicSocket
+        \\puts BasicSocket.superclass == IO
+        \\puts Socket::AF_INET
+        \\puts Socket::AF_INET6
+        \\puts Socket::SOCK_STREAM
+        \\puts Socket::SOCK_DGRAM
+        \\puts Socket.gethostname.size > 0
+        \\puts Socket.getaddress("localhost")
+        \\
+    ;
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n2\n10\n1\n2\ntrue\n127.0.0.1\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: socket failures raise Errno::ECONNREFUSED, SocketError, and IOError" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const Case = struct { body: []const u8, class_name: []const u8, message_prefix: []const u8 };
+    const cases = [_]Case{
+        // A port that was just released has nothing listening on it.
+        .{ .body = "s = TCPServer.new(\"127.0.0.1\", 0)\nport = s.addr[1]\ns.close\nTCPSocket.new(\"127.0.0.1\", port)\n", .class_name = "Errno::ECONNREFUSED", .message_prefix = "Connection refused - connect(2) for \"127.0.0.1\" port " },
+        .{ .body = "TCPSocket.new(\"not a host!\", 80)\n", .class_name = "SocketError", .message_prefix = "getaddrinfo: " },
+        .{ .body = "s = TCPServer.new(\"127.0.0.1\", 0)\ns.close\ns.accept\n", .class_name = "IOError", .message_prefix = "closed stream" },
+        .{ .body = "s = TCPServer.new(\"127.0.0.1\", 0)\nc = TCPSocket.new(\"127.0.0.1\", s.addr[1])\nc.close\nc.write(\"x\")\n", .class_name = "IOError", .message_prefix = "closed stream" },
+        .{ .body = "s = TCPServer.new(\"127.0.0.1\", 0)\nc = TCPSocket.new(\"127.0.0.1\", s.addr[1])\nc.close_write\ns.accept.readpartial(1)\n", .class_name = "EOFError", .message_prefix = "end of file reached" },
+        .{ .body = "UDPSocket.new.send(\"x\", 0)\n", .class_name = "Errno::EDESTADDRREQ", .message_prefix = "Destination address required" },
+    };
+    for (cases) |case| {
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena, case.body, &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings(case.class_name, exc.class.name);
+        try std.testing.expect(std.mem.startsWith(u8, exc.ivars.get("@message").?.string, case.message_prefix));
+    }
 }

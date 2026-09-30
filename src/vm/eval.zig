@@ -25,6 +25,7 @@ const string = @import("string.zig");
 const kernel = @import("kernel.zig");
 const file = @import("file.zig");
 const dirs = @import("dir.zig");
+const sockets = @import("socket.zig");
 const env_mod = @import("env.zig");
 
 const Value = value.Value;
@@ -191,6 +192,11 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
             // `file << obj` writes `obj.to_s` and evaluates to the file.
             if (left == .object and isFileObject(env, left.object)) {
                 try fileWrite(left.object, try valueToS(right, allocator), env, allocator);
+                break :blk left;
+            }
+            // `socket << obj` likewise writes to the peer.
+            if (left == .object and isStreamSocket(env, left.object)) {
+                try socketWrite(left.object, try valueToS(right, allocator), env, allocator);
                 break :blk left;
             }
             if (left == .string) {
@@ -2486,8 +2492,650 @@ fn unlinkTempfile(object: *value.Object, path: []const u8, env: *Environment, al
     try specialIvar(object, allocator, "unlinked", .{ .boolean = true });
 }
 
+//------------------------------------------------------------------------------
+// Sockets: BasicSocket, IPSocket, TCPSocket, TCPServer, UDPSocket, Socket
+//
+// More lazily-created builtin pseudo-classes (see `getBuiltinClass`), in
+// Ruby's hierarchy: `BasicSocket < IO`, `IPSocket < BasicSocket`,
+// `TCPSocket`/`UDPSocket < IPSocket`, `TCPServer < TCPSocket`, and
+// `Socket < BasicSocket`. A socket is a special object whose ivars hold its
+// OS handle (`fd`), whether it's `closed`, and the peer it's connected to.
+// A stream socket (`TCPSocket`, or a `Socket` from `Socket.tcp`) also
+// buffers bytes read past a line end in `rbuf` and records in `eof` that
+// the peer has closed its end. The evaluator is single-threaded, so every
+// read, `accept`, and `recv` blocks until it can complete. The socket calls
+// themselves live in `socket.zig`.
+//------------------------------------------------------------------------------
+
+/// How many bytes one blocking read of a stream socket asks for.
+const socket_read_chunk = 4096;
+
+/// Raise the Ruby exception (`Errno::ECONNREFUSED`, `SocketError`, ...) for
+/// a networking failure during `syscall` (`"connect(2)"`, ...) on `host`
+/// and `port`.
+fn socketError(env: *Environment, allocator: std.mem.Allocator, err: anyerror, syscall: []const u8, host: []const u8, port: u16) EvalError {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    const errno = sockets.errnoFor(err);
+    if (std.mem.eql(u8, errno.class_name, "SocketError")) return raiseNamed(env, allocator, errno.class_name, errno.message, null);
+    const detail = std.fmt.allocPrint(allocator, "{s} for \"{s}\" port {d}", .{ syscall, host, port }) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, errno.class_name, errno.message, detail);
+}
+
+/// Raise for a failed read or write on an already-open socket.
+fn socketIoError(env: *Environment, allocator: std.mem.Allocator, err: anyerror) EvalError {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    const errno = sockets.errnoFor(err);
+    return raiseNamed(env, allocator, errno.class_name, errno.message, null);
+}
+
+/// A port argument: an Integer or a numeric String (`"8080"`).
+fn portArg(val: Value) EvalError!u16 {
+    const port: i64 = switch (val) {
+        .integer => |i| i,
+        .string => |s| std.fmt.parseInt(i64, s, 10) catch return error.ArgumentError,
+        else => return error.TypeMismatch,
+    };
+    return std.math.cast(u16, port) orelse error.ArgumentError;
+}
+
+/// A host argument: a String, or `nil` for `default`.
+fn hostArg(val: Value, default: []const u8) EvalError![]const u8 {
+    return switch (val) {
+        .string => |s| s,
+        .nil => default,
+        else => error.TypeMismatch,
+    };
+}
+
+/// An address-family argument (`Socket::AF_INET`, `:INET6`, `"AF_INET"`).
+fn familyArg(val: Value) EvalError!sockets.Family {
+    switch (val) {
+        .integer => |i| return sockets.Family.fromConstant(i) orelse error.ArgumentError,
+        .string, .symbol => {
+            const name = if (val == .string) val.string else val.symbol;
+            const bare = if (std.mem.startsWith(u8, name, "AF_")) name[3..] else name;
+            if (std.mem.eql(u8, bare, "INET")) return .ip4;
+            if (std.mem.eql(u8, bare, "INET6")) return .ip6;
+            return error.ArgumentError;
+        },
+        else => return error.TypeMismatch,
+    }
+}
+
+fn resolveHost(env: *Environment, allocator: std.mem.Allocator, host: []const u8, port: u16, family: ?sockets.Family) EvalError!sockets.IpAddress {
+    return sockets.resolve(fileIo(env), host, port, family) catch |err| socketError(env, allocator, err, "getaddrinfo(3)", host, port);
+}
+
+/// `[family, port, host, host]`, the shape of Ruby's `IPSocket#addr` and
+/// `#peeraddr` (and `recvfrom`'s sender) with reverse lookup disabled.
+fn addressArray(allocator: std.mem.Allocator, address: sockets.IpAddress) EvalError!Value {
+    const host = sockets.hostString(allocator, address) catch return error.OutOfMemory;
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    const items = [_]Value{
+        .{ .string = sockets.familyOf(address).rubyName() },
+        .{ .integer = address.getPort() },
+        .{ .string = host },
+        .{ .string = host },
+    };
+    for (items) |item| list.append(allocator, item) catch return error.OutOfMemory;
+    return .{ .array = list };
+}
+
+/// Store `address` in `object`'s `peer_*` ivars, which back `peeraddr`.
+fn setSocketPeer(object: *value.Object, allocator: std.mem.Allocator, address: sockets.IpAddress) EvalError!void {
+    const host = sockets.hostString(allocator, address) catch return error.OutOfMemory;
+    try specialIvar(object, allocator, "peer_host", .{ .string = host });
+    try specialIvar(object, allocator, "peer_port", .{ .integer = address.getPort() });
+    try specialIvar(object, allocator, "peer_family", .{ .string = sockets.familyOf(address).rubyName() });
+}
+
+fn socketPeer(object: *value.Object) ?sockets.IpAddress {
+    const host = object.ivars.get("peer_host") orelse return null;
+    const port: u16 = @intCast((object.ivars.get("peer_port") orelse return null).integer);
+    return sockets.literalAddress(host.string, port, null);
+}
+
+/// A new socket object of builtin class `class_name` around `handle`
+/// (`null` for a `UDPSocket` not yet bound to a port).
+fn socketObject(env: *Environment, allocator: std.mem.Allocator, class_name: []const u8, handle: ?sockets.Handle) EvalError!*value.Object {
+    const object = try specialObject(env.root(), allocator, class_name);
+    try specialIvar(object, allocator, "fd", if (handle) |h| .{ .integer = h } else .{ .nil = {} });
+    try specialIvar(object, allocator, "closed", .{ .boolean = false });
+    try specialIvar(object, allocator, "rbuf", .{ .string = "" });
+    try specialIvar(object, allocator, "eof", .{ .boolean = false });
+    return object;
+}
+
+/// Connect a new stream socket of class `class_name` (`TCPSocket` or
+/// `Socket`) to `host`/`port`.
+fn connectSocketObject(env: *Environment, allocator: std.mem.Allocator, class_name: []const u8, host: []const u8, port: u16) EvalError!*value.Object {
+    const address = try resolveHost(env, allocator, host, port, null);
+    const socket = sockets.connect(fileIo(env), address) catch |err| return socketError(env, allocator, err, "connect(2)", host, port);
+    const object = try socketObject(env, allocator, class_name, socket.handle);
+    try setSocketPeer(object, allocator, address);
+    return object;
+}
+
+fn socketHandle(object: *value.Object) ?sockets.Handle {
+    const fd = object.ivars.get("fd") orelse return null;
+    return if (fd == .integer) @intCast(fd.integer) else null;
+}
+
+fn closeSocketObject(env: *Environment, allocator: std.mem.Allocator, object: *value.Object) EvalError!void {
+    if ((try specialGet(object, "closed")).boolean) return;
+    if (socketHandle(object)) |handle| sockets.close(fileIo(env), handle);
+    try specialIvar(object, allocator, "closed", .{ .boolean = true });
+}
+
+/// Run `block` with `object`, closing the socket once it finishes (however
+/// it exits) and returning the block's value — the block form of
+/// `TCPSocket.open`/`TCPServer.open`/`UDPSocket.open`/`Socket.tcp`.
+fn withSocketBlock(object: *value.Object, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const b = block orelse return .{ .object = object };
+    defer closeSocketObject(env, allocator, object) catch {};
+    return invokeClosureValues(b, &.{.{ .object = object }}, allocator, writer);
+}
+
+/// Whether `object` is a connected stream socket: a `TCPSocket` or a
+/// `Socket` (from `Socket.tcp`).
+fn isStreamSocket(env: *Environment, object: *value.Object) bool {
+    return isBuiltinClass(env, object.class, "TCPSocket") or isBuiltinClass(env, object.class, "Socket");
+}
+
+/// Block for one more chunk from the peer into the stream socket's read
+/// buffer; returns `false` (and records `eof`) once the peer has closed.
+fn fillSocketBuffer(object: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!bool {
+    if ((try specialGet(object, "eof")).boolean) return false;
+    var chunk: [socket_read_chunk]u8 = undefined;
+    const n = sockets.read(fileIo(env), socketHandle(object).?, &chunk) catch |err| return socketIoError(env, allocator, err);
+    if (n == 0) {
+        try specialIvar(object, allocator, "eof", .{ .boolean = true });
+        return false;
+    }
+    const rbuf = (try specialGet(object, "rbuf")).string;
+    const joined = std.mem.concat(allocator, u8, &.{ rbuf, chunk[0..n] }) catch return error.OutOfMemory;
+    try specialIvar(object, allocator, "rbuf", .{ .string = joined });
+    return true;
+}
+
+/// Remove and return the first `len` buffered bytes.
+fn takeSocketBuffer(object: *value.Object, allocator: std.mem.Allocator, len: usize) EvalError![]const u8 {
+    const rbuf = (try specialGet(object, "rbuf")).string;
+    const k = @min(len, rbuf.len);
+    try specialIvar(object, allocator, "rbuf", .{ .string = rbuf[k..] });
+    return rbuf[0..k];
+}
+
+/// The next line from a stream socket (keeping its `"\n"`), or `null` once
+/// the peer has closed and nothing is left.
+fn socketReadLine(object: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!?[]const u8 {
+    while (true) {
+        const rbuf = (try specialGet(object, "rbuf")).string;
+        if (std.mem.indexOfScalar(u8, rbuf, '\n')) |i| return try takeSocketBuffer(object, allocator, i + 1);
+        if (!try fillSocketBuffer(object, env, allocator)) break;
+    }
+    const rest = (try specialGet(object, "rbuf")).string;
+    if (rest.len == 0) return null;
+    return try takeSocketBuffer(object, allocator, rest.len);
+}
+
+fn socketWrite(object: *value.Object, bytes: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if ((try specialGet(object, "closed")).boolean) return raiseNamed(env, allocator, "IOError", "closed stream", null);
+    sockets.writeAll(fileIo(env), socketHandle(object).?, bytes) catch |err| return socketIoError(env, allocator, err);
+}
+
+/// A non-negative byte count argument (`read(n)`, `recv(maxlen)`).
+fn lengthArg(val: Value) EvalError!usize {
+    const length = try expectInteger(val);
+    if (length < 0) return error.ArgumentError;
+    return @intCast(length);
+}
+
+fn socketInspect(object: *value.Object, allocator: std.mem.Allocator) EvalError!Value {
+    const class_name = object.class.name;
+    if ((try specialGet(object, "closed")).boolean or socketHandle(object) == null) {
+        return .{ .string = std.fmt.allocPrint(allocator, "#<{s}:(closed)>", .{class_name}) catch return error.OutOfMemory };
+    }
+    const handle = socketHandle(object).?;
+    const local = sockets.localAddress(handle) catch
+        return .{ .string = std.fmt.allocPrint(allocator, "#<{s}:fd {d}>", .{ class_name, handle }) catch return error.OutOfMemory };
+    const host = sockets.hostString(allocator, local) catch return error.OutOfMemory;
+    return .{ .string = std.fmt.allocPrint(allocator, "#<{s}:fd {d}, {s}, {s}, {d}>", .{ class_name, handle, sockets.familyOf(local).rubyName(), host, local.getPort() }) catch return error.OutOfMemory };
+}
+
+const SocketClassMethod = enum {
+    tcp,
+    gethostname,
+    getaddress,
+    AF_INET,
+    AF_INET6,
+    PF_INET,
+    PF_INET6,
+    SOCK_STREAM,
+    SOCK_DGRAM,
+    IPPROTO_TCP,
+    IPPROTO_UDP,
+};
+
+/// Dispatch a class method on one of the builtin socket classes
+/// (`TCPSocket.new`, `TCPServer.open`, `Socket.tcp`, `Socket::AF_INET`, ...);
+/// `null` for any other class or method name.
+fn evalSocketClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const is_socket = isBuiltinClass(env, class_obj, "Socket");
+    const is_new = std.mem.eql(u8, n.method, "new") or std.mem.eql(u8, n.method, "open");
+    const class_name: []const u8 = if (isBuiltinClass(env, class_obj, "TCPSocket"))
+        "TCPSocket"
+    else if (isBuiltinClass(env, class_obj, "TCPServer"))
+        "TCPServer"
+    else if (isBuiltinClass(env, class_obj, "UDPSocket"))
+        "UDPSocket"
+    else if (is_socket)
+        "Socket"
+    else
+        return null;
+    if (is_socket) {
+        const method = std.meta.stringToEnum(SocketClassMethod, n.method) orelse return null;
+        return try evalSocketModuleCall(method, n, block, env, allocator, writer);
+    }
+    if (!is_new) return null;
+    const open_block = if (std.mem.eql(u8, n.method, "open")) block else null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const io = fileIo(env);
+
+    if (std.mem.eql(u8, class_name, "TCPSocket")) {
+        // `TCPSocket.new(host, port)`; local host/port arguments are ignored.
+        try expectArity(args, 2, 4);
+        const object = try connectSocketObject(env, allocator, "TCPSocket", try hostArg(args[0], "localhost"), try portArg(args[1]));
+        return try withSocketBlock(object, open_block, env, allocator, writer);
+    }
+    if (std.mem.eql(u8, class_name, "TCPServer")) {
+        // `TCPServer.new([host,] port)`: port `0` picks a free port.
+        try expectArity(args, 1, 2);
+        const host = if (args.len == 2) try hostArg(args[0], "") else "";
+        const port = try portArg(args[args.len - 1]);
+        const address = try resolveHost(env, allocator, host, port, null);
+        const socket = sockets.listen(io, address, 128) catch |err| return socketError(env, allocator, err, "bind(2)", host, port);
+        const object = try socketObject(env, allocator, "TCPServer", socket.handle);
+        return try withSocketBlock(object, open_block, env, allocator, writer);
+    }
+    // `UDPSocket.new(family = Socket::AF_INET)`: the socket is created when
+    // it is bound, connected, or first sends.
+    try expectArity(args, 0, 1);
+    const family = if (args.len == 1) try familyArg(args[0]) else .ip4;
+    const object = try socketObject(env, allocator, "UDPSocket", null);
+    try specialIvar(object, allocator, "family", .{ .integer = if (family == .ip4) sockets.af_inet else sockets.af_inet6 });
+    return try withSocketBlock(object, open_block, env, allocator, writer);
+}
+
+fn evalSocketModuleCall(method: SocketClassMethod, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .AF_INET, .PF_INET, .AF_INET6, .PF_INET6, .SOCK_STREAM, .SOCK_DGRAM, .IPPROTO_TCP, .IPPROTO_UDP => {
+            try expectArity(args, 0, 0);
+            return .{ .integer = switch (method) {
+                .AF_INET, .PF_INET => sockets.af_inet,
+                .AF_INET6, .PF_INET6 => sockets.af_inet6,
+                .SOCK_STREAM => sockets.sock_stream,
+                .SOCK_DGRAM => sockets.sock_dgram,
+                .IPPROTO_TCP => sockets.ipproto_tcp,
+                else => sockets.ipproto_udp,
+            } };
+        },
+        .tcp => {
+            // `Socket.tcp(host, port) { |sock| ... }`
+            try expectArity(args, 2, 4);
+            const object = try connectSocketObject(env, allocator, "Socket", try hostArg(args[0], "localhost"), try portArg(args[1]));
+            return try withSocketBlock(object, block, env, allocator, writer);
+        },
+        .gethostname => {
+            try expectArity(args, 0, 0);
+            var buffer: [std.posix.HOST_NAME_MAX]u8 = undefined;
+            const name = sockets.hostname(&buffer) catch |err| return socketIoError(env, allocator, err);
+            return .{ .string = allocator.dupe(u8, name) catch return error.OutOfMemory };
+        },
+        .getaddress => {
+            // `IPSocket.getaddress(host)`-style: the numeric address of `host`.
+            try expectArity(args, 1, 1);
+            const host = try hostArg(args[0], "localhost");
+            const address = try resolveHost(env, allocator, host, 0, null);
+            return .{ .string = sockets.hostString(allocator, address) catch return error.OutOfMemory };
+        },
+    }
+}
+
+const SocketMethod = enum {
+    // Every socket.
+    close,
+    @"closed?",
+    inspect,
+    fileno,
+    to_i,
+    addr,
+    // Stream sockets (`TCPSocket`, `Socket`).
+    read,
+    readpartial,
+    recv,
+    gets,
+    readline,
+    readlines,
+    each_line,
+    each,
+    write,
+    print,
+    puts,
+    @"<<",
+    send,
+    @"eof?",
+    eof,
+    close_read,
+    close_write,
+    shutdown,
+    peeraddr,
+    flush,
+    sync,
+    @"sync=",
+    // `TCPServer`.
+    accept,
+    listen,
+    // `UDPSocket`.
+    bind,
+    connect,
+    recvfrom,
+};
+
+/// Dispatch an instance method on a `TCPSocket`, `TCPServer`, `UDPSocket`,
+/// or `Socket`; `null` for any other object or method name, so generic
+/// object builtins (`class`, `is_a?`, ...) still apply.
+fn evalSocketObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const is_server = isBuiltinClass(env, object.class, "TCPServer");
+    const is_udp = isBuiltinClass(env, object.class, "UDPSocket");
+    if (!is_server and !is_udp and !isStreamSocket(env, object)) return null;
+    const method = std.meta.stringToEnum(SocketMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const io = fileIo(env);
+    const closed = (try specialGet(object, "closed")).boolean;
+
+    // Methods that remain valid on a closed socket.
+    switch (method) {
+        .@"closed?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = closed };
+        },
+        .close => {
+            try expectArity(args, 0, 0);
+            try closeSocketObject(env, allocator, object);
+            return .{ .nil = {} };
+        },
+        .inspect => {
+            try expectArity(args, 0, 0);
+            return try socketInspect(object, allocator);
+        },
+        else => {},
+    }
+    if (closed) return raiseNamed(env, allocator, "IOError", "closed stream", null);
+
+    if (is_server) return try evalServerCall(object, method, args, env, allocator);
+    if (is_udp) return try evalUdpCall(object, method, args, env, allocator);
+
+    const handle = socketHandle(object).?;
+    switch (method) {
+        .fileno, .to_i => {
+            try expectArity(args, 0, 0);
+            return .{ .integer = handle };
+        },
+        .addr => {
+            try expectArity(args, 0, 1);
+            const local = sockets.localAddress(handle) catch |err| return socketIoError(env, allocator, err);
+            return try addressArray(allocator, local);
+        },
+        .peeraddr => {
+            try expectArity(args, 0, 1);
+            const peer = socketPeer(object) orelse return socketIoError(env, allocator, error.SocketUnconnected);
+            return try addressArray(allocator, peer);
+        },
+        .read => {
+            // `read` reads until the peer closes; `read(n)` until `n` bytes
+            // (or the peer closes), and is `nil` at end of stream.
+            try expectArity(args, 0, 1);
+            const limit: ?usize = if (args.len == 1 and args[0] != .nil) try lengthArg(args[0]) else null;
+            while (true) {
+                const buffered = (try specialGet(object, "rbuf")).string.len;
+                if (limit) |l| if (buffered >= l) break;
+                if (!try fillSocketBuffer(object, env, allocator)) break;
+            }
+            const rbuf = (try specialGet(object, "rbuf")).string;
+            if (limit) |l| if (l > 0 and rbuf.len == 0) return .{ .nil = {} };
+            return .{ .string = try takeSocketBuffer(object, allocator, limit orelse rbuf.len) };
+        },
+        .readpartial, .recv => {
+            // Up to `maxlen` bytes, blocking only when nothing is buffered.
+            // At end of stream `recv` is `""` and `readpartial` raises.
+            try expectArity(args, 1, 2);
+            const maxlen = try lengthArg(args[0]);
+            if ((try specialGet(object, "rbuf")).string.len == 0) _ = try fillSocketBuffer(object, env, allocator);
+            const chunk = try takeSocketBuffer(object, allocator, maxlen);
+            if (chunk.len == 0 and maxlen > 0 and method == .readpartial) return raiseNamed(env, allocator, "EOFError", "end of file reached", null);
+            return .{ .string = chunk };
+        },
+        .gets, .readline => {
+            try expectArity(args, 0, 0);
+            const line = try socketReadLine(object, env, allocator);
+            const l = line orelse return if (method == .gets) .{ .nil = {} } else raiseNamed(env, allocator, "EOFError", "end of file reached", null);
+            return .{ .string = l };
+        },
+        .readlines, .each_line, .each => {
+            try expectArity(args, 0, 0);
+            const b = if (method == .readlines) null else block orelse return error.NoBlockGiven;
+            const lines = array.create(allocator) catch return error.OutOfMemory;
+            while (try socketReadLine(object, env, allocator)) |line| {
+                if (b) |closure| {
+                    _ = try invokeClosureValues(closure, &.{.{ .string = line }}, allocator, writer);
+                } else {
+                    lines.append(allocator, .{ .string = line }) catch return error.OutOfMemory;
+                }
+            }
+            return if (b == null) .{ .array = lines } else .{ .object = object };
+        },
+        .write, .print, .puts, .@"<<", .send => {
+            if (method == .@"<<") try expectArity(args, 1, 1);
+            // `send(mesg, flags)`; flags are accepted and ignored.
+            if (method == .send) try expectArity(args, 1, 2);
+            const parts = if (method == .send) args[0..1] else args;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
+            if (method == .puts) {
+                if (parts.len == 0) out.append(allocator, '\n') catch return error.OutOfMemory;
+                for (parts) |arg| try appendPutsLine(&out, arg, allocator);
+            } else {
+                for (parts) |arg| out.appendSlice(allocator, try valueToS(arg, allocator)) catch return error.OutOfMemory;
+            }
+            try socketWrite(object, out.items, env, allocator);
+            return switch (method) {
+                .write, .send => .{ .integer = @intCast(out.items.len) },
+                .@"<<" => .{ .object = object },
+                else => .{ .nil = {} },
+            };
+        },
+        .@"eof?", .eof => {
+            // Blocks until data arrives or the peer closes.
+            try expectArity(args, 0, 0);
+            if ((try specialGet(object, "rbuf")).string.len > 0) return .{ .boolean = false };
+            return .{ .boolean = !try fillSocketBuffer(object, env, allocator) };
+        },
+        .close_read, .close_write, .shutdown => {
+            // `shutdown(how = :RDWR)`, with `how` a symbol or `0`/`1`/`2`.
+            try expectArity(args, 0, if (method == .shutdown) 1 else 0);
+            const how: std.Io.net.ShutdownHow = switch (method) {
+                .close_read => .recv,
+                .close_write => .send,
+                else => if (args.len == 0) .both else switch (args[0]) {
+                    .integer => |i| switch (i) {
+                        0 => .recv,
+                        1 => .send,
+                        2 => .both,
+                        else => return error.ArgumentError,
+                    },
+                    .symbol, .string => blk: {
+                        const s = if (args[0] == .symbol) args[0].symbol else args[0].string;
+                        const bare = if (std.mem.startsWith(u8, s, "SHUT_")) s[5..] else s;
+                        if (std.mem.eql(u8, bare, "RD")) break :blk .recv;
+                        if (std.mem.eql(u8, bare, "WR")) break :blk .send;
+                        if (std.mem.eql(u8, bare, "RDWR")) break :blk .both;
+                        return error.ArgumentError;
+                    },
+                    else => return error.TypeMismatch,
+                },
+            };
+            sockets.shutdown(io, handle, how) catch |err| return socketIoError(env, allocator, err);
+            return if (method == .shutdown) .{ .integer = 0 } else .{ .nil = {} };
+        },
+        .flush => {
+            // Writes are unbuffered.
+            try expectArity(args, 0, 0);
+            return .{ .object = object };
+        },
+        .sync => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = true };
+        },
+        .@"sync=" => {
+            try expectArity(args, 1, 1);
+            return args[0];
+        },
+        else => return null,
+    }
+}
+
+/// A `TCPServer` instance method.
+fn evalServerCall(object: *value.Object, method: SocketMethod, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
+    const handle = socketHandle(object).?;
+    switch (method) {
+        .fileno, .to_i => {
+            try expectArity(args, 0, 0);
+            return .{ .integer = handle };
+        },
+        .addr => {
+            try expectArity(args, 0, 1);
+            const local = sockets.localAddress(handle) catch |err| return socketIoError(env, allocator, err);
+            return try addressArray(allocator, local);
+        },
+        .accept => {
+            // Blocks until a client connects; returns a `TCPSocket`.
+            try expectArity(args, 0, 0);
+            const socket = sockets.accept(fileIo(env), handle) catch |err| return socketIoError(env, allocator, err);
+            const client = try socketObject(env, allocator, "TCPSocket", socket.handle);
+            try setSocketPeer(client, allocator, socket.address);
+            return .{ .object = client };
+        },
+        .listen => {
+            // The backlog is fixed when the server is created.
+            try expectArity(args, 1, 1);
+            _ = try expectInteger(args[0]);
+            return .{ .integer = 0 };
+        },
+        else => return null,
+    }
+}
+
+/// The handle of a `UDPSocket`, first binding it to an ephemeral port on
+/// the wildcard address when it has no socket yet (as the OS does for an
+/// unbound socket's first `send`).
+fn udpHandle(object: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!sockets.Handle {
+    if (socketHandle(object)) |handle| return handle;
+    const family = sockets.Family.fromConstant((try specialGet(object, "family")).integer).?;
+    const socket = sockets.bindUdp(fileIo(env), sockets.unspecified(family, 0)) catch |err| return socketIoError(env, allocator, err);
+    try specialIvar(object, allocator, "fd", .{ .integer = socket.handle });
+    return socket.handle;
+}
+
+/// A `UDPSocket` instance method.
+fn evalUdpCall(object: *value.Object, method: SocketMethod, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
+    const io = fileIo(env);
+    const family = sockets.Family.fromConstant((try specialGet(object, "family")).integer).?;
+    switch (method) {
+        .fileno, .to_i => {
+            try expectArity(args, 0, 0);
+            return .{ .integer = try udpHandle(object, env, allocator) };
+        },
+        .bind => {
+            // `bind(host, port)`: port `0` picks a free port.
+            try expectArity(args, 2, 2);
+            if (socketHandle(object) != null) return raiseNamed(env, allocator, "Errno::EINVAL", "Invalid argument", "bind(2)");
+            const host = try hostArg(args[0], "");
+            const port = try portArg(args[1]);
+            const address = try resolveHost(env, allocator, host, port, family);
+            const socket = sockets.bindUdp(io, address) catch |err| return socketError(env, allocator, err, "bind(2)", host, port);
+            try specialIvar(object, allocator, "fd", .{ .integer = socket.handle });
+            return .{ .integer = 0 };
+        },
+        .connect => {
+            // `connect(host, port)` sets the default destination for `send`
+            // and makes `peeraddr` available.
+            try expectArity(args, 2, 2);
+            const host = try hostArg(args[0], "localhost");
+            const port = try portArg(args[1]);
+            const address = try resolveHost(env, allocator, host, port, family);
+            _ = try udpHandle(object, env, allocator);
+            try setSocketPeer(object, allocator, address);
+            return .{ .integer = 0 };
+        },
+        .send => {
+            // `send(mesg, flags)` to the connected peer, or
+            // `send(mesg, flags, host, port)`.
+            try expectArity(args, 2, 4);
+            if (args.len == 3) return error.ArgumentError;
+            const data = try valueToS(args[0], allocator);
+            _ = try expectInteger(args[1]);
+            var host: []const u8 = undefined;
+            var port: u16 = undefined;
+            const dest = if (args.len == 4) blk: {
+                host = try hostArg(args[2], "localhost");
+                port = try portArg(args[3]);
+                break :blk try resolveHost(env, allocator, host, port, family);
+            } else socketPeer(object) orelse return raiseNamed(env, allocator, "Errno::EDESTADDRREQ", "Destination address required", null);
+            if (args.len != 4) {
+                host = (try specialGet(object, "peer_host")).string;
+                port = dest.getPort();
+            }
+            const handle = try udpHandle(object, env, allocator);
+            sockets.sendTo(io, handle, dest, data) catch |err| return socketError(env, allocator, err, "sendto(2)", host, port);
+            return .{ .integer = @intCast(data.len) };
+        },
+        .recv, .recvfrom => {
+            // One datagram, truncated to `maxlen` bytes; `recvfrom` also
+            // returns the sender as `[family, port, host, host]`.
+            try expectArity(args, 1, 2);
+            const maxlen = try lengthArg(args[0]);
+            const handle = try udpHandle(object, env, allocator);
+            const buffer = allocator.alloc(u8, @max(maxlen, 1)) catch return error.OutOfMemory;
+            const datagram = sockets.receive(io, handle, buffer) catch |err| return socketIoError(env, allocator, err);
+            const data: Value = .{ .string = datagram.data[0..@min(datagram.data.len, maxlen)] };
+            if (method == .recv) return data;
+            const pair = array.create(allocator) catch return error.OutOfMemory;
+            pair.append(allocator, data) catch return error.OutOfMemory;
+            pair.append(allocator, try addressArray(allocator, datagram.from)) catch return error.OutOfMemory;
+            return .{ .array = pair };
+        },
+        .addr => {
+            try expectArity(args, 0, 1);
+            const handle = socketHandle(object) orelse return try addressArray(allocator, sockets.unspecified(family, 0));
+            const local = sockets.localAddress(handle) catch |err| return socketIoError(env, allocator, err);
+            return try addressArray(allocator, local);
+        },
+        .peeraddr => {
+            try expectArity(args, 0, 1);
+            const peer = socketPeer(object) orelse return socketIoError(env, allocator, error.SocketUnconnected);
+            return try addressArray(allocator, peer);
+        },
+        else => return null,
+    }
+}
+
 /// `Kernel#require` for the standard libraries whose classes are builtin
-/// here (`fileutils`, `pathname`, `tempfile`, `tmpdir`): a no-op returning
+/// here (`fileutils`, `pathname`, `socket`, `tempfile`, `tmpdir`): a no-op returning
 /// `true`. Any other feature raises `LoadError`, since there is no load
 /// path to search.
 fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -2498,7 +3146,7 @@ fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
         .string => |s| s,
         else => return error.TypeMismatch,
     };
-    const builtin_features = [_][]const u8{ "fileutils", "pathname", "tempfile", "tmpdir" };
+    const builtin_features = [_][]const u8{ "fileutils", "pathname", "socket", "tempfile", "tmpdir" };
     for (builtin_features) |builtin_feature| {
         if (std.mem.eql(u8, feature, builtin_feature)) return .{ .boolean = true };
     }
@@ -2523,6 +3171,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
     switch (receiver) {
         .class => |class_obj| {
             if (try evalFileLikeClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalSocketClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
@@ -2544,6 +3193,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
         },
         .object => |obj| {
             if (try evalFileLikeObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalSocketObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericObject(obj, n, env, allocator, writer)) |result| return result;
             if (findMethod(obj.class, n.method)) |func| {
                 return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
@@ -2901,6 +3551,14 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "Numeric");
     } else if (std.mem.eql(u8, name, "File")) {
         c.superclass = try getBuiltinClass(root, allocator, "IO");
+    } else if (std.mem.eql(u8, name, "BasicSocket")) {
+        c.superclass = try getBuiltinClass(root, allocator, "IO");
+    } else if (std.mem.eql(u8, name, "IPSocket") or std.mem.eql(u8, name, "Socket")) {
+        c.superclass = try getBuiltinClass(root, allocator, "BasicSocket");
+    } else if (std.mem.eql(u8, name, "TCPSocket") or std.mem.eql(u8, name, "UDPSocket")) {
+        c.superclass = try getBuiltinClass(root, allocator, "IPSocket");
+    } else if (std.mem.eql(u8, name, "TCPServer")) {
+        c.superclass = try getBuiltinClass(root, allocator, "TCPSocket");
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
         c.is_module = true;
@@ -2923,7 +3581,8 @@ fn isBuiltinClassName(name: []const u8) bool {
         "NilClass", "Array", "Hash",   "Class",  "Module", "Proc",
         "Builtin", "Random", "Complex", "Rational", "IO",
         "File", "Dir", "FileTest", "FileUtils", "Pathname",
-        "Tempfile",
+        "Tempfile", "BasicSocket", "IPSocket", "TCPSocket", "TCPServer",
+        "UDPSocket", "Socket", "SocketError",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;

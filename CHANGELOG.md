@@ -79,6 +79,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `require` of `"fileutils"`, `"pathname"`, `"tempfile"`, and `"tmpdir"`
   (all builtin, so a no-op returning `true`); any other feature raises
   `LoadError`
+- Socket classes in Ruby's hierarchy (`BasicSocket < IO`, `IPSocket`,
+  `TCPSocket`, `TCPServer < TCPSocket`, `UDPSocket`, `Socket`), available
+  after the builtin `require "socket"` (see `src/vm/socket.zig` and the
+  e2e tests in `src/root.zig`):
+  - `TCPSocket.new`/`open(host, port)` with `read`, `read(n)`,
+    `readpartial`, `recv`, `gets`, `readline`, `readlines`, `each_line`,
+    `eof?`, `write`, `print`, `puts`, `<<`, `send`, `close_read`,
+    `close_write`, `shutdown`, `addr`, `peeraddr`, `fileno`, `close`,
+    `closed?`, and `inspect`
+  - `TCPServer.new`/`open([host,] port)` (port `0` picks a free port)
+    with `accept`, `addr`, `listen`, and `close`
+  - `UDPSocket.new(family = Socket::AF_INET)` with `bind`, `connect`,
+    `send(mesg, flags[, host, port])`, `recv`, `recvfrom`, `addr`, and
+    `peeraddr`
+  - `Socket.tcp(host, port)`, `Socket.gethostname`, `Socket.getaddress`,
+    and the `AF_INET`/`AF_INET6`/`SOCK_STREAM`/`SOCK_DGRAM`/`IPPROTO_*`
+    constants
+  - The `open` and `Socket.tcp` block forms close the socket afterward
+  - Network failures raise `Errno::ECONNREFUSED`, `Errno::EADDRINUSE`,
+    ..., `SocketError` for an unresolvable host, `EOFError` from
+    `readpartial`/`readline` at end of stream, and `IOError` on a closed
+    socket
 
 ### Changed
 - Renamed MethodCallNode to CallNode
