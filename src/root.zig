@@ -45,6 +45,9 @@ pub const uri = @import("vm/uri.zig");
 /// The HTTP client and response-class table backing Net::HTTP.
 pub const http = @import("vm/http.zig");
 
+/// Calendar math, time zones, and formatting backing the Time builtin.
+pub const time = @import("vm/time.zig");
+
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
 
@@ -4587,5 +4590,301 @@ test "e2e: Net::HTTP failures raise Errno, SocketError, IOError, ArgumentError, 
         const exc = environment.pending_exception.object;
         try std.testing.expectEqualStrings(case.class_name, exc.class.name);
         try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, arena, case.message, "PORT", port_text), exc.ivars.get("@message").?.string);
+    }
+}
+
+//------------------------------------------------------------------------------
+// Time & Date: Time
+//
+// Tests that depend on the local zone run with `TZ` set to a POSIX rule
+// (see `evalPrintedInZone`), so they don't depend on the machine's zone or
+// its zoneinfo database.
+//------------------------------------------------------------------------------
+
+/// `evalPrinted`, with the local zone given by `tz` (a `TZ` value).
+fn evalPrintedInZone(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const u8, buf: []u8, tz: []const u8) ![]const u8 {
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(arena, null);
+    defer environment.deinit();
+    environment.time_zone = tz;
+    var w: std.Io.Writer = .fixed(buf);
+    _ = try eval.eval(fola_ast, &environment, arena, &w);
+    return w.buffered();
+}
+
+test "acceptance: Time.now.year > 2025 is true" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\t = Time.now
+        \\puts t.year > 2025
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Time.new, Time.at, Time.utc, and the accessors" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts require("time")
+        \\t = Time.new(2026, 9, 30, 21, 9, 4.25, "+03:00")
+        \\puts t.year, t.month, t.mon, t.day, t.mday, t.hour, t.min, t.sec
+        \\puts t.usec, t.nsec, t.wday, t.yday
+        \\p t.zone
+        \\puts t.utc_offset, t.utc?, t.dst?, t.wednesday?, t.sunday?
+        \\puts t.to_i, t.to_f
+        \\puts t
+        \\p t
+        \\puts t.class == Time
+        \\u = Time.at(0).utc
+        \\p u
+        \\puts u.zone, u.gmt?, u.gmt_offset
+        \\p Time.at(1.5, in: "UTC")
+        \\p Time.at(1, 250, :millisecond, in: "-02:00")
+        \\puts Time.at(0, 7, :nsec, in: "Z").nsec
+        \\puts Time.at(t).to_i == t.to_i
+        \\p Time.utc(2000, "jan", 2, 3, 4, 5, 6)
+        \\p Time.gm(2000)
+        \\p Time.new(2000, 2, 30, 0, 0, 0, "Z")
+        \\p Time.new(2000, 1, 1, 24, 0, 0, in: "+09:00")
+        \\p Time.new("2026-09-30 12:00:00.5 -05:00")
+        \\p Time.new(2026, 1, 1, 0, 0, 0, 3600)
+        \\p t.to_a
+        \\
+    ;
+    var buf: [2048]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\2026
+        \\9
+        \\9
+        \\30
+        \\30
+        \\21
+        \\9
+        \\4
+        \\250000
+        \\250000000
+        \\3
+        \\273
+        \\nil
+        \\10800
+        \\false
+        \\false
+        \\true
+        \\false
+        \\1790791744
+        \\1790791744.25
+        \\2026-09-30 21:09:04 +0300
+        \\2026-09-30 21:09:04.25 +0300
+        \\true
+        \\1970-01-01 00:00:00 UTC
+        \\UTC
+        \\true
+        \\0
+        \\1970-01-01 00:00:01.5 UTC
+        \\1969-12-31 22:00:01.25 -0200
+        \\7
+        \\true
+        \\2000-01-02 03:04:05.000006 UTC
+        \\2000-01-01 00:00:00 UTC
+        \\2000-03-01 00:00:00 UTC
+        \\2000-01-02 00:00:00 +0900
+        \\2026-09-30 12:00:00.5 -0500
+        \\2026-01-01 00:00:00 +0100
+        \\[4, 9, 21, 30, 9, 2026, 3, 273, false, nil]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Time#strftime, iso8601, and the other formats" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\t = Time.new(2026, 1, 4, 7, 5, 9.123456789, "-05:00")
+        \\puts t.strftime("%Y-%m-%d %H:%M:%S %z")
+        \\puts t.strftime("%a %A %b %B %-d %e %j %I %l %p %P")
+        \\puts t.strftime("%F %T %D %R %r %c")
+        \\puts t.strftime("%L %N %3N %6N %s %u %w %U %W %G-W%V")
+        \\puts t.strftime("%:z %::z [%Z] %^a %10B|%-10B| 100%%")
+        \\puts t.iso8601, t.xmlschema(3)
+        \\puts t.ctime, t.asctime
+        \\puts t.httpdate
+        \\puts t.rfc2822
+        \\u = Time.utc(2026, 9, 30, 12)
+        \\puts u.iso8601, u.rfc2822, u.strftime("%Z %z")
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\2026-01-04 07:05:09 -0500
+        \\Sun Sunday Jan January 4  4 004 07  7 AM am
+        \\2026-01-04 07:05:09 01/04/26 07:05 07:05:09 AM Sun Jan  4 07:05:09 2026
+        \\123 123456789 123 123456 1767528309 7 0 01 00 2026-W01
+        \\-05:00 -05:00:00 [] SUN    January|January| 100%
+        \\2026-01-04T07:05:09-05:00
+        \\2026-01-04T07:05:09.123-05:00
+        \\Sun Jan  4 07:05:09 2026
+        \\Sun Jan  4 07:05:09 2026
+        \\Sun, 04 Jan 2026 12:05:09 GMT
+        \\Sun, 04 Jan 2026 07:05:09 -0500
+        \\2026-09-30T12:00:00Z
+        \\Wed, 30 Sep 2026 12:00:00 -0000
+        \\UTC +0000
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Time arithmetic, comparison, and rounding" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\t = Time.utc(2026, 12, 31, 23, 59, 59)
+        \\p t + 1
+        \\p t + 0.5
+        \\p t.+(86400)
+        \\p t - 59
+        \\puts t - Time.utc(2026, 12, 31) == 86399.0
+        \\p Time.new(2026, 1, 1, 0, 0, 0, "+09:00") + 60
+        \\later = t + 10
+        \\puts later > t, later < t, later >= t, t <= t, later != t
+        \\puts t == Time.at(t.to_i), t.eql?(later), t == 5
+        \\puts t <=> later, later <=> t, t <=> t
+        \\p t <=> 5
+        \\puts t.<(later)
+        \\f = Time.at(10, 650, :millisecond, in: "UTC")
+        \\p f.round, f.floor, f.ceil, f.round(1), f.floor(1)
+        \\p Time.at(10, 250, :millisecond, in: "UTC").round
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\2027-01-01 00:00:00 UTC
+        \\2026-12-31 23:59:59.5 UTC
+        \\2027-01-01 23:59:59 UTC
+        \\2026-12-31 23:59:00 UTC
+        \\true
+        \\2026-01-01 00:01:00 +0900
+        \\true
+        \\false
+        \\true
+        \\true
+        \\true
+        \\true
+        \\false
+        \\false
+        \\-1
+        \\1
+        \\0
+        \\nil
+        \\true
+        \\1970-01-01 00:00:11 UTC
+        \\1970-01-01 00:00:10 UTC
+        \\1970-01-01 00:00:11 UTC
+        \\1970-01-01 00:00:10.7 UTC
+        \\1970-01-01 00:00:10.6 UTC
+        \\1970-01-01 00:00:10 UTC
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Time in the local zone, utc, localtime, and getlocal" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\summer = Time.local(2026, 7, 4, 12)
+        \\p summer
+        \\puts summer.zone, summer.dst?, summer.isdst, summer.utc_offset
+        \\winter = Time.mktime(2026, 1, 15)
+        \\p winter
+        \\puts winter.zone, winter.dst?
+        \\p Time.new(2026, 3, 8, 1, 59, 59) + 1
+        \\p Time.at(0)
+        \\p summer.getutc
+        \\p summer.getlocal("+09:00")
+        \\p summer.getgm.getlocal
+        \\t = Time.at(0)
+        \\t.utc
+        \\p t
+        \\puts t.utc?
+        \\t.localtime
+        \\p t
+        \\t.localtime("+05:30")
+        \\p t
+        \\p t.zone
+        \\t.gmtime
+        \\p t
+        \\puts Time.now.utc? == false, Time.now(in: "UTC").utc?
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\2026-07-04 12:00:00 -0400
+        \\EDT
+        \\true
+        \\true
+        \\-14400
+        \\2026-01-15 00:00:00 -0500
+        \\EST
+        \\false
+        \\2026-03-08 03:00:00 -0400
+        \\1969-12-31 19:00:00 -0500
+        \\2026-07-04 16:00:00 UTC
+        \\2026-07-05 01:00:00 +0900
+        \\2026-07-04 12:00:00 -0400
+        \\1970-01-01 00:00:00 UTC
+        \\true
+        \\1969-12-31 19:00:00 -0500
+        \\1970-01-01 05:30:00 +0530
+        \\nil
+        \\1970-01-01 00:00:00 UTC
+        \\true
+        \\true
+        \\
+    , try evalPrintedInZone(gpa, runtime_arena.allocator(), source, &buf, "EST5EDT,M3.2.0,M11.1.0"));
+}
+
+test "e2e: bad Time arguments raise ArgumentError, TypeError, and RangeError" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const Case = struct { body: []const u8, class_name: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{ .body = "Time.new(2000, 13)\n", .class_name = "ArgumentError", .message = "argument out of range" },
+        .{ .body = "Time.new(2000, 1, 32)\n", .class_name = "ArgumentError", .message = "argument out of range" },
+        .{ .body = "Time.utc(2000, 1, 1, 24, 1)\n", .class_name = "ArgumentError", .message = "argument out of range" },
+        .{ .body = "Time.new(2000, 1, 1, 0, 0, 0, \"+9\")\n", .class_name = "ArgumentError", .message = "\"+HH:MM\", \"-HH:MM\", \"UTC\" or \"A\"..\"I\",\"K\"..\"Z\" expected for utc_offset: +9" },
+        .{ .body = "Time.at(0, in: 86400)\n", .class_name = "ArgumentError", .message = "utc_offset out of range" },
+        .{ .body = "Time.at(0, 1, :fortnight)\n", .class_name = "ArgumentError", .message = "unexpected unit: fortnight" },
+        .{ .body = "Time.now(zone: \"UTC\")\n", .class_name = "ArgumentError", .message = "unknown keyword" },
+        .{ .body = "Time.new(\"yesterday\")\n", .class_name = "ArgumentError", .message = "can't parse: \"yesterday\"" },
+        .{ .body = "Time.now + Time.now\n", .class_name = "TypeError", .message = "time + time?" },
+        .{ .body = "Time.at(0) < 5\n", .class_name = "ArgumentError", .message = "comparison of Time with 5 failed" },
+        .{ .body = "Time.at(9.0e18) + 9.0e18\n", .class_name = "RangeError", .message = "time out of range" },
+    };
+    for (cases) |case| {
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena, case.body, &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings(case.class_name, exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
     }
 }

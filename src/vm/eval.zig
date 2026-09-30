@@ -28,6 +28,7 @@ const dirs = @import("dir.zig");
 const sockets = @import("socket.zig");
 const uris = @import("uri.zig");
 const http = @import("http.zig");
+const times = @import("time.zig");
 const env_mod = @import("env.zig");
 
 const Value = value.Value;
@@ -163,6 +164,9 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
     }
     if (left == .object and uriKindOf(left.object) != null) {
         if (try evalUriBinary(n.op, left.object, right, env, allocator)) |result| return result;
+    }
+    if (left == .object and isTimeObject(env, left.object)) {
+        if (try evalTimeBinary(n.op, left.object, right, env, allocator)) |result| return result;
     }
 
     return switch (n.op) {
@@ -4300,9 +4304,482 @@ fn httpMessageInspect(object: *value.Object, allocator: std.mem.Allocator) error
     return try std.fmt.allocPrint(allocator, "#<{s} {s} {s} readbody=true>", .{ name, ivarString(object, "code") orelse "", ivarString(object, "message") orelse "" });
 }
 
+//------------------------------------------------------------------------------
+// Time
+//
+// `Time` is a builtin pseudo-class whose instances are special objects with
+// the instant in `sec` and `nsec` ivars, how it's placed in `placement`
+// (`"utc"`, `"local"`, or `"fixed"`), and the UTC offset (`offset`, in
+// seconds), zone name (`zone`, `nil` at a fixed offset), and `isdst` it's
+// seen at. The last three are worked out whenever the instant or placement
+// changes, so `puts`/`p` can render a time without an environment (see
+// `timeOf`). Calendar math, zones, and formatting live in `time.zig`.
+//------------------------------------------------------------------------------
+
+/// `object` as a `times.Moment`, or `null` when it isn't a time. Checked by
+/// class name (like `uriKindOf`) so `puts`/`p` can render one.
+fn timeOf(object: *value.Object) ?times.Moment {
+    if (!std.mem.eql(u8, object.class.name, "Time")) return null;
+    const sec = object.ivars.get("sec") orelse return null;
+    const nsec = object.ivars.get("nsec") orelse return null;
+    const offset = object.ivars.get("offset") orelse return null;
+    const placement = ivarString(object, "placement") orelse return null;
+    if (sec != .integer or nsec != .integer or offset != .integer) return null;
+    return .{
+        .sec = sec.integer,
+        .nsec = @intCast(nsec.integer),
+        .offset = @intCast(offset.integer),
+        .zone = ivarString(object, "zone"),
+        .utc = std.mem.eql(u8, placement, "utc"),
+    };
+}
+
+fn isTimeObject(env: *Environment, object: *value.Object) bool {
+    return timeOf(object) != null and isBuiltinClass(env, object.class, "Time");
+}
+
+fn timePlacement(object: *value.Object, m: times.Moment) times.Placement {
+    const tag = ivarString(object, "placement").?;
+    if (std.mem.eql(u8, tag, "utc")) return .utc;
+    if (std.mem.eql(u8, tag, "local")) return .local;
+    return .{ .fixed = m.offset };
+}
+
+/// The local zone (see `Environment.time_zone`), loaded on first use.
+fn localZone(env: *Environment, allocator: std.mem.Allocator) times.Zone {
+    const root = env.root();
+    if (root.local_zone == null) root.local_zone = times.loadZone(allocator, fileIo(env), root.time_zone);
+    return root.local_zone.?;
+}
+
+/// Nanoseconds since the epoch.
+fn timeNanos(m: times.Moment) i128 {
+    return @as(i128, m.sec) * times.ns_per_s + m.nsec;
+}
+
+/// Point `object` at the instant `nanos`, placed at `placement`.
+fn setTime(object: *value.Object, env: *Environment, allocator: std.mem.Allocator, nanos: i128, placement: times.Placement) EvalError!void {
+    const sec = std.math.cast(i64, @divFloor(nanos, times.ns_per_s)) orelse return raiseNamed(env, allocator, "RangeError", "time out of range", null);
+    const local: times.Local = switch (placement) {
+        .utc => .{ .offset = 0, .abbr = "UTC", .isdst = false },
+        .fixed => |offset| .{ .offset = offset, .abbr = "", .isdst = false },
+        .local => localZone(env, allocator).lookup(sec),
+    };
+    try specialIvar(object, allocator, "sec", .{ .integer = sec });
+    try specialIvar(object, allocator, "nsec", .{ .integer = @intCast(@mod(nanos, times.ns_per_s)) });
+    try specialIvar(object, allocator, "placement", .{ .string = @tagName(placement) });
+    try specialIvar(object, allocator, "offset", .{ .integer = local.offset });
+    try specialIvar(object, allocator, "zone", if (placement == .fixed) .{ .nil = {} } else .{ .string = local.abbr });
+    try specialIvar(object, allocator, "isdst", .{ .boolean = local.isdst });
+}
+
+fn timeObject(env: *Environment, allocator: std.mem.Allocator, nanos: i128, placement: times.Placement) EvalError!Value {
+    const object = try specialObject(env.root(), allocator, "Time");
+    try setTime(object, env, allocator, nanos, placement);
+    return .{ .object = object };
+}
+
+/// The instant `local` (wall-clock seconds) names at `placement`, in
+/// nanoseconds.
+fn wallClockNanos(env: *Environment, allocator: std.mem.Allocator, local: i64, placement: times.Placement) i128 {
+    const sec = switch (placement) {
+        .utc => local,
+        .fixed => |offset| local - offset,
+        .local => localZone(env, allocator).localToUtc(local),
+    };
+    return @as(i128, sec) * times.ns_per_s;
+}
+
+/// A number of seconds (an Integer or a Float) in nanoseconds.
+fn secondsNanos(env: *Environment, allocator: std.mem.Allocator, val: Value, scale: i128) EvalError!i128 {
+    switch (val) {
+        .integer => |i| return @as(i128, i) * scale,
+        .float => |f| {
+            const scaled = f * @as(f64, @floatFromInt(scale));
+            if (!std.math.isFinite(scaled) or @abs(scaled) > 1e36) return raiseNamed(env, allocator, "FloatDomainError", try valueToS(val, allocator), null);
+            return @intFromFloat(@round(scaled));
+        },
+        else => return error.TypeMismatch,
+    }
+}
+
+/// A zone argument (`"+09:00"`, `"UTC"`, an offset in seconds, or `nil`
+/// for the local zone).
+fn timePlacementArg(env: *Environment, allocator: std.mem.Allocator, val: Value) EvalError!times.Placement {
+    switch (val) {
+        .nil => return .local,
+        .integer => |i| {
+            if (@abs(i) >= 86400) return raiseNamed(env, allocator, "ArgumentError", "utc_offset out of range", null);
+            return .{ .fixed = @intCast(i) };
+        },
+        .string => |s| return times.parseUtcOffset(s) orelse raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "\"+HH:MM\", \"-HH:MM\", \"UTC\" or \"A\"..\"I\",\"K\"..\"Z\" expected for utc_offset: {s}", .{s}) catch return error.OutOfMemory, null),
+        else => return error.TypeMismatch,
+    }
+}
+
+/// Split a trailing `in: zone` keyword argument off `args`.
+fn splitInKeyword(env: *Environment, allocator: std.mem.Allocator, args: []const Value) EvalError!struct { args: []const Value, zone: ?Value } {
+    if (args.len == 0 or args[args.len - 1] != .hash) return .{ .args = args, .zone = null };
+    const table = args[args.len - 1].hash;
+    const zone = (hash.get(table, allocator, .{ .symbol = "in" }) catch |err| return mapHashError(err)) orelse
+        return raiseNamed(env, allocator, "ArgumentError", "unknown keyword", null);
+    if (table.entries.count() != 1) return raiseNamed(env, allocator, "ArgumentError", "unknown keyword", null);
+    return .{ .args = args[0 .. args.len - 1], .zone = zone };
+}
+
+fn timeOutOfRange(env: *Environment, allocator: std.mem.Allocator) EvalError {
+    return raiseNamed(env, allocator, "ArgumentError", "argument out of range", null);
+}
+
+/// An Integer (or numeric String) calendar field, checked against
+/// `min`..`max`.
+fn timeFieldArg(env: *Environment, allocator: std.mem.Allocator, val: Value, min: i64, max: i64) EvalError!i64 {
+    const n: i64 = switch (val) {
+        .integer => |i| i,
+        .string => |s| std.fmt.parseInt(i64, s, 10) catch return timeOutOfRange(env, allocator),
+        else => return error.TypeMismatch,
+    };
+    if (n < min or n > max) return timeOutOfRange(env, allocator);
+    return n;
+}
+
+/// The time `year, month, day, hour, min, sec` names at `placement`,
+/// plus `extra_nanos`. Each field after the year is optional (`args` may be
+/// shorter), and `sec` may be a Float.
+fn timeFromFields(env: *Environment, allocator: std.mem.Allocator, args: []const Value, placement: times.Placement, extra_nanos: i128) EvalError!Value {
+    const year = try timeFieldArg(env, allocator, args[0], -1_000_000_000, 1_000_000_000);
+    const month: i64 = if (args.len > 1) switch (args[1]) {
+        .string => |s| times.monthFromName(s) orelse try timeFieldArg(env, allocator, args[1], 1, 12),
+        .nil => 1,
+        else => try timeFieldArg(env, allocator, args[1], 1, 12),
+    } else 1;
+    const day = if (args.len > 2 and args[2] != .nil) try timeFieldArg(env, allocator, args[2], 1, 31) else 1;
+    const hour = if (args.len > 3 and args[3] != .nil) try timeFieldArg(env, allocator, args[3], 0, 24) else 0;
+    const min = if (args.len > 4 and args[4] != .nil) try timeFieldArg(env, allocator, args[4], 0, 59) else 0;
+    const sec_nanos: i128 = if (args.len > 5 and args[5] != .nil) switch (args[5]) {
+        .float => try secondsNanos(env, allocator, args[5], times.ns_per_s),
+        else => try timeFieldArg(env, allocator, args[5], 0, 60) * times.ns_per_s,
+    } else 0;
+    if (sec_nanos < 0 or sec_nanos >= 61 * times.ns_per_s) return timeOutOfRange(env, allocator);
+    if (hour == 24 and (min != 0 or sec_nanos != 0)) return timeOutOfRange(env, allocator);
+    const local = times.localSeconds(year, @intCast(month), @intCast(day), hour, min, 0);
+    return try timeObject(env, allocator, wallClockNanos(env, allocator, local, placement) + sec_nanos + extra_nanos, placement);
+}
+
+/// `Time.new("2026-09-30 21:09:04 +03:00")`.
+fn timeFromString(env: *Environment, allocator: std.mem.Allocator, text: []const u8, zone: ?Value) EvalError!Value {
+    const parsed = times.parseTimeString(text) orelse
+        return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "can't parse: \"{s}\"", .{text}) catch return error.OutOfMemory, null);
+    const placement = if (parsed.zone) |z| try timePlacementArg(env, allocator, .{ .string = z }) else try timePlacementArg(env, allocator, zone orelse .{ .nil = {} });
+    const fields = [_]Value{
+        .{ .integer = parsed.year }, .{ .integer = parsed.month }, .{ .integer = parsed.day },
+        .{ .integer = parsed.hour }, .{ .integer = parsed.min },   .{ .integer = parsed.sec },
+    };
+    return try timeFromFields(env, allocator, &fields, placement, parsed.nsec);
+}
+
+fn timeNow(env: *Environment, allocator: std.mem.Allocator, placement: times.Placement) EvalError!Value {
+    const now = std.Io.Clock.real.now(fileIo(env));
+    return try timeObject(env, allocator, now.nanoseconds, placement);
+}
+
+const TimeClassMethod = enum { now, new, at, utc, gm, local, mktime };
+
+/// Dispatch a class method on `Time`; `null` for any other class or method.
+fn evalTimeClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, class_obj, "Time")) return null;
+    const method = std.meta.stringToEnum(TimeClassMethod, n.method) orelse return null;
+    const all_args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(all_args);
+    switch (method) {
+        .now => {
+            const split = try splitInKeyword(env, allocator, all_args);
+            try expectArity(split.args, 0, 0);
+            return try timeNow(env, allocator, try timePlacementArg(env, allocator, split.zone orelse .{ .nil = {} }));
+        },
+        .new => {
+            // `Time.new(year, month, day, hour, min, sec, zone, in: zone)`,
+            // `Time.new(string)`, or `Time.new` for now.
+            const split = try splitInKeyword(env, allocator, all_args);
+            const args = split.args;
+            try expectArity(args, 0, 7);
+            if (args.len == 0) return try timeNow(env, allocator, try timePlacementArg(env, allocator, split.zone orelse .{ .nil = {} }));
+            if (args.len == 1 and args[0] == .string) {
+                if (times.parseTimeString(args[0].string) != null or std.fmt.parseInt(i64, args[0].string, 10) catch null == null) {
+                    return try timeFromString(env, allocator, args[0].string, split.zone);
+                }
+            }
+            if (args.len == 7 and split.zone != null) return raiseNamed(env, allocator, "ArgumentError", "timezone argument given as positional and keyword arguments", null);
+            const zone = if (args.len == 7) args[6] else split.zone orelse Value{ .nil = {} };
+            return try timeFromFields(env, allocator, args[0..@min(args.len, 6)], try timePlacementArg(env, allocator, zone), 0);
+        },
+        .at => {
+            // `Time.at(time_or_seconds, subsec = 0, unit = :microsecond, in: zone)`.
+            const split = try splitInKeyword(env, allocator, all_args);
+            const args = split.args;
+            try expectArity(args, 1, 3);
+            const placement = try timePlacementArg(env, allocator, split.zone orelse .{ .nil = {} });
+            var nanos: i128 = switch (args[0]) {
+                .object => |o| if (isTimeObject(env, o)) timeNanos(timeOf(o).?) else return error.TypeMismatch,
+                else => try secondsNanos(env, allocator, args[0], times.ns_per_s),
+            };
+            if (args.len > 1) {
+                const scale: i128 = if (args.len > 2) blk: {
+                    const unit = switch (args[2]) {
+                        .symbol => |s| s,
+                        else => return error.TypeMismatch,
+                    };
+                    if (std.mem.eql(u8, unit, "millisecond")) break :blk 1_000_000;
+                    if (std.mem.eql(u8, unit, "microsecond") or std.mem.eql(u8, unit, "usec")) break :blk 1_000;
+                    if (std.mem.eql(u8, unit, "nanosecond") or std.mem.eql(u8, unit, "nsec")) break :blk 1;
+                    return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "unexpected unit: {s}", .{unit}) catch return error.OutOfMemory, null);
+                } else 1_000;
+                nanos += try secondsNanos(env, allocator, args[1], scale);
+            }
+            return try timeObject(env, allocator, nanos, placement);
+        },
+        .utc, .gm, .local, .mktime => {
+            // `Time.utc(year, month, day, hour, min, sec, usec)`.
+            try expectArity(all_args, 1, 7);
+            const usec_nanos: i128 = if (all_args.len == 7) try secondsNanos(env, allocator, all_args[6], 1_000) else 0;
+            const placement: times.Placement = if (method == .utc or method == .gm) .utc else .local;
+            return try timeFromFields(env, allocator, all_args[0..@min(all_args.len, 6)], placement, usec_nanos);
+        },
+    }
+}
+
+/// `time - other`: the seconds between two times as a Float, or the time
+/// `other` seconds earlier.
+fn timeMinus(env: *Environment, allocator: std.mem.Allocator, object: *value.Object, m: times.Moment, other: Value) EvalError!Value {
+    if (other == .object and isTimeObject(env, other.object)) {
+        const diff = timeNanos(m) - timeNanos(timeOf(other.object).?);
+        return .{ .float = @as(f64, @floatFromInt(diff)) / @as(f64, @floatFromInt(times.ns_per_s)) };
+    }
+    return try timeObject(env, allocator, timeNanos(m) - try secondsNanos(env, allocator, other, times.ns_per_s), timePlacement(object, m));
+}
+
+fn timePlus(env: *Environment, allocator: std.mem.Allocator, object: *value.Object, m: times.Moment, other: Value) EvalError!Value {
+    if (other == .object and isTimeObject(env, other.object)) return raiseNamed(env, allocator, "TypeError", "time + time?", null);
+    return try timeObject(env, allocator, timeNanos(m) + try secondsNanos(env, allocator, other, times.ns_per_s), timePlacement(object, m));
+}
+
+/// `time <=> other`: `null` when `other` isn't a time.
+fn timeCompare(env: *Environment, m: times.Moment, other: Value) ?std.math.Order {
+    if (other != .object or !isTimeObject(env, other.object)) return null;
+    return std.math.order(timeNanos(m), timeNanos(timeOf(other.object).?));
+}
+
+fn timeComparisonFailed(env: *Environment, allocator: std.mem.Allocator, other: Value) EvalError {
+    var shown: std.Io.Writer.Allocating = .init(allocator);
+    writeInspectValue(&shown.writer, other, allocator) catch return error.OutOfMemory;
+    const message = std.fmt.allocPrint(allocator, "comparison of Time with {s} failed", .{shown.written()}) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "ArgumentError", message, null);
+}
+
+/// `time + seconds`, `time - other`, and the comparisons.
+fn evalTimeBinary(op: ast.BinOp, object: *value.Object, right: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
+    const m = timeOf(object).?;
+    switch (op) {
+        .add => return try timePlus(env, allocator, object, m, right),
+        .sub => return try timeMinus(env, allocator, object, m, right),
+        .eq, .neq => {
+            const equal = timeCompare(env, m, right) == .eq;
+            return .{ .boolean = if (op == .eq) equal else !equal };
+        },
+        .lt, .gt, .leq, .geq => {
+            const order = timeCompare(env, m, right) orelse return timeComparisonFailed(env, allocator, right);
+            return .{ .boolean = switch (op) {
+                .lt => order == .lt,
+                .gt => order == .gt,
+                .leq => order != .gt,
+                else => order != .lt,
+            } };
+        },
+        else => return null,
+    }
+}
+
+const TimeMethod = enum {
+    year,
+    month,
+    mon,
+    day,
+    mday,
+    hour,
+    min,
+    sec,
+    usec,
+    tv_usec,
+    nsec,
+    tv_nsec,
+    wday,
+    yday,
+    zone,
+    utc_offset,
+    gmt_offset,
+    gmtoff,
+    @"utc?",
+    @"gmt?",
+    @"dst?",
+    isdst,
+    @"sunday?",
+    @"monday?",
+    @"tuesday?",
+    @"wednesday?",
+    @"thursday?",
+    @"friday?",
+    @"saturday?",
+    to_i,
+    tv_sec,
+    to_f,
+    to_s,
+    inspect,
+    to_a,
+    to_time,
+    strftime,
+    iso8601,
+    xmlschema,
+    ctime,
+    asctime,
+    httpdate,
+    rfc2822,
+    rfc822,
+    @"+",
+    @"-",
+    @"<=>",
+    @"==",
+    @"eql?",
+    @"<",
+    @">",
+    @"<=",
+    @">=",
+    utc,
+    gmtime,
+    getutc,
+    getgm,
+    localtime,
+    getlocal,
+    round,
+    floor,
+    ceil,
+};
+
+/// Dispatch an instance method on a `Time`; `null` for any other object or
+/// method name.
+fn evalTimeObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isTimeObject(env, object)) return null;
+    const method = std.meta.stringToEnum(TimeMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const m = timeOf(object).?;
+    const f = m.fields();
+    switch (method) {
+        .strftime, .@"+", .@"-", .@"<=>", .@"==", .@"eql?", .@"<", .@">", .@"<=", .@">=" => try expectArity(args, 1, 1),
+        .iso8601, .xmlschema, .localtime, .getlocal, .round, .floor, .ceil => try expectArity(args, 0, 1),
+        else => try expectArity(args, 0, 0),
+    }
+    switch (method) {
+        .year => return .{ .integer = f.year },
+        .month, .mon => return .{ .integer = f.month },
+        .day, .mday => return .{ .integer = f.day },
+        .hour => return .{ .integer = f.hour },
+        .min => return .{ .integer = f.min },
+        .sec => return .{ .integer = f.sec },
+        .usec, .tv_usec => return .{ .integer = m.nsec / 1000 },
+        .nsec, .tv_nsec => return .{ .integer = m.nsec },
+        .wday => return .{ .integer = f.wday },
+        .yday => return .{ .integer = f.yday },
+        .zone => return object.ivars.get("zone").?,
+        .utc_offset, .gmt_offset, .gmtoff => return .{ .integer = m.offset },
+        .@"utc?", .@"gmt?" => return .{ .boolean = m.utc },
+        .@"dst?", .isdst => return object.ivars.get("isdst").?,
+        .@"sunday?", .@"monday?", .@"tuesday?", .@"wednesday?", .@"thursday?", .@"friday?", .@"saturday?" => {
+            return .{ .boolean = @intFromEnum(method) - @intFromEnum(TimeMethod.@"sunday?") == f.wday };
+        },
+        .to_i, .tv_sec => return .{ .integer = m.sec },
+        .to_f => return .{ .float = @as(f64, @floatFromInt(m.sec)) + @as(f64, @floatFromInt(m.nsec)) / 1e9 },
+        .to_s, .inspect => return .{ .string = times.toString(allocator, m, method == .inspect) catch return error.OutOfMemory },
+        .to_a => {
+            // `[sec, min, hour, day, month, year, wday, yday, isdst, zone]`.
+            const items = [_]Value{
+                .{ .integer = f.sec },  .{ .integer = f.min },  .{ .integer = f.hour },
+                .{ .integer = f.day },  .{ .integer = f.month }, .{ .integer = f.year },
+                .{ .integer = f.wday }, .{ .integer = f.yday }, object.ivars.get("isdst").?,
+                object.ivars.get("zone").?,
+            };
+            return .{ .array = array.copy(allocator, &items) catch return error.OutOfMemory };
+        },
+        .to_time => return .{ .object = object },
+        .strftime => return .{ .string = times.strftime(allocator, try stringArg(args[0]), m) catch return error.OutOfMemory },
+        .iso8601, .xmlschema => {
+            const digits = if (args.len == 1) try expectInteger(args[0]) else 0;
+            if (digits < 0) return raiseNamed(env, allocator, "ArgumentError", "negative fraction digits", null);
+            return .{ .string = times.iso8601(allocator, m, @intCast(@min(digits, 9))) catch return error.OutOfMemory };
+        },
+        .ctime, .asctime => return .{ .string = times.strftime(allocator, "%a %b %e %H:%M:%S %Y", m) catch return error.OutOfMemory },
+        .httpdate => {
+            const utc: times.Moment = .{ .sec = m.sec, .nsec = m.nsec, .utc = true };
+            return .{ .string = times.strftime(allocator, "%a, %d %b %Y %H:%M:%S GMT", utc) catch return error.OutOfMemory };
+        },
+        .rfc2822, .rfc822 => {
+            const text = times.strftime(allocator, if (m.utc) "%a, %d %b %Y %H:%M:%S -0000" else "%a, %d %b %Y %H:%M:%S %z", m) catch return error.OutOfMemory;
+            return .{ .string = text };
+        },
+        .@"+" => return try timePlus(env, allocator, object, m, args[0]),
+        .@"-" => return try timeMinus(env, allocator, object, m, args[0]),
+        .@"<=>" => {
+            const order = timeCompare(env, m, args[0]) orelse return .{ .nil = {} };
+            return .{ .integer = switch (order) {
+                .lt => -1,
+                .eq => 0,
+                .gt => 1,
+            } };
+        },
+        .@"==", .@"eql?" => return .{ .boolean = timeCompare(env, m, args[0]) == .eq },
+        .@"<", .@">", .@"<=", .@">=" => {
+            const op: ast.BinOp = switch (method) {
+                .@"<" => .lt,
+                .@">" => .gt,
+                .@"<=" => .leq,
+                else => .geq,
+            };
+            return try evalTimeBinary(op, object, args[0], env, allocator);
+        },
+        .utc, .gmtime => {
+            try setTime(object, env, allocator, timeNanos(m), .utc);
+            return .{ .object = object };
+        },
+        .getutc, .getgm => return try timeObject(env, allocator, timeNanos(m), .utc),
+        .localtime => {
+            const placement = try timePlacementArg(env, allocator, if (args.len == 1) args[0] else .{ .nil = {} });
+            try setTime(object, env, allocator, timeNanos(m), placement);
+            return .{ .object = object };
+        },
+        .getlocal => {
+            const placement = try timePlacementArg(env, allocator, if (args.len == 1) args[0] else .{ .nil = {} });
+            return try timeObject(env, allocator, timeNanos(m), placement);
+        },
+        .round, .floor, .ceil => {
+            // To `digits` decimal places of a second.
+            const digits = if (args.len == 1) try expectInteger(args[0]) else 0;
+            if (digits < 0) return raiseNamed(env, allocator, "ArgumentError", "negative ndigits given", null);
+            const unit = std.math.pow(i128, 10, 9 - @as(u7, @intCast(@min(digits, 9))));
+            const nanos = timeNanos(m);
+            const below = @divFloor(nanos, unit) * unit;
+            const rem = nanos - below;
+            const rounded = switch (method) {
+                .floor => below,
+                .ceil => if (rem == 0) below else below + unit,
+                else => if (rem * 2 >= unit) below + unit else below,
+            };
+            return try timeObject(env, allocator, rounded, timePlacement(object, m));
+        },
+    }
+}
+
 /// `Kernel#require` for the standard libraries whose classes are builtin
 /// here (`fileutils`, `net/http`, `net/https`, `pathname`, `socket`,
-/// `tempfile`, `tmpdir`, `uri`): a no-op returning
+/// `tempfile`, `time`, `tmpdir`, `uri`): a no-op returning
 /// `true`. Any other feature raises `LoadError`, since there is no load
 /// path to search.
 fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -4313,7 +4790,7 @@ fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
         .string => |s| s,
         else => return error.TypeMismatch,
     };
-    const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "tmpdir", "uri" };
+    const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "tmpdir", "uri" };
     for (builtin_features) |builtin_feature| {
         if (std.mem.eql(u8, feature, builtin_feature)) return .{ .boolean = true };
     }
@@ -4340,6 +4817,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalFileLikeClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSocketClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalUriClassCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try evalTimeClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalNetClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
@@ -4364,6 +4842,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalFileLikeObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSocketObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalUriObjectCall(obj, n, env, allocator, writer)) |result| return result;
+            if (try evalTimeObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalNetHttpObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalHttpMessageCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericObject(obj, n, env, allocator, writer)) |result| return result;
@@ -4759,6 +5238,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "File", "Dir", "FileTest", "FileUtils", "Pathname",
         "Tempfile", "BasicSocket", "IPSocket", "TCPSocket", "TCPServer",
         "UDPSocket", "Socket", "SocketError", "URI", "Net",
+        "Time",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -7135,6 +7615,8 @@ fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) 
             try writer.writeAll(path)
         else if (try uriObjectString(o, allocator)) |text|
             try writer.writeAll(text)
+        else if (timeOf(o)) |m|
+            try writer.writeAll(try times.toString(allocator, m, false))
         else
             try writer.print("#<{s}>", .{val.typeName()}),
         else => try writer.print("#<{s}>", .{val.typeName()}),
@@ -7166,6 +7648,8 @@ fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allo
             try writer.print("#<{s} {s}>", .{ o.class.name, text })
         else if (try httpMessageInspect(o, allocator)) |text|
             try writer.writeAll(text)
+        else if (timeOf(o)) |m|
+            try writer.writeAll(try times.toString(allocator, m, true))
         else
             try writeValue(writer, val, allocator),
         else => try writeValue(writer, val, allocator),

@@ -92,6 +92,7 @@ pub fn main(init: std.process.Init) !void {
         env.io = io;
         env.home_dir = init.environ_map.get("HOME");
         env.tmp_dir = init.environ_map.get("TMPDIR");
+        env.time_zone = init.environ_map.get("TZ");
 
         _ = eval_mod.eval(fola_ast, &env, gpa, stdout) catch |err| {
             try stdout.flush();

@@ -144,6 +144,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     non-2xx response `Net::HTTPClientException`/`Net::HTTPFatalError`/...
 - Bare keyword arguments (`f(a, use_ssl: true)`) are passed as a trailing
   Hash argument
+- `Time` class with nanosecond precision (see `src/vm/time.zig` and the
+  e2e tests in `src/root.zig`):
+  - `Time.now`, `Time.new(year, month, day, hour, min, sec, zone)` (a
+    Float `sec`, a month name, day overflow into the next month, and the
+    `"2026-09-30 21:09:04 +03:00"` string form), `Time.at(seconds,
+    subsec, unit)`, `Time.utc`/`gm`, and `Time.local`/`mktime`; each
+    `Time.now`/`new`/`at` takes an `in:` zone
+  - `year`, `month`/`mon`, `day`/`mday`, `hour`, `min`, `sec`,
+    `usec`/`tv_usec`, `nsec`/`tv_nsec`, `wday`, `yday`, `sunday?` ...
+    `saturday?`, `to_i`/`tv_sec`, `to_f`, `to_a`, `to_s`, and `inspect`
+  - `strftime` with the usual conversions (`%Y %m %d %H %M %S %L %N %z
+    %:z %Z %A %a %B %b %j %p %s %F %T %c %U %W %G %V`, ...), the `-`, `_`,
+    `0`, `^`, and `#` flags, and widths; plus `iso8601`/`xmlschema`,
+    `ctime`/`asctime`, `httpdate`, and `rfc2822`/`rfc822`
+  - `+`/`-` with seconds (Integer or Float), `time - time` as a Float,
+    `<=>`, `==`, `eql?`, `<`, `>`, `<=`, `>=`, and `round`/`floor`/`ceil`
+  - Zones: `utc?`/`gmt?`, `utc_offset`/`gmt_offset`/`gmtoff`, `zone`,
+    `dst?`/`isdst`, `utc`/`gmtime` and `localtime` (in place),
+    `getutc`/`getgm` and `getlocal`; zone arguments are `"+HH:MM"`,
+    `"UTC"`/`"Z"`, military letters, or an offset in seconds
+  - The local zone follows `TZ` (a zoneinfo name, a TZif path, or a POSIX
+    rule such as `EST5EDT,M3.2.0,M11.1.0`), falling back to
+    `/etc/localtime`, then UTC; a TZif file's footer rule covers dates
+    past its last transition
+  - Bad arguments raise `ArgumentError` ("argument out of range", "time +
+    time?" is a `TypeError`), and a time that overflows `RangeError`
+  - `require "time"` is a builtin no-op
 
 ### Changed
 - Renamed MethodCallNode to CallNode

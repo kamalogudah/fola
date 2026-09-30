@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const value = @import("value");
+const time = @import("time.zig");
 const Value = value.Value;
 
 pub const Environment = struct {
@@ -86,6 +87,11 @@ pub const Environment = struct {
     /// for `Tempfile`/`Dir.mktmpdir`. Set by the embedder on the root scope;
     /// `null` falls back to `/tmp`.
     tmp_dir: ?[]const u8 = null,
+    /// `$TZ`, naming the local zone `Time` uses. Set by the embedder on the
+    /// root scope; `null` falls back to `/etc/localtime`.
+    time_zone: ?[]const u8 = null,
+    /// The local zone, loaded from `time_zone` on first use.
+    local_zone: ?time.Zone = null,
 
     pub fn init(allocator: std.mem.Allocator, parent: ?*Environment) Environment {
         return .{ .allocator = allocator, .parent = parent, .vars = .empty, .functions = .empty };
