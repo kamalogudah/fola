@@ -419,6 +419,20 @@ pub fn build(b: *std.Build) void {
     const socket_tests = b.addTest(.{ .root_module = socket_test_mod });
     const run_socket_tests = b.addRunArtifact(socket_tests);
 
+    const uri_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/uri.zig"),
+        .target = target,
+    });
+    const uri_tests = b.addTest(.{ .root_module = uri_test_mod });
+    const run_uri_tests = b.addRunArtifact(uri_tests);
+
+    const http_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/http.zig"),
+        .target = target,
+    });
+    const http_tests = b.addTest(.{ .root_module = http_test_mod });
+    const run_http_tests = b.addRunArtifact(http_tests);
+
     const instructions_test_mod = b.createModule(.{
         .root_source_file = b.path("src/vm/instructions.zig"),
         .target = target,
@@ -586,6 +600,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_file_tests.step);
     test_step.dependOn(&run_dir_tests.step);
     test_step.dependOn(&run_socket_tests.step);
+    test_step.dependOn(&run_uri_tests.step);
+    test_step.dependOn(&run_http_tests.step);
     test_step.dependOn(&run_instructions_tests.step);
     test_step.dependOn(&run_compiler_tests.step);
     test_step.dependOn(&run_constant_pool_tests.step);

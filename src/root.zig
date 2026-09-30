@@ -39,6 +39,12 @@ pub const dir = @import("vm/dir.zig");
 /// Socket builtins.
 pub const socket = @import("vm/socket.zig");
 
+/// URI parsing, formatting, and escaping backing the URI builtins.
+pub const uri = @import("vm/uri.zig");
+
+/// The HTTP client and response-class table backing Net::HTTP.
+pub const http = @import("vm/http.zig");
+
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
 
@@ -4000,5 +4006,586 @@ test "e2e: socket failures raise Errno::ECONNREFUSED, SocketError, and IOError" 
         const exc = environment.pending_exception.object;
         try std.testing.expectEqualStrings(case.class_name, exc.class.name);
         try std.testing.expect(std.mem.startsWith(u8, exc.ivars.get("@message").?.string, case.message_prefix));
+    }
+}
+
+//------------------------------------------------------------------------------
+// Network I/O: URI and Net::HTTP
+//
+// The Net::HTTP tests talk to `MockHttpServer`, a loopback server on a
+// background thread (the evaluator is single-threaded, so a script can't
+// serve its own requests). Each script starts with `port = <n>` so it can
+// reach the server.
+//------------------------------------------------------------------------------
+
+test "acceptance: URI.parse splits a URI and puts uri.host prints the host" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\uri = URI.parse("https://example.com/path?q=1")
+        \\puts uri.host
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("example.com\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: URI components, to_s, inspect, setters, and classes" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts require("uri")
+        \\uri = URI.parse("https://example.com/path?q=1")
+        \\p uri
+        \\puts uri
+        \\puts uri.scheme, uri.port, uri.path, uri.query, uri.request_uri
+        \\p uri.fragment
+        \\p uri.userinfo
+        \\puts uri.class == URI::HTTPS
+        \\puts uri.is_a?(URI::HTTP)
+        \\puts uri.is_a?(URI::Generic)
+        \\u = URI("HTTP://user:pw@Example.com:8080/a/b?x=1#top")
+        \\puts u.scheme, u.user, u.password, u.host, u.port, u.fragment
+        \\u.path = "/c"
+        \\u.port = 80
+        \\u.fragment = nil
+        \\puts u.to_s
+        \\puts URI(u) == u
+        \\v6 = URI("http://[::1]:3000/")
+        \\puts v6.host, v6.hostname
+        \\puts URI("http://example.com").request_uri
+        \\puts URI("http://example.com").path.empty?
+        \\mail = URI("mailto:someone@example.com")
+        \\puts mail.class == URI::Generic
+        \\puts mail.opaque
+        \\p mail.path
+        \\p mail.port
+        \\puts URI("/relative?x").relative?
+        \\puts URI("http://a.com").absolute?
+        \\puts URI::HTTPS.build({host: "h.com", path: "/p", query: "a=1"})
+        \\puts URI::HTTP.build({host: "h.com", port: 8080}).port
+        \\puts URI::HTTPS.default_port
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\#<URI::HTTPS https://example.com/path?q=1>
+        \\https://example.com/path?q=1
+        \\https
+        \\443
+        \\/path
+        \\q=1
+        \\/path?q=1
+        \\nil
+        \\nil
+        \\true
+        \\true
+        \\true
+        \\http
+        \\user
+        \\pw
+        \\Example.com
+        \\8080
+        \\top
+        \\http://user:pw@Example.com/c?x=1
+        \\true
+        \\[::1]
+        \\::1
+        \\/
+        \\true
+        \\true
+        \\someone@example.com
+        \\nil
+        \\nil
+        \\true
+        \\true
+        \\https://h.com/p?a=1
+        \\8080
+        \\443
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: URI escaping, form encoding, join, merge, and equality" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts URI.encode_www_form_component("a b&c=d/é")
+        \\puts URI.decode_www_form_component("a+b%26c")
+        \\puts URI.encode_uri_component("a b")
+        \\puts URI.decode_uri_component("a+b%20c")
+        \\puts URI.encode("http://x.com/a b?q=\"1\"")
+        \\puts URI.escape("a b")
+        \\puts URI.decode("a%20b%zz")
+        \\puts URI.unescape("%41")
+        \\puts URI.encode_www_form({q: "ruby zig", page: 2, tag: ["a", "b"], flag: nil})
+        \\puts URI.encode_www_form([["x", "1"], ["y", "2"]])
+        \\p URI.decode_www_form("q=ruby+zig&page=2&empty")
+        \\puts URI.join("http://a/b/c/d;p?q", "../g")
+        \\puts URI.join("http://a/b/", "c/", "d")
+        \\base = URI("https://example.com/docs/index.html")
+        \\puts base + "guide.html"
+        \\puts base.merge("/about?x=1")
+        \\puts base + "//cdn.example.com/lib.js"
+        \\puts URI("HTTP://EXAMPLE.com") == URI("http://example.com/")
+        \\puts URI("http://a.com/x") != URI("http://a.com/y")
+        \\puts URI("HTTP://EXAMPLE.com").normalize
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\a+b%26c%3Dd%2F%C3%A9
+        \\a b&c
+        \\a%20b
+        \\a+b c
+        \\http://x.com/a%20b?q=%221%22
+        \\a%20b
+        \\a b%zz
+        \\A
+        \\q=ruby+zig&page=2&tag=a&tag=b&flag
+        \\x=1&y=2
+        \\[["q", "ruby zig"], ["page", "2"], ["empty", ""]]
+        \\http://a/b/g
+        \\http://a/b/c/d
+        \\https://example.com/docs/guide.html
+        \\https://example.com/about?x=1
+        \\https://cdn.example.com/lib.js
+        \\true
+        \\true
+        \\http://example.com/
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: URI failures raise URI::InvalidURIError, URI::BadURIError, and ArgumentError" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const Case = struct { body: []const u8, class_name: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{ .body = "URI.parse(\"http://exa mple.com\")\n", .class_name = "URI::InvalidURIError", .message = "bad URI (is not URI?): \"http://exa mple.com\"" },
+        .{ .body = "URI(\"http://a.com:port/\")\n", .class_name = "URI::InvalidURIError", .message = "bad URI (is not URI?): \"http://a.com:port/\"" },
+        .{ .body = "URI.join(\"/relative\", \"x\")\n", .class_name = "URI::BadURIError", .message = "both URI are relative" },
+        .{ .body = "URI.decode_www_form_component(\"100%\")\n", .class_name = "ArgumentError", .message = "invalid %-encoding (100%)" },
+    };
+    for (cases) |case| {
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena, case.body, &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings(case.class_name, exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
+    }
+    // The error classes sit under URI::Error.
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("true\ntrue\n", try evalPrinted(gpa, arena, "puts URI::InvalidURIError.superclass == URI::Error\nputs URI::BadURIError.superclass == URI::Error\n", &buf));
+}
+
+test "e2e: keyword arguments reach a method as a trailing Hash" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\def f(a, opts)
+        \\  p opts
+        \\end
+        \\f(1, use_ssl: true, "x" => 2)
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("{:use_ssl=>true, \"x\"=>2}\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+/// A loopback HTTP/1.1 server on a background thread, answering one
+/// request per connection by path until it gets `/__quit`:
+///
+/// - `/hello`: 200 with a body, a `Content-Type`, and two `Set-Cookie`s
+/// - `/echo...`: 200 whose body is the request line, the request headers
+///   the tests care about, and the request body
+/// - `/chunked`, `/gzip`: 200 with a chunked or gzip-encoded body
+/// - `/redirect`: 302 to `/hello`
+/// - `/error`: 500; anything else: 404
+const MockHttpServer = struct {
+    listener: std.Io.net.Socket,
+    thread: std.Thread,
+
+    fn start() !*MockHttpServer {
+        const server = try std.testing.allocator.create(MockHttpServer);
+        errdefer std.testing.allocator.destroy(server);
+        server.listener = try socket.listen(std.testing.io, socket.literalAddress("127.0.0.1", 0, null).?, 16);
+        server.thread = try std.Thread.spawn(.{}, run, .{server.listener.handle});
+        return server;
+    }
+
+    fn port(server: *const MockHttpServer) u16 {
+        return server.listener.address.getPort();
+    }
+
+    fn stop(server: *MockHttpServer) void {
+        const io = std.testing.io;
+        if (socket.connect(io, socket.literalAddress("127.0.0.1", server.port(), null).?)) |conn| {
+            socket.writeAll(io, conn.handle, "GET /__quit HTTP/1.1\r\n\r\n") catch {};
+            var sink: [256]u8 = undefined;
+            while ((socket.read(io, conn.handle, &sink) catch 0) > 0) {}
+            socket.close(io, conn.handle);
+        } else |_| {}
+        server.thread.join();
+        socket.close(io, server.listener.handle);
+        std.testing.allocator.destroy(server);
+    }
+
+    fn run(listener: socket.Handle) void {
+        const io = std.testing.io;
+        while (true) {
+            const conn = socket.accept(io, listener) catch return;
+            defer socket.close(io, conn.handle);
+            var buf: [8192]u8 = undefined;
+            const request = readRequest(io, conn.handle, &buf) orelse continue;
+            var reply_buf: [4096]u8 = undefined;
+            var reply: std.Io.Writer = .fixed(&reply_buf);
+            respond(&reply, request) catch continue;
+            socket.writeAll(io, conn.handle, reply.buffered()) catch {};
+            if (std.mem.eql(u8, request.target, "/__quit")) return;
+        }
+    }
+
+    const Request = struct { method: []const u8, target: []const u8, head: []const u8, body: []const u8 };
+
+    /// Read one request: its headers and a `Content-Length` body.
+    fn readRequest(io: std.Io, handle: socket.Handle, buf: []u8) ?Request {
+        var len: usize = 0;
+        while (len < buf.len) {
+            const n = socket.read(io, handle, buf[len..]) catch return null;
+            if (n == 0) return null;
+            len += n;
+            const got = buf[0..len];
+            const head_end = (std.mem.indexOf(u8, got, "\r\n\r\n") orelse continue) + 4;
+            const head = got[0..head_end];
+            const length = if (header(head, "content-length")) |v| std.fmt.parseInt(usize, v, 10) catch 0 else 0;
+            if (got.len < head_end + length) continue;
+            var parts = std.mem.splitScalar(u8, head[0 .. std.mem.indexOf(u8, head, "\r\n").?], ' ');
+            return .{ .method = parts.next().?, .target = parts.next() orelse "/", .head = head, .body = got[head_end .. head_end + length] };
+        }
+        return null;
+    }
+
+    fn header(head: []const u8, name: []const u8) ?[]const u8 {
+        var lines = std.mem.splitSequence(u8, head, "\r\n");
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], name)) return std.mem.trim(u8, line[colon + 1 ..], " ");
+        }
+        return null;
+    }
+
+    fn respond(w: *std.Io.Writer, request: Request) !void {
+        const target = request.target;
+        if (std.mem.eql(u8, target, "/hello")) {
+            try w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nX-Custom: yes\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 13\r\n\r\nHello, world!");
+        } else if (std.mem.startsWith(u8, target, "/echo")) {
+            var body_buf: [2048]u8 = undefined;
+            var body: std.Io.Writer = .fixed(&body_buf);
+            try body.print("{s} {s}\n", .{ request.method, target });
+            for ([_][]const u8{ "host", "user-agent", "accept", "content-type", "x-token", "authorization" }) |name| {
+                if (header(request.head, name)) |v| try body.print("{s}: {s}\n", .{ name, v });
+            }
+            try body.print("body: {s}", .{request.body});
+            try w.print("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.buffered().len, body.buffered() });
+        } else if (std.mem.eql(u8, target, "/chunked")) {
+            try w.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nHello,\r\n8\r\n chunks!\r\n0\r\n\r\n");
+        } else if (std.mem.eql(u8, target, "/gzip")) {
+            const gz = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xf3\x48\xcd\xc9\xc9\xd7\x51\x48\xaf\xca\x2c\x50\x04\x00\x3e\x3d\x0f\x10\x0c\x00\x00\x00";
+            try w.print("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n{s}", .{ gz.len, gz });
+        } else if (std.mem.eql(u8, target, "/redirect")) {
+            try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /hello\r\nContent-Length: 0\r\n\r\n");
+        } else if (std.mem.eql(u8, target, "/error")) {
+            try w.writeAll("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nboom");
+        } else if (std.mem.eql(u8, target, "/__quit")) {
+            try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        } else {
+            try w.writeAll("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope");
+        }
+    }
+};
+
+/// `source` with a leading `port = <n>` line for `server`.
+fn withPort(arena: std.mem.Allocator, server: *const MockHttpServer, source: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "port = {d}\n{s}", .{ server.port(), source });
+}
+
+test "e2e: Net::HTTP class methods get, get_response, post, post_form, and put" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const server = try MockHttpServer.start();
+    defer server.stop();
+    const source = try withPort(arena, server,
+        \\require "net/http"
+        \\puts Net::HTTP.get(URI("http://127.0.0.1:" + port.to_s + "/hello"))
+        \\puts Net::HTTP.get("127.0.0.1", "/hello", port)
+        \\res = Net::HTTP.get_response(URI("http://127.0.0.1:" + port.to_s + "/hello"))
+        \\p res
+        \\puts res.code, res.message, res.http_version, res.body
+        \\puts res.is_a?(Net::HTTPOK), res.is_a?(Net::HTTPSuccess), res.is_a?(Net::HTTPResponse)
+        \\base = "http://127.0.0.1:" + port.to_s
+        \\puts Net::HTTP.post(URI(base + "/echo"), "a=1", {"X-Token" => "t0k"}).body
+        \\puts "--"
+        \\puts Net::HTTP.post_form(URI(base + "/echo/form"), {q: "ruby zig", n: 1}).body
+        \\puts "--"
+        \\puts Net::HTTP.put(URI(base + "/echo/put"), "{}", {"Content-Type" => "application/json"}).body
+        \\puts "--"
+        \\Net::HTTP.get_response(URI(base + "/missing")) { |r| puts r.code }
+        \\Net::HTTP.get_print(URI(base + "/hello"))
+        \\puts ""
+        \\
+    );
+    var buf: [2048]u8 = undefined;
+    const printed = try evalPrinted(gpa, arena, source, &buf);
+    const host = try std.fmt.allocPrint(arena, "127.0.0.1:{d}", .{server.port()});
+    const expected = try std.mem.replaceOwned(u8, arena,
+        \\Hello, world!
+        \\Hello, world!
+        \\#<Net::HTTPOK 200 OK readbody=true>
+        \\200
+        \\OK
+        \\1.1
+        \\Hello, world!
+        \\true
+        \\true
+        \\true
+        \\POST /echo
+        \\host: HOST
+        \\user-agent: Ruby
+        \\accept: */*
+        \\content-type: application/x-www-form-urlencoded
+        \\x-token: t0k
+        \\body: a=1
+        \\--
+        \\POST /echo/form
+        \\host: HOST
+        \\user-agent: Ruby
+        \\accept: */*
+        \\content-type: application/x-www-form-urlencoded
+        \\body: q=ruby+zig&n=1
+        \\--
+        \\PUT /echo/put
+        \\host: HOST
+        \\user-agent: Ruby
+        \\accept: */*
+        \\content-type: application/json
+        \\body: {}
+        \\--
+        \\404
+        \\Hello, world!
+        \\
+    , "HOST", host);
+    try std.testing.expectEqualStrings(expected, printed);
+}
+
+test "e2e: Net::HTTP sessions send get, head, post, put, patch, delete, and request objects" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const server = try MockHttpServer.start();
+    defer server.stop();
+    const source = try withPort(arena, server,
+        \\http = Net::HTTP.new("127.0.0.1", port)
+        \\puts http.address == "127.0.0.1", http.port == port, http.use_ssl?, http.started?
+        \\result = http.start do |h|
+        \\  puts h.started?
+        \\  puts h.get("/echo/get?x=1", {"X-Token" => "abc"}).body.split("\n").first
+        \\  r = h.head("/hello")
+        \\  p r.body
+        \\  puts r["content-length"]
+        \\  puts h.post("/echo/post", "p=1").body.split("\n").last
+        \\  puts h.put("/echo/put", "u=1").body.split("\n").first
+        \\  puts h.patch("/echo/patch", "x").body.split("\n").first
+        \\  puts h.delete("/echo/delete").body.split("\n").first
+        \\  puts h.send_request("OPTIONS", "/echo/opts").body.split("\n").first
+        \\  h.get("/hello") { |chunk| puts chunk.size }
+        \\  :done
+        \\end
+        \\p result
+        \\puts http.started?
+        \\Net::HTTP.start("127.0.0.1", port) do |h|
+        \\  req = Net::HTTP::Post.new("/echo/req", {"X-Token" => "hdr"})
+        \\  p req
+        \\  puts req.method, req.path, req.request_body_permitted?
+        \\  req.basic_auth("user", "pass")
+        \\  req.set_form_data({"a" => "1", "b" => "x y"})
+        \\  req["X-Token"] = "replaced"
+        \\  puts req["x-token"], req.content_type, req.body
+        \\  puts h.request(req).body
+        \\  get = Net::HTTP::Get.new(URI("http://127.0.0.1:" + port.to_s + "/echo/uri?q=1"))
+        \\  puts get.path, get["host"] == "127.0.0.1:" + port.to_s
+        \\  h.request(get) { |res| puts res.body.split("\n").first }
+        \\  puts h.request(Net::HTTP::Put.new("/echo/body"), "given").body.split("\n").last
+        \\end
+        \\s = Net::HTTP.start("127.0.0.1", port, use_ssl: false, read_timeout: 5)
+        \\p s
+        \\puts s.read_timeout
+        \\s.finish
+        \\puts s.started?
+        \\
+    );
+    var buf: [2048]u8 = undefined;
+    const printed = try evalPrinted(gpa, arena, source, &buf);
+    const expected = try std.mem.replaceOwned(u8, arena,
+        \\true
+        \\true
+        \\false
+        \\false
+        \\true
+        \\GET /echo/get?x=1
+        \\nil
+        \\13
+        \\body: p=1
+        \\PUT /echo/put
+        \\PATCH /echo/patch
+        \\DELETE /echo/delete
+        \\OPTIONS /echo/opts
+        \\13
+        \\:done
+        \\false
+        \\#<Net::HTTP::Post POST>
+        \\POST
+        \\/echo/req
+        \\true
+        \\replaced
+        \\application/x-www-form-urlencoded
+        \\a=1&b=x+y
+        \\POST /echo/req
+        \\host: 127.0.0.1:PORT
+        \\user-agent: Ruby
+        \\accept: */*
+        \\content-type: application/x-www-form-urlencoded
+        \\x-token: replaced
+        \\authorization: Basic dXNlcjpwYXNz
+        \\body: a=1&b=x+y
+        \\/echo/uri?q=1
+        \\true
+        \\GET /echo/uri?q=1
+        \\body: given
+        \\#<Net::HTTP 127.0.0.1:PORT open=true>
+        \\5
+        \\false
+        \\
+    , "PORT", try std.fmt.allocPrint(arena, "{d}", .{server.port()}));
+    try std.testing.expectEqualStrings(expected, printed);
+}
+
+test "e2e: Net::HTTP responses: classes, headers, chunked and gzip bodies, redirects, and value" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const server = try MockHttpServer.start();
+    defer server.stop();
+    const source = try withPort(arena, server,
+        \\http = Net::HTTP.new("127.0.0.1", port)
+        \\res = http.get("/hello")
+        \\puts res["Content-Type"], res.content_type, res.content_length
+        \\puts res["set-cookie"]
+        \\p res.get_fields("Set-Cookie")
+        \\puts res.key?("x-custom"), res.key?("x-missing")
+        \\p res["x-missing"]
+        \\res.each_header { |k, v| puts k + "=" + v }
+        \\p res.to_hash["x-custom"]
+        \\p res.value
+        \\puts res.header == res
+        \\puts http.get("/chunked").body
+        \\gz = http.get("/gzip")
+        \\puts gz.body
+        \\p gz["content-encoding"]
+        \\redirect = http.get("/redirect")
+        \\puts redirect.class == Net::HTTPFound, redirect.is_a?(Net::HTTPRedirection), redirect["location"]
+        \\missing = http.get("/missing")
+        \\p missing
+        \\puts missing.is_a?(Net::HTTPClientError), missing.is_a?(Net::HTTPSuccess)
+        \\failed = http.get("/error")
+        \\if failed.is_a?(Net::HTTPSuccess)
+        \\  puts "success"
+        \\elsif failed.is_a?(Net::HTTPServerError)
+        \\  puts "server error " + failed.code
+        \\end
+        \\puts Net::HTTPNotFound.superclass == Net::HTTPClientError
+        \\puts Net::HTTPClientError.superclass == Net::HTTPResponse
+        \\puts Net::HTTP::Get.superclass == Net::HTTPRequest
+        \\
+    );
+    var buf: [2048]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\text/plain; charset=utf-8
+        \\text/plain
+        \\13
+        \\a=1, b=2
+        \\["a=1", "b=2"]
+        \\true
+        \\false
+        \\nil
+        \\content-type=text/plain; charset=utf-8
+        \\x-custom=yes
+        \\set-cookie=a=1, b=2
+        \\content-length=13
+        \\["yes"]
+        \\nil
+        \\true
+        \\Hello, chunks!
+        \\Hello, gzip!
+        \\nil
+        \\true
+        \\true
+        \\/hello
+        \\#<Net::HTTPNotFound 404 Not Found readbody=true>
+        \\true
+        \\false
+        \\server error 500
+        \\true
+        \\true
+        \\true
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Net::HTTP failures raise Errno, SocketError, IOError, ArgumentError, and HTTP errors" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const server = try MockHttpServer.start();
+    defer server.stop();
+    // A port that was just released has nothing listening on it.
+    const closed = try socket.listen(std.testing.io, socket.literalAddress("127.0.0.1", 0, null).?, 1);
+    const closed_port = closed.address.getPort();
+    socket.close(std.testing.io, closed.handle);
+
+    const Case = struct { body: []const u8, class_name: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{ .body = "Net::HTTP.get(\"127.0.0.1\", \"/\", closed_port)\n", .class_name = "Errno::ECONNREFUSED", .message = "Failed to open TCP connection to 127.0.0.1:PORT (Connection refused - connect(2) for \"127.0.0.1\" port PORT)" },
+        .{ .body = "Net::HTTP.get(URI(\"http://not a host!/\"))\n", .class_name = "URI::InvalidURIError", .message = "bad URI (is not URI?): \"http://not a host!/\"" },
+        .{ .body = "Net::HTTP.new(\"127.0.0.1\", port).finish\n", .class_name = "IOError", .message = "HTTP session not yet started" },
+        .{ .body = "Net::HTTP.start(\"127.0.0.1\", port) { |h| h.start }\n", .class_name = "IOError", .message = "HTTP session already opened" },
+        .{ .body = "Net::HTTP::Get.new(\"/\")[\"X-A\"] = \"a\\r\\nB: 1\"\n", .class_name = "ArgumentError", .message = "header field names and values cannot include CR/LF" },
+        .{ .body = "Net::HTTP::Get.new(\"\")\n", .class_name = "ArgumentError", .message = "HTTP request path is empty" },
+        .{ .body = "Net::HTTP.new(\"127.0.0.1\", port).get(\"/missing\").value\n", .class_name = "Net::HTTPClientException", .message = "404 \"Not Found\"" },
+        .{ .body = "Net::HTTP.new(\"127.0.0.1\", port).get(\"/error\").value\n", .class_name = "Net::HTTPFatalError", .message = "500 \"Internal Server Error\"" },
+        .{ .body = "Net::HTTP.get(URI(\"ftp://127.0.0.1/\"))\n", .class_name = "ArgumentError", .message = "not an HTTP URI" },
+    };
+    const port_text = try std.fmt.allocPrint(arena, "{d}", .{closed_port});
+    for (cases) |case| {
+        const source = try std.fmt.allocPrint(arena, "port = {d}\nclosed_port = {d}\n{s}", .{ server.port(), closed_port, case.body });
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena, source, &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings(case.class_name, exc.class.name);
+        try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, arena, case.message, "PORT", port_text), exc.ivars.get("@message").?.string);
     }
 }

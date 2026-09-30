@@ -129,6 +129,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_SYMBOL_NODE => return translateSymbolNode(ctx, node),
         prism.PM_ARRAY_NODE => return translateArrayNode(ctx, node),
         prism.PM_HASH_NODE => return translateHashNode(ctx, node),
+        prism.PM_KEYWORD_HASH_NODE => return translateKeywordHashNode(ctx, node),
         prism.PM_TRUE_NODE => return translateTrueNode(ctx, node),
         prism.PM_FALSE_NODE => return translateFalseNode(ctx, node),
         prism.PM_NIL_NODE => return translateNilNode(ctx, node),
@@ -297,7 +298,18 @@ fn translateArrayNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 
 fn translateHashNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     // pm_hash_node_t layout: base, opening_loc (pm_location_t), elements.
-    const body = getNodeList(node, @sizeOf(prism.pm_node_t) + @sizeOf(prism.pm_location_t));
+    return translateHashElements(ctx, node, getNodeList(node, @sizeOf(prism.pm_node_t) + @sizeOf(prism.pm_location_t)));
+}
+
+/// Bare keyword arguments (`f(a, use_ssl: true)`) become a trailing Hash
+/// argument, the way Ruby passes them to a method without keyword
+/// parameters.
+fn translateKeywordHashNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    // pm_keyword_hash_node_t layout: base, elements.
+    return translateHashElements(ctx, node, getNodeList(node, @sizeOf(prism.pm_node_t)));
+}
+
+fn translateHashElements(ctx: *Translator, node: *prism.pm_node_t, body: prism.pm_node_list_t) ast.Node {
     const elements = ctx.arena.alloc(ast.HashPair, body.size);
     var i: usize = 0;
     while (i < body.size) : (i += 1) {

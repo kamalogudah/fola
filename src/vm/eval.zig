@@ -26,6 +26,8 @@ const kernel = @import("kernel.zig");
 const file = @import("file.zig");
 const dirs = @import("dir.zig");
 const sockets = @import("socket.zig");
+const uris = @import("uri.zig");
+const http = @import("http.zig");
 const env_mod = @import("env.zig");
 
 const Value = value.Value;
@@ -158,6 +160,9 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
 
     if (left == .object and isBuiltinClass(env, left.object.class, "Pathname")) {
         if (try evalPathnameBinary(n.op, left.object, right, env, allocator)) |result| return result;
+    }
+    if (left == .object and uriKindOf(left.object) != null) {
+        if (try evalUriBinary(n.op, left.object, right, env, allocator)) |result| return result;
     }
 
     return switch (n.op) {
@@ -486,6 +491,14 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
     if (std.mem.eql(u8, m, "throw")) return try evalThrow(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "binding")) return try evalKernelBinding(env, allocator);
     if (std.mem.eql(u8, m, "require")) return try evalRequire(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "URI")) {
+        // `URI(uri_or_string)`
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 1, 1);
+        if (args[0] == .object and uriKindOf(args[0].object) != null) return args[0];
+        return try uriObject(env, allocator, try parseUri(env, allocator, try stringArg(args[0])));
+    }
     if (std.mem.eql(u8, m, "Pathname")) {
         const args = try evalArguments(n.args, env, allocator, writer);
         defer allocator.free(args);
@@ -3134,8 +3147,1162 @@ fn evalUdpCall(object: *value.Object, method: SocketMethod, args: []const Value,
     }
 }
 
+//------------------------------------------------------------------------------
+// URI: the URI module and URI::Generic, URI::HTTP, URI::HTTPS
+//
+// More builtin pseudo-classes: the `URI` module, and `URI::Generic <
+// Object`, `URI::HTTP < URI::Generic`, `URI::HTTPS < URI::HTTP`. A URI is a
+// special object whose ivars hold its components (`scheme`, `userinfo`,
+// `host`, `port`, `path`, `query`, `fragment`, `opaque`: each a String, an
+// Integer port, or `nil`). Its class is picked from the scheme when it's
+// built and `to_s` is re-rendered from the components, so the setters show
+// up in it. Parsing, formatting, resolution, and escaping live in
+// `uri.zig`.
+//------------------------------------------------------------------------------
+
+fn optionalString(s: ?[]const u8) Value {
+    return if (s) |v| .{ .string = v } else .{ .nil = {} };
+}
+
+fn ivarString(object: *value.Object, name: []const u8) ?[]const u8 {
+    const v = object.ivars.get(name) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+/// The kind of URI `object` is, or `null` when it isn't one. Compared by
+/// class name (like `pathnamePath`) so `puts`/`p` can render a URI without
+/// an environment.
+fn uriKindOf(object: *value.Object) ?uris.Kind {
+    const kind = uris.Kind.fromClassName(object.class.name) orelse return null;
+    return if (object.ivars.get("scheme") != null) kind else null;
+}
+
+fn uriFromObject(object: *value.Object) uris.Uri {
+    const port = object.ivars.get("port") orelse Value{ .nil = {} };
+    return .{
+        .scheme = ivarString(object, "scheme"),
+        .userinfo = ivarString(object, "userinfo"),
+        .host = ivarString(object, "host"),
+        .port = if (port == .integer) @intCast(port.integer) else null,
+        .path = ivarString(object, "path"),
+        .query = ivarString(object, "query"),
+        .fragment = ivarString(object, "fragment"),
+        .@"opaque" = ivarString(object, "opaque"),
+    };
+}
+
+/// `object`'s `to_s`, or `null` when it isn't a URI.
+fn uriObjectString(object: *value.Object, allocator: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+    const kind = uriKindOf(object) orelse return null;
+    return try uris.toString(allocator, uriFromObject(object), kind.defaultPort());
+}
+
+/// A new URI object for `u`, of the class its scheme selects.
+fn uriObject(env: *Environment, allocator: std.mem.Allocator, u: uris.Uri) EvalError!Value {
+    const object = try specialObject(env.root(), allocator, uris.kindOf(u.scheme).className());
+    try specialIvar(object, allocator, "scheme", optionalString(u.scheme));
+    try specialIvar(object, allocator, "userinfo", optionalString(u.userinfo));
+    try specialIvar(object, allocator, "host", optionalString(u.host));
+    try specialIvar(object, allocator, "port", if (u.port) |p| .{ .integer = p } else .{ .nil = {} });
+    try specialIvar(object, allocator, "path", optionalString(u.path));
+    try specialIvar(object, allocator, "query", optionalString(u.query));
+    try specialIvar(object, allocator, "fragment", optionalString(u.fragment));
+    try specialIvar(object, allocator, "opaque", optionalString(u.@"opaque"));
+    return .{ .object = object };
+}
+
+fn parseUri(env: *Environment, allocator: std.mem.Allocator, text: []const u8) EvalError!uris.Uri {
+    return uris.parse(allocator, text) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidUri => raiseNamed(env, allocator, "URI::InvalidURIError", std.fmt.allocPrint(allocator, "bad URI (is not URI?): \"{s}\"", .{text}) catch return error.OutOfMemory, null),
+    };
+}
+
+/// A URI argument: a URI object, or a String to parse.
+fn uriArg(val: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!uris.Uri {
+    return switch (val) {
+        .string => |s| try parseUri(env, allocator, s),
+        .object => |o| if (uriKindOf(o) != null) uriFromObject(o) else error.TypeMismatch,
+        else => error.TypeMismatch,
+    };
+}
+
+/// `base.merge(ref)`: `ref` resolved against the absolute URI `base`.
+fn mergeUris(env: *Environment, allocator: std.mem.Allocator, base: uris.Uri, ref: uris.Uri) EvalError!Value {
+    const target = uris.resolve(allocator, base, ref) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.RelativeBase => return raiseNamed(env, allocator, "URI::BadURIError", "both URI are relative", null),
+    };
+    return try uriObject(env, allocator, target);
+}
+
+/// The URI with its scheme and host downcased and an empty HTTP path
+/// made `/`, the form `==` compares.
+fn normalizedUri(allocator: std.mem.Allocator, u: uris.Uri) error{OutOfMemory}!uris.Uri {
+    var result = u;
+    if (u.host) |h| result.host = try std.ascii.allocLowerString(allocator, h);
+    if (u.host != null and uris.kindOf(u.scheme) != .generic and u.path != null and u.path.?.len == 0) result.path = "/";
+    return result;
+}
+
+fn uriEquals(allocator: std.mem.Allocator, object: *value.Object, other: Value) EvalError!bool {
+    if (other != .object or uriKindOf(other.object) == null) return false;
+    const left = try normalizedUri(allocator, uriFromObject(object));
+    const right = try normalizedUri(allocator, uriFromObject(other.object));
+    const a = try uris.toString(allocator, left, null);
+    const b = try uris.toString(allocator, right, null);
+    return std.mem.eql(u8, a, b);
+}
+
+/// `uri + ref`, `uri == other`, and `uri != other`.
+fn evalUriBinary(op: ast.BinOp, object: *value.Object, right: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
+    return switch (op) {
+        .add => try mergeUris(env, allocator, uriFromObject(object), try uriArg(right, env, allocator)),
+        .eq => .{ .boolean = try uriEquals(allocator, object, right) },
+        .neq => .{ .boolean = !try uriEquals(allocator, object, right) },
+        else => null,
+    };
+}
+
+fn invalidEncoding(env: *Environment, allocator: std.mem.Allocator, text: []const u8) EvalError {
+    return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "invalid %-encoding ({s})", .{text}) catch return error.OutOfMemory, null);
+}
+
+fn stringArg(val: Value) EvalError![]const u8 {
+    return switch (val) {
+        .string => |s| s,
+        else => error.TypeMismatch,
+    };
+}
+
+/// The `key=value` pairs of `URI.encode_www_form`'s argument: a Hash or an
+/// Array of `[key, value]` pairs, where an Array value repeats the key and
+/// a `nil` value leaves the `=value` off.
+fn wwwFormPairs(val: Value, allocator: std.mem.Allocator) EvalError![]uris.Pair {
+    var pairs: std.ArrayList(uris.Pair) = .empty;
+    const Adder = struct {
+        fn add(list: *std.ArrayList(uris.Pair), a: std.mem.Allocator, key: Value, v: Value) EvalError!void {
+            const k = try valueToS(key, a);
+            switch (v) {
+                .array => |items| for (items.items) |item| try add(list, a, key, item),
+                .nil => list.append(a, .{ .key = k, .value = null }) catch return error.OutOfMemory,
+                else => list.append(a, .{ .key = k, .value = try valueToS(v, a) }) catch return error.OutOfMemory,
+            }
+        }
+    };
+    switch (val) {
+        .hash => |table| {
+            var it = table.entries.iterator();
+            while (it.next()) |entry| try Adder.add(&pairs, allocator, hash.decodeKey(entry.key_ptr.*), entry.value_ptr.*);
+        },
+        .array => |list| for (list.items) |item| {
+            if (item != .array or item.array.items.len == 0) return error.TypeMismatch;
+            const pair = item.array.items;
+            try Adder.add(&pairs, allocator, pair[0], if (pair.len > 1) pair[1] else .{ .nil = {} });
+        },
+        else => return error.TypeMismatch,
+    }
+    return pairs.toOwnedSlice(allocator) catch error.OutOfMemory;
+}
+
+fn encodeWwwForm(val: Value, allocator: std.mem.Allocator) EvalError![]const u8 {
+    return uris.encodeWwwForm(allocator, try wwwFormPairs(val, allocator)) catch error.OutOfMemory;
+}
+
+const UriModuleMethod = enum {
+    parse,
+    join,
+    encode_www_form_component,
+    decode_www_form_component,
+    encode_uri_component,
+    decode_uri_component,
+    encode_www_form,
+    decode_www_form,
+    encode,
+    escape,
+    decode,
+    unescape,
+};
+
+/// The classes reachable as `URI::<name>`.
+const uri_constants = [_][]const u8{ "URI::Generic", "URI::HTTP", "URI::HTTPS", "URI::Error", "URI::InvalidURIError", "URI::InvalidComponentError", "URI::BadURIError" };
+
+/// The superclass of a `URI::`/`Net::` builtin class, when it isn't
+/// `Object` (see `getBuiltinClass`).
+fn networkSuperclassName(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "URI::HTTP")) return "URI::Generic";
+    if (std.mem.eql(u8, name, "URI::HTTPS")) return "URI::HTTP";
+    for (uri_constants[4..]) |error_name| if (std.mem.eql(u8, name, error_name)) return "URI::Error";
+    if (http.responseSuperclass(name)) |super| return super;
+    for (http.request_classes) |rc| if (std.mem.eql(u8, name, rc.name)) return "Net::HTTPRequest";
+    if (std.mem.eql(u8, name, "Net::HTTPRequest")) return "Net::HTTPGenericRequest";
+    return null;
+}
+
+/// Dispatch a class method on `URI` or on a URI class (`URI.parse`,
+/// `URI::HTTP.build`, `URI::InvalidURIError`, ...); `null` for any other
+/// class or method name.
+fn evalUriClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (uris.Kind.fromClassName(class_obj.name)) |kind| {
+        if (!isBuiltinClass(env, class_obj, kind.className())) return null;
+        return try evalUriKindClassCall(kind, n, env, allocator, writer);
+    }
+    if (!isBuiltinClass(env, class_obj, "URI")) return null;
+    for (uri_constants) |name| {
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, name["URI::".len..])) return .{ .class = try getBuiltinClass(env.root(), allocator, name) };
+    }
+    const method = std.meta.stringToEnum(UriModuleMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .parse => {
+            try expectArity(args, 1, 1);
+            return try uriObject(env, allocator, try parseUri(env, allocator, try stringArg(args[0])));
+        },
+        .join => {
+            // `URI.join(base, *refs)`: each ref resolved against the result
+            // so far.
+            try expectArity(args, 1, null);
+            var result = try uriArg(args[0], env, allocator);
+            for (args[1..]) |arg| {
+                const merged = try mergeUris(env, allocator, result, try uriArg(arg, env, allocator));
+                result = uriFromObject(merged.object);
+            }
+            return try uriObject(env, allocator, result);
+        },
+        .encode_www_form_component, .encode_uri_component, .encode, .escape => {
+            try expectArity(args, 1, 2);
+            const encoding: uris.Encoding = switch (method) {
+                .encode_www_form_component => .www_form,
+                .encode_uri_component => .uri_component,
+                else => .uri,
+            };
+            return .{ .string = uris.encode(allocator, try valueToS(args[0], allocator), encoding) catch return error.OutOfMemory };
+        },
+        .decode_www_form_component, .decode_uri_component, .decode, .unescape => {
+            try expectArity(args, 1, 2);
+            const text = try stringArg(args[0]);
+            const decoding: uris.Decoding = switch (method) {
+                .decode_www_form_component => .www_form,
+                .decode_uri_component => .uri_component,
+                else => .uri,
+            };
+            const decoded = uris.decode(allocator, text, decoding) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidEncoding => return invalidEncoding(env, allocator, text),
+            };
+            return .{ .string = decoded };
+        },
+        .encode_www_form => {
+            try expectArity(args, 1, 1);
+            return .{ .string = try encodeWwwForm(args[0], allocator) };
+        },
+        .decode_www_form => {
+            // An Array of `[key, value]` pairs.
+            try expectArity(args, 1, 1);
+            const text = try stringArg(args[0]);
+            const pairs = uris.decodeWwwForm(allocator, text) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidEncoding => return invalidEncoding(env, allocator, text),
+            };
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for (pairs) |pair| {
+                const two = array.copy(allocator, &.{ .{ .string = pair.key }, .{ .string = pair.value.? } }) catch return error.OutOfMemory;
+                list.append(allocator, .{ .array = two }) catch return error.OutOfMemory;
+            }
+            return .{ .array = list };
+        },
+    }
+}
+
+/// `URI::HTTP.build(host: ..., path: ..., ...)` and `URI::HTTPS.default_port`.
+fn evalUriKindClassCall(kind: uris.Kind, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (std.mem.eql(u8, n.method, "default_port")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return if (kind.defaultPort()) |p| .{ .integer = p } else .{ .nil = {} };
+    }
+    if (!std.mem.eql(u8, n.method, "build")) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 1, 1);
+    const table = switch (args[0]) {
+        .hash => |t| t,
+        else => return error.TypeMismatch,
+    };
+    var u: uris.Uri = .{ .scheme = switch (kind) {
+        .generic => null,
+        .http => "http",
+        .https => "https",
+    } };
+    var it = table.entries.iterator();
+    while (it.next()) |entry| {
+        const key = hash.decodeKey(entry.key_ptr.*);
+        const name = switch (key) {
+            .symbol, .string => |s| s,
+            else => return error.TypeMismatch,
+        };
+        const v = entry.value_ptr.*;
+        if (std.mem.eql(u8, name, "port")) {
+            u.port = if (v == .nil) null else try portArg(v);
+            continue;
+        }
+        const s: ?[]const u8 = if (v == .nil) null else try stringArg(v);
+        const Component = enum { scheme, userinfo, host, path, query, fragment };
+        switch (std.meta.stringToEnum(Component, name) orelse
+            return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "unknown URI component: {s}", .{name}) catch return error.OutOfMemory, null)) {
+            .scheme => u.scheme = s,
+            .userinfo => u.userinfo = s,
+            .host => u.host = s,
+            .path => u.path = s orelse "",
+            .query => u.query = s,
+            .fragment => u.fragment = s,
+        }
+    }
+    if (u.port == null) u.port = kind.defaultPort();
+    const object = try uriObject(env, allocator, u);
+    // `build` keeps the receiver's class even for a scheme it wouldn't pick.
+    object.object.class = try getBuiltinClass(env.root(), allocator, kind.className());
+    return object;
+}
+
+const UriMethod = enum {
+    scheme,
+    userinfo,
+    user,
+    password,
+    host,
+    hostname,
+    port,
+    path,
+    query,
+    fragment,
+    @"opaque",
+    request_uri,
+    default_port,
+    @"absolute?",
+    absolute,
+    @"relative?",
+    @"hierarchical?",
+    to_s,
+    inspect,
+    @"==",
+    merge,
+    @"+",
+    normalize,
+    @"scheme=",
+    @"userinfo=",
+    @"host=",
+    @"hostname=",
+    @"port=",
+    @"path=",
+    @"query=",
+    @"fragment=",
+};
+
+/// Dispatch an instance method on a URI object; `null` for any other
+/// object or method name.
+fn evalUriObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const kind = uriKindOf(object) orelse return null;
+    if (!isBuiltinClass(env, object.class, kind.className())) return null;
+    const method = std.meta.stringToEnum(UriMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const u = uriFromObject(object);
+    const is_setter = n.method[n.method.len - 1] == '=' and method != .@"==";
+    const arity: usize = switch (method) {
+        .merge, .@"+", .@"==" => 1,
+        else => @intFromBool(is_setter),
+    };
+    try expectArity(args, arity, arity);
+    if (is_setter) {
+        const component = n.method[0 .. n.method.len - 1];
+        const new_value: Value = switch (method) {
+            .@"port=" => if (args[0] == .nil) .{ .nil = {} } else .{ .integer = try portArg(args[0]) },
+            .@"scheme=" => if (args[0] == .nil) .{ .nil = {} } else .{ .string = std.ascii.allocLowerString(allocator, try stringArg(args[0])) catch return error.OutOfMemory },
+            .@"hostname=" => blk: {
+                // An IPv6 address gets the brackets `host` keeps.
+                const h = try stringArg(args[0]);
+                const needs_brackets = std.mem.indexOfScalar(u8, h, ':') != null and !std.mem.startsWith(u8, h, "[");
+                break :blk .{ .string = if (needs_brackets) std.fmt.allocPrint(allocator, "[{s}]", .{h}) catch return error.OutOfMemory else h };
+            },
+            .@"path=" => .{ .string = if (args[0] == .nil) "" else try stringArg(args[0]) },
+            else => if (args[0] == .nil) .{ .nil = {} } else .{ .string = try stringArg(args[0]) },
+        };
+        try specialIvar(object, allocator, if (method == .@"hostname=") "host" else component, new_value);
+        return args[0];
+    }
+    switch (method) {
+        .scheme, .userinfo, .host, .path, .query, .fragment, .@"opaque" => return object.ivars.get(n.method).?,
+        .port => return object.ivars.get("port").?,
+        .user, .password => {
+            const info = u.userinfo orelse return .{ .nil = {} };
+            const colon = std.mem.indexOfScalar(u8, info, ':');
+            if (method == .user) return .{ .string = info[0 .. colon orelse info.len] };
+            return if (colon) |i| .{ .string = info[i + 1 ..] } else .{ .nil = {} };
+        },
+        .hostname => return optionalString(u.hostname()),
+        .request_uri => {
+            if (kind == .generic) return null;
+            return .{ .string = uris.requestUri(allocator, u) catch return error.OutOfMemory };
+        },
+        .default_port => return if (kind.defaultPort()) |p| .{ .integer = p } else .{ .nil = {} },
+        .@"absolute?", .absolute => return .{ .boolean = u.isAbsolute() },
+        .@"relative?" => return .{ .boolean = !u.isAbsolute() },
+        .@"hierarchical?" => return .{ .boolean = u.path != null },
+        .to_s => return .{ .string = uris.toString(allocator, u, kind.defaultPort()) catch return error.OutOfMemory },
+        .inspect => {
+            const text = uris.toString(allocator, u, kind.defaultPort()) catch return error.OutOfMemory;
+            return .{ .string = std.fmt.allocPrint(allocator, "#<{s} {s}>", .{ kind.className(), text }) catch return error.OutOfMemory };
+        },
+        .@"==" => return .{ .boolean = try uriEquals(allocator, object, args[0]) },
+        .merge, .@"+" => return try mergeUris(env, allocator, u, try uriArg(args[0], env, allocator)),
+        .normalize => {
+            const result = try uriObject(env, allocator, normalizedUri(allocator, u) catch return error.OutOfMemory);
+            result.object.class = object.class;
+            return result;
+        },
+        else => unreachable,
+    }
+}
+
+//------------------------------------------------------------------------------
+// Net::HTTP
+//
+// `Net` is a builtin module holding `Net::HTTP` (a client for one host and
+// port), the request classes `Net::HTTP::Get`/`Post`/`Put`/`Delete`/
+// `Patch`/`Head`/`Options` (under `Net::HTTPRequest <
+// Net::HTTPGenericRequest`), and the response classes `Net::HTTPOK`,
+// `Net::HTTPNotFound`, ... (under their status families and
+// `Net::HTTPResponse`). Requests and responses keep their headers in a
+// `headers` ivar: a Hash of lowercased names to Arrays of values, which is
+// what `to_hash` returns. Each request opens its own connection (see
+// `http.zig`), so `start`/`finish` only track whether the session is open,
+// and the timeouts are stored but not enforced.
+//------------------------------------------------------------------------------
+
+/// Where a request goes.
+const HttpTarget = struct { use_ssl: bool, host: []const u8, port: u16 };
+
+/// The exception classes reachable as `Net::<name>`, besides the response
+/// classes.
+const net_constants = [_][]const u8{
+    "Net::HTTP",        "Net::HTTPGenericRequest", "Net::HTTPRequest",         "Net::HTTPBadResponse",
+    "Net::HTTPError",   "Net::HTTPRetriableError", "Net::HTTPClientException", "Net::HTTPFatalError",
+    "Net::OpenTimeout", "Net::ReadTimeout",
+};
+
+fn isRequestObject(env: *Environment, object: *value.Object) ?http.RequestClass {
+    for (http.request_classes) |rc| if (isBuiltinClass(env, object.class, rc.name)) return rc;
+    return null;
+}
+
+fn isResponseObject(env: *Environment, object: *value.Object) bool {
+    return http.responseSuperclass(object.class.name) != null and isBuiltinClass(env, object.class, object.class.name);
+}
+
+/// Add `val` to header `name` (matched case-insensitively) in `table`,
+/// replacing any values it had when `replace`.
+fn addHeaderField(table: *value.Hash, allocator: std.mem.Allocator, name: []const u8, val: []const u8, replace: bool) EvalError!void {
+    const key: Value = .{ .string = std.ascii.allocLowerString(allocator, name) catch return error.OutOfMemory };
+    if (!replace) {
+        if (hash.get(table, allocator, key) catch |err| return mapHashError(err)) |existing| {
+            existing.array.append(allocator, .{ .string = val }) catch return error.OutOfMemory;
+            return;
+        }
+    }
+    const values = array.copy(allocator, &.{.{ .string = val }}) catch return error.OutOfMemory;
+    _ = hash.set(table, allocator, key, .{ .array = values }) catch |err| return mapHashError(err);
+}
+
+/// Header `name`'s values joined by `", "` (Ruby's `[]`), or `null`.
+fn headerValue(table: *value.Hash, allocator: std.mem.Allocator, name: []const u8) EvalError!?[]const u8 {
+    const key: Value = .{ .string = std.ascii.allocLowerString(allocator, name) catch return error.OutOfMemory };
+    const values = (hash.get(table, allocator, key) catch |err| return mapHashError(err)) orelse return null;
+    const joined = array.join(allocator, values.array.items, ", ") catch return error.OutOfMemory;
+    return joined.string;
+}
+
+fn headerTable(object: *value.Object) EvalError!*value.Hash {
+    return (try specialGet(object, "headers")).hash;
+}
+
+/// `content-type` becomes `Content-Type`, as Ruby sends header names.
+fn capitalizeHeaderName(allocator: std.mem.Allocator, name: []const u8) error{OutOfMemory}![]const u8 {
+    const out = try allocator.dupe(u8, name);
+    var start = true;
+    for (out) |*c| {
+        c.* = if (start) std.ascii.toUpper(c.*) else c.*;
+        start = c.* == '-';
+    }
+    return out;
+}
+
+/// Set every header in the Hash `headers` (String or Symbol names) on
+/// `table`, replacing what was there.
+fn setHeaders(table: *value.Hash, allocator: std.mem.Allocator, headers: Value) EvalError!void {
+    switch (headers) {
+        .nil => {},
+        .hash => |given| {
+            var it = given.entries.iterator();
+            while (it.next()) |entry| {
+                const name = try valueToS(hash.decodeKey(entry.key_ptr.*), allocator);
+                try addHeaderField(table, allocator, name, try valueToS(entry.value_ptr.*, allocator), true);
+            }
+        },
+        else => return error.TypeMismatch,
+    }
+}
+
+/// A new `Net::HTTP::Get`-style request for `target_arg`, a path String or
+/// a URI (whose host also becomes the `Host` header).
+fn requestObject(env: *Environment, allocator: std.mem.Allocator, rc: http.RequestClass, target_arg: Value, headers: Value) EvalError!Value {
+    var path: []const u8 = undefined;
+    var host_header: ?[]const u8 = null;
+    switch (target_arg) {
+        .string => |s| path = s,
+        .object => |o| {
+            const kind = uriKindOf(o) orelse return error.TypeMismatch;
+            const u = uriFromObject(o);
+            if (kind == .generic or u.host == null) return raiseNamed(env, allocator, "ArgumentError", "not an HTTP URI", null);
+            path = uris.requestUri(allocator, u) catch return error.OutOfMemory;
+            host_header = if (u.port == null or u.port == kind.defaultPort())
+                u.host.?
+            else
+                std.fmt.allocPrint(allocator, "{s}:{d}", .{ u.host.?, u.port.? }) catch return error.OutOfMemory;
+        },
+        else => return error.TypeMismatch,
+    }
+    if (path.len == 0) return raiseNamed(env, allocator, "ArgumentError", "HTTP request path is empty", null);
+    if (path[0] != '/') return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "HTTP request path must start with \"/\": {s}", .{path}) catch return error.OutOfMemory, null);
+
+    const object = try specialObject(env.root(), allocator, rc.name);
+    try specialIvar(object, allocator, "method", .{ .string = @tagName(rc.method) });
+    try specialIvar(object, allocator, "path", .{ .string = path });
+    try specialIvar(object, allocator, "body", .{ .nil = {} });
+    try specialIvar(object, allocator, "uri", if (target_arg == .object) target_arg else .{ .nil = {} });
+    const table = hash.create(allocator) catch return error.OutOfMemory;
+    // Ruby's defaults; the client decodes a gzip or deflate reply.
+    try addHeaderField(table, allocator, "accept-encoding", "gzip;q=1.0,deflate;q=0.6,identity;q=0.3", true);
+    try addHeaderField(table, allocator, "accept", "*/*", true);
+    try addHeaderField(table, allocator, "user-agent", "Ruby", true);
+    if (host_header) |h| try addHeaderField(table, allocator, "host", h, true);
+    try setHeaders(table, allocator, headers);
+    try specialIvar(object, allocator, "headers", .{ .hash = table });
+    return .{ .object = object };
+}
+
+/// Raise the Ruby exception for a failed request to `target`.
+fn httpError(env: *Environment, allocator: std.mem.Allocator, err: http.Error, target: HttpTarget) EvalError {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidHeader => return raiseNamed(env, allocator, "ArgumentError", "header field names and values cannot include CR/LF", null),
+        error.InvalidUrl => return raiseNamed(env, allocator, "ArgumentError", "invalid HTTP request path", null),
+        else => {},
+    }
+    const name = @errorName(err);
+    if (std.mem.startsWith(u8, name, "Tls") or std.mem.startsWith(u8, name, "Certificate")) {
+        return raiseNamed(env, allocator, "OpenSSL::SSL::SSLError", name, null);
+    }
+    const errno = sockets.errnoFor(err);
+    // `errnoFor` falls back to the bare error name for anything that isn't
+    // a network failure.
+    if (std.mem.eql(u8, errno.message, name)) return raiseNamed(env, allocator, "Net::HTTPBadResponse", name, null);
+    const reason = if (std.mem.eql(u8, errno.class_name, "SocketError"))
+        errno.message
+    else
+        std.fmt.allocPrint(allocator, "{s} - connect(2) for \"{s}\" port {d}", .{ errno.message, target.host, target.port }) catch return error.OutOfMemory;
+    const message = std.fmt.allocPrint(allocator, "Failed to open TCP connection to {s}:{d} ({s})", .{ target.host, target.port, reason }) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, errno.class_name, message, null);
+}
+
+/// Send the request object `request` to `target`, with `body_override`
+/// (the `body` argument of `request`/`post`/...) in place of its own body,
+/// and return the response object.
+fn sendRequest(env: *Environment, allocator: std.mem.Allocator, target: HttpTarget, request: *value.Object, body_override: ?[]const u8) EvalError!Value {
+    const rc = isRequestObject(env, request).?;
+    const path = (try specialGet(request, "path")).string;
+    const body = body_override orelse ivarString(request, "body");
+    const table = try headerTable(request);
+    if (body != null and rc.has_body and (try headerValue(table, allocator, "content-type")) == null) {
+        try addHeaderField(table, allocator, "content-type", "application/x-www-form-urlencoded", true);
+    }
+
+    var headers: std.ArrayList(http.Header) = .empty;
+    var it = table.entries.iterator();
+    while (it.next()) |entry| {
+        const name = hash.decodeKey(entry.key_ptr.*).string;
+        const joined = array.join(allocator, entry.value_ptr.array.items, ", ") catch return error.OutOfMemory;
+        headers.append(allocator, .{ .name = capitalizeHeaderName(allocator, name) catch return error.OutOfMemory, .value = joined.string }) catch return error.OutOfMemory;
+    }
+
+    const bracketed = std.mem.indexOfScalar(u8, target.host, ':') != null and target.host[0] != '[';
+    const url = std.fmt.allocPrint(allocator, "{s}://{s}{s}{s}:{d}{s}", .{
+        if (target.use_ssl) "https" else "http",
+        if (bracketed) "[" else "",
+        target.host,
+        if (bracketed) "]" else "",
+        target.port,
+        path,
+    }) catch return error.OutOfMemory;
+    const response = http.perform(allocator, fileIo(env), .{
+        .method = rc.method,
+        .url = url,
+        .headers = headers.items,
+        .body = body,
+    }) catch |err| return httpError(env, allocator, err, target);
+    return try responseObject(env, allocator, response, rc.method);
+}
+
+fn responseObject(env: *Environment, allocator: std.mem.Allocator, response: http.Response, method: http.Method) EvalError!Value {
+    const object = try specialObject(env.root(), allocator, http.responseClass(response.code).name);
+    try specialIvar(object, allocator, "code", .{ .string = std.fmt.allocPrint(allocator, "{d}", .{response.code}) catch return error.OutOfMemory });
+    try specialIvar(object, allocator, "message", .{ .string = response.message });
+    try specialIvar(object, allocator, "http_version", .{ .string = response.http_version });
+    try specialIvar(object, allocator, "body", if (method == .HEAD) .{ .nil = {} } else .{ .string = response.body });
+    const table = hash.create(allocator) catch return error.OutOfMemory;
+    for (response.headers) |header| {
+        // A decoded body no longer matches its encoding or length.
+        if (response.decoded and (std.ascii.eqlIgnoreCase(header.name, "content-encoding") or std.ascii.eqlIgnoreCase(header.name, "content-length"))) continue;
+        try addHeaderField(table, allocator, header.name, header.value, false);
+    }
+    try specialIvar(object, allocator, "headers", .{ .hash = table });
+    return .{ .object = object };
+}
+
+fn netHttpObject(env: *Environment, allocator: std.mem.Allocator, target: HttpTarget) EvalError!*value.Object {
+    const object = try specialObject(env.root(), allocator, "Net::HTTP");
+    try specialIvar(object, allocator, "address", .{ .string = target.host });
+    try specialIvar(object, allocator, "port", .{ .integer = target.port });
+    try specialIvar(object, allocator, "use_ssl", .{ .boolean = target.use_ssl });
+    try specialIvar(object, allocator, "started", .{ .boolean = false });
+    try specialIvar(object, allocator, "open_timeout", .{ .integer = 60 });
+    try specialIvar(object, allocator, "read_timeout", .{ .integer = 60 });
+    try specialIvar(object, allocator, "write_timeout", .{ .integer = 60 });
+    return object;
+}
+
+fn netHttpTarget(object: *value.Object) EvalError!HttpTarget {
+    return .{
+        .use_ssl = (try specialGet(object, "use_ssl")).boolean,
+        .host = (try specialGet(object, "address")).string,
+        .port = @intCast((try specialGet(object, "port")).integer),
+    };
+}
+
+/// Where a URI points, as `Net::HTTP.get(uri)` connects: HTTPS for an
+/// `https` scheme, at the URI's port.
+fn uriTarget(env: *Environment, allocator: std.mem.Allocator, u: uris.Uri) EvalError!HttpTarget {
+    const kind = uris.kindOf(u.scheme);
+    const host = u.hostname() orelse return raiseNamed(env, allocator, "ArgumentError", "URI has no host", null);
+    if (kind == .generic) return raiseNamed(env, allocator, "ArgumentError", "not an HTTP URI", null);
+    return .{ .use_ssl = kind == .https, .host = host, .port = u.port orelse kind.defaultPort().? };
+}
+
+/// Run `block` with `object` as an open session, closing it afterward
+/// however the block exits; without a block, just open it.
+fn withHttpSession(object: *value.Object, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if ((try specialGet(object, "started")).boolean) return raiseNamed(env, allocator, "IOError", "HTTP session already opened", null);
+    try specialIvar(object, allocator, "started", .{ .boolean = true });
+    const b = block orelse return .{ .object = object };
+    defer specialIvar(object, allocator, "started", .{ .boolean = false }) catch {};
+    return invokeClosureValues(b, &.{.{ .object = object }}, allocator, writer);
+}
+
+/// The target, path, and optional headers of a `Net::HTTP.get`-style call:
+/// `(uri[, headers])` or `(host, path[, port])`.
+const ClassRequest = struct { target: HttpTarget, path: []const u8, headers: Value };
+
+fn classRequestArgs(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!ClassRequest {
+    try expectArity(args, 1, 3);
+    if (args[0] == .object) {
+        try expectArity(args, 1, 2);
+        const u = try uriArg(args[0], env, allocator);
+        return .{
+            .target = try uriTarget(env, allocator, u),
+            .path = uris.requestUri(allocator, u) catch return error.OutOfMemory,
+            .headers = if (args.len == 2) args[1] else .{ .nil = {} },
+        };
+    }
+    try expectArity(args, 2, 3);
+    return .{
+        .target = .{ .use_ssl = false, .host = try stringArg(args[0]), .port = if (args.len == 3 and args[2] != .nil) try portArg(args[2]) else 80 },
+        .path = try stringArg(args[1]),
+        .headers = .{ .nil = {} },
+    };
+}
+
+/// Build and send one request of class `rc` to `target`.
+fn performRequest(env: *Environment, allocator: std.mem.Allocator, target: HttpTarget, rc: http.RequestClass, path: Value, body: ?Value, headers: Value) EvalError!Value {
+    const request = try requestObject(env, allocator, rc, path, headers);
+    const body_bytes: ?[]const u8 = if (body) |b| (if (b == .nil) null else try valueToS(b, allocator)) else null;
+    return try sendRequest(env, allocator, target, request.object, body_bytes);
+}
+
+const NetHttpClassMethod = enum {
+    new,
+    start,
+    get,
+    get_response,
+    get_print,
+    post,
+    post_form,
+    put,
+    default_port,
+    http_default_port,
+    https_default_port,
+};
+
+/// Dispatch a class method on `Net`, `Net::HTTP`, or a request class
+/// (`Net::HTTP.get`, `Net::HTTP::Post.new`, `Net::HTTPSuccess`, ...);
+/// `null` for any other class or method name.
+fn evalNetClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const root = env.root();
+    if (isBuiltinClass(env, class_obj, "Net")) {
+        if (n.args.len != 0) return null;
+        const full_name = for (net_constants) |name| {
+            if (std.mem.eql(u8, n.method, name["Net::".len..])) break name;
+        } else http.responseClassNamed(n.method) orelse return null;
+        return .{ .class = try getBuiltinClass(root, allocator, full_name) };
+    }
+    for (http.request_classes) |rc| {
+        if (!isBuiltinClass(env, class_obj, rc.name)) continue;
+        if (!std.mem.eql(u8, n.method, "new")) return null;
+        // `Net::HTTP::Get.new(path_or_uri, headers = nil)`
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 1, 2);
+        return try requestObject(env, allocator, rc, args[0], if (args.len == 2) args[1] else .{ .nil = {} });
+    }
+    if (!isBuiltinClass(env, class_obj, "Net::HTTP")) return null;
+    if (n.args.len == 0) if (http.requestClass(n.method, null)) |rc| return .{ .class = try getBuiltinClass(root, allocator, rc.name) };
+    const method = std.meta.stringToEnum(NetHttpClassMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .default_port, .http_default_port, .https_default_port => {
+            try expectArity(args, 0, 0);
+            return .{ .integer = if (method == .https_default_port) 443 else 80 };
+        },
+        .new, .start => {
+            // `Net::HTTP.new(address, port = 80)`; `start` also takes an
+            // options Hash (`use_ssl:`, `open_timeout:`, `read_timeout:`)
+            // and, with a block, closes the session after it.
+            try expectArity(args, 1, 3);
+            const options: ?*value.Hash = if (method == .start and args[args.len - 1] == .hash) args[args.len - 1].hash else null;
+            const positional = args[0 .. args.len - @intFromBool(options != null)];
+            try expectArity(positional, 1, 2);
+            var use_ssl = false;
+            if (options) |table| {
+                if (hash.get(table, allocator, .{ .symbol = "use_ssl" }) catch |err| return mapHashError(err)) |v| use_ssl = v.isTruthy();
+            }
+            const port: u16 = if (positional.len == 2 and positional[1] != .nil) try portArg(positional[1]) else if (use_ssl) 443 else 80;
+            const object = try netHttpObject(env, allocator, .{ .use_ssl = use_ssl, .host = try stringArg(positional[0]), .port = port });
+            if (options) |table| {
+                for ([_][]const u8{ "open_timeout", "read_timeout", "write_timeout" }) |name| {
+                    if (hash.get(table, allocator, .{ .symbol = name }) catch |err| return mapHashError(err)) |v| try specialIvar(object, allocator, name, v);
+                }
+            }
+            if (method == .new) return .{ .object = object };
+            return try withHttpSession(object, block, env, allocator, writer);
+        },
+        .get, .get_response, .get_print => {
+            const req = try classRequestArgs(args, env, allocator);
+            const response = try performRequest(env, allocator, req.target, http.requestClass("Get", null).?, .{ .string = req.path }, null, req.headers);
+            const body = (try specialGet(response.object, "body")).string;
+            switch (method) {
+                .get => return .{ .string = body },
+                .get_print => {
+                    writer.writeAll(body) catch return error.WriteFailed;
+                    return .{ .nil = {} };
+                },
+                else => {
+                    if (block) |b| _ = try invokeClosureValues(b, &.{response}, allocator, writer);
+                    return response;
+                },
+            }
+        },
+        .post, .put, .post_form => {
+            // `Net::HTTP.post(uri, data, headers = nil)`,
+            // `Net::HTTP.post_form(uri, params)`
+            try expectArity(args, 2, if (method == .post_form) 2 else 3);
+            const u = try uriArg(args[0], env, allocator);
+            const target = try uriTarget(env, allocator, u);
+            const path: Value = .{ .string = uris.requestUri(allocator, u) catch return error.OutOfMemory };
+            const body: Value = if (method == .post_form) .{ .string = try encodeWwwForm(args[1], allocator) } else args[1];
+            const rc = http.requestClass(if (method == .put) "Put" else "Post", null).?;
+            return try performRequest(env, allocator, target, rc, path, body, if (args.len == 3) args[2] else .{ .nil = {} });
+        },
+    }
+}
+
+const NetHttpMethod = enum {
+    address,
+    port,
+    @"use_ssl?",
+    @"use_ssl=",
+    start,
+    @"started?",
+    @"active?",
+    finish,
+    open_timeout,
+    read_timeout,
+    write_timeout,
+    @"open_timeout=",
+    @"read_timeout=",
+    @"write_timeout=",
+    get,
+    head,
+    delete,
+    options,
+    post,
+    put,
+    patch,
+    request,
+    request_get,
+    request_head,
+    request_post,
+    request_put,
+    send_request,
+    inspect,
+};
+
+/// Dispatch an instance method on a `Net::HTTP` session; `null` for any
+/// other object or method name.
+fn evalNetHttpObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, object.class, "Net::HTTP")) return null;
+    const method = std.meta.stringToEnum(NetHttpMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const target = try netHttpTarget(object);
+    switch (method) {
+        .address, .port, .open_timeout, .read_timeout, .write_timeout => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, n.method);
+        },
+        .@"use_ssl?" => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, "use_ssl");
+        },
+        .@"started?", .@"active?" => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, "started");
+        },
+        .@"use_ssl=", .@"open_timeout=", .@"read_timeout=", .@"write_timeout=" => {
+            try expectArity(args, 1, 1);
+            const name = n.method[0 .. n.method.len - 1];
+            try specialIvar(object, allocator, name, if (method == .@"use_ssl=") .{ .boolean = args[0].isTruthy() } else args[0]);
+            return args[0];
+        },
+        .start => {
+            try expectArity(args, 0, 0);
+            return try withHttpSession(object, block, env, allocator, writer);
+        },
+        .finish => {
+            try expectArity(args, 0, 0);
+            if (!(try specialGet(object, "started")).boolean) return raiseNamed(env, allocator, "IOError", "HTTP session not yet started", null);
+            try specialIvar(object, allocator, "started", .{ .boolean = false });
+            return .{ .nil = {} };
+        },
+        .inspect => {
+            try expectArity(args, 0, 0);
+            return .{ .string = try netHttpInspect(object, allocator) };
+        },
+        .get, .head, .delete, .options, .request_get, .request_head => {
+            // `get(path, headers = nil)`; a block gets the body.
+            try expectArity(args, 1, 2);
+            const rc = http.requestClass(switch (method) {
+                .get, .request_get => "Get",
+                .head, .request_head => "Head",
+                .delete => "Delete",
+                else => "Options",
+            }, null).?;
+            const response = try performRequest(env, allocator, target, rc, args[0], null, if (args.len == 2) args[1] else .{ .nil = {} });
+            return try yieldResponse(response, block, method == .get or method == .request_get, allocator, writer);
+        },
+        .post, .put, .patch, .request_post, .request_put => {
+            // `post(path, data, headers = nil)`
+            try expectArity(args, 2, 3);
+            const rc = http.requestClass(switch (method) {
+                .post, .request_post => "Post",
+                .put, .request_put => "Put",
+                else => "Patch",
+            }, null).?;
+            const response = try performRequest(env, allocator, target, rc, args[0], args[1], if (args.len == 3) args[2] else .{ .nil = {} });
+            return try yieldResponse(response, block, method == .post, allocator, writer);
+        },
+        .send_request => {
+            // `send_request(name, path, data = nil, headers = nil)`
+            try expectArity(args, 2, 4);
+            const name = std.ascii.allocUpperString(allocator, try stringArg(args[0])) catch return error.OutOfMemory;
+            const http_method = std.meta.stringToEnum(http.Method, name) orelse return raiseNamed(env, allocator, "ArgumentError", "unknown HTTP method", null);
+            const rc = http.requestClass(null, http_method) orelse return raiseNamed(env, allocator, "ArgumentError", "unknown HTTP method", null);
+            const body: ?Value = if (args.len >= 3) args[2] else null;
+            return try performRequest(env, allocator, target, rc, args[1], body, if (args.len == 4) args[3] else .{ .nil = {} });
+        },
+        .request => {
+            // `request(req, body = nil) { |response| ... }`
+            try expectArity(args, 1, 2);
+            if (args[0] != .object or isRequestObject(env, args[0].object) == null) return error.TypeMismatch;
+            const body: ?[]const u8 = if (args.len == 2 and args[1] != .nil) try valueToS(args[1], allocator) else null;
+            const response = try sendRequest(env, allocator, target, args[0].object, body);
+            return try yieldResponse(response, block, false, allocator, writer);
+        },
+    }
+}
+
+/// Pass `response` to `block`: its body for `get`/`post`, which stream the
+/// body to a block, or the response itself for `request` and the
+/// `request_*` methods. Returns `response` either way.
+fn yieldResponse(response: Value, block: ?*value.Closure, yields_body: bool, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const b = block orelse return response;
+    const arg = if (yields_body) try specialGet(response.object, "body") else response;
+    _ = try invokeClosureValues(b, &.{arg}, allocator, writer);
+    return response;
+}
+
+const HttpMessageMethod = enum {
+    // Requests and responses.
+    @"[]",
+    @"[]=",
+    add_field,
+    delete,
+    @"key?",
+    get_fields,
+    each_header,
+    each,
+    each_name,
+    each_key,
+    to_hash,
+    content_type,
+    @"content_type=",
+    set_content_type,
+    content_length,
+    body,
+    inspect,
+    // Requests.
+    method,
+    path,
+    uri,
+    @"body=",
+    set_form_data,
+    @"form_data=",
+    basic_auth,
+    @"request_body_permitted?",
+    @"response_body_permitted?",
+    // Responses.
+    code,
+    message,
+    msg,
+    http_version,
+    entity,
+    read_body,
+    header,
+    value,
+};
+
+/// Dispatch an instance method on a request (`Net::HTTP::Get`, ...) or a
+/// response (`Net::HTTPOK`, ...); `null` for any other object or method.
+fn evalHttpMessageCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const request_class = isRequestObject(env, object);
+    if (request_class == null and !isResponseObject(env, object)) return null;
+    const method = std.meta.stringToEnum(HttpMessageMethod, n.method) orelse return null;
+    const is_request = request_class != null;
+    // The enum lists shared methods, then request-only, then response-only.
+    if (@intFromEnum(method) >= @intFromEnum(HttpMessageMethod.method) and @intFromEnum(method) < @intFromEnum(HttpMessageMethod.code) and !is_request) return null;
+    if (@intFromEnum(method) >= @intFromEnum(HttpMessageMethod.code) and is_request) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const table = try headerTable(object);
+    switch (method) {
+        .@"[]" => {
+            try expectArity(args, 1, 1);
+            return optionalString(try headerValue(table, allocator, try valueToS(args[0], allocator)));
+        },
+        .@"[]=", .add_field => {
+            // `req["X-A"] = v` replaces (`nil` removes); `add_field` appends.
+            try expectArity(args, 2, 2);
+            const name = try valueToS(args[0], allocator);
+            if (args[1] == .nil) {
+                const key: Value = .{ .string = std.ascii.allocLowerString(allocator, name) catch return error.OutOfMemory };
+                _ = hash.delete(table, allocator, key) catch |err| return mapHashError(err);
+                return args[1];
+            }
+            const val = try valueToS(args[1], allocator);
+            if (!http.validHeader(.{ .name = name, .value = val })) return raiseNamed(env, allocator, "ArgumentError", "header field names and values cannot include CR/LF", null);
+            try addHeaderField(table, allocator, name, val, method == .@"[]=");
+            return args[1];
+        },
+        .delete => {
+            // The removed values, or `nil`.
+            try expectArity(args, 1, 1);
+            const key: Value = .{ .string = std.ascii.allocLowerString(allocator, try valueToS(args[0], allocator)) catch return error.OutOfMemory };
+            return (hash.delete(table, allocator, key) catch |err| return mapHashError(err)) orelse .{ .nil = {} };
+        },
+        .@"key?" => {
+            try expectArity(args, 1, 1);
+            return .{ .boolean = (try headerValue(table, allocator, try valueToS(args[0], allocator))) != null };
+        },
+        .get_fields => {
+            try expectArity(args, 1, 1);
+            const key: Value = .{ .string = std.ascii.allocLowerString(allocator, try valueToS(args[0], allocator)) catch return error.OutOfMemory };
+            const values = (hash.get(table, allocator, key) catch |err| return mapHashError(err)) orelse return .{ .nil = {} };
+            return .{ .array = array.copy(allocator, values.array.items) catch return error.OutOfMemory };
+        },
+        .each_header, .each, .each_name, .each_key => {
+            // `each_header { |name, value| }`, values joined by `", "`.
+            try expectArity(args, 0, 0);
+            const b = block orelse return error.NoBlockGiven;
+            var it = table.entries.iterator();
+            while (it.next()) |entry| {
+                const name = hash.decodeKey(entry.key_ptr.*);
+                if (method == .each_name or method == .each_key) {
+                    _ = try invokeClosureValues(b, &.{name}, allocator, writer);
+                } else {
+                    const joined = array.join(allocator, entry.value_ptr.array.items, ", ") catch return error.OutOfMemory;
+                    _ = try invokeClosureValues(b, &.{ name, joined }, allocator, writer);
+                }
+            }
+            return .{ .object = object };
+        },
+        .to_hash => {
+            try expectArity(args, 0, 0);
+            const copy = hash.create(allocator) catch return error.OutOfMemory;
+            var it = table.entries.iterator();
+            while (it.next()) |entry| {
+                const values = array.copy(allocator, entry.value_ptr.array.items) catch return error.OutOfMemory;
+                _ = hash.set(copy, allocator, hash.decodeKey(entry.key_ptr.*), .{ .array = values }) catch |err| return mapHashError(err);
+            }
+            return .{ .hash = copy };
+        },
+        .content_type => {
+            // The media type without parameters, downcased.
+            try expectArity(args, 0, 0);
+            const full = (try headerValue(table, allocator, "content-type")) orelse return .{ .nil = {} };
+            const media = std.mem.trim(u8, full[0 .. std.mem.indexOfScalar(u8, full, ';') orelse full.len], " ");
+            return .{ .string = std.ascii.allocLowerString(allocator, media) catch return error.OutOfMemory };
+        },
+        .@"content_type=", .set_content_type => {
+            // `set_content_type(type, params = {})`
+            try expectArity(args, 1, 2);
+            var text: std.ArrayList(u8) = .empty;
+            text.appendSlice(allocator, try stringArg(args[0])) catch return error.OutOfMemory;
+            if (args.len == 2) switch (args[1]) {
+                .hash => |params| {
+                    var it = params.entries.iterator();
+                    while (it.next()) |entry| {
+                        text.print(allocator, "; {s}={s}", .{ try valueToS(hash.decodeKey(entry.key_ptr.*), allocator), try valueToS(entry.value_ptr.*, allocator) }) catch return error.OutOfMemory;
+                    }
+                },
+                else => return error.TypeMismatch,
+            };
+            try addHeaderField(table, allocator, "content-type", text.items, true);
+            return args[0];
+        },
+        .content_length => {
+            try expectArity(args, 0, 0);
+            const text = (try headerValue(table, allocator, "content-length")) orelse return .{ .nil = {} };
+            return .{ .integer = std.fmt.parseInt(i64, std.mem.trim(u8, text, " "), 10) catch return .{ .nil = {} } };
+        },
+        .body, .entity, .read_body => {
+            // `read_body { |chunk| }` gets the whole body as one chunk.
+            try expectArity(args, 0, 0);
+            const body = try specialGet(object, "body");
+            if (method == .read_body) if (block) |b| {
+                _ = try invokeClosureValues(b, &.{body}, allocator, writer);
+            };
+            return body;
+        },
+        .inspect => {
+            try expectArity(args, 0, 0);
+            return .{ .string = (try httpMessageInspect(object, allocator)).? };
+        },
+        .method, .path, .uri, .code, .message, .http_version => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, n.method);
+        },
+        .msg => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, "message");
+        },
+        .header => {
+            try expectArity(args, 0, 0);
+            return .{ .object = object };
+        },
+        .@"body=" => {
+            try expectArity(args, 1, 1);
+            try specialIvar(object, allocator, "body", if (args[0] == .nil) args[0] else .{ .string = try valueToS(args[0], allocator) });
+            return args[0];
+        },
+        .set_form_data, .@"form_data=" => {
+            // `set_form_data(params, sep = "&")`
+            try expectArity(args, 1, 2);
+            var body = try encodeWwwForm(args[0], allocator);
+            if (args.len == 2) {
+                const sep = try stringArg(args[1]);
+                body = std.mem.replaceOwned(u8, allocator, body, "&", sep) catch return error.OutOfMemory;
+            }
+            try specialIvar(object, allocator, "body", .{ .string = body });
+            try addHeaderField(table, allocator, "content-type", "application/x-www-form-urlencoded", true);
+            return args[0];
+        },
+        .basic_auth => {
+            try expectArity(args, 2, 2);
+            const credentials = std.fmt.allocPrint(allocator, "{s}:{s}", .{ try valueToS(args[0], allocator), try valueToS(args[1], allocator) }) catch return error.OutOfMemory;
+            const encoder = std.base64.standard.Encoder;
+            const encoded = allocator.alloc(u8, encoder.calcSize(credentials.len)) catch return error.OutOfMemory;
+            const auth = std.fmt.allocPrint(allocator, "Basic {s}", .{encoder.encode(encoded, credentials)}) catch return error.OutOfMemory;
+            try addHeaderField(table, allocator, "authorization", auth, true);
+            return .{ .nil = {} };
+        },
+        .@"request_body_permitted?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = request_class.?.has_body };
+        },
+        .@"response_body_permitted?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = request_class.?.method != .HEAD };
+        },
+        .value => {
+            // `nil` for a 2xx response; otherwise raise the family's error.
+            try expectArity(args, 0, 0);
+            const code = (try specialGet(object, "code")).string;
+            const error_class: []const u8 = switch (code[0]) {
+                '2' => return .{ .nil = {} },
+                '3' => "Net::HTTPRetriableError",
+                '4' => "Net::HTTPClientException",
+                '5' => "Net::HTTPFatalError",
+                else => "Net::HTTPError",
+            };
+            const message = std.fmt.allocPrint(allocator, "{s} \"{s}\"", .{ code, (try specialGet(object, "message")).string }) catch return error.OutOfMemory;
+            return raiseNamed(env, allocator, error_class, message, null);
+        },
+    }
+}
+
+fn netHttpInspect(object: *value.Object, allocator: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(allocator, "#<Net::HTTP {s}:{d} open={}>", .{
+        ivarString(object, "address") orelse "",
+        (object.ivars.get("port") orelse Value{ .integer = 0 }).integer,
+        (object.ivars.get("started") orelse Value{ .boolean = false }).boolean,
+    });
+}
+
+/// `inspect` for a request, a response, or a `Net::HTTP` session (by class
+/// name, like `uriKindOf`); `null` for any other object.
+fn httpMessageInspect(object: *value.Object, allocator: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+    const name = object.class.name;
+    if (std.mem.eql(u8, name, "Net::HTTP") and object.ivars.get("address") != null) return try netHttpInspect(object, allocator);
+    if (object.ivars.get("headers") == null) return null;
+    for (http.request_classes) |rc| {
+        if (std.mem.eql(u8, name, rc.name)) return try std.fmt.allocPrint(allocator, "#<{s} {s}>", .{ name, @tagName(rc.method) });
+    }
+    if (http.responseSuperclass(name) == null) return null;
+    return try std.fmt.allocPrint(allocator, "#<{s} {s} {s} readbody=true>", .{ name, ivarString(object, "code") orelse "", ivarString(object, "message") orelse "" });
+}
+
 /// `Kernel#require` for the standard libraries whose classes are builtin
-/// here (`fileutils`, `pathname`, `socket`, `tempfile`, `tmpdir`): a no-op returning
+/// here (`fileutils`, `net/http`, `net/https`, `pathname`, `socket`,
+/// `tempfile`, `tmpdir`, `uri`): a no-op returning
 /// `true`. Any other feature raises `LoadError`, since there is no load
 /// path to search.
 fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -3146,7 +4313,7 @@ fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
         .string => |s| s,
         else => return error.TypeMismatch,
     };
-    const builtin_features = [_][]const u8{ "fileutils", "pathname", "socket", "tempfile", "tmpdir" };
+    const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "tmpdir", "uri" };
     for (builtin_features) |builtin_feature| {
         if (std.mem.eql(u8, feature, builtin_feature)) return .{ .boolean = true };
     }
@@ -3172,6 +4339,8 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
         .class => |class_obj| {
             if (try evalFileLikeClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSocketClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalUriClassCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try evalNetClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
@@ -3194,6 +4363,9 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
         .object => |obj| {
             if (try evalFileLikeObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSocketObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalUriObjectCall(obj, n, env, allocator, writer)) |result| return result;
+            if (try evalNetHttpObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalHttpMessageCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericObject(obj, n, env, allocator, writer)) |result| return result;
             if (findMethod(obj.class, n.method)) |func| {
                 return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
@@ -3559,6 +4731,10 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "IPSocket");
     } else if (std.mem.eql(u8, name, "TCPServer")) {
         c.superclass = try getBuiltinClass(root, allocator, "TCPSocket");
+    } else if (networkSuperclassName(name)) |superclass| {
+        c.superclass = try getBuiltinClass(root, allocator, superclass);
+    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net")) {
+        c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
         c.is_module = true;
@@ -3582,7 +4758,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "Builtin", "Random", "Complex", "Rational", "IO",
         "File", "Dir", "FileTest", "FileUtils", "Pathname",
         "Tempfile", "BasicSocket", "IPSocket", "TCPSocket", "TCPServer",
-        "UDPSocket", "Socket", "SocketError",
+        "UDPSocket", "Socket", "SocketError", "URI", "Net",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -5955,7 +7131,12 @@ fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) 
         .nil => try writer.writeAll(""),
         .array => |list| try writeArrayValue(writer, list.items, allocator),
         .hash => |table| try writeHashValue(writer, table, allocator),
-        .object => |o| if (pathnamePath(o)) |path| try writer.writeAll(path) else try writer.print("#<{s}>", .{val.typeName()}),
+        .object => |o| if (pathnamePath(o)) |path|
+            try writer.writeAll(path)
+        else if (try uriObjectString(o, allocator)) |text|
+            try writer.writeAll(text)
+        else
+            try writer.print("#<{s}>", .{val.typeName()}),
         else => try writer.print("#<{s}>", .{val.typeName()}),
     }
 }
@@ -5979,7 +7160,14 @@ fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allo
         .nil => try writer.writeAll("nil"),
         .array => |list| try writeArrayValue(writer, list.items, allocator),
         .hash => |table| try writeHashValue(writer, table, allocator),
-        .object => |o| if (pathnamePath(o)) |path| try writer.print("#<Pathname:{s}>", .{path}) else try writeValue(writer, val, allocator),
+        .object => |o| if (pathnamePath(o)) |path|
+            try writer.print("#<Pathname:{s}>", .{path})
+        else if (try uriObjectString(o, allocator)) |text|
+            try writer.print("#<{s} {s}>", .{ o.class.name, text })
+        else if (try httpMessageInspect(o, allocator)) |text|
+            try writer.writeAll(text)
+        else
+            try writeValue(writer, val, allocator),
         else => try writeValue(writer, val, allocator),
     }
 }

@@ -101,6 +101,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     ..., `SocketError` for an unresolvable host, `EOFError` from
     `readpartial`/`readline` at end of stream, and `IOError` on a closed
     socket
+- `URI` module and classes (`URI::Generic`, `URI::HTTP < URI::Generic`,
+  `URI::HTTPS < URI::HTTP`), available after the builtin `require "uri"`
+  (see `src/vm/uri.zig` and the e2e tests in `src/root.zig`):
+  - `URI.parse`/`Kernel#URI` with `scheme`, `userinfo`, `user`,
+    `password`, `host`, `hostname`, `port` (defaulting to the scheme's),
+    `path`, `query`, `fragment`, `opaque`, `request_uri`, `default_port`,
+    `absolute?`, `relative?`, `to_s`, `inspect`, `==`, `normalize`, and
+    setters for each component
+  - `URI.join`, `URI#merge`/`+` (RFC 3986 reference resolution), and
+    `URI::HTTP.build`/`URI::HTTPS.build` from a Hash of components
+  - `URI.encode`/`decode` (the old `URI.escape`/`unescape`, also
+    available under those names), `encode_www_form_component`,
+    `decode_www_form_component`, `encode_uri_component`,
+    `decode_uri_component`, `encode_www_form`, and `decode_www_form`
+  - Malformed URIs raise `URI::InvalidURIError`, a relative join base
+    `URI::BadURIError`, and a bad `%` escape `ArgumentError`
+- `Net::HTTP` client, available after the builtin `require "net/http"`
+  (or `"net/https"`), backed by `std.http.Client` so both `http` and
+  `https` work and chunked or gzip/deflate bodies arrive decoded (see
+  `src/vm/http.zig`):
+  - `Net::HTTP.get`, `get_response`, `get_print`, `post`, `post_form`,
+    and `put`, taking a URI (or `get(host, path, port)`)
+  - `Net::HTTP.new(host, port)`/`start(host, port, use_ssl: ...)` sessions
+    with `get`, `head`, `post`, `put`, `patch`, `delete`, `options`,
+    `send_request`, `request(req[, body])`, `start`/`finish`,
+    `started?`, `use_ssl=`, and the timeout accessors (stored but not
+    enforced); the `start` block form finishes the session afterward
+  - Request classes `Net::HTTP::Get`/`Head`/`Post`/`Put`/`Delete`/
+    `Patch`/`Options` (`new(path_or_uri, headers = nil)`) with `[]`,
+    `[]=`, `add_field`, `delete`, `key?`, `get_fields`, `each_header`,
+    `to_hash`, `body=`, `set_form_data`, `content_type=`, and
+    `basic_auth`
+  - Responses of the matching `Net::HTTPResponse` subclass
+    (`Net::HTTPOK < Net::HTTPSuccess`, `Net::HTTPNotFound <
+    Net::HTTPClientError`, ...) with `code`, `message`, `http_version`,
+    `body`, `read_body`, the header readers, `content_type`,
+    `content_length`, and `value`; redirects are returned, not followed
+  - Each request opens its own connection. Connection failures raise
+    `Errno::ECONNREFUSED`/`SocketError` ("Failed to open TCP connection
+    to ..."), TLS failures `OpenSSL::SSL::SSLError`, and `value` on a
+    non-2xx response `Net::HTTPClientException`/`Net::HTTPFatalError`/...
+- Bare keyword arguments (`f(a, use_ssl: true)`) are passed as a trailing
+  Hash argument
 
 ### Changed
 - Renamed MethodCallNode to CallNode

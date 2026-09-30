@@ -74,6 +74,7 @@ pub const PM_STRING_NODE: pm_node_type_t = 142;
 pub const PM_SYMBOL_NODE: pm_node_type_t = 144;
 pub const PM_ARRAY_NODE: pm_node_type_t = 6;
 pub const PM_HASH_NODE: pm_node_type_t = 66;
+pub const PM_KEYWORD_HASH_NODE: pm_node_type_t = 91;
 pub const PM_TRUE_NODE: pm_node_type_t = 145;
 pub const PM_FALSE_NODE: pm_node_type_t = 52;
 pub const PM_NIL_NODE: pm_node_type_t = 108;
