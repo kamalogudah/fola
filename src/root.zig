@@ -28,6 +28,9 @@ pub const string = @import("vm/string.zig");
 /// Pure `Kernel#sprintf`/`Kernel#format` implementation.
 pub const kernel = @import("vm/kernel.zig");
 
+/// Path helpers and filesystem wrappers backing the File builtin class.
+pub const file = @import("vm/file.zig");
+
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
 
@@ -2991,4 +2994,302 @@ test "e2e: Math constants and functions - PI, E, sqrt, cbrt, exp, log, trig" {
         "3.141592653589793\n2.718281828459045\n4\n3\n1\n0\n3\n3\n2\n1\n5\n0\n",
         try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
     );
+}
+
+//------------------------------------------------------------------------------
+// File & Directory I/O: File
+//------------------------------------------------------------------------------
+
+/// A fresh temp directory plus a `dir = "<its cwd-relative path>"` line to
+/// prepend to a script, so `File` tests touch only their own scratch space.
+const FileTestDir = struct {
+    tmp: std.testing.TmpDir,
+    prelude: []const u8,
+
+    fn init(arena: std.mem.Allocator) !FileTestDir {
+        const tmp = std.testing.tmpDir(.{});
+        const prelude = try std.fmt.allocPrint(arena, "dir = \".zig-cache/tmp/{s}\"\n", .{tmp.sub_path});
+        return .{ .tmp = tmp, .prelude = prelude };
+    }
+
+    fn script(self: FileTestDir, arena: std.mem.Allocator, body: []const u8) ![]const u8 {
+        return std.mem.concat(arena, u8, &.{ self.prelude, body });
+    }
+
+    fn deinit(self: *FileTestDir) void {
+        self.tmp.cleanup();
+    }
+};
+
+test "acceptance: File.write(\"test.txt\", \"hello\") and File.read(\"test.txt\") round-trip" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\path = File.join(dir, "test.txt")
+        \\puts File.write(path, "hello")
+        \\puts File.read(path)
+        \\
+    );
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("5\nhello\n", try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: File predicates, size, stat, and ftype" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\path = File.join(dir, "a.txt")
+        \\empty = File.join(dir, "empty.txt")
+        \\File.write(path, "abc")
+        \\File.write(empty, "")
+        \\puts File.exist?(path)
+        \\puts File.exists?(File.join(dir, "missing"))
+        \\puts File.file?(path)
+        \\puts File.file?(dir)
+        \\puts File.directory?(dir)
+        \\puts File.readable?(path)
+        \\puts File.writable?(path)
+        \\puts File.size(path)
+        \\p File.size?(empty)
+        \\puts File.zero?(empty)
+        \\puts File.empty?(path)
+        \\puts File.ftype(path)
+        \\puts File.ftype(dir)
+        \\s = File.stat(path)
+        \\puts s.size
+        \\puts s.file?
+        \\puts s.directory?
+        \\puts File.mtime(path) == s.mtime
+        \\puts s.mtime > 0
+        \\
+    );
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nfalse\ntrue\nfalse\ntrue\ntrue\ntrue\n3\nnil\ntrue\nfalse\nfile\ndirectory\n3\ntrue\nfalse\ntrue\ntrue\n",
+        try evalPrinted(gpa, arena, source, &buf),
+    );
+}
+
+test "e2e: File.rename, delete, truncate, chmod, and append mode" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\a = File.join(dir, "a.txt")
+        \\b = File.join(dir, "b.txt")
+        \\File.write(a, "hello")
+        \\puts File.write(a, " world", {mode: "a"})
+        \\puts File.read(a)
+        \\puts File.rename(a, b)
+        \\puts File.exist?(a)
+        \\puts File.truncate(b, 5)
+        \\puts File.read(b)
+        \\puts File.chmod(0600, b)
+        \\puts File.stat(b).mode.to_s(8)
+        \\puts File.delete(b)
+        \\puts File.exist?(b)
+        \\
+    );
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "6\nhello world\n0\nfalse\n0\nhello\n1\n100600\n1\nfalse\n",
+        try evalPrinted(gpa, arena, source, &buf),
+    );
+}
+
+test "e2e: File.symlink, symlink?, readlink, lstat, and realpath" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\target = File.join(dir, "target.txt")
+        \\link = File.join(dir, "link.txt")
+        \\File.write(target, "x")
+        \\File.symlink("target.txt", link)
+        \\puts File.symlink?(link)
+        \\puts File.symlink?(target)
+        \\puts File.readlink(link)
+        \\puts File.ftype(link)
+        \\puts File.lstat(link).symlink?
+        \\puts File.stat(link).file?
+        \\puts File.realpath(link) == File.realpath(target)
+        \\
+    );
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nfalse\ntarget.txt\nlink\ntrue\ntrue\ntrue\n",
+        try evalPrinted(gpa, arena, source, &buf),
+    );
+}
+
+test "e2e: File path helpers - basename, dirname, extname, split, join, expand_path" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts File.basename("/a/b/c.rb")
+        \\puts File.basename("/a/b/c.rb", ".rb")
+        \\puts File.basename("/a/b/c.rb", ".*")
+        \\puts File.dirname("/a/b/c.rb")
+        \\puts File.dirname("c.rb")
+        \\puts File.extname("x.tar.gz")
+        \\p File.extname(".bashrc")
+        \\p File.split("/a/b")
+        \\puts File.join("a", ["b", "c"], "d.txt")
+        \\puts File.expand_path("../x", "/tmp/y")
+        \\puts File.absolute_path("~", "/w")
+        \\puts File.absolute_path?("/x")
+        \\puts File.absolute_path?("x")
+        \\puts File::SEPARATOR
+        \\puts File.superclass == IO
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "c.rb\nc\nc\n/a/b\n.\n.gz\n\"\"\n[\"/a\", \"b\"]\na/b/c/d.txt\n/tmp/x\n/w/~\ntrue\nfalse\n/\ntrue\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
+test "e2e: File.open with a block writes, reads line by line, and closes" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\path = File.join(dir, "lines.txt")
+        \\opened = File.open(path, "w") do |f|
+        \\  f.puts "one"
+        \\  f.print "two\n"
+        \\  f.write("three\n", "four\n")
+        \\  f << "five"
+        \\  f
+        \\end
+        \\puts opened.closed?
+        \\File.open(path) do |f|
+        \\  print f.gets
+        \\  print f.readline
+        \\  puts f.pos
+        \\  f.each_line { |l| print "> ", l }
+        \\  print "\n"
+        \\  puts f.eof?
+        \\  p f.gets
+        \\  f.rewind
+        \\  puts f.read(3)
+        \\  f.seek(-4, :END)
+        \\  puts f.read
+        \\end
+        \\puts File.readlines(path).size
+        \\File.foreach(path) { |l| print l.upcase }
+        \\print "\n"
+        \\
+    );
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\none\ntwo\n8\n> three\n> four\n> five\ntrue\nnil\none\nfive\n5\nONE\nTWO\nTHREE\nFOUR\nFIVE\n",
+        try evalPrinted(gpa, arena, source, &buf),
+    );
+}
+
+test "e2e: File.new modes - append writes at the end, r+ overwrites in place" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\path = File.join(dir, "m.txt")
+        \\File.write(path, "abc")
+        \\f = File.new(path, "a+")
+        \\puts f.read
+        \\f.write("def")
+        \\puts f.size
+        \\f.close
+        \\f = File.new(path, "r+")
+        \\f.pos = 1
+        \\f.write("XY")
+        \\f.rewind
+        \\puts f.read
+        \\puts f.path == path
+        \\f.close
+        \\puts File.read(path)
+        \\
+    );
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "abc\n6\naXYdef\ntrue\naXYdef\n",
+        try evalPrinted(gpa, arena, source, &buf),
+    );
+}
+
+test "e2e: File.read of a missing file raises Errno::ENOENT" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena, "File.read(File.join(dir, \"missing.txt\"))\n");
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, arena, source, &buf, error.RaisedException);
+    defer environment.deinit();
+    const exc = environment.pending_exception.object;
+    try std.testing.expectEqualStrings("Errno::ENOENT", exc.class.name);
+    try std.testing.expect(std.mem.startsWith(u8, exc.ivars.get("@message").?.string, "No such file or directory - "));
+}
+
+test "e2e: IO on a closed or read-only File raises IOError" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const cases = [_]struct { body: []const u8, message: []const u8 }{
+        .{ .body = "p = File.join(dir, \"x\")\nFile.write(p, \"\")\nf = File.open(p)\nf.close\nf.read\n", .message = "closed stream" },
+        .{ .body = "p = File.join(dir, \"x\")\nFile.write(p, \"\")\nf = File.open(p)\nf.write(\"a\")\n", .message = "not opened for writing" },
+        .{ .body = "p = File.join(dir, \"x\")\nf = File.open(p, \"w\")\nf.read\n", .message = "not opened for reading" },
+    };
+    for (cases) |case| {
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena, try tmp.script(arena, case.body), &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings("IOError", exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
+    }
+}
+
+test "e2e: a user-defined class File keeps its own methods" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class File
+        \\  def self.read(path)
+        \\    "mine"
+        \\  end
+        \\end
+        \\puts File.read("anything")
+        \\
+    ;
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("mine\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }

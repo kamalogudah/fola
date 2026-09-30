@@ -29,6 +29,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gsub`/`sub` accept a replacement string or a block (`s.gsub("x") { |m| … }`)
 - `to_i`/`to_f` parse leading numbers with signs, bases (`to_i(base)`),
   exponents, and underscores
+- `File` class (a subclass of `IO`) with 48 class methods: `new`, `open`
+  (with an auto-closing block form), `read`, `binread`, `readlines`,
+  `foreach`, `write`, `binwrite`, `exist?`, `exists?`, `file?`,
+  `directory?`, `symlink?`, `readable?`, `writable?`, `executable?`,
+  `zero?`, `empty?`, `size`, `size?`, `stat`, `lstat`, `mtime`, `atime`,
+  `ctime`, `ftype`, `rename`, `delete`, `unlink`, `truncate`, `chmod`,
+  `chown`, `symlink`, `link`, `readlink`, `realpath`, `expand_path`,
+  `absolute_path`, `absolute_path?`, `basename`, `dirname`, `extname`,
+  `split`, `join`, and the `SEPARATOR`/`Separator`/`ALT_SEPARATOR`/
+  `PATH_SEPARATOR` constants (see `src/vm/file.zig` and the e2e tests in
+  `src/root.zig`)
+- `File` instances with `read`, `write`, `print`, `puts`, `<<`, `gets`,
+  `readline`, `readlines`, `each_line`, `rewind`, `pos`/`pos=`, `seek`,
+  `eof?`, `close`, `closed?`, `size`, `stat`, `mtime`, `truncate`,
+  `chmod`, `flush`, `fsync`, `fileno`, `path`, and `inspect`, plus
+  `File::Stat` snapshots (`size`, `mode`, `ftype`, `mtime`, `file?`,
+  `directory?`, `symlink?`, ...)
+- I/O failures raise Ruby-style exceptions: `Errno::ENOENT`,
+  `Errno::EACCES`, ... for filesystem errors, and `IOError` for a closed
+  stream or the wrong access mode
 
 ### Changed
 - Renamed MethodCallNode to CallNode

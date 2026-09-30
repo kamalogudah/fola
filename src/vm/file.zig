@@ -1,0 +1,509 @@
+//! Pure path manipulation and thin filesystem wrappers backing the `File`
+//! builtin class.
+//!
+//! The path helpers (`basename`, `dirname`, `extname`, `join`,
+//! `expandPath`, ...) follow Ruby's POSIX semantics and never touch the
+//! filesystem, so they are unit-tested directly from this file (mirrors
+//! `array.zig`/`hash.zig`/`string.zig`'s split between pure operations here
+//! and dispatch in `eval.zig`). The filesystem wrappers take an explicit
+//! `std.Io` and resolve relative paths against the process's current
+//! working directory.
+
+const std = @import("std");
+
+const Io = std.Io;
+const Dir = std.Io.Dir;
+
+pub const separator = "/";
+pub const path_separator = ":";
+
+/// The `std.Io` to fall back to when the host (e.g. a test) hasn't handed
+/// the evaluator one: the evaluator is single-threaded, so the global
+/// single-threaded instance is sufficient.
+pub fn defaultIo() Io {
+    return Io.Threaded.global_single_threaded.io();
+}
+
+//------------------------------------------------------------------------------
+// Path helpers
+//------------------------------------------------------------------------------
+
+pub fn isAbsolute(path: []const u8) bool {
+    return path.len > 0 and path[0] == '/';
+}
+
+/// `path` with trailing separators removed, keeping a lone root `/`.
+fn trimTrailingSeparators(path: []const u8) []const u8 {
+    var end = path.len;
+    while (end > 1 and path[end - 1] == '/') end -= 1;
+    return path[0..end];
+}
+
+/// `File.basename(path, suffix = nil)`: the last path component. A `suffix`
+/// of `".*"` strips any extension; any other suffix is stripped only when
+/// the component ends with it and isn't equal to it.
+pub fn basename(path: []const u8, suffix: ?[]const u8) []const u8 {
+    if (path.len == 0) return path;
+    const trimmed = trimTrailingSeparators(path);
+    if (std.mem.eql(u8, trimmed, "/")) return trimmed;
+    const start = if (std.mem.lastIndexOfScalar(u8, trimmed, '/')) |i| i + 1 else 0;
+    const base = trimmed[start..];
+    const s = suffix orelse return base;
+    if (std.mem.eql(u8, s, ".*")) {
+        const ext = extname(base);
+        return base[0 .. base.len - ext.len];
+    }
+    if (base.len > s.len and std.mem.endsWith(u8, base, s)) return base[0 .. base.len - s.len];
+    return base;
+}
+
+/// `File.dirname(path)`: everything before the last path component, `"."`
+/// when there is none, and `"/"` for paths directly under the root.
+pub fn dirname(path: []const u8) []const u8 {
+    const trimmed = trimTrailingSeparators(path);
+    const last = std.mem.lastIndexOfScalar(u8, trimmed, '/') orelse return ".";
+    var end = last;
+    while (end > 0 and trimmed[end - 1] == '/') end -= 1;
+    if (end == 0) return "/";
+    return trimmed[0..end];
+}
+
+/// `File.extname(path)`: the last component's extension including its dot,
+/// or `""` when it has none. A leading dot (a dotfile like `.bashrc`) does
+/// not start an extension.
+pub fn extname(path: []const u8) []const u8 {
+    const base = basename(path, null);
+    var start: usize = 0;
+    while (start < base.len and base[start] == '.') start += 1;
+    const dot = std.mem.lastIndexOfScalar(u8, base[start..], '.') orelse return "";
+    return base[start + dot ..];
+}
+
+/// `File.join(*parts)`: joins with `/`, collapsing separators duplicated at
+/// the boundary between two parts (`"a/"` + `"/b"` -> `"a/b"`).
+pub fn join(allocator: std.mem.Allocator, parts: []const []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (parts, 0..) |part, i| {
+        var piece = part;
+        if (i > 0) {
+            const ends_with_sep = out.items.len > 0 and out.items[out.items.len - 1] == '/';
+            if (ends_with_sep) {
+                while (piece.len > 0 and piece[0] == '/') piece = piece[1..];
+            } else if (piece.len == 0 or piece[0] != '/') {
+                try out.append(allocator, '/');
+            }
+        }
+        try out.appendSlice(allocator, piece);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Resolve `.` and `..` components of an absolute path lexically (without
+/// consulting the filesystem) and collapse repeated separators.
+pub fn normalize(allocator: std.mem.Allocator, path: []const u8) error{OutOfMemory}![]const u8 {
+    std.debug.assert(isAbsolute(path));
+    var components: std.ArrayList([]const u8) = .empty;
+    defer components.deinit(allocator);
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |component| {
+        if (std.mem.eql(u8, component, ".")) continue;
+        if (std.mem.eql(u8, component, "..")) {
+            _ = components.pop();
+            continue;
+        }
+        try components.append(allocator, component);
+    }
+    if (components.items.len == 0) return allocator.dupe(u8, "/");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (components.items) |component| {
+        try out.append(allocator, '/');
+        try out.appendSlice(allocator, component);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+pub const ExpandError = error{ OutOfMemory, NoHomeDirectory };
+
+/// `File.expand_path(path, dir = nil)`: an absolute, normalized form of
+/// `path`. A leading `~` expands to `home`; a relative path is resolved
+/// against `dir` (itself expanded), or `cwd` when `dir` is `null`.
+pub fn expandPath(allocator: std.mem.Allocator, path: []const u8, dir: ?[]const u8, cwd: []const u8, home: ?[]const u8) ExpandError![]const u8 {
+    if (path.len > 0 and path[0] == '~' and (path.len == 1 or path[1] == '/')) {
+        const h = home orelse return error.NoHomeDirectory;
+        const joined = try join(allocator, &.{ h, path[1..] });
+        defer allocator.free(joined);
+        return expandPath(allocator, joined, null, cwd, null);
+    }
+    if (isAbsolute(path)) return normalize(allocator, path);
+    const base = if (dir) |d| try expandPath(allocator, d, null, cwd, home) else try allocator.dupe(u8, cwd);
+    defer allocator.free(base);
+    const joined = try join(allocator, &.{ base, path });
+    defer allocator.free(joined);
+    return normalize(allocator, joined);
+}
+
+/// `File.absolute_path(path, dir = nil)`: like `expandPath`, but a leading
+/// `~` is an ordinary path component rather than the home directory.
+pub fn absolutePath(allocator: std.mem.Allocator, path: []const u8, dir: ?[]const u8, cwd: []const u8) error{OutOfMemory}![]const u8 {
+    if (isAbsolute(path)) return normalize(allocator, path);
+    const base = if (dir) |d| try absolutePath(allocator, d, null, cwd) else try allocator.dupe(u8, cwd);
+    defer allocator.free(base);
+    const joined = try join(allocator, &.{ base, path });
+    defer allocator.free(joined);
+    return normalize(allocator, joined);
+}
+
+//------------------------------------------------------------------------------
+// Open modes
+//------------------------------------------------------------------------------
+
+/// A parsed Ruby open-mode string (`"r"`, `"w+"`, `"ab"`, ...).
+pub const OpenMode = struct {
+    read: bool,
+    write: bool,
+    /// Every write goes to the end of the file.
+    append: bool,
+    /// Create the file if it doesn't exist.
+    create: bool,
+    /// Truncate an existing file to zero length on open.
+    truncate: bool,
+};
+
+/// Parse a Ruby open-mode string. The binary/text flags (`b`/`t`) are
+/// accepted and ignored: the runtime makes no newline or encoding
+/// conversions.
+pub fn parseMode(mode: []const u8) error{InvalidMode}!OpenMode {
+    if (mode.len == 0) return error.InvalidMode;
+    var result: OpenMode = switch (mode[0]) {
+        'r' => .{ .read = true, .write = false, .append = false, .create = false, .truncate = false },
+        'w' => .{ .read = false, .write = true, .append = false, .create = true, .truncate = true },
+        'a' => .{ .read = false, .write = true, .append = true, .create = true, .truncate = false },
+        else => return error.InvalidMode,
+    };
+    var seen_plus = false;
+    for (mode[1..]) |c| switch (c) {
+        '+' => {
+            if (seen_plus) return error.InvalidMode;
+            seen_plus = true;
+            result.read = true;
+            result.write = true;
+        },
+        'b', 't' => {},
+        else => return error.InvalidMode,
+    };
+    return result;
+}
+
+//------------------------------------------------------------------------------
+// Errors
+//------------------------------------------------------------------------------
+
+/// The Ruby exception an I/O failure surfaces as.
+pub const Errno = struct {
+    class_name: []const u8,
+    message: []const u8,
+};
+
+pub fn errnoFor(err: anyerror) Errno {
+    return switch (err) {
+        error.FileNotFound => .{ .class_name = "Errno::ENOENT", .message = "No such file or directory" },
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => .{ .class_name = "Errno::EACCES", .message = "Permission denied" },
+        error.PathAlreadyExists => .{ .class_name = "Errno::EEXIST", .message = "File exists" },
+        error.IsDir => .{ .class_name = "Errno::EISDIR", .message = "Is a directory" },
+        error.NotDir => .{ .class_name = "Errno::ENOTDIR", .message = "Not a directory" },
+        error.DirNotEmpty => .{ .class_name = "Errno::ENOTEMPTY", .message = "Directory not empty" },
+        error.NotLink => .{ .class_name = "Errno::EINVAL", .message = "Invalid argument" },
+        error.NameTooLong => .{ .class_name = "Errno::ENAMETOOLONG", .message = "File name too long" },
+        error.SymLinkLoop => .{ .class_name = "Errno::ELOOP", .message = "Too many levels of symbolic links" },
+        error.NoSpaceLeft => .{ .class_name = "Errno::ENOSPC", .message = "No space left on device" },
+        else => .{ .class_name = "IOError", .message = @errorName(err) },
+    };
+}
+
+//------------------------------------------------------------------------------
+// Filesystem wrappers
+//------------------------------------------------------------------------------
+
+pub const Stat = Io.File.Stat;
+pub const Kind = Io.File.Kind;
+
+/// Whole seconds since the Unix epoch (floored), the resolution the
+/// runtime reports `mtime`/`atime`/`ctime` at until a `Time` class exists.
+pub fn epochSeconds(ts: Io.Timestamp) i64 {
+    return @intCast(@divFloor(ts.nanoseconds, std.time.ns_per_s));
+}
+
+pub fn stat(io: Io, path: []const u8) !Stat {
+    return Dir.cwd().statFile(io, path, .{});
+}
+
+/// Like `stat`, but reports on a symlink itself rather than its target.
+pub fn lstat(io: Io, path: []const u8) !Stat {
+    return Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+}
+
+/// The kind of file at `path`, or `null` when nothing is there.
+pub fn kindOf(io: Io, path: []const u8, follow_symlinks: bool) ?Kind {
+    const s = Dir.cwd().statFile(io, path, .{ .follow_symlinks = follow_symlinks }) catch return null;
+    return s.kind;
+}
+
+pub const Access = enum { read, write, execute };
+
+pub fn accessible(io: Io, path: []const u8, mode: Access) bool {
+    Dir.cwd().access(io, path, switch (mode) {
+        .read => .{ .read = true },
+        .write => .{ .write = true },
+        .execute => .{ .execute = true },
+    }) catch return false;
+    return true;
+}
+
+/// Ruby's `File.ftype` name for a file kind.
+pub fn ftypeName(kind: Kind) []const u8 {
+    return switch (kind) {
+        .file => "file",
+        .directory => "directory",
+        .sym_link => "link",
+        .character_device => "characterSpecial",
+        .block_device => "blockSpecial",
+        .named_pipe => "fifo",
+        .unix_domain_socket => "socket",
+        else => "unknown",
+    };
+}
+
+/// Ruby's `File::Stat#mode`: the permission bits plus the POSIX file-type
+/// bits (`0o100644` for a regular file, `0o040755` for a directory, ...).
+pub fn modeBits(s: Stat) u32 {
+    const type_bits: u32 = switch (s.kind) {
+        .file => 0o100000,
+        .directory => 0o040000,
+        .sym_link => 0o120000,
+        .character_device => 0o020000,
+        .block_device => 0o060000,
+        .named_pipe => 0o010000,
+        .unix_domain_socket => 0o140000,
+        else => 0,
+    };
+    return type_bits | @as(u32, @intCast(s.permissions.toMode() & 0o7777));
+}
+
+pub fn readFile(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
+}
+
+/// Write (or, with `append`, add to the end of) `path`, creating it if
+/// needed. Returns the number of bytes written.
+pub fn writeFile(io: Io, path: []const u8, data: []const u8, append: bool) !usize {
+    const file = try Dir.cwd().createFile(io, path, .{ .truncate = !append });
+    defer file.close(io);
+    const offset = if (append) try file.length(io) else 0;
+    try file.writePositionalAll(io, data, offset);
+    return data.len;
+}
+
+pub fn rename(io: Io, old_path: []const u8, new_path: []const u8) !void {
+    const cwd = Dir.cwd();
+    return cwd.rename(old_path, cwd, new_path, io);
+}
+
+pub fn delete(io: Io, path: []const u8) !void {
+    return Dir.cwd().deleteFile(io, path);
+}
+
+pub fn truncate(io: Io, path: []const u8, length: u64) !void {
+    const file = try Dir.cwd().openFile(io, path, .{ .mode = .write_only });
+    defer file.close(io);
+    try file.setLength(io, length);
+}
+
+pub fn chmod(io: Io, path: []const u8, mode: u32) !void {
+    return Dir.cwd().setFilePermissions(io, path, .fromMode(@intCast(mode)), .{});
+}
+
+/// `null` leaves the owner (or group) unchanged, like Ruby's `nil`/`-1`.
+/// Goes through an opened handle (`fchown`) because `Dir.setFileOwner`
+/// doesn't compile in Zig 0.16: its declared error set is narrower than the
+/// one its vtable call returns.
+pub fn chown(io: Io, path: []const u8, owner: ?u32, group: ?u32) !void {
+    const file = try Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    try file.setOwner(io, owner, group);
+}
+
+pub fn symlink(io: Io, target: []const u8, link_path: []const u8) !void {
+    return Dir.cwd().symLink(io, target, link_path, .{});
+}
+
+pub fn link(io: Io, old_path: []const u8, new_path: []const u8) !void {
+    const cwd = Dir.cwd();
+    return cwd.hardLink(old_path, cwd, new_path, io, .{});
+}
+
+pub fn readLink(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    var buffer: [Dir.max_path_bytes]u8 = undefined;
+    const n = try Dir.cwd().readLink(io, path, &buffer);
+    return allocator.dupe(u8, buffer[0..n]);
+}
+
+pub fn realPath(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return Dir.cwd().realPathFileAlloc(io, path, allocator);
+}
+
+pub fn currentPath(io: Io, allocator: std.mem.Allocator) ![]u8 {
+    return std.process.currentPathAlloc(io, allocator);
+}
+
+/// Open `path` according to `mode`, creating/truncating as it specifies.
+pub fn open(io: Io, path: []const u8, mode: OpenMode) !Io.File {
+    const cwd = Dir.cwd();
+    if (mode.create) {
+        return cwd.createFile(io, path, .{ .read = mode.read, .truncate = mode.truncate });
+    }
+    return cwd.openFile(io, path, .{ .mode = if (mode.write) .read_write else .read_only, .allow_directory = false });
+}
+
+/// Rebuild an `Io.File` from the raw handle a runtime `File` object stores.
+pub fn fromHandle(handle: i64) Io.File {
+    return .{ .handle = @intCast(handle), .flags = .{ .nonblocking = false } };
+}
+
+//------------------------------------------------------------------------------
+// Tests
+//------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "basename: last component, trailing slashes, and suffixes" {
+    try testing.expectEqualStrings("c.rb", basename("/a/b/c.rb", null));
+    try testing.expectEqualStrings("c", basename("/a/b/c.rb", ".rb"));
+    try testing.expectEqualStrings("c", basename("/a/b/c.rb", ".*"));
+    try testing.expectEqualStrings("c.rb", basename("c.rb", ".py"));
+    try testing.expectEqualStrings(".rb", basename(".rb", ".rb"));
+    try testing.expectEqualStrings("b", basename("a/b/", null));
+    try testing.expectEqualStrings("/", basename("/", null));
+    try testing.expectEqualStrings("/", basename("///", null));
+    try testing.expectEqualStrings("", basename("", null));
+}
+
+test "dirname: parent path, root, and bare names" {
+    try testing.expectEqualStrings("/a/b", dirname("/a/b/c.rb"));
+    try testing.expectEqualStrings("a", dirname("a/b/"));
+    try testing.expectEqualStrings("/", dirname("/a"));
+    try testing.expectEqualStrings("/", dirname("/"));
+    try testing.expectEqualStrings(".", dirname("file.txt"));
+    try testing.expectEqualStrings(".", dirname(""));
+    try testing.expectEqualStrings("a", dirname("a//b"));
+}
+
+test "extname: last extension, dotfiles, and directories with dots" {
+    try testing.expectEqualStrings(".rb", extname("a/b/c.rb"));
+    try testing.expectEqualStrings(".gz", extname("archive.tar.gz"));
+    try testing.expectEqualStrings("", extname(".bashrc"));
+    try testing.expectEqualStrings(".sh", extname(".profile.sh"));
+    try testing.expectEqualStrings("", extname("dir.d/file"));
+    try testing.expectEqualStrings("", extname("noext"));
+}
+
+test "join: separators are inserted once between parts" {
+    const a = testing.allocator;
+    const cases = [_]struct { parts: []const []const u8, want: []const u8 }{
+        .{ .parts = &.{ "a", "b", "c" }, .want = "a/b/c" },
+        .{ .parts = &.{ "a/", "/b" }, .want = "a/b" },
+        .{ .parts = &.{ "/usr", "bin" }, .want = "/usr/bin" },
+        .{ .parts = &.{"only"}, .want = "only" },
+        .{ .parts = &.{}, .want = "" },
+    };
+    for (cases) |case| {
+        const got = try join(a, case.parts);
+        defer a.free(got);
+        try testing.expectEqualStrings(case.want, got);
+    }
+}
+
+test "expandPath: relative, dir-relative, absolute, and home paths" {
+    const a = testing.allocator;
+    const cases = [_]struct { path: []const u8, dir: ?[]const u8, want: []const u8 }{
+        .{ .path = "x.txt", .dir = null, .want = "/work/x.txt" },
+        .{ .path = "../x", .dir = null, .want = "/x" },
+        .{ .path = "x", .dir = "/tmp", .want = "/tmp/x" },
+        .{ .path = "x", .dir = "sub", .want = "/work/sub/x" },
+        .{ .path = "/a/./b/../c", .dir = null, .want = "/a/c" },
+        .{ .path = "~/notes", .dir = null, .want = "/home/me/notes" },
+        .{ .path = "~", .dir = null, .want = "/home/me" },
+        .{ .path = "/..", .dir = null, .want = "/" },
+    };
+    for (cases) |case| {
+        const got = try expandPath(a, case.path, case.dir, "/work", "/home/me");
+        defer a.free(got);
+        try testing.expectEqualStrings(case.want, got);
+    }
+    try testing.expectError(error.NoHomeDirectory, expandPath(a, "~", null, "/work", null));
+}
+
+test "absolutePath: resolves like expandPath but leaves ~ literal" {
+    const a = testing.allocator;
+    const tilde = try absolutePath(a, "~/x", null, "/work");
+    defer a.free(tilde);
+    try testing.expectEqualStrings("/work/~/x", tilde);
+    const rel = try absolutePath(a, "../y", "/a/b", "/work");
+    defer a.free(rel);
+    try testing.expectEqualStrings("/a/y", rel);
+}
+
+test "parseMode: read, write, append, plus, and binary flags" {
+    const r = try parseMode("r");
+    try testing.expect(r.read and !r.write and !r.create);
+    const w = try parseMode("wb");
+    try testing.expect(!w.read and w.write and w.create and w.truncate);
+    const a_plus = try parseMode("a+");
+    try testing.expect(a_plus.read and a_plus.write and a_plus.append and !a_plus.truncate);
+    const r_plus = try parseMode("r+");
+    try testing.expect(r_plus.read and r_plus.write and !r_plus.create);
+    try testing.expectError(error.InvalidMode, parseMode("x"));
+    try testing.expectError(error.InvalidMode, parseMode("r++"));
+    try testing.expectError(error.InvalidMode, parseMode(""));
+}
+
+test "errnoFor: maps Zig errors to Ruby Errno classes" {
+    try testing.expectEqualStrings("Errno::ENOENT", errnoFor(error.FileNotFound).class_name);
+    try testing.expectEqualStrings("Errno::EISDIR", errnoFor(error.IsDir).class_name);
+    try testing.expectEqualStrings("IOError", errnoFor(error.Unexpected).class_name);
+}
+
+test "filesystem wrappers: write, append, read, stat, rename, truncate, delete" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(dir);
+    const path = try join(a, &.{ dir, "t.txt" });
+    defer a.free(path);
+    const moved = try join(a, &.{ dir, "u.txt" });
+    defer a.free(moved);
+
+    try testing.expectEqual(@as(usize, 5), try writeFile(io, path, "hello", false));
+    _ = try writeFile(io, path, " world", true);
+    const contents = try readFile(io, a, path);
+    defer a.free(contents);
+    try testing.expectEqualStrings("hello world", contents);
+
+    try testing.expectEqual(@as(u64, 11), (try stat(io, path)).size);
+    try testing.expectEqual(Kind.file, kindOf(io, path, true).?);
+    try testing.expectEqual(Kind.directory, kindOf(io, dir, true).?);
+
+    try rename(io, path, moved);
+    try testing.expect(kindOf(io, path, true) == null);
+    try truncate(io, moved, 5);
+    try testing.expectEqual(@as(u64, 5), (try stat(io, moved)).size);
+
+    try chmod(io, moved, 0o600);
+    try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast((try stat(io, moved)).permissions.toMode() & 0o777)));
+
+    try delete(io, moved);
+    try testing.expectError(error.FileNotFound, stat(io, moved));
+}

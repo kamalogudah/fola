@@ -23,6 +23,7 @@ const array = @import("array.zig");
 const hash = @import("hash.zig");
 const string = @import("string.zig");
 const kernel = @import("kernel.zig");
+const file = @import("file.zig");
 const env_mod = @import("env.zig");
 
 const Value = value.Value;
@@ -180,6 +181,11 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
         .lshift => blk: {
             if (left == .array) {
                 left.array.append(allocator, right) catch return error.OutOfMemory;
+                break :blk left;
+            }
+            // `file << obj` writes `obj.to_s` and evaluates to the file.
+            if (left == .object and isBuiltinClass(env, left.object.class, "File")) {
+                try fileWrite(left.object, try valueToS(right, allocator), env, allocator);
                 break :blk left;
             }
             if (left == .string) {
@@ -986,6 +992,702 @@ fn evalComplexConstructorFromInts(env: *Environment, allocator: std.mem.Allocato
     return .{ .object = object };
 }
 
+//------------------------------------------------------------------------------
+// File
+//
+// `File` is a lazily-created builtin pseudo-class (see `getBuiltinClass`);
+// an open file is a special object whose ivars hold its path, OS handle,
+// current position, and access flags. Reads and writes are positional
+// against the tracked `pos`, so no buffered stream state lives outside the
+// object. Path manipulation and the filesystem calls themselves live in
+// `file.zig`.
+//------------------------------------------------------------------------------
+
+/// The host `std.Io` the `File` builtins run against (see `Environment.io`).
+fn fileIo(env: *Environment) std.Io {
+    return env.root().io orelse file.defaultIo();
+}
+
+/// Whether `class_obj` is the builtin pseudo-class `name`, compared by
+/// identity so a user-defined class of the same name keeps its own dispatch.
+fn isBuiltinClass(env: *Environment, class_obj: *value.Class, name: []const u8) bool {
+    const builtin_class = env.root().builtin_classes.get(name) orelse return false;
+    return builtin_class == class_obj;
+}
+
+/// Raise an instance of the builtin exception class `class_name`, with
+/// `message` suffixed by ` - detail` when given (Ruby's `Errno` style).
+fn raiseNamed(env: *Environment, allocator: std.mem.Allocator, class_name: []const u8, message: []const u8, detail: ?[]const u8) EvalError {
+    const cls = getBuiltinClass(env.root(), allocator, class_name) catch |err| return err;
+    const text = if (detail) |d|
+        std.fmt.allocPrint(allocator, "{s} - {s}", .{ message, d }) catch return error.OutOfMemory
+    else
+        message;
+    env.root().pending_exception = buildException(env, allocator, cls, text) catch |err| return err;
+    return error.RaisedException;
+}
+
+/// Raise the Ruby exception (`Errno::ENOENT`, ...) for an I/O failure on `path`.
+fn fileError(env: *Environment, allocator: std.mem.Allocator, err: anyerror, path: []const u8) EvalError {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    const errno = file.errnoFor(err);
+    return raiseNamed(env, allocator, errno.class_name, errno.message, path);
+}
+
+fn expectArity(args: []const Value, min: usize, max: ?usize) EvalError!void {
+    if (args.len < min) return error.ArgumentError;
+    if (max) |limit| if (args.len > limit) return error.ArgumentError;
+}
+
+fn expectInteger(val: Value) EvalError!i64 {
+    return switch (val) {
+        .integer => |i| i,
+        else => error.TypeMismatch,
+    };
+}
+
+/// A path argument: a `String`, or an open `File` (its `path`, like Ruby's
+/// `to_path` conversion).
+fn filePathArg(val: Value, env: *Environment) EvalError![]const u8 {
+    return switch (val) {
+        .string => |s| s,
+        .object => |o| if (isBuiltinClass(env, o.class, "File")) (try specialGet(o, "path")).string else error.TypeMismatch,
+        else => error.TypeMismatch,
+    };
+}
+
+/// `val` in `to_s` form, as written by `File.write`/`IO#write`/`IO#print`.
+fn valueToS(val: Value, allocator: std.mem.Allocator) EvalError![]const u8 {
+    if (val == .string) return val.string;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    writeValue(&out.writer, val, allocator) catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
+/// Split `contents` into lines, each keeping its trailing `"\n"`.
+fn linesArray(allocator: std.mem.Allocator, contents: []const u8) EvalError!*value.Array {
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    var start: usize = 0;
+    while (start < contents.len) {
+        const end = if (std.mem.indexOfScalarPos(u8, contents, start, '\n')) |i| i + 1 else contents.len;
+        list.append(allocator, .{ .string = contents[start..end] }) catch return error.OutOfMemory;
+        start = end;
+    }
+    return list;
+}
+
+/// Append `val` to `out` the way `puts` writes it: arrays one element per
+/// line, and a newline after anything that doesn't already end in one.
+fn appendPutsLine(out: *std.ArrayList(u8), val: Value, allocator: std.mem.Allocator) EvalError!void {
+    if (val == .array) {
+        if (val.array.items.len == 0) out.append(allocator, '\n') catch return error.OutOfMemory;
+        for (val.array.items) |item| try appendPutsLine(out, item, allocator);
+        return;
+    }
+    const s = try valueToS(val, allocator);
+    out.appendSlice(allocator, s) catch return error.OutOfMemory;
+    if (s.len == 0 or s[s.len - 1] != '\n') out.append(allocator, '\n') catch return error.OutOfMemory;
+}
+
+/// The `mode:` option of `File.write(path, data, {mode: "a"})`.
+fn fileWriteAppends(options: Value, allocator: std.mem.Allocator) EvalError!bool {
+    const table = switch (options) {
+        .hash => |h| h,
+        else => return error.TypeMismatch,
+    };
+    const mode_val = (hash.get(table, allocator, .{ .symbol = "mode" }) catch return error.OutOfMemory) orelse return false;
+    const mode = switch (mode_val) {
+        .string => |s| s,
+        else => return error.TypeMismatch,
+    };
+    const parsed = file.parseMode(mode) catch return error.ArgumentError;
+    return parsed.append;
+}
+
+/// Collect `File.join`'s arguments, flattening nested arrays.
+fn collectJoinParts(parts: *std.ArrayList([]const u8), val: Value, allocator: std.mem.Allocator) EvalError!void {
+    switch (val) {
+        .string => |s| parts.append(allocator, s) catch return error.OutOfMemory,
+        .array => |list| for (list.items) |item| try collectJoinParts(parts, item, allocator),
+        else => return error.TypeMismatch,
+    }
+}
+
+fn fileStatObject(env: *Environment, allocator: std.mem.Allocator, s: file.Stat) EvalError!Value {
+    const object = try specialObject(env.root(), allocator, "File::Stat");
+    try specialIvar(object, allocator, "size", .{ .integer = @intCast(s.size) });
+    try specialIvar(object, allocator, "mode", .{ .integer = file.modeBits(s) });
+    try specialIvar(object, allocator, "ftype", .{ .string = file.ftypeName(s.kind) });
+    try specialIvar(object, allocator, "mtime", .{ .integer = file.epochSeconds(s.mtime) });
+    try specialIvar(object, allocator, "atime", .{ .integer = file.epochSeconds(s.atime orelse s.mtime) });
+    try specialIvar(object, allocator, "ctime", .{ .integer = file.epochSeconds(s.ctime) });
+    try specialIvar(object, allocator, "ino", .{ .integer = @bitCast(@as(u64, s.inode)) });
+    try specialIvar(object, allocator, "nlink", .{ .integer = @intCast(s.nlink) });
+    return .{ .object = object };
+}
+
+/// Open `path` in Ruby open-mode `mode` as a new `File` object.
+fn openFileObject(env: *Environment, allocator: std.mem.Allocator, path: []const u8, mode: []const u8) EvalError!*value.Object {
+    const parsed = file.parseMode(mode) catch return raiseNamed(env, allocator, "ArgumentError", "invalid access mode", mode);
+    const handle = file.open(fileIo(env), path, parsed) catch |err| return fileError(env, allocator, err, path);
+    const object = try specialObject(env.root(), allocator, "File");
+    try specialIvar(object, allocator, "path", .{ .string = path });
+    try specialIvar(object, allocator, "fd", .{ .integer = handle.handle });
+    try specialIvar(object, allocator, "pos", .{ .integer = 0 });
+    try specialIvar(object, allocator, "readable", .{ .boolean = parsed.read });
+    try specialIvar(object, allocator, "writable", .{ .boolean = parsed.write });
+    try specialIvar(object, allocator, "append", .{ .boolean = parsed.append });
+    try specialIvar(object, allocator, "closed", .{ .boolean = false });
+    return object;
+}
+
+/// Write `bytes` at the file's position (or its end, in append mode) and
+/// advance the position past them.
+fn fileWrite(object: *value.Object, bytes: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if ((try specialGet(object, "closed")).boolean) return raiseNamed(env, allocator, "IOError", "closed stream", null);
+    if (!(try specialGet(object, "writable")).boolean) return raiseNamed(env, allocator, "IOError", "not opened for writing", null);
+    const io = fileIo(env);
+    const path = (try specialGet(object, "path")).string;
+    const handle = file.fromHandle((try specialGet(object, "fd")).integer);
+    // Append mode always writes at the end, wherever reads left `pos`.
+    const offset: u64 = if ((try specialGet(object, "append")).boolean)
+        handle.length(io) catch |err| return fileError(env, allocator, err, path)
+    else
+        @intCast((try specialGet(object, "pos")).integer);
+    handle.writePositionalAll(io, bytes, offset) catch |err| return fileError(env, allocator, err, path);
+    try specialIvar(object, allocator, "pos", .{ .integer = @intCast(offset + bytes.len) });
+}
+
+fn closeFileObject(env: *Environment, allocator: std.mem.Allocator, object: *value.Object) EvalError!void {
+    if ((try specialGet(object, "closed")).boolean) return;
+    file.fromHandle((try specialGet(object, "fd")).integer).close(fileIo(env));
+    try specialIvar(object, allocator, "closed", .{ .boolean = true });
+}
+
+const FileClassMethod = enum {
+    new,
+    open,
+    read,
+    binread,
+    readlines,
+    foreach,
+    write,
+    binwrite,
+    @"exist?",
+    @"exists?",
+    @"file?",
+    @"directory?",
+    @"symlink?",
+    @"readable?",
+    @"writable?",
+    @"executable?",
+    @"zero?",
+    @"empty?",
+    size,
+    @"size?",
+    stat,
+    lstat,
+    mtime,
+    atime,
+    ctime,
+    ftype,
+    rename,
+    delete,
+    unlink,
+    truncate,
+    chmod,
+    chown,
+    symlink,
+    link,
+    readlink,
+    realpath,
+    expand_path,
+    absolute_path,
+    @"absolute_path?",
+    basename,
+    dirname,
+    extname,
+    split,
+    join,
+    SEPARATOR,
+    Separator,
+    ALT_SEPARATOR,
+    PATH_SEPARATOR,
+};
+
+/// Dispatch a `File` class method (`File.read`, `File.exist?`, ...). Returns
+/// `null` for any other name, so introspection (`File.name`,
+/// `File.superclass`, ...) falls through to the generic class builtins.
+fn evalFileClassCall(n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(FileClassMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const io = fileIo(env);
+
+    switch (method) {
+        .SEPARATOR, .Separator, .ALT_SEPARATOR, .PATH_SEPARATOR => {
+            try expectArity(args, 0, 0);
+            return switch (method) {
+                .ALT_SEPARATOR => .{ .nil = {} },
+                .PATH_SEPARATOR => .{ .string = file.path_separator },
+                else => .{ .string = file.separator },
+            };
+        },
+        .new, .open => {
+            try expectArity(args, 1, 3);
+            const path = try filePathArg(args[0], env);
+            const mode: []const u8 = if (args.len >= 2) switch (args[1]) {
+                .string => |s| s,
+                .nil => "r",
+                else => return error.TypeMismatch,
+            } else "r";
+            const object = try openFileObject(env, allocator, path, mode);
+            const b = block orelse return .{ .object = object };
+            if (method == .new) return .{ .object = object };
+            // `File.open(path) { |f| ... }` closes the file once the block
+            // finishes (however it exits) and returns the block's value.
+            defer closeFileObject(env, allocator, object) catch {};
+            return try invokeClosureValues(b, &.{.{ .object = object }}, allocator, writer);
+        },
+        .read, .binread, .readlines, .foreach => {
+            try expectArity(args, 1, 1);
+            const path = try filePathArg(args[0], env);
+            const contents = file.readFile(io, allocator, path) catch |err| return fileError(env, allocator, err, path);
+            if (method == .read or method == .binread) return .{ .string = contents };
+            const lines = try linesArray(allocator, contents);
+            if (method == .readlines) return .{ .array = lines };
+            const b = block orelse return error.NoBlockGiven;
+            for (lines.items) |line| _ = try invokeClosureValues(b, &.{line}, allocator, writer);
+            return .{ .nil = {} };
+        },
+        .write, .binwrite => {
+            try expectArity(args, 2, 3);
+            const path = try filePathArg(args[0], env);
+            const data = try valueToS(args[1], allocator);
+            const append = if (args.len == 3) try fileWriteAppends(args[2], allocator) else false;
+            const written = file.writeFile(io, path, data, append) catch |err| return fileError(env, allocator, err, path);
+            return .{ .integer = @intCast(written) };
+        },
+        .@"exist?", .@"exists?", .@"file?", .@"directory?", .@"symlink?" => {
+            try expectArity(args, 1, 1);
+            const path = try filePathArg(args[0], env);
+            const kind = file.kindOf(io, path, method != .@"symlink?");
+            return .{ .boolean = switch (method) {
+                .@"file?" => kind == .file,
+                .@"directory?" => kind == .directory,
+                .@"symlink?" => kind == .sym_link,
+                else => kind != null,
+            } };
+        },
+        .@"readable?", .@"writable?", .@"executable?" => {
+            try expectArity(args, 1, 1);
+            const path = try filePathArg(args[0], env);
+            const access: file.Access = switch (method) {
+                .@"readable?" => .read,
+                .@"writable?" => .write,
+                else => .execute,
+            };
+            return .{ .boolean = file.accessible(io, path, access) };
+        },
+        .@"zero?", .@"empty?", .@"size?" => {
+            try expectArity(args, 1, 1);
+            const path = try filePathArg(args[0], env);
+            const s = file.stat(io, path) catch return if (method == .@"size?") .{ .nil = {} } else .{ .boolean = false };
+            if (method != .@"size?") return .{ .boolean = s.size == 0 };
+            return if (s.size == 0) .{ .nil = {} } else .{ .integer = @intCast(s.size) };
+        },
+        .size, .stat, .lstat, .mtime, .atime, .ctime, .ftype => {
+            try expectArity(args, 1, 1);
+            const path = try filePathArg(args[0], env);
+            // `lstat` and `ftype` describe a symlink itself, not its target.
+            const s = (if (method == .lstat or method == .ftype) file.lstat(io, path) else file.stat(io, path)) catch |err|
+                return fileError(env, allocator, err, path);
+            return switch (method) {
+                .size => .{ .integer = @intCast(s.size) },
+                .mtime => .{ .integer = file.epochSeconds(s.mtime) },
+                .atime => .{ .integer = file.epochSeconds(s.atime orelse s.mtime) },
+                .ctime => .{ .integer = file.epochSeconds(s.ctime) },
+                .ftype => .{ .string = file.ftypeName(s.kind) },
+                else => try fileStatObject(env, allocator, s),
+            };
+        },
+        .rename, .symlink, .link => {
+            try expectArity(args, 2, 2);
+            const from = try filePathArg(args[0], env);
+            const to = try filePathArg(args[1], env);
+            const result = switch (method) {
+                .rename => file.rename(io, from, to),
+                .symlink => file.symlink(io, from, to),
+                else => file.link(io, from, to),
+            };
+            result catch |err| return fileError(env, allocator, err, from);
+            return .{ .integer = 0 };
+        },
+        .delete, .unlink => {
+            try expectArity(args, 1, null);
+            for (args) |arg| {
+                const path = try filePathArg(arg, env);
+                file.delete(io, path) catch |err| return fileError(env, allocator, err, path);
+            }
+            return .{ .integer = @intCast(args.len) };
+        },
+        .truncate => {
+            try expectArity(args, 2, 2);
+            const path = try filePathArg(args[0], env);
+            const length = try expectInteger(args[1]);
+            if (length < 0) return raiseNamed(env, allocator, "Errno::EINVAL", "Invalid argument", path);
+            file.truncate(io, path, @intCast(length)) catch |err| return fileError(env, allocator, err, path);
+            return .{ .integer = 0 };
+        },
+        .chmod => {
+            try expectArity(args, 1, null);
+            const mode = try expectInteger(args[0]);
+            if (mode < 0 or mode > 0o7777) return error.ArgumentError;
+            for (args[1..]) |arg| {
+                const path = try filePathArg(arg, env);
+                file.chmod(io, path, @intCast(mode)) catch |err| return fileError(env, allocator, err, path);
+            }
+            return .{ .integer = @intCast(args.len - 1) };
+        },
+        .chown => {
+            try expectArity(args, 2, null);
+            // `nil` or `-1` leaves the owner/group unchanged.
+            var ids: [2]?u32 = undefined;
+            for (args[0..2], &ids) |arg, *id| id.* = switch (arg) {
+                .nil => null,
+                .integer => |i| if (i == -1) null else std.math.cast(u32, i) orelse return error.ArgumentError,
+                else => return error.TypeMismatch,
+            };
+            for (args[2..]) |arg| {
+                const path = try filePathArg(arg, env);
+                file.chown(io, path, ids[0], ids[1]) catch |err| return fileError(env, allocator, err, path);
+            }
+            return .{ .integer = @intCast(args.len - 2) };
+        },
+        .readlink, .realpath => {
+            try expectArity(args, 1, 1);
+            const path = try filePathArg(args[0], env);
+            const result = (if (method == .readlink) file.readLink(io, allocator, path) else file.realPath(io, allocator, path)) catch |err|
+                return fileError(env, allocator, err, path);
+            return .{ .string = result };
+        },
+        .expand_path, .absolute_path => {
+            try expectArity(args, 1, 2);
+            const path = try filePathArg(args[0], env);
+            const dir: ?[]const u8 = if (args.len == 2 and args[1] != .nil) try filePathArg(args[1], env) else null;
+            const cwd = file.currentPath(io, allocator) catch |err| return fileError(env, allocator, err, ".");
+            if (method == .absolute_path) {
+                return .{ .string = file.absolutePath(allocator, path, dir, cwd) catch return error.OutOfMemory };
+            }
+            const expanded = file.expandPath(allocator, path, dir, cwd, env.root().home_dir) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.NoHomeDirectory => raiseNamed(env, allocator, "ArgumentError", "couldn't find HOME environment -- expanding", path),
+            };
+            return .{ .string = expanded };
+        },
+        .@"absolute_path?" => {
+            try expectArity(args, 1, 1);
+            return .{ .boolean = file.isAbsolute(try filePathArg(args[0], env)) };
+        },
+        .basename => {
+            try expectArity(args, 1, 2);
+            const suffix: ?[]const u8 = if (args.len == 2) switch (args[1]) {
+                .string => |s| s,
+                else => return error.TypeMismatch,
+            } else null;
+            return .{ .string = file.basename(try filePathArg(args[0], env), suffix) };
+        },
+        .dirname, .extname, .split => {
+            try expectArity(args, 1, 1);
+            const path = try filePathArg(args[0], env);
+            if (method == .dirname) return .{ .string = file.dirname(path) };
+            if (method == .extname) return .{ .string = file.extname(path) };
+            const pair = array.create(allocator) catch return error.OutOfMemory;
+            pair.append(allocator, .{ .string = file.dirname(path) }) catch return error.OutOfMemory;
+            pair.append(allocator, .{ .string = file.basename(path, null) }) catch return error.OutOfMemory;
+            return .{ .array = pair };
+        },
+        .join => {
+            var parts: std.ArrayList([]const u8) = .empty;
+            defer parts.deinit(allocator);
+            for (args) |arg| try collectJoinParts(&parts, arg, allocator);
+            return .{ .string = file.join(allocator, parts.items) catch return error.OutOfMemory };
+        },
+    }
+}
+
+const FileMethod = enum {
+    path,
+    to_path,
+    inspect,
+    close,
+    @"closed?",
+    read,
+    write,
+    print,
+    puts,
+    @"<<",
+    gets,
+    readline,
+    readlines,
+    each_line,
+    each,
+    rewind,
+    pos,
+    tell,
+    @"pos=",
+    seek,
+    @"eof?",
+    eof,
+    size,
+    mtime,
+    atime,
+    ctime,
+    stat,
+    flush,
+    fsync,
+    truncate,
+    chmod,
+    fileno,
+};
+
+/// Read the line starting at byte `offset` (keeping its `"\n"`), or `null`
+/// at end of file. Reads in small chunks so a `gets` loop doesn't reread
+/// the rest of the file on every call.
+fn readLineAt(handle: std.Io.File, io: std.Io, offset: u64, allocator: std.mem.Allocator) !?[]const u8 {
+    var line: std.ArrayList(u8) = .empty;
+    errdefer line.deinit(allocator);
+    var chunk: [256]u8 = undefined;
+    var at = offset;
+    while (true) {
+        const n = try handle.readPositionalAll(io, &chunk, at);
+        if (std.mem.indexOfScalar(u8, chunk[0..n], '\n')) |i| {
+            try line.appendSlice(allocator, chunk[0 .. i + 1]);
+            break;
+        }
+        try line.appendSlice(allocator, chunk[0..n]);
+        if (n < chunk.len) break;
+        at += n;
+    }
+    if (line.items.len == 0) return null;
+    return try line.toOwnedSlice(allocator);
+}
+
+/// Dispatch an `IO` instance method on an open `File` object. Returns `null`
+/// for any other name so generic object builtins (`class`, `is_a?`, ...)
+/// still apply.
+fn evalFileObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(FileMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const io = fileIo(env);
+    const path = (try specialGet(object, "path")).string;
+    const closed = (try specialGet(object, "closed")).boolean;
+
+    // Methods that remain valid on a closed file.
+    switch (method) {
+        .path, .to_path => {
+            try expectArity(args, 0, 0);
+            return .{ .string = path };
+        },
+        .@"closed?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = closed };
+        },
+        .close => {
+            try expectArity(args, 0, 0);
+            try closeFileObject(env, allocator, object);
+            return .{ .nil = {} };
+        },
+        .inspect => {
+            try expectArity(args, 0, 0);
+            const suffix = if (closed) " (closed)" else "";
+            return .{ .string = std.fmt.allocPrint(allocator, "#<File:{s}{s}>", .{ path, suffix }) catch return error.OutOfMemory };
+        },
+        else => {},
+    }
+    if (closed) return raiseNamed(env, allocator, "IOError", "closed stream", null);
+
+    const handle = file.fromHandle((try specialGet(object, "fd")).integer);
+    const pos: u64 = @intCast((try specialGet(object, "pos")).integer);
+    const readable = (try specialGet(object, "readable")).boolean;
+    const writable = (try specialGet(object, "writable")).boolean;
+
+    switch (method) {
+        .read, .gets, .readline, .readlines, .each_line, .each, .@"eof?", .eof => {
+            if (!readable) return raiseNamed(env, allocator, "IOError", "not opened for reading", null);
+        },
+        else => {},
+    }
+
+    switch (method) {
+        .path, .to_path, .@"closed?", .close, .inspect => unreachable,
+        .read => {
+            try expectArity(args, 0, 1);
+            const limit: ?u64 = if (args.len == 1 and args[0] != .nil) blk: {
+                const l = try expectInteger(args[0]);
+                if (l < 0) return error.ArgumentError;
+                break :blk @intCast(l);
+            } else null;
+            const length = handle.length(io) catch |err| return fileError(env, allocator, err, path);
+            const remaining = length -| pos;
+            // `read(n)` at end of file is `nil`; a bare `read` is `""`.
+            if (limit) |l| if (l > 0 and remaining == 0) return .{ .nil = {} };
+            const want: usize = @intCast(if (limit) |l| @min(l, remaining) else remaining);
+            const buf = allocator.alloc(u8, want) catch return error.OutOfMemory;
+            const got = handle.readPositionalAll(io, buf, pos) catch |err| return fileError(env, allocator, err, path);
+            try specialIvar(object, allocator, "pos", .{ .integer = @intCast(pos + got) });
+            return .{ .string = buf[0..got] };
+        },
+        .write, .print, .puts, .@"<<" => {
+            if (method == .@"<<") try expectArity(args, 1, 1);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
+            if (method == .puts) {
+                if (args.len == 0) out.append(allocator, '\n') catch return error.OutOfMemory;
+                for (args) |arg| try appendPutsLine(&out, arg, allocator);
+            } else {
+                for (args) |arg| out.appendSlice(allocator, try valueToS(arg, allocator)) catch return error.OutOfMemory;
+            }
+            try fileWrite(object, out.items, env, allocator);
+            return switch (method) {
+                .write => .{ .integer = @intCast(out.items.len) },
+                .@"<<" => .{ .object = object },
+                else => .{ .nil = {} },
+            };
+        },
+        .gets, .readline => {
+            try expectArity(args, 0, 0);
+            const line = readLineAt(handle, io, pos, allocator) catch |err| return fileError(env, allocator, err, path);
+            const l = line orelse return if (method == .gets) .{ .nil = {} } else raiseNamed(env, allocator, "EOFError", "end of file reached", null);
+            try specialIvar(object, allocator, "pos", .{ .integer = @intCast(pos + l.len) });
+            return .{ .string = l };
+        },
+        .readlines, .each_line, .each => {
+            try expectArity(args, 0, 0);
+            const b = if (method == .readlines) null else block orelse return error.NoBlockGiven;
+            const lines = array.create(allocator) catch return error.OutOfMemory;
+            var at = pos;
+            while (readLineAt(handle, io, at, allocator) catch |err| return fileError(env, allocator, err, path)) |line| {
+                at += line.len;
+                try specialIvar(object, allocator, "pos", .{ .integer = @intCast(at) });
+                if (b) |closure| {
+                    _ = try invokeClosureValues(closure, &.{.{ .string = line }}, allocator, writer);
+                } else {
+                    lines.append(allocator, .{ .string = line }) catch return error.OutOfMemory;
+                }
+            }
+            return if (b == null) .{ .array = lines } else .{ .object = object };
+        },
+        .rewind => {
+            try expectArity(args, 0, 0);
+            try specialIvar(object, allocator, "pos", .{ .integer = 0 });
+            return .{ .integer = 0 };
+        },
+        .pos, .tell => {
+            try expectArity(args, 0, 0);
+            return .{ .integer = @intCast(pos) };
+        },
+        .@"pos=", .seek => {
+            try expectArity(args, 1, if (method == .seek) 2 else 1);
+            const offset = try expectInteger(args[0]);
+            // `seek`'s whence: `IO::SEEK_SET`/`:SET` (0, default),
+            // `IO::SEEK_CUR`/`:CUR` (1), or `IO::SEEK_END`/`:END` (2).
+            const whence: i64 = if (args.len == 2) switch (args[1]) {
+                .integer => |i| i,
+                .symbol => |s| if (std.mem.eql(u8, s, "SET")) 0 else if (std.mem.eql(u8, s, "CUR")) 1 else if (std.mem.eql(u8, s, "END")) 2 else return error.ArgumentError,
+                else => return error.TypeMismatch,
+            } else 0;
+            const base: i64 = switch (whence) {
+                0 => 0,
+                1 => @intCast(pos),
+                2 => @intCast(handle.length(io) catch |err| return fileError(env, allocator, err, path)),
+                else => return error.ArgumentError,
+            };
+            const target = base + offset;
+            if (target < 0) return raiseNamed(env, allocator, "Errno::EINVAL", "Invalid argument", path);
+            try specialIvar(object, allocator, "pos", .{ .integer = target });
+            return if (method == .seek) .{ .integer = 0 } else args[0];
+        },
+        .@"eof?", .eof => {
+            try expectArity(args, 0, 0);
+            const length = handle.length(io) catch |err| return fileError(env, allocator, err, path);
+            return .{ .boolean = pos >= length };
+        },
+        .size => {
+            try expectArity(args, 0, 0);
+            const length = handle.length(io) catch |err| return fileError(env, allocator, err, path);
+            return .{ .integer = @intCast(length) };
+        },
+        .mtime, .atime, .ctime, .stat => {
+            try expectArity(args, 0, 0);
+            const s = handle.stat(io) catch |err| return fileError(env, allocator, err, path);
+            return switch (method) {
+                .mtime => .{ .integer = file.epochSeconds(s.mtime) },
+                .atime => .{ .integer = file.epochSeconds(s.atime orelse s.mtime) },
+                .ctime => .{ .integer = file.epochSeconds(s.ctime) },
+                else => try fileStatObject(env, allocator, s),
+            };
+        },
+        .flush => {
+            // Writes go straight to the OS; there is no userspace buffer.
+            try expectArity(args, 0, 0);
+            return .{ .object = object };
+        },
+        .fsync => {
+            try expectArity(args, 0, 0);
+            handle.sync(io) catch |err| return fileError(env, allocator, err, path);
+            return .{ .integer = 0 };
+        },
+        .truncate => {
+            try expectArity(args, 1, 1);
+            const length = try expectInteger(args[0]);
+            if (length < 0) return raiseNamed(env, allocator, "Errno::EINVAL", "Invalid argument", path);
+            if (!writable) return raiseNamed(env, allocator, "IOError", "not opened for writing", null);
+            handle.setLength(io, @intCast(length)) catch |err| return fileError(env, allocator, err, path);
+            return .{ .integer = 0 };
+        },
+        .chmod => {
+            try expectArity(args, 1, 1);
+            const mode = try expectInteger(args[0]);
+            if (mode < 0 or mode > 0o7777) return error.ArgumentError;
+            handle.setPermissions(io, .fromMode(@intCast(mode))) catch |err| return fileError(env, allocator, err, path);
+            return .{ .integer = 0 };
+        },
+        .fileno => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, "fd");
+        },
+    }
+}
+
+const FileStatMethod = enum { size, mode, ftype, mtime, atime, ctime, ino, nlink, @"file?", @"directory?", @"symlink?", @"zero?", @"size?" };
+
+/// Dispatch a `File::Stat` accessor or predicate on a snapshot built by
+/// `fileStatObject`.
+fn evalFileStatCall(object: *value.Object, n: *ast.CallNode) EvalError!?Value {
+    const method = std.meta.stringToEnum(FileStatMethod, n.method) orelse return null;
+    if (n.args.len != 0) return error.ArgumentError;
+    const ftype = (try specialGet(object, "ftype")).string;
+    const size = try specialGet(object, "size");
+    return switch (method) {
+        .@"file?" => .{ .boolean = std.mem.eql(u8, ftype, "file") },
+        .@"directory?" => .{ .boolean = std.mem.eql(u8, ftype, "directory") },
+        .@"symlink?" => .{ .boolean = std.mem.eql(u8, ftype, "link") },
+        .@"zero?" => .{ .boolean = size.integer == 0 },
+        .@"size?" => if (size.integer == 0) .{ .nil = {} } else size,
+        else => try specialGet(object, @tagName(method)),
+    };
+}
+
+/// Dispatch a method on a `File` or `File::Stat` object; `null` for any
+/// other object or method name.
+fn evalFileLikeObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (isBuiltinClass(env, object.class, "File")) return evalFileObjectCall(object, n, block, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "File::Stat")) return evalFileStatCall(object, n);
+    return null;
+}
+
 /// Dispatch a method call on an explicit receiver value. Class receivers
 /// (`Point.new`) instantiate; object receivers dispatch to an instance
 /// method defined on the object's class (or its ancestors, in a later
@@ -1001,6 +1703,9 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
 
     switch (receiver) {
         .class => |class_obj| {
+            if (isBuiltinClass(env, class_obj, "File")) {
+                if (try evalFileClassCall(n, block, env, allocator, writer)) |result| return result;
+            }
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
@@ -1021,6 +1726,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             return error.UnknownMethod;
         },
         .object => |obj| {
+            if (try evalFileLikeObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericObject(obj, n, env, allocator, writer)) |result| return result;
             if (findMethod(obj.class, n.method)) |func| {
                 return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
@@ -1376,6 +2082,8 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
     // Ruby's numeric tower, rather than chaining straight to `Object`.
     if (std.mem.eql(u8, name, "Integer") or std.mem.eql(u8, name, "Float") or std.mem.eql(u8, name, "Complex") or std.mem.eql(u8, name, "Rational")) {
         c.superclass = try getBuiltinClass(root, allocator, "Numeric");
+    } else if (std.mem.eql(u8, name, "File")) {
+        c.superclass = try getBuiltinClass(root, allocator, "IO");
     } else if (!std.mem.eql(u8, name, "Object")) {
         c.superclass = try getBuiltinClass(root, allocator, "Object");
     }
@@ -1393,7 +2101,8 @@ fn isBuiltinClassName(name: []const u8) bool {
     const names: []const []const u8 = &.{
         "Object", "Numeric", "Integer", "Float",  "String", "Symbol", "Boolean",
         "NilClass", "Array", "Hash",   "Class",  "Module", "Proc",
-        "Builtin", "Random", "Complex", "Rational",
+        "Builtin", "Random", "Complex", "Rational", "IO",
+        "File",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;

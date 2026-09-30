@@ -75,6 +75,13 @@ pub const Environment = struct {
     /// meaningful on the root scope. Value types have no entry here — they
     /// report `frozen?` as always `true` instead (see `eval.zig`).
     frozen: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    /// Host `std.Io` for the `File` builtins, set by the embedder (e.g.
+    /// `main.zig`) on the root scope. `null` falls back to a global
+    /// single-threaded instance (see `file.zig`'s `defaultIo`).
+    io: ?std.Io = null,
+    /// `$HOME`, used by `File.expand_path` to expand a leading `~`. Set by
+    /// the embedder on the root scope; `null` makes `~` expansion an error.
+    home_dir: ?[]const u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, parent: ?*Environment) Environment {
         return .{ .allocator = allocator, .parent = parent, .vars = .empty, .functions = .empty };

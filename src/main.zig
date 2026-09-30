@@ -89,6 +89,8 @@ pub fn main(init: std.process.Init) !void {
         // Evaluate the translated AST.
         var env = env_mod.Environment.init(gpa, null);
         defer env.deinit();
+        env.io = io;
+        env.home_dir = init.environ_map.get("HOME");
 
         _ = eval_mod.eval(fola_ast, &env, gpa, stdout) catch |err| {
             try stdout.flush();
