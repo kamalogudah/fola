@@ -339,6 +339,8 @@ pub fn build(b: *std.Build) void {
     const eval_test_mod = b.createModule(.{
         .root_source_file = b.path("src/vm/eval.zig"),
         .target = target,
+        // `process.zig` calls libc.
+        .link_libc = true,
         .imports = &.{
             .{ .name = "ast", .module = ast_mod },
             .{ .name = "value", .module = value_mod },
@@ -432,6 +434,21 @@ pub fn build(b: *std.Build) void {
     });
     const time_tests = b.addTest(.{ .root_module = time_test_mod });
     const run_time_tests = b.addRunArtifact(time_tests);
+
+    const date_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/date.zig"),
+        .target = target,
+    });
+    const date_tests = b.addTest(.{ .root_module = date_test_mod });
+    const run_date_tests = b.addRunArtifact(date_tests);
+
+    const process_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/process.zig"),
+        .target = target,
+        .link_libc = true,
+    });
+    const process_tests = b.addTest(.{ .root_module = process_test_mod });
+    const run_process_tests = b.addRunArtifact(process_tests);
 
     const http_test_mod = b.createModule(.{
         .root_source_file = b.path("src/vm/http.zig"),
@@ -610,6 +627,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_uri_tests.step);
     test_step.dependOn(&run_http_tests.step);
     test_step.dependOn(&run_time_tests.step);
+    test_step.dependOn(&run_date_tests.step);
+    test_step.dependOn(&run_process_tests.step);
     test_step.dependOn(&run_instructions_tests.step);
     test_step.dependOn(&run_compiler_tests.step);
     test_step.dependOn(&run_constant_pool_tests.step);

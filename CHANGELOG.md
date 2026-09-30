@@ -171,6 +171,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Bad arguments raise `ArgumentError` ("argument out of range", "time +
     time?" is a `TypeError`), and a time that overflows `RangeError`
   - `require "time"` is a builtin no-op
+- `Date` and `DateTime` classes (see `src/vm/date.zig` and the e2e tests
+  in `src/root.zig`, whose expected output is Ruby's), on the proleptic
+  Gregorian calendar:
+  - `Date.new`/`civil` (negative months and days count from the end),
+    `Date.today`, `DateTime.now`, `Date.jd`, `Date.ordinal`,
+    `valid_date?`/`valid_civil?`/`valid_ordinal?`/`valid_jd?`, `leap?`/
+    `gregorian_leap?`, and `DateTime.new(y, m, d, h, min, sec, offset)`
+  - `Date.parse`/`DateTime.parse` (ISO 8601, `dd/mm/yyyy`, month names,
+    RFC 2822, compact digits, and a time with a zone), `strptime` with the
+    usual conversions, and `iso8601`/`rfc3339`/`xmlschema`
+  - `year`, `month`/`mon`, `day`/`mday`, `wday`, `yday`, `jd`, `mjd`,
+    `cwday`/`cweek`/`cwyear`, `leap?`, `sunday?` ... `saturday?`; on a
+    `DateTime` also `hour`, `min`/`minute`, `sec`/`second`,
+    `sec_fraction`, `offset`, `zone`, and `new_offset`
+  - `+`/`-` with days (Integer, Float, or Rational), `date - date` as a
+    Rational, `>>`/`<<`, `next_day`/`prev_day`/`next_month`/`prev_month`/
+    `next_year`/`prev_year`/`next`/`succ`, `<=>` (with a Date or an
+    astronomical Julian Day), `==`, `===`, `eql?`, comparisons, and
+    `upto`/`downto`/`step`
+  - `to_s`, `inspect` (Ruby's `#<Date: ... ((2461314j,0s,0n),+0s,2299161j)>`
+    form), `strftime`, `httpdate`, `rfc2822`, `ctime`, and the conversions
+    `to_date`/`to_datetime`/`to_time`, plus `Time#to_date`/`to_datetime`
+  - `Date::Error` (an `ArgumentError`), `Date::MONTHNAMES`/
+    `ABBR_MONTHNAMES`/`DAYNAMES`/`ABBR_DAYNAMES`/`ITALY`, and
+    `require "date"` is a builtin no-op
+- `Process` module (see `src/vm/process.zig`): `pid`, `ppid`, `uid`,
+  `gid`, `euid`, `egid`, `exit`, `exit!`, `abort`, `fork` (with or without
+  a block), `spawn([env,] command... [, chdir:])`, `wait`/`waitpid`/
+  `wait2`/`waitpid2` (with `Process::WNOHANG`), `last_status`, `kill`
+  (signal names or numbers), and `clock_gettime` with the
+  `CLOCK_REALTIME`/`MONOTONIC`/`PROCESS_CPUTIME_ID`/`THREAD_CPUTIME_ID`
+  clocks and units; a reaped child is a `Process::Status` (`pid`,
+  `exitstatus`, `success?`, `exited?`, `signaled?`, `termsig`, `stopped?`,
+  `stopsig`, `to_i`). Failures raise `Errno::ECHILD`/`ESRCH`/`EPERM`/
+  `EINVAL`/`ENOENT`
+- `ENV`, from the process environment: `[]`, `[]=`/`store` (`nil`
+  unsets), `fetch`, `key?`/`has_key?`/`include?`/`member?`, `delete`,
+  `update`/`merge!`, `to_h`, and the other Hash methods; spawned children
+  get the current `ENV`
+- `ARGV`, the arguments after the script path in `fola run <file> ...`
+- `Rational#to_i`, `to_f`, `to_r`, `inspect`, and `==`, and `puts`/`p`
+  show a Rational as `3/4`/`(3/4)`
 
 ### Changed
 - Renamed MethodCallNode to CallNode
@@ -178,6 +220,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Renamed HashElement to HashPair
 - IfNode now includes elsif_branches: []ElsifBranch field
 - Updated translator.zig to use renamed node types
+- `fola run` writes stdout in streaming mode, so output redirected to a
+  file interleaves correctly with what spawned or forked children write
 
 ## [0.0.1] - 2024-09-27
 

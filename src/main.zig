@@ -12,7 +12,10 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    // Streaming, not positional: `Process.spawn`/`fork` children share
+    // stdout's file offset, and positional writes would overwrite theirs
+    // when it's redirected to a file.
+    var stdout_file_writer: std.Io.File.Writer = .initStreaming(.stdout(), io, &stdout_buffer);
     const stdout = &stdout_file_writer.interface;
 
     var stderr_buffer: [4096]u8 = undefined;
@@ -93,6 +96,8 @@ pub fn main(init: std.process.Init) !void {
         env.home_dir = init.environ_map.get("HOME");
         env.tmp_dir = init.environ_map.get("TMPDIR");
         env.time_zone = init.environ_map.get("TZ");
+        env.environ = init.environ_map;
+        env.argv = args[3..];
 
         _ = eval_mod.eval(fola_ast, &env, gpa, stdout) catch |err| {
             try stdout.flush();
@@ -155,6 +160,11 @@ const build_options = @import("build_options");
 /// call `std.process.exit` directly and so bypass the normal in-process
 /// `eval()` return path exercised by the rest of the test suite.
 fn runFolaScript(gpa: std.mem.Allocator, source: []const u8) !std.process.RunResult {
+    return runFolaScriptWithArgs(gpa, source, &.{});
+}
+
+/// `runFolaScript`, passing `script_args` after the script path.
+fn runFolaScriptWithArgs(gpa: std.mem.Allocator, source: []const u8, script_args: []const []const u8) !std.process.RunResult {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
     try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "script.fola", .data = source });
@@ -165,9 +175,9 @@ fn runFolaScript(gpa: std.mem.Allocator, source: []const u8) !std.process.RunRes
     const script_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/script.fola", .{tmp_dir.sub_path});
     defer gpa.free(script_path);
 
-    return std.process.run(gpa, std.testing.io, .{
-        .argv = &.{ build_options.fola_exe_path, "run", script_path },
-    });
+    const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ build_options.fola_exe_path, "run", script_path }, script_args });
+    defer gpa.free(argv);
+    return std.process.run(gpa, std.testing.io, .{ .argv = argv });
 }
 
 fn exitCode(term: std.process.Child.Term) !u8 {
@@ -214,6 +224,73 @@ test "CLI: abort(msg) exits 1 and writes the message" {
     defer gpa.free(result.stderr);
     try std.testing.expectEqual(@as(u8, 1), try exitCode(result.term));
     try std.testing.expectEqualStrings("bye\n", result.stdout);
+}
+
+test "CLI: ARGV holds the arguments after the script path" {
+    const gpa = std.testing.allocator;
+    const result = try runFolaScriptWithArgs(gpa, "p ARGV\nputs ARGV.length\n", &.{ "one", "two words" });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqual(@as(u8, 0), try exitCode(result.term));
+    try std.testing.expectEqualStrings("[\"one\", \"two words\"]\n2\n", result.stdout);
+}
+
+test "CLI: Process.exit and Process.exit! set the status" {
+    const gpa = std.testing.allocator;
+
+    const exited = try runFolaScript(gpa, "puts \"bye\"\nProcess.exit(3)\nputs \"unreachable\"\n");
+    defer gpa.free(exited.stdout);
+    defer gpa.free(exited.stderr);
+    try std.testing.expectEqual(@as(u8, 3), try exitCode(exited.term));
+    try std.testing.expectEqualStrings("bye\n", exited.stdout);
+
+    const forced = try runFolaScript(gpa, "Process.exit!\n");
+    defer gpa.free(forced.stdout);
+    defer gpa.free(forced.stderr);
+    try std.testing.expectEqual(@as(u8, 1), try exitCode(forced.term));
+}
+
+test "CLI: Process.fork runs a block or returns nil in the child" {
+    const gpa = std.testing.allocator;
+    // Unlike Ruby, `exit!` flushes what the child printed first.
+    const source =
+        \\puts "parent"
+        \\pid = Process.fork { puts "block child"; exit 5 }
+        \\Process.wait(pid)
+        \\p Process.last_status.exitstatus
+        \\pid = Process.fork
+        \\if pid == nil
+        \\  puts "plain child"
+        \\  Process.exit!(4)
+        \\end
+        \\Process.wait(pid)
+        \\p Process.last_status.exitstatus
+        \\p Process.fork { raise "boom" } > 0
+        \\p Process.wait2[1].exitstatus
+        \\
+    ;
+    const result = try runFolaScript(gpa, source);
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqual(@as(u8, 0), try exitCode(result.term));
+    try std.testing.expectEqualStrings("parent\nblock child\n5\nplain child\n4\ntrue\n1\n", result.stdout);
+}
+
+test "CLI: spawned children see ENV and print in order with the parent" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\puts "before"
+        \\ENV["FOLA_CLI_VAR"] = "from ENV"
+        \\Process.wait(Process.spawn("echo $FOLA_CLI_VAR"))
+        \\Process.wait(Process.spawn({"FOLA_CLI_VAR" => "overridden"}, "sh", "-c", "echo $FOLA_CLI_VAR"))
+        \\puts "after"
+        \\
+    ;
+    const result = try runFolaScript(gpa, source);
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqual(@as(u8, 0), try exitCode(result.term));
+    try std.testing.expectEqualStrings("before\nfrom ENV\noverridden\nafter\n", result.stdout);
 }
 
 test "fuzz example" {

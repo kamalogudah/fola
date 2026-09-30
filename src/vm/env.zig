@@ -92,6 +92,19 @@ pub const Environment = struct {
     time_zone: ?[]const u8 = null,
     /// The local zone, loaded from `time_zone` on first use.
     local_zone: ?time.Zone = null,
+    /// The process environment `ENV` starts from. Set by the embedder on the
+    /// root scope; `null` starts `ENV` empty.
+    environ: ?*const std.process.Environ.Map = null,
+    /// The `ENV` object, built from `environ` on first use.
+    env_object: ?*value.Object = null,
+    /// The script's command-line arguments, which `ARGV` holds. Set by the
+    /// embedder on the root scope.
+    argv: []const []const u8 = &.{},
+    /// The `ARGV` array, built from `argv` on first use.
+    argv_array: ?*value.Array = null,
+    /// The `Process::Status` of the last child `Process.wait` reaped
+    /// (`Process.last_status`), or `nil`.
+    last_status: Value = .{ .nil = {} },
 
     pub fn init(allocator: std.mem.Allocator, parent: ?*Environment) Environment {
         return .{ .allocator = allocator, .parent = parent, .vars = .empty, .functions = .empty };

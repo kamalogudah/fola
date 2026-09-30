@@ -48,6 +48,12 @@ pub const http = @import("vm/http.zig");
 /// Calendar math, time zones, and formatting backing the Time builtin.
 pub const time = @import("vm/time.zig");
 
+/// Parsing and validation backing the Date and DateTime builtins.
+pub const date = @import("vm/date.zig");
+
+/// Process ids, fork, wait, kill, and wait statuses backing Process.
+pub const process = @import("vm/process.zig");
+
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
 
@@ -4887,4 +4893,610 @@ test "e2e: bad Time arguments raise ArgumentError, TypeError, and RangeError" {
         try std.testing.expectEqualStrings(case.class_name, exc.class.name);
         try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
     }
+}
+
+//------------------------------------------------------------------------------
+// Time & Date: Date, DateTime, Process, ENV, and ARGV
+//
+// Each script's expected output is what Ruby 4.0 prints for it. Process
+// tests only spawn children that print nothing, and never `fork` (a forked
+// test runner would go on running tests); `fork`, `exit`, and `ARGV` from
+// the command line are covered by the CLI tests in `main.zig`.
+//------------------------------------------------------------------------------
+
+/// `evalPrinted`, with `ENV` built from `environ`, `ARGV` holding `argv`, and
+/// the testing `std.Io` (which, unlike the evaluator's fallback, can spawn
+/// processes).
+fn evalPrintedWithProcess(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const u8, buf: []u8, environ: ?*const std.process.Environ.Map, argv: []const []const u8) ![]const u8 {
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(arena, null);
+    defer environment.deinit();
+    environment.io = std.testing.io;
+    environment.environ = environ;
+    environment.argv = argv;
+    var w: std.Io.Writer = .fixed(buf);
+    _ = try eval.eval(fola_ast, &environment, arena, &w);
+    return w.buffered();
+}
+
+/// `evalExpectError`, with the testing `std.Io` and an empty `ENV`.
+fn evalProcessExpectError(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const u8, buf: []u8, expected: anyerror) !env.Environment {
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(arena, null);
+    environment.io = std.testing.io;
+    var w: std.Io.Writer = .fixed(buf);
+    try std.testing.expectError(expected, eval.eval(fola_ast, &environment, arena, &w));
+    return environment;
+}
+
+test "acceptance: Process.pid > 0 and ENV[\"PATH\"] != nil are both true" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    // The test runner's own environment, as `main.zig` passes the real one.
+    const environ = try std.testing.environ.createMap(arena);
+    const source =
+        \\puts Process.pid > 0
+        \\puts ENV["PATH"] != nil
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("true\ntrue\n", try evalPrintedWithProcess(gpa, arena, source, &buf, &environ, &.{}));
+}
+test "e2e: Date.new, the accessors, and formatting" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require "date"
+        \\d = Date.new(2026, 9, 30)
+        \\puts d
+        \\p d
+        \\puts d.year, d.month, d.mon, d.day, d.mday, d.wday, d.yday
+        \\puts d.jd, d.mjd, d.cwday, d.cweek, d.cwyear
+        \\puts d.leap?, d.wednesday?, d.sunday?
+        \\puts d.class == Date
+        \\p Date.new(2026, -1, -1)
+        \\p Date.new(2024, 2, -1)
+        \\p Date.new(2026)
+        \\p Date.civil(2026, 3)
+        \\p Date.jd(2461314)
+        \\p Date.ordinal(2026, 273)
+        \\puts Date.valid_date?(2026, 2, 29), Date.valid_date?(2024, 2, 29), Date.valid_civil?(2026, 13, 1)
+        \\puts Date.valid_ordinal?(2026, 366), Date.leap?(2000), Date.gregorian_leap?(1900)
+        \\puts d.strftime("%A %-d %B %Y, day %j, week %V")
+        \\puts d.strftime
+        \\puts d.iso8601, d.xmlschema, d.rfc3339, d.httpdate, d.rfc2822, d.ctime
+        \\p Date::MONTHNAMES
+        \\p Date::ABBR_DAYNAMES
+        \\puts Date::ITALY
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\2026-09-30
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\2026
+        \\9
+        \\9
+        \\30
+        \\30
+        \\3
+        \\273
+        \\2461314
+        \\61313
+        \\3
+        \\40
+        \\2026
+        \\false
+        \\true
+        \\false
+        \\true
+        \\#<Date: 2026-12-31 ((2461406j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2024-02-29 ((2460370j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-01-01 ((2461042j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-03-01 ((2461101j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\false
+        \\true
+        \\false
+        \\false
+        \\true
+        \\false
+        \\Wednesday 30 September 2026, day 273, week 40
+        \\2026-09-30
+        \\2026-09-30
+        \\2026-09-30
+        \\2026-09-30T00:00:00+00:00
+        \\Wed, 30 Sep 2026 00:00:00 GMT
+        \\Wed, 30 Sep 2026 00:00:00 +0000
+        \\Wed Sep 30 00:00:00 2026
+        \\[nil, "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+        \\["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        \\2299161
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+test "e2e: Date.parse, strptime, iso8601, and DateTime.parse" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require "date"
+        \\p Date.parse("2026-09-30")
+        \\p Date.parse("2026/9/30")
+        \\p Date.parse("30/09/2026")
+        \\p Date.parse("30.09.2026")
+        \\p Date.parse("10/11/12")
+        \\p Date.parse("Sep 30 2026")
+        \\p Date.parse("September 30, 2026")
+        \\p Date.parse("30th Sept 2026")
+        \\p Date.parse("30-sep-26")
+        \\p Date.parse("Wed, 30 Sep 2026 12:00:00 GMT")
+        \\p Date.parse("20260930")
+        \\p Date.parse("260930")
+        \\p Date.parse("2026-09-30T21:09:04+03:00")
+        \\p Date.strptime("30/09/2026", "%d/%m/%Y")
+        \\p Date.strptime("2026-273", "%Y-%j")
+        \\p Date.strptime("Sep 30 99", "%b %d %y")
+        \\p Date.strptime("2026-09-30")
+        \\p Date.iso8601("2026-09-30")
+        \\p Date.iso8601("20260930")
+        \\p DateTime.strptime("2026-09-30 09:09:04 PM +0300", "%Y-%m-%d %I:%M:%S %p %z")
+        \\p DateTime.strptime("1790791744", "%s")
+        \\p DateTime.parse("2026-09-30T21:09:04.5-05:00")
+        \\p DateTime.parse("Sep 30 2026 9:15 pm EST")
+        \\p DateTime.iso8601("2026-09-30T21:09:04Z")
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2010-11-12 ((2455513j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 1999-09-30 ((2451452j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<DateTime: 2026-09-30T21:09:04+03:00 ((2461314j,65344s,0n),+10800s,2299161j)>
+        \\#<DateTime: 2026-09-30T18:09:04+00:00 ((2461314j,65344s,0n),+0s,2299161j)>
+        \\#<DateTime: 2026-09-30T21:09:04-05:00 ((2461315j,7744s,500000000n),-18000s,2299161j)>
+        \\#<DateTime: 2026-09-30T21:15:00-05:00 ((2461315j,8100s,0n),-18000s,2299161j)>
+        \\#<DateTime: 2026-09-30T21:09:04+00:00 ((2461314j,76144s,0n),+0s,2299161j)>
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+test "e2e: Date arithmetic, comparison, and iteration" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require "date"
+        \\d = Date.new(2026, 9, 30)
+        \\p d + 1, d - 1, d + 400
+        \\p d >> 5, d << 1, d >> 12
+        \\p Date.new(2026, 1, 31) >> 1
+        \\p d.next_day, d.prev_day(3), d.next_month, d.prev_month(2), d.next_year, d.prev_year, d.next, d.succ
+        \\diff = Date.new(2026, 12, 25) - d
+        \\p diff
+        \\puts diff, diff.to_i
+        \\later = d + 10
+        \\puts later > d, later < d, d <= d, later >= d, later != d, d == Date.new(2026, 9, 30)
+        \\puts d <=> later, later <=> d, d <=> d
+        \\p d <=> 5
+        \\puts d.eql?(Date.new(2026, 9, 30))
+        \\d.upto(Date.new(2026, 10, 2)) { |x| puts x }
+        \\Date.new(2026, 10, 2).downto(d) { |x| puts x }
+        \\d.step(Date.new(2026, 10, 10), 4) { |x| puts x }
+        \\d = Date.new(2026, 9, 30)
+        \\p d <=> 2461314, d <=> 2461313.5, d <=> 2461313, d == 2461313.5, d < 2461400
+        \\p DateTime.new(2026, 9, 30, 12) <=> 2461314
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<Date: 2026-10-01 ((2461315j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-29 ((2461313j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2027-11-04 ((2461714j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2027-02-28 ((2461465j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-08-30 ((2461283j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2027-09-30 ((2461679j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-02-28 ((2461100j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-10-01 ((2461315j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-27 ((2461311j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-10-30 ((2461344j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-07-30 ((2461252j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2027-09-30 ((2461679j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2025-09-30 ((2460949j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-10-01 ((2461315j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-10-01 ((2461315j,0s,0n),+0s,2299161j)>
+        \\(86/1)
+        \\86/1
+        \\86
+        \\true
+        \\false
+        \\true
+        \\true
+        \\true
+        \\true
+        \\-1
+        \\1
+        \\0
+        \\1
+        \\true
+        \\2026-09-30
+        \\2026-10-01
+        \\2026-10-02
+        \\2026-10-02
+        \\2026-10-01
+        \\2026-09-30
+        \\2026-09-30
+        \\2026-10-04
+        \\2026-10-08
+        \\-1
+        \\0
+        \\1
+        \\true
+        \\true
+        \\0
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+test "e2e: DateTime fields, offsets, arithmetic, and conversions" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require "date"
+        \\dt = DateTime.new(2026, 9, 30, 21, 9, 4, "+03:00")
+        \\puts dt
+        \\p dt
+        \\puts dt.year, dt.month, dt.day, dt.hour, dt.min, dt.minute, dt.sec, dt.second
+        \\puts dt.zone
+        \\p dt.offset
+        \\p dt.new_offset
+        \\p dt.new_offset("-05:00")
+        \\p dt.new_offset(Rational(9, 24))
+        \\puts dt.iso8601, dt.rfc3339, dt.xmlschema, dt.strftime, dt.strftime("%H:%M %Z")
+        \\p dt + 1
+        \\p dt + Rational(1, 2)
+        \\p dt - Rational(1, 24)
+        \\p dt - DateTime.new(2026, 9, 30, 12, 0, 0, "+03:00")
+        \\p DateTime.new(2026, 9, 30, 12, 30, 15.5)
+        \\p DateTime.new(2026, 9, 30, -1, -1, -1)
+        \\p DateTime.new(2026, 9, 30, 24)
+        \\p dt.to_date
+        \\p Date.new(2026, 9, 30).to_datetime
+        \\p dt.sec_fraction
+        \\p DateTime.new(2026, 1, 1, 0, 0, 0.25).sec_fraction
+        \\puts dt.class.superclass == Date, dt.is_a?(Date)
+        \\puts dt == DateTime.new(2026, 9, 30, 18, 9, 4, "+00:00")
+        \\puts Date.new(2026, 9, 30) === dt, Date.new(2026, 9, 30) == DateTime.new(2026, 9, 30)
+        \\p dt.to_time
+        \\p Time.at(0).utc.to_date
+        \\p Time.at(0).getlocal("+09:00").to_datetime
+        \\p DateTime.jd(2461314)
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\2026-09-30T21:09:04+03:00
+        \\#<DateTime: 2026-09-30T21:09:04+03:00 ((2461314j,65344s,0n),+10800s,2299161j)>
+        \\2026
+        \\9
+        \\30
+        \\21
+        \\9
+        \\9
+        \\4
+        \\4
+        \\+03:00
+        \\(1/8)
+        \\#<DateTime: 2026-09-30T18:09:04+00:00 ((2461314j,65344s,0n),+0s,2299161j)>
+        \\#<DateTime: 2026-09-30T13:09:04-05:00 ((2461314j,65344s,0n),-18000s,2299161j)>
+        \\#<DateTime: 2026-10-01T03:09:04+09:00 ((2461314j,65344s,0n),+32400s,2299161j)>
+        \\2026-09-30T21:09:04+03:00
+        \\2026-09-30T21:09:04+03:00
+        \\2026-09-30T21:09:04+03:00
+        \\2026-09-30T21:09:04+03:00
+        \\21:09 +03:00
+        \\#<DateTime: 2026-10-01T21:09:04+03:00 ((2461315j,65344s,0n),+10800s,2299161j)>
+        \\#<DateTime: 2026-10-01T09:09:04+03:00 ((2461315j,22144s,0n),+10800s,2299161j)>
+        \\#<DateTime: 2026-09-30T20:09:04+03:00 ((2461314j,61744s,0n),+10800s,2299161j)>
+        \\(2059/5400)
+        \\#<DateTime: 2026-09-30T12:30:15+00:00 ((2461314j,45015s,500000000n),+0s,2299161j)>
+        \\#<DateTime: 2026-09-30T23:59:59+00:00 ((2461314j,86399s,0n),+0s,2299161j)>
+        \\#<DateTime: 2026-10-01T00:00:00+00:00 ((2461315j,0s,0n),+0s,2299161j)>
+        \\#<Date: 2026-09-30 ((2461314j,0s,0n),+0s,2299161j)>
+        \\#<DateTime: 2026-09-30T00:00:00+00:00 ((2461314j,0s,0n),+0s,2299161j)>
+        \\(0/1)
+        \\(1/4)
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\2026-09-30 21:09:04 +0300
+        \\#<Date: 1970-01-01 ((2440588j,0s,0n),+0s,2299161j)>
+        \\#<DateTime: 1970-01-01T09:00:00+09:00 ((2440588j,0s,0n),+32400s,2299161j)>
+        \\#<DateTime: 2026-09-30T00:00:00+00:00 ((2461314j,0s,0n),+0s,2299161j)>
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+test "e2e: Date#to_time and Time#to_date in the local zone" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\d = Date.new(2026, 7, 4)
+        \\p d.to_time
+        \\p Date.new(2026, 1, 15).to_time
+        \\p Time.new(2026, 7, 4, 23, 30, 0).to_date
+        \\p Time.new(2026, 7, 4, 23, 30, 0).to_datetime
+        \\p Time.utc(2026, 7, 5, 2).to_date
+        \\p DateTime.new(2026, 7, 4, 12, 0, 0, "+09:00").to_time
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\2026-07-04 00:00:00 -0400
+        \\2026-01-15 00:00:00 -0500
+        \\#<Date: 2026-07-04 ((2461226j,0s,0n),+0s,2299161j)>
+        \\#<DateTime: 2026-07-04T23:30:00-04:00 ((2461227j,12600s,0n),-14400s,2299161j)>
+        \\#<Date: 2026-07-05 ((2461227j,0s,0n),+0s,2299161j)>
+        \\2026-07-04 12:00:00 +0900
+        \\
+    , try evalPrintedInZone(gpa, runtime_arena.allocator(), source, &buf, "EST5EDT,M3.2.0,M11.1.0"));
+}
+
+test "e2e: bad Date arguments raise Date::Error and ArgumentError" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const Case = struct { body: []const u8, class_name: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{ .body = "Date.new(2026, 2, 30)\n", .class_name = "Date::Error", .message = "invalid date" },
+        .{ .body = "Date.new(2026, 13, 1)\n", .class_name = "Date::Error", .message = "invalid date" },
+        .{ .body = "Date.parse(\"nonsense\")\n", .class_name = "Date::Error", .message = "invalid date" },
+        .{ .body = "Date.strptime(\"2026-09-30\", \"%d/%m/%Y\")\n", .class_name = "Date::Error", .message = "invalid date" },
+        .{ .body = "Date.iso8601(\"Sep 30 2026\")\n", .class_name = "Date::Error", .message = "invalid date" },
+        .{ .body = "DateTime.new(2026, 1, 1, 25)\n", .class_name = "Date::Error", .message = "invalid date" },
+        .{ .body = "DateTime.new(2026, 1, 1, 24, 1)\n", .class_name = "Date::Error", .message = "invalid date" },
+        .{ .body = "Date.new(2026, 1, 1) + 1000000 * 1000000000\n", .class_name = "Date::Error", .message = "invalid date" },
+        .{ .body = "Date.new(2026, 1, 1) < \"x\"\n", .class_name = "ArgumentError", .message = "comparison of Date with String failed" },
+        .{ .body = "DateTime.now < nil\n", .class_name = "ArgumentError", .message = "comparison of DateTime with nil failed" },
+        .{ .body = "Date.new(2026, 1, 1).step(Date.new(2026, 2, 1), 0)\n", .class_name = "ArgumentError", .message = "step can't be 0" },
+    };
+    for (cases) |case| {
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena, case.body, &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings(case.class_name, exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
+    }
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, arena, "Date.new(2026, 1, 1) + \"x\"\n", &buf, error.TypeMismatch);
+    environment.deinit();
+}
+
+test "e2e: ENV reads, writes, and Hash methods, and ARGV" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var environ: std.process.Environ.Map = .init(arena);
+    try environ.put("PATH", "/usr/bin:/bin");
+    try environ.put("HOME", "/home/fola");
+    try environ.put("FOLA_GREETING", "hello");
+    const source =
+        \\p ENV["FOLA_GREETING"], ENV["HOME"], ENV["NOPE_FOLA"]
+        \\p ENV.length, ENV.size, ENV.empty?, ENV.keys, ENV.values
+        \\p ENV.key?("HOME"), ENV.has_key?("NOPE_FOLA"), ENV.include?("PATH"), ENV.member?("PATH"), ENV.value?("hello")
+        \\p ENV.fetch("HOME"), ENV.fetch("NOPE_FOLA", "fallback"), ENV.fetch("NOPE_FOLA") { |name| name + "?" }
+        \\ENV["FOLA_NEW"] = "1"
+        \\p ENV.store("FOLA_OTHER", "2"), ENV["FOLA_NEW"], ENV.length
+        \\p ENV.delete("FOLA_OTHER"), ENV.delete("FOLA_OTHER")
+        \\ENV["FOLA_NEW"] = nil
+        \\p ENV["FOLA_NEW"], ENV.key?("FOLA_NEW")
+        \\ENV.update("FOLA_A" => "a", "FOLA_B" => "b")
+        \\p ENV["FOLA_A"], ENV.merge!("FOLA_A" => "A") == ENV, ENV["FOLA_A"]
+        \\h = ENV.to_h
+        \\h["FOLA_A"] = "changed"
+        \\p ENV["FOLA_A"], ENV.to_hash.class == Hash
+        \\found = []
+        \\ENV.each { |name, v| found.push(name) if v == "b" }
+        \\p found, ENV.any? { |name, v| v == "hello" }, ENV.count { |name, v| name.start_with?("FOLA_") }
+        \\puts ENV
+        \\p ENV.to_s, ENV.class == Object
+        \\p ARGV, ARGV.length
+        \\ARGV.shift
+        \\p ARGV
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\"hello"
+        \\"/home/fola"
+        \\nil
+        \\3
+        \\3
+        \\false
+        \\["PATH", "HOME", "FOLA_GREETING"]
+        \\["/usr/bin:/bin", "/home/fola", "hello"]
+        \\true
+        \\false
+        \\true
+        \\true
+        \\true
+        \\"/home/fola"
+        \\"fallback"
+        \\"NOPE_FOLA?"
+        \\"2"
+        \\"1"
+        \\5
+        \\"2"
+        \\nil
+        \\nil
+        \\false
+        \\"a"
+        \\true
+        \\"A"
+        \\"A"
+        \\true
+        \\["FOLA_B"]
+        \\true
+        \\3
+        \\ENV
+        \\"ENV"
+        \\true
+        \\["first", "second"]
+        \\2
+        \\["second"]
+        \\
+    , try evalPrintedWithProcess(gpa, arena, source, &buf, &environ, &.{ "first", "second" }));
+}
+
+test "e2e: Process ids, spawn, wait, kill, and clock_gettime" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const environ = try std.testing.environ.createMap(arena);
+    const source =
+        \\puts Process.pid > 0, Process.ppid > 0, Process.pid != Process.ppid
+        \\puts Process.uid >= 0, Process.euid >= 0, Process.gid >= 0, Process.egid >= 0
+        \\p Process.last_status
+        \\pid = Process.spawn("sh", "-c", "exit 7")
+        \\pair = Process.wait2(pid)
+        \\st = pair[1]
+        \\p pair[0] == pid, st.pid == pid, st.exitstatus, st.success?, st.exited?, st.signaled?, st.termsig, st.to_i
+        \\p Process.last_status == st, Process.last_status.class == Process::Status
+        \\ENV["FOLA_SPAWN_CHECK"] = "yes"
+        \\Process.wait(Process.spawn("test \"$FOLA_SPAWN_CHECK\" = yes"))
+        \\p Process.last_status.success?
+        \\Process.wait(Process.spawn({"FOLA_SPAWN_CHECK" => nil}, "test -z \"$FOLA_SPAWN_CHECK\""))
+        \\p Process.last_status.success?
+        \\Process.wait(Process.spawn("sh", "-c", "test \"$(pwd)\" = /", chdir: "/"))
+        \\p Process.last_status.success?
+        \\pid = Process.spawn("sleep 30")
+        \\p Process.kill(:TERM, pid)
+        \\st = Process.wait2(pid)[1]
+        \\p st.signaled?, st.termsig, st.exitstatus, st.success?
+        \\pid = Process.spawn("sleep", "30")
+        \\Process.kill("SIGKILL", pid)
+        \\p Process.wait2(pid)[1].termsig
+        \\p Process.kill(0, Process.pid)
+        \\p Process::WNOHANG, Process::CLOCK_REALTIME, Process::CLOCK_MONOTONIC
+        \\t1 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        \\t2 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        \\p t1.class == Float, t2 >= t1
+        \\p Process.clock_gettime(Process::CLOCK_REALTIME, :second) > 1700000000
+        \\p Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond).class == Integer
+        \\p Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID, :float_millisecond) >= 0
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\nil
+        \\true
+        \\true
+        \\7
+        \\false
+        \\true
+        \\false
+        \\nil
+        \\1792
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\1
+        \\true
+        \\15
+        \\nil
+        \\nil
+        \\9
+        \\1
+        \\1
+        \\0
+        \\1
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\
+    , try evalPrintedWithProcess(gpa, arena, source, &buf, &environ, &.{}));
+}
+
+test "e2e: failed Process and ENV calls raise Errno, ArgumentError, and KeyError" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const Case = struct { body: []const u8, class_name: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{ .body = "Process.wait(Process.pid)\n", .class_name = "Errno::ECHILD", .message = "No child processes" },
+        .{ .body = "Process.kill(:NOPE, Process.pid)\n", .class_name = "ArgumentError", .message = "unsupported signal 'SIGNOPE'" },
+        .{ .body = "Process.kill(0, 999999999)\n", .class_name = "Errno::ESRCH", .message = "No such process" },
+        .{ .body = "Process.spawn(\"no-such-command-fola\")\n", .class_name = "Errno::ENOENT", .message = "No such file or directory - no-such-command-fola" },
+        .{ .body = "Process.spawn(\"true\", nope: 1)\n", .class_name = "ArgumentError", .message = "wrong exec option symbol: nope" },
+        .{ .body = "Process.clock_gettime(99)\n", .class_name = "Errno::EINVAL", .message = "Invalid argument - clock_gettime(99)" },
+        .{ .body = "Process.clock_gettime(Process::CLOCK_MONOTONIC, :fortnight)\n", .class_name = "ArgumentError", .message = "unexpected unit: fortnight" },
+        .{ .body = "ENV[\"A=B\"] = \"1\"\n", .class_name = "Errno::EINVAL", .message = "Invalid argument - setenv(A=B)" },
+        .{ .body = "ENV.fetch(\"NOPE_FOLA\")\n", .class_name = "KeyError", .message = "key not found: \"NOPE_FOLA\"" },
+    };
+    for (cases) |case| {
+        var buf: [16]u8 = undefined;
+        var environment = try evalProcessExpectError(gpa, arena, case.body, &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings(case.class_name, exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
+    }
+    var buf: [16]u8 = undefined;
+    var environment = try evalProcessExpectError(gpa, arena, "ENV[\"X\"] = 1\n", &buf, error.TypeMismatch);
+    environment.deinit();
 }

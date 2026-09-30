@@ -29,6 +29,8 @@ const sockets = @import("socket.zig");
 const uris = @import("uri.zig");
 const http = @import("http.zig");
 const times = @import("time.zig");
+const dates = @import("date.zig");
+const processes = @import("process.zig");
 const env_mod = @import("env.zig");
 
 const Value = value.Value;
@@ -83,6 +85,8 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
             break :blk val;
         },
         .constant_read => |n| if (env.getConstant(n.name)) |v|
+            v
+        else if (try specialConstant(env, allocator, n.name)) |v|
             v
         else if (isBuiltinClassName(n.name))
             .{ .class = try getBuiltinClass(env.root(), allocator, n.name) }
@@ -167,6 +171,9 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
     }
     if (left == .object and isTimeObject(env, left.object)) {
         if (try evalTimeBinary(n.op, left.object, right, env, allocator)) |result| return result;
+    }
+    if (left == .object and isDateObject(env, left.object)) {
+        if (try evalDateBinary(n.op, left.object, right, env, allocator)) |result| return result;
     }
 
     return switch (n.op) {
@@ -886,36 +893,43 @@ fn evalComplexConstructor(n: *const ast.CallNode, env: *Environment, allocator: 
     return .{ .object = object };
 }
 
-fn integerGcd(a0: i64, b0: i64) i64 {
-    var a: u64 = if (a0 < 0) 0 -% @as(u64, @bitCast(a0)) else @intCast(a0);
-    var b: u64 = if (b0 < 0) 0 -% @as(u64, @bitCast(b0)) else @intCast(b0);
-    while (b != 0) {
-        const remainder = a % b;
-        a = b;
-        b = remainder;
-    }
-    return if (a == 0 or a > std.math.maxInt(i64)) 1 else @intCast(a);
-}
-
 fn evalRationalConstructor(n: *const ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     if (n.args.len < 1 or n.args.len > 2) return error.ArgumentError;
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
     const numerator = switch (args[0]) { .integer => |v| v, else => return error.TypeMismatch };
     const denominator = if (args.len == 2) switch (args[1]) { .integer => |v| v, else => return error.TypeMismatch } else 1;
+    return rationalValue(env, allocator, numerator, denominator);
+}
+
+/// A `Rational` `numerator/denominator` in lowest terms, with the sign on
+/// the numerator.
+fn rationalValue(env: *Environment, allocator: std.mem.Allocator, numerator: i128, denominator: i128) EvalError!Value {
     if (denominator == 0) return error.DivisionByZero;
-    const divisor = integerGcd(numerator, denominator);
-    const normalized_numerator = @divTrunc(numerator, divisor);
-    var normalized_denominator = @divTrunc(denominator, divisor);
-    var final_numerator = normalized_numerator;
-    if (normalized_denominator < 0) {
-        normalized_denominator = -normalized_denominator;
-        final_numerator = -final_numerator;
+    var a: u128 = @abs(numerator);
+    var b: u128 = @abs(denominator);
+    while (b != 0) {
+        const remainder = a % b;
+        a = b;
+        b = remainder;
     }
+    const divisor: i128 = @intCast(@max(a, 1));
+    const sign: i128 = if (denominator < 0) -1 else 1;
+    const final_numerator = std.math.cast(i64, @divTrunc(numerator, divisor) * sign) orelse return raiseNamed(env, allocator, "RangeError", "rational out of range", null);
+    const final_denominator = std.math.cast(i64, @divTrunc(denominator, divisor) * sign) orelse return raiseNamed(env, allocator, "RangeError", "rational out of range", null);
     const object = try specialObject(env.root(), allocator, "Rational");
     try specialIvar(object, allocator, "numerator", .{ .integer = final_numerator });
-    try specialIvar(object, allocator, "denominator", .{ .integer = normalized_denominator });
+    try specialIvar(object, allocator, "denominator", .{ .integer = final_denominator });
     return .{ .object = object };
+}
+
+/// `object` as `numerator/denominator` when it's a `Rational`.
+fn rationalOf(object: *value.Object) ?struct { numerator: i64, denominator: i64 } {
+    if (!std.mem.eql(u8, object.class.name, "Rational")) return null;
+    const numerator = object.ivars.get("numerator") orelse return null;
+    const denominator = object.ivars.get("denominator") orelse return null;
+    if (numerator != .integer or denominator != .integer) return null;
+    return .{ .numerator = numerator.integer, .denominator = denominator.integer };
 }
 
 fn evalSpecialNumericClass(class_obj: *value.Class, n: *const ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
@@ -1014,6 +1028,18 @@ fn evalSpecialNumericObject(object: *value.Object, n: *const ast.CallNode, env: 
         if (n.args.len == 0 and std.mem.eql(u8, n.method, "numerator")) return numerator;
         if (n.args.len == 0 and std.mem.eql(u8, n.method, "denominator")) return denominator;
         if (n.args.len == 0 and std.mem.eql(u8, n.method, "to_s")) return .{ .string = try std.fmt.allocPrint(allocator, "{d}/{d}", .{ numerator_int, denominator_int }) };
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "inspect")) return .{ .string = try std.fmt.allocPrint(allocator, "({d}/{d})", .{ numerator_int, denominator_int }) };
+        if (n.args.len == 0 and (std.mem.eql(u8, n.method, "to_i") or std.mem.eql(u8, n.method, "truncate"))) return .{ .integer = @divTrunc(numerator_int, denominator_int) };
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "to_f")) return .{ .float = @as(f64, @floatFromInt(numerator_int)) / @as(f64, @floatFromInt(denominator_int)) };
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "to_r")) return .{ .object = object };
+        if (n.args.len == 1 and std.mem.eql(u8, n.method, "==")) {
+            const other = try eval(n.args[0], env, allocator, writer);
+            return .{ .boolean = switch (other) {
+                .integer => |i| denominator_int == 1 and numerator_int == i,
+                .object => |o| if (rationalOf(o)) |r| r.numerator == numerator_int and r.denominator == denominator_int else false,
+                else => false,
+            } };
+        }
         return null;
     }
     return null;
@@ -4636,6 +4662,8 @@ const TimeMethod = enum {
     inspect,
     to_a,
     to_time,
+    to_date,
+    to_datetime,
     strftime,
     iso8601,
     xmlschema,
@@ -4710,6 +4738,8 @@ fn evalTimeObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment
             return .{ .array = array.copy(allocator, &items) catch return error.OutOfMemory };
         },
         .to_time => return .{ .object = object },
+        .to_date => return try dateObject(env, allocator, .date, timeNanos(m), m.offset),
+        .to_datetime => return try dateObject(env, allocator, .datetime, timeNanos(m), m.offset),
         .strftime => return .{ .string = times.strftime(allocator, try stringArg(args[0]), m) catch return error.OutOfMemory },
         .iso8601, .xmlschema => {
             const digits = if (args.len == 1) try expectInteger(args[0]) else 0;
@@ -4777,9 +4807,1058 @@ fn evalTimeObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment
     }
 }
 
+//------------------------------------------------------------------------------
+// Date and DateTime
+//
+// `Date` and its subclass `DateTime` are builtin pseudo-classes whose
+// instances are special objects with the same `sec`/`nsec`/`offset` ivars
+// a `Time` has: a `Date` is midnight at offset zero, and a `DateTime` an
+// instant seen at `offset` seconds east of UTC. Parsing and validation live
+// in `date.zig`; calendar math and `strftime` in `time.zig`.
+//------------------------------------------------------------------------------
+
+const DateKind = enum { date, datetime };
+
+const DateValue = struct {
+    kind: DateKind,
+    sec: i64,
+    nsec: u32,
+    offset: i32,
+
+    /// Nanoseconds since the epoch.
+    fn nanos(d: DateValue) i128 {
+        return @as(i128, d.sec) * times.ns_per_s + d.nsec;
+    }
+
+    fn localNanos(d: DateValue) i128 {
+        return d.nanos() + @as(i128, d.offset) * times.ns_per_s;
+    }
+
+    /// Days since the epoch of the wall-clock date.
+    fn localDays(d: DateValue) i64 {
+        return @intCast(@divFloor(d.localNanos(), dates.ns_per_day));
+    }
+
+    fn civil(d: DateValue) times.Date {
+        return times.civilFromDays(d.localDays());
+    }
+
+    /// Nanoseconds since the wall-clock midnight.
+    fn dayNanos(d: DateValue) i128 {
+        return @mod(d.localNanos(), dates.ns_per_day);
+    }
+
+    fn moment(d: DateValue, zone_buf: *[16]u8) times.Moment {
+        return .{ .sec = d.sec, .nsec = d.nsec, .offset = d.offset, .zone = dates.offsetName(zone_buf, d.offset) };
+    }
+
+    fn className(d: DateValue) []const u8 {
+        return if (d.kind == .date) "Date" else "DateTime";
+    }
+};
+
+/// `object` as a `DateValue`, or `null` when it isn't a date. Checked by
+/// class name (like `timeOf`) so `puts`/`p` can render one.
+fn dateOf(object: *value.Object) ?DateValue {
+    const kind: DateKind = if (std.mem.eql(u8, object.class.name, "Date"))
+        .date
+    else if (std.mem.eql(u8, object.class.name, "DateTime"))
+        .datetime
+    else
+        return null;
+    const sec = object.ivars.get("sec") orelse return null;
+    const nsec = object.ivars.get("nsec") orelse return null;
+    const offset = object.ivars.get("offset") orelse return null;
+    if (sec != .integer or nsec != .integer or offset != .integer) return null;
+    return .{ .kind = kind, .sec = sec.integer, .nsec = @intCast(nsec.integer), .offset = @intCast(offset.integer) };
+}
+
+fn isDateObject(env: *Environment, object: *value.Object) bool {
+    const d = dateOf(object) orelse return false;
+    return isBuiltinClass(env, object.class, d.className());
+}
+
+fn dateError(env: *Environment, allocator: std.mem.Allocator, message: []const u8) EvalError {
+    return raiseNamed(env, allocator, "Date::Error", message, null);
+}
+
+/// The furthest a date may be from the epoch, in seconds (about a billion
+/// years), keeping the calendar math well inside `i64`.
+const max_date_seconds: i128 = 1_000_000_000 * 366 * dates.secs_per_day;
+
+/// A new `DateTime` at the instant `utc_nanos` seen at `offset`, or a new
+/// `Date` for the wall-clock day that instant falls on there.
+fn dateObject(env: *Environment, allocator: std.mem.Allocator, kind: DateKind, utc_nanos: i128, offset: i32) EvalError!Value {
+    var nanos = utc_nanos;
+    var off = offset;
+    if (kind == .date) {
+        const local = utc_nanos + @as(i128, offset) * times.ns_per_s;
+        nanos = @divFloor(local, dates.ns_per_day) * dates.ns_per_day;
+        off = 0;
+    }
+    const sec = @divFloor(nanos, times.ns_per_s);
+    if (@abs(sec) > max_date_seconds) return dateError(env, allocator, "invalid date");
+    const object = try specialObject(env.root(), allocator, if (kind == .date) "Date" else "DateTime");
+    try specialIvar(object, allocator, "sec", .{ .integer = @intCast(sec) });
+    try specialIvar(object, allocator, "nsec", .{ .integer = @intCast(@mod(nanos, times.ns_per_s)) });
+    try specialIvar(object, allocator, "offset", .{ .integer = off });
+    return .{ .object = object };
+}
+
+fn dateDaysObject(env: *Environment, allocator: std.mem.Allocator, kind: DateKind, days: i64) EvalError!Value {
+    return try dateObject(env, allocator, kind, @as(i128, days) * dates.ns_per_day, 0);
+}
+
+fn dateToString(allocator: std.mem.Allocator, d: DateValue) error{OutOfMemory}![]u8 {
+    var zone: [16]u8 = undefined;
+    return times.strftime(allocator, if (d.kind == .date) "%Y-%m-%d" else "%Y-%m-%dT%H:%M:%S%:z", d.moment(&zone));
+}
+
+fn dateInspect(allocator: std.mem.Allocator, d: DateValue) error{OutOfMemory}![]u8 {
+    return dates.inspect(allocator, d.className(), try dateToString(allocator, d), d.sec, d.nsec, d.offset);
+}
+
+fn nowNanos(env: *Environment) i128 {
+    return std.Io.Clock.real.now(fileIo(env)).nanoseconds;
+}
+
+/// The local zone's offset at the instant `utc_nanos`.
+fn localOffsetAt(env: *Environment, allocator: std.mem.Allocator, utc_nanos: i128) i32 {
+    const sec: i64 = @intCast(@divFloor(utc_nanos, times.ns_per_s));
+    return localZone(env, allocator).lookup(sec).offset;
+}
+
+/// Days since the epoch of today in the local zone.
+fn todayDays(env: *Environment, allocator: std.mem.Allocator) i64 {
+    const now = nowNanos(env);
+    return @intCast(@divFloor(now + @as(i128, localOffsetAt(env, allocator, now)) * times.ns_per_s, dates.ns_per_day));
+}
+
+/// The date or date-time `parsed` names, with missing fields filled in from
+/// today; `Date::Error` when it names nothing valid.
+fn dateFromParsed(env: *Environment, allocator: std.mem.Allocator, kind: DateKind, parsed: ?dates.Parsed) EvalError!Value {
+    const p = parsed orelse return dateError(env, allocator, "invalid date");
+    const resolved = dates.resolve(p, times.civilFromDays(todayDays(env, allocator))) orelse return dateError(env, allocator, "invalid date");
+    return try dateObject(env, allocator, kind, resolved.utcNanos(), resolved.offset);
+}
+
+/// Days since the epoch of `year, month, day` (each optional, defaulting
+/// to -4712-01-01 as in Ruby; negative months and days count from the end).
+fn dateCivilArgs(env: *Environment, allocator: std.mem.Allocator, args: []const Value) EvalError!i64 {
+    const year = if (args.len > 0) try expectInteger(args[0]) else -4712;
+    const month = if (args.len > 1) try expectInteger(args[1]) else 1;
+    const day = if (args.len > 2) try expectInteger(args[2]) else 1;
+    return dates.civilDays(year, month, day) orelse dateError(env, allocator, "invalid date");
+}
+
+/// Nanoseconds since midnight for `hour, min, sec` (each optional; a
+/// negative field counts back from the end of its range, and `sec` may be
+/// a Float).
+fn dateTimeOfDayArgs(env: *Environment, allocator: std.mem.Allocator, args: []const Value) EvalError!i128 {
+    var hour = if (args.len > 0) try expectInteger(args[0]) else 0;
+    var min = if (args.len > 1) try expectInteger(args[1]) else 0;
+    if (hour < 0) hour += 24;
+    if (min < 0) min += 60;
+    var sec_nanos: i128 = if (args.len > 2) try secondsNanos(env, allocator, args[2], times.ns_per_s) else 0;
+    if (sec_nanos < 0) sec_nanos += 60 * times.ns_per_s;
+    if (hour < 0 or hour > 24 or min < 0 or min > 59 or sec_nanos < 0 or sec_nanos >= 60 * times.ns_per_s) return dateError(env, allocator, "invalid date");
+    if (hour == 24 and (min != 0 or sec_nanos != 0)) return dateError(env, allocator, "invalid date");
+    return @as(i128, hour * 3600 + min * 60) * times.ns_per_s + sec_nanos;
+}
+
+/// A `DateTime` offset argument: `"+09:00"`-style String, or a fraction of
+/// a day (a Rational, Float, or Integer). Like Ruby, an offset that doesn't
+/// parse or is a day or more is ignored, leaving UTC.
+fn dateOffsetArg(val: Value) EvalError!i32 {
+    const seconds: i128 = switch (val) {
+        .string => |s| blk: {
+            const offset = dates.parseOffset(s) orelse return 0;
+            break :blk if (offset.len == s.len) offset.seconds else 0;
+        },
+        .integer => |i| @as(i128, i) * dates.secs_per_day,
+        .float => |f| blk: {
+            const scaled = f * @as(f64, @floatFromInt(dates.secs_per_day));
+            if (!std.math.isFinite(scaled) or @abs(scaled) >= @as(f64, @floatFromInt(dates.secs_per_day))) return 0;
+            break :blk @intFromFloat(@round(scaled));
+        },
+        .object => |o| blk: {
+            const r = rationalOf(o) orelse return error.TypeMismatch;
+            break :blk @divFloor(@as(i128, r.numerator) * dates.secs_per_day, r.denominator);
+        },
+        else => return error.TypeMismatch,
+    };
+    if (@abs(seconds) >= dates.secs_per_day) return 0;
+    return @intCast(seconds);
+}
+
+/// An amount of days (an Integer, Float, or Rational) in nanoseconds.
+fn dateDaysNanos(env: *Environment, allocator: std.mem.Allocator, val: Value) EvalError!i128 {
+    return switch (val) {
+        .integer, .float => try secondsNanos(env, allocator, val, dates.ns_per_day),
+        .object => |o| if (rationalOf(o)) |r| @divFloor(@as(i128, r.numerator) * dates.ns_per_day, r.denominator) else error.TypeMismatch,
+        else => error.TypeMismatch,
+    };
+}
+
+/// `date >> months`: the same day (clamped to the month's end) and time,
+/// `months` later.
+fn dateAddMonths(env: *Environment, allocator: std.mem.Allocator, d: DateValue, months: i64) EvalError!Value {
+    if (@abs(months) > 12 * 2_000_000_000) return dateError(env, allocator, "invalid date");
+    const moved = dates.addMonths(d.civil(), months);
+    const local = @as(i128, times.daysFromCivil(moved.year, moved.month, moved.day)) * dates.ns_per_day + d.dayNanos();
+    return try dateObject(env, allocator, d.kind, local - @as(i128, d.offset) * times.ns_per_s, d.offset);
+}
+
+fn dateAddDays(env: *Environment, allocator: std.mem.Allocator, d: DateValue, days: i128) EvalError!Value {
+    if (@abs(days) > max_date_seconds) return dateError(env, allocator, "invalid date");
+    return try dateObject(env, allocator, d.kind, d.nanos() + days * dates.ns_per_day, d.offset);
+}
+
+/// `date - other`: the days between two dates as a Rational, or the date
+/// `other` days earlier.
+fn dateMinus(env: *Environment, allocator: std.mem.Allocator, d: DateValue, other: Value) EvalError!Value {
+    if (other == .object and isDateObject(env, other.object)) {
+        return try rationalValue(env, allocator, d.nanos() - dateOf(other.object).?.nanos(), dates.ns_per_day);
+    }
+    return try dateObject(env, allocator, d.kind, d.nanos() - try dateDaysNanos(env, allocator, other), d.offset);
+}
+
+/// `date <=> other`, where a number is an astronomical Julian Day (the
+/// Julian Day, starting at noon UTC); `null` when `other` is neither.
+fn dateCompare(env: *Environment, d: DateValue, other: Value) ?std.math.Order {
+    // Twice the astronomical Julian Day, in nanoseconds.
+    const doubled_ajd = 2 * d.nanos() + (2 * dates.epoch_jd - 1) * dates.ns_per_day;
+    return switch (other) {
+        .integer => |i| std.math.order(doubled_ajd, 2 * @as(i128, i) * dates.ns_per_day),
+        .float => |f| std.math.order(@as(f64, @floatFromInt(doubled_ajd)) / @as(f64, @floatFromInt(2 * dates.ns_per_day)), f),
+        .object => |o| if (isDateObject(env, o)) std.math.order(d.nanos(), dateOf(o).?.nanos()) else null,
+        else => null,
+    };
+}
+
+/// Like Ruby's `rb_cmperr`, an immediate value is shown in `inspect` form
+/// and anything else by its class.
+fn dateComparisonFailed(env: *Environment, allocator: std.mem.Allocator, d: DateValue, other: Value) EvalError {
+    var shown: std.Io.Writer.Allocating = .init(allocator);
+    switch (other) {
+        .nil, .boolean, .integer, .float, .symbol => writeInspectValue(&shown.writer, other, allocator) catch return error.OutOfMemory,
+        .object => |o| shown.writer.writeAll(o.class.name) catch return error.OutOfMemory,
+        else => shown.writer.writeAll(other.typeName()) catch return error.OutOfMemory,
+    }
+    const message = std.fmt.allocPrint(allocator, "comparison of {s} with {s} failed", .{ d.className(), shown.written() }) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "ArgumentError", message, null);
+}
+
+/// `date + days`, `date - other`, and the comparisons.
+fn evalDateBinary(op: ast.BinOp, object: *value.Object, right: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
+    const d = dateOf(object).?;
+    switch (op) {
+        .add => return try dateObject(env, allocator, d.kind, d.nanos() + try dateDaysNanos(env, allocator, right), d.offset),
+        .sub => return try dateMinus(env, allocator, d, right),
+        .rshift => return try dateAddMonths(env, allocator, d, try expectInteger(right)),
+        .lshift => return try dateAddMonths(env, allocator, d, -(try expectInteger(right))),
+        .eq, .neq => {
+            const equal = dateCompare(env, d, right) == .eq;
+            return .{ .boolean = if (op == .eq) equal else !equal };
+        },
+        .lt, .gt, .leq, .geq => {
+            const order = dateCompare(env, d, right) orelse return dateComparisonFailed(env, allocator, d, right);
+            return .{ .boolean = switch (op) {
+                .lt => order == .lt,
+                .gt => order == .gt,
+                .leq => order != .gt,
+                else => order != .lt,
+            } };
+        },
+        else => return null,
+    }
+}
+
+fn monthNamesArray(allocator: std.mem.Allocator, abbreviated: bool) EvalError!Value {
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    list.append(allocator, .{ .nil = {} }) catch return error.OutOfMemory;
+    for (times.month_names) |name| list.append(allocator, .{ .string = if (abbreviated) name[0..3] else name }) catch return error.OutOfMemory;
+    return .{ .array = list };
+}
+
+fn dayNamesArray(allocator: std.mem.Allocator, abbreviated: bool) EvalError!Value {
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    for (times.day_names) |name| list.append(allocator, .{ .string = if (abbreviated) name[0..3] else name }) catch return error.OutOfMemory;
+    return .{ .array = list };
+}
+
+const DateClassMethod = enum {
+    new,
+    civil,
+    today,
+    now,
+    parse,
+    strptime,
+    iso8601,
+    rfc3339,
+    xmlschema,
+    jd,
+    ordinal,
+    @"valid_date?",
+    @"valid_civil?",
+    @"valid_ordinal?",
+    @"valid_jd?",
+    @"leap?",
+    @"gregorian_leap?",
+    Error,
+    MONTHNAMES,
+    ABBR_MONTHNAMES,
+    DAYNAMES,
+    ABBR_DAYNAMES,
+    ITALY,
+};
+
+/// Dispatch a class method on `Date` or `DateTime`; `null` for any other
+/// class or method.
+fn evalDateClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    _ = block;
+    const kind: DateKind = if (isBuiltinClass(env, class_obj, "Date"))
+        .date
+    else if (isBuiltinClass(env, class_obj, "DateTime"))
+        .datetime
+    else
+        return null;
+    const method = std.meta.stringToEnum(DateClassMethod, n.method) orelse return null;
+    if (method == .now and kind == .date) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .new, .civil => {
+            // `Date.new(year, month, day, start)`,
+            // `DateTime.new(year, month, day, hour, min, sec, offset, start)`.
+            if (kind == .date) {
+                try expectArity(args, 0, 4);
+                return try dateDaysObject(env, allocator, .date, try dateCivilArgs(env, allocator, args[0..@min(args.len, 3)]));
+            }
+            try expectArity(args, 0, 8);
+            const days = try dateCivilArgs(env, allocator, args[0..@min(args.len, 3)]);
+            const time_of_day = try dateTimeOfDayArgs(env, allocator, args[@min(args.len, 3)..@min(args.len, 6)]);
+            const offset = if (args.len > 6) try dateOffsetArg(args[6]) else 0;
+            const local = @as(i128, days) * dates.ns_per_day + time_of_day;
+            return try dateObject(env, allocator, .datetime, local - @as(i128, offset) * times.ns_per_s, offset);
+        },
+        .today => {
+            try expectArity(args, 0, 1);
+            return try dateDaysObject(env, allocator, kind, todayDays(env, allocator));
+        },
+        .now => {
+            try expectArity(args, 0, 1);
+            const now = nowNanos(env);
+            return try dateObject(env, allocator, .datetime, now, localOffsetAt(env, allocator, now));
+        },
+        .parse => {
+            // `Date.parse(string, comp = true)`.
+            try expectArity(args, 1, 3);
+            return try dateFromParsed(env, allocator, kind, dates.parse(try stringArg(args[0])));
+        },
+        .strptime => {
+            try expectArity(args, 0, 3);
+            const text = if (args.len > 0) try stringArg(args[0]) else "-4712-01-01";
+            const format = if (args.len > 1) try stringArg(args[1]) else if (kind == .date) "%F" else "%FT%T%z";
+            return try dateFromParsed(env, allocator, kind, dates.strptime(text, format));
+        },
+        .iso8601, .rfc3339, .xmlschema => {
+            try expectArity(args, 1, 2);
+            return try dateFromParsed(env, allocator, kind, dates.parseIso8601(try stringArg(args[0])));
+        },
+        .jd => {
+            try expectArity(args, 0, 2);
+            const jd = if (args.len > 0) try expectInteger(args[0]) else 0;
+            return try dateDaysObject(env, allocator, kind, std.math.sub(i64, jd, dates.epoch_jd) catch return dateError(env, allocator, "invalid date"));
+        },
+        .ordinal => {
+            try expectArity(args, 0, 3);
+            const year = if (args.len > 0) try expectInteger(args[0]) else -4712;
+            const yday = if (args.len > 1) try expectInteger(args[1]) else 1;
+            return try dateDaysObject(env, allocator, kind, dates.ordinalDays(year, yday) orelse return dateError(env, allocator, "invalid date"));
+        },
+        .@"valid_date?", .@"valid_civil?" => {
+            try expectArity(args, 3, 4);
+            return .{ .boolean = dates.civilDays(try expectInteger(args[0]), try expectInteger(args[1]), try expectInteger(args[2])) != null };
+        },
+        .@"valid_ordinal?" => {
+            try expectArity(args, 2, 3);
+            return .{ .boolean = dates.ordinalDays(try expectInteger(args[0]), try expectInteger(args[1])) != null };
+        },
+        .@"valid_jd?" => {
+            try expectArity(args, 1, 2);
+            return .{ .boolean = args[0] == .integer };
+        },
+        .@"leap?", .@"gregorian_leap?" => {
+            try expectArity(args, 1, 1);
+            return .{ .boolean = times.isLeapYear(try expectInteger(args[0])) };
+        },
+        .Error, .MONTHNAMES, .ABBR_MONTHNAMES, .DAYNAMES, .ABBR_DAYNAMES, .ITALY => {
+            try expectArity(args, 0, 0);
+            return switch (method) {
+                .Error => .{ .class = try getBuiltinClass(env.root(), allocator, "Date::Error") },
+                .MONTHNAMES => try monthNamesArray(allocator, false),
+                .ABBR_MONTHNAMES => try monthNamesArray(allocator, true),
+                .DAYNAMES => try dayNamesArray(allocator, false),
+                .ABBR_DAYNAMES => try dayNamesArray(allocator, true),
+                else => .{ .integer = dates.italy_jd },
+            };
+        },
+    }
+}
+
+const DateMethod = enum {
+    year,
+    month,
+    mon,
+    day,
+    mday,
+    wday,
+    yday,
+    jd,
+    mjd,
+    cwday,
+    cweek,
+    cwyear,
+    @"leap?",
+    @"sunday?",
+    @"monday?",
+    @"tuesday?",
+    @"wednesday?",
+    @"thursday?",
+    @"friday?",
+    @"saturday?",
+    to_s,
+    inspect,
+    iso8601,
+    xmlschema,
+    rfc3339,
+    strftime,
+    httpdate,
+    rfc2822,
+    rfc822,
+    ctime,
+    asctime,
+    to_date,
+    to_datetime,
+    to_time,
+    @"+",
+    @"-",
+    @">>",
+    @"<<",
+    next_day,
+    prev_day,
+    next_month,
+    prev_month,
+    next_year,
+    prev_year,
+    next,
+    succ,
+    @"<=>",
+    @"==",
+    @"eql?",
+    @"===",
+    @"<",
+    @">",
+    @"<=",
+    @">=",
+    upto,
+    downto,
+    step,
+    // `DateTime` only.
+    hour,
+    min,
+    minute,
+    sec,
+    second,
+    sec_fraction,
+    second_fraction,
+    offset,
+    zone,
+    new_offset,
+};
+
+/// Call `block` with each date from `d` to `limit`, `by` days apart; with
+/// no block, collect them into an Array.
+fn dateEach(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, object: *value.Object, d: DateValue, limit: Value, by: i64, block: ?*value.Closure) EvalError!Value {
+    if (by == 0) return raiseNamed(env, allocator, "ArgumentError", "step can't be 0", null);
+    if (limit != .object or !isDateObject(env, limit.object)) return error.TypeMismatch;
+    const end = dateOf(limit.object).?.nanos();
+    const list = if (block == null) array.create(allocator) catch return error.OutOfMemory else null;
+    var current = d;
+    while (if (by > 0) current.nanos() <= end else current.nanos() >= end) {
+        const item = try dateAddDays(env, allocator, current, 0);
+        if (block) |b| {
+            _ = try invokeClosureValues(b, &.{item}, allocator, writer);
+        } else {
+            list.?.append(allocator, item) catch return error.OutOfMemory;
+        }
+        current = dateOf((try dateAddDays(env, allocator, current, by)).object).?;
+    }
+    return if (list) |l| .{ .array = l } else .{ .object = object };
+}
+
+/// Dispatch an instance method on a `Date` or `DateTime`; `null` for any
+/// other object or method name.
+fn evalDateObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isDateObject(env, object)) return null;
+    const method = std.meta.stringToEnum(DateMethod, n.method) orelse return null;
+    const d = dateOf(object).?;
+    if (d.kind == .date and @intFromEnum(method) >= @intFromEnum(DateMethod.hour)) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .@"+", .@"-", .@">>", .@"<<", .@"<=>", .@"==", .@"eql?", .@"===", .@"<", .@">", .@"<=", .@">=", .upto, .downto => try expectArity(args, 1, 1),
+        .step => try expectArity(args, 1, 2),
+        .strftime, .iso8601, .xmlschema, .rfc3339, .next_day, .prev_day, .next_month, .prev_month, .next_year, .prev_year, .new_offset => try expectArity(args, 0, 1),
+        else => try expectArity(args, 0, 0),
+    }
+    var zone: [16]u8 = undefined;
+    const m = d.moment(&zone);
+    const f = m.fields();
+    switch (method) {
+        .year => return .{ .integer = f.year },
+        .month, .mon => return .{ .integer = f.month },
+        .day, .mday => return .{ .integer = f.day },
+        .wday => return .{ .integer = f.wday },
+        .yday => return .{ .integer = f.yday },
+        .jd => return .{ .integer = d.localDays() + dates.epoch_jd },
+        .mjd => return .{ .integer = d.localDays() + dates.epoch_jd - 2400001 },
+        .cwday => return .{ .integer = if (f.wday == 0) 7 else f.wday },
+        .cweek => return .{ .integer = times.isoWeek(f).week },
+        .cwyear => return .{ .integer = times.isoWeek(f).year },
+        .@"leap?" => return .{ .boolean = times.isLeapYear(f.year) },
+        .@"sunday?", .@"monday?", .@"tuesday?", .@"wednesday?", .@"thursday?", .@"friday?", .@"saturday?" => {
+            return .{ .boolean = @intFromEnum(method) - @intFromEnum(DateMethod.@"sunday?") == f.wday };
+        },
+        .to_s => return .{ .string = dateToString(allocator, d) catch return error.OutOfMemory },
+        .inspect => return .{ .string = dateInspect(allocator, d) catch return error.OutOfMemory },
+        .iso8601, .xmlschema, .rfc3339 => {
+            if (d.kind == .date and method != .rfc3339) return .{ .string = dateToString(allocator, d) catch return error.OutOfMemory };
+            const digits = if (args.len == 1) try expectInteger(args[0]) else 0;
+            if (digits < 0) return raiseNamed(env, allocator, "ArgumentError", "negative fraction digits", null);
+            return .{ .string = times.iso8601(allocator, m, @intCast(@min(digits, 9))) catch return error.OutOfMemory };
+        },
+        .strftime => {
+            const format = if (args.len == 1) try stringArg(args[0]) else if (d.kind == .date) "%F" else "%FT%T%:z";
+            return .{ .string = times.strftime(allocator, format, m) catch return error.OutOfMemory };
+        },
+        .httpdate => {
+            const utc: times.Moment = .{ .sec = d.sec, .nsec = d.nsec, .utc = true };
+            return .{ .string = times.strftime(allocator, "%a, %d %b %Y %H:%M:%S GMT", utc) catch return error.OutOfMemory };
+        },
+        .rfc2822, .rfc822 => return .{ .string = times.strftime(allocator, "%a, %-d %b %Y %H:%M:%S %z", m) catch return error.OutOfMemory },
+        .ctime, .asctime => return .{ .string = times.strftime(allocator, "%a %b %e %H:%M:%S %Y", m) catch return error.OutOfMemory },
+        .to_date => return if (d.kind == .date) .{ .object = object } else try dateObject(env, allocator, .date, d.nanos(), d.offset),
+        .to_datetime => return if (d.kind == .datetime) .{ .object = object } else try dateObject(env, allocator, .datetime, d.nanos(), 0),
+        .to_time => {
+            // A `Date` becomes local midnight; a `DateTime` keeps its offset.
+            if (d.kind == .datetime) return try timeObject(env, allocator, d.nanos(), .{ .fixed = d.offset });
+            return try timeObject(env, allocator, wallClockNanos(env, allocator, d.localDays() * dates.secs_per_day, .local), .local);
+        },
+        .@"+" => return try dateObject(env, allocator, d.kind, d.nanos() + try dateDaysNanos(env, allocator, args[0]), d.offset),
+        .@"-" => return try dateMinus(env, allocator, d, args[0]),
+        .@">>" => return try dateAddMonths(env, allocator, d, try expectInteger(args[0])),
+        .@"<<" => return try dateAddMonths(env, allocator, d, -(try expectInteger(args[0]))),
+        .next_day, .prev_day => {
+            const days = if (args.len == 1) try expectInteger(args[0]) else 1;
+            return try dateAddDays(env, allocator, d, if (method == .next_day) days else -@as(i128, days));
+        },
+        .next_month, .prev_month, .next_year, .prev_year => {
+            const count = if (args.len == 1) try expectInteger(args[0]) else 1;
+            if (@abs(count) > 2_000_000_000) return dateError(env, allocator, "invalid date");
+            const months = switch (method) {
+                .next_month => count,
+                .prev_month => -count,
+                .next_year => count * 12,
+                else => -count * 12,
+            };
+            return try dateAddMonths(env, allocator, d, months);
+        },
+        .next, .succ => return try dateAddDays(env, allocator, d, 1),
+        .@"<=>" => {
+            const order = dateCompare(env, d, args[0]) orelse return .{ .nil = {} };
+            return .{ .integer = switch (order) {
+                .lt => -1,
+                .eq => 0,
+                .gt => 1,
+            } };
+        },
+        .@"==" => return .{ .boolean = dateCompare(env, d, args[0]) == .eq },
+        .@"eql?" => return .{ .boolean = dateCompare(env, d, args[0]) == .eq and dateOf(args[0].object).?.kind == d.kind },
+        .@"===" => {
+            // The same calendar day, whatever the time.
+            if (args[0] != .object or !isDateObject(env, args[0].object)) return .{ .boolean = false };
+            return .{ .boolean = dateOf(args[0].object).?.localDays() == d.localDays() };
+        },
+        .@"<", .@">", .@"<=", .@">=" => {
+            const op: ast.BinOp = switch (method) {
+                .@"<" => .lt,
+                .@">" => .gt,
+                .@"<=" => .leq,
+                else => .geq,
+            };
+            return try evalDateBinary(op, object, args[0], env, allocator);
+        },
+        .upto => return try dateEach(env, allocator, writer, object, d, args[0], 1, block),
+        .downto => return try dateEach(env, allocator, writer, object, d, args[0], -1, block),
+        .step => return try dateEach(env, allocator, writer, object, d, args[0], if (args.len == 2) try expectInteger(args[1]) else 1, block),
+        .hour => return .{ .integer = f.hour },
+        .min, .minute => return .{ .integer = f.min },
+        .sec, .second => return .{ .integer = f.sec },
+        .sec_fraction, .second_fraction => return try rationalValue(env, allocator, d.nsec, times.ns_per_s),
+        .offset => return try rationalValue(env, allocator, d.offset, dates.secs_per_day),
+        .zone => return .{ .string = allocator.dupe(u8, dates.offsetName(&zone, d.offset)) catch return error.OutOfMemory },
+        .new_offset => {
+            const offset = if (args.len == 1) try dateOffsetArg(args[0]) else 0;
+            return try dateObject(env, allocator, .datetime, d.nanos(), offset);
+        },
+    }
+}
+
+//------------------------------------------------------------------------------
+// Process
+//
+// `Process` is a builtin module over the host process: its ids, `exit`,
+// `fork`, `spawn`, `wait`, `kill`, and `clock_gettime`. A reaped child's
+// status is a `Process::Status` special object holding its `pid` and raw
+// wait `status`. The OS calls live in `process.zig`.
+//------------------------------------------------------------------------------
+
+/// `object` as a `processes.Status`, or `null` when it isn't a
+/// `Process::Status`. Checked by class name so `puts`/`p` can render one.
+fn processStatusOf(object: *value.Object) ?processes.Status {
+    if (!std.mem.eql(u8, object.class.name, "Process::Status")) return null;
+    const pid = object.ivars.get("pid") orelse return null;
+    const status = object.ivars.get("status") orelse return null;
+    if (pid != .integer or status != .integer) return null;
+    return .{ .pid = pid.integer, .raw = @intCast(status.integer) };
+}
+
+fn processStatusObject(env: *Environment, allocator: std.mem.Allocator, status: processes.Status) EvalError!Value {
+    const object = try specialObject(env.root(), allocator, "Process::Status");
+    try specialIvar(object, allocator, "pid", .{ .integer = status.pid });
+    try specialIvar(object, allocator, "status", .{ .integer = status.raw });
+    return .{ .object = object };
+}
+
+/// Raise the `Errno` exception for a failed process call.
+fn processError(env: *Environment, allocator: std.mem.Allocator, err: processes.Error, detail: ?[]const u8) EvalError {
+    const class_name, const message = switch (err) {
+        error.SystemResources => .{ "Errno::EAGAIN", "Resource temporarily unavailable" },
+        error.NoChildProcesses => .{ "Errno::ECHILD", "No child processes" },
+        error.NoSuchProcess => .{ "Errno::ESRCH", "No such process" },
+        error.PermissionDenied => .{ "Errno::EPERM", "Operation not permitted" },
+        error.InvalidArgument => .{ "Errno::EINVAL", "Invalid argument" },
+        error.Unexpected => .{ "SystemCallError", "unknown error" },
+    };
+    return raiseNamed(env, allocator, class_name, message, detail);
+}
+
+/// A signal argument: a number, or a name with or without `SIG`.
+fn signalArg(env: *Environment, allocator: std.mem.Allocator, val: Value) EvalError!u8 {
+    const name = switch (val) {
+        .integer => |i| return std.math.cast(u8, i) orelse raiseNamed(env, allocator, "ArgumentError", "invalid signal number", null),
+        .string, .symbol => |s| s,
+        else => return error.TypeMismatch,
+    };
+    return processes.signalNumber(name) orelse raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "unsupported signal 'SIG{s}'", .{name}) catch return error.OutOfMemory, null);
+}
+
+/// The argv a `spawn` command string runs: split on whitespace like Ruby
+/// does, or through `/bin/sh -c` when it uses any shell syntax.
+fn commandArgv(allocator: std.mem.Allocator, command: []const u8) EvalError![]const []const u8 {
+    if (std.mem.indexOfAny(u8, command, "*?{}[]<>()~&|\\$;'`\"\n#=%") != null) {
+        const argv = allocator.alloc([]const u8, 3) catch return error.OutOfMemory;
+        argv[0..3].* = .{ "/bin/sh", "-c", command };
+        return argv;
+    }
+    var words: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, command, " \t");
+    while (it.next()) |word| words.append(allocator, word) catch return error.OutOfMemory;
+    if (words.items.len == 0) return error.ArgumentError;
+    return words.toOwnedSlice(allocator) catch error.OutOfMemory;
+}
+
+/// The environment a spawned child gets: `ENV`, with `overrides` applied
+/// (a `nil` value unsets the variable).
+fn childEnviron(env: *Environment, allocator: std.mem.Allocator, overrides: ?*value.Hash) EvalError!std.process.Environ.Map {
+    var map: std.process.Environ.Map = .init(allocator);
+    const table = try envTable(env, allocator);
+    var it = table.entries.iterator();
+    while (it.next()) |entry| {
+        const key = hash.decodeKey(entry.key_ptr.*);
+        if (key != .string or entry.value_ptr.* != .string) continue;
+        map.put(key.string, entry.value_ptr.string) catch return error.OutOfMemory;
+    }
+    if (overrides) |extra| {
+        var extra_it = extra.entries.iterator();
+        while (extra_it.next()) |entry| {
+            const key = try stringArg(hash.decodeKey(entry.key_ptr.*));
+            switch (entry.value_ptr.*) {
+                .nil => _ = map.swapRemove(key),
+                .string => |s| map.put(key, s) catch return error.OutOfMemory,
+                else => return error.TypeMismatch,
+            }
+        }
+    }
+    return map;
+}
+
+/// `Process.spawn([env,] command... [, options])`: start a program and
+/// return its pid without waiting for it. The only option is `chdir:`.
+fn processSpawn(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, args: []const Value) EvalError!Value {
+    var rest = args;
+    var overrides: ?*value.Hash = null;
+    if (rest.len > 0 and rest[0] == .hash) {
+        overrides = rest[0].hash;
+        rest = rest[1..];
+    }
+    var cwd: std.process.Child.Cwd = .inherit;
+    if (rest.len > 0 and rest[rest.len - 1] == .hash) {
+        var it = rest[rest.len - 1].hash.entries.iterator();
+        while (it.next()) |entry| {
+            const key = hash.decodeKey(entry.key_ptr.*);
+            if (key == .symbol and std.mem.eql(u8, key.symbol, "chdir")) {
+                cwd = .{ .path = try filePathArg(entry.value_ptr.*, env) };
+                continue;
+            }
+            const shown = try valueToS(key, allocator);
+            return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "wrong exec option symbol: {s}", .{shown}) catch return error.OutOfMemory, null);
+        }
+        rest = rest[0 .. rest.len - 1];
+    }
+    if (rest.len == 0) return error.ArgumentError;
+    const argv = if (rest.len == 1) try commandArgv(allocator, try stringArg(rest[0])) else blk: {
+        const list = allocator.alloc([]const u8, rest.len) catch return error.OutOfMemory;
+        for (rest, list) |arg, *slot| slot.* = try stringArg(arg);
+        break :blk list;
+    };
+    var map = try childEnviron(env, allocator, overrides);
+    defer map.deinit();
+    // The child writes straight to the shared stdout, so what's buffered
+    // here must come out first.
+    writer.flush() catch {};
+    const child = std.process.spawn(fileIo(env), .{ .argv = argv, .environ_map = &map, .cwd = cwd }) catch |err| return fileError(env, allocator, err, argv[0]);
+    return .{ .integer = child.id.? };
+}
+
+/// `Process.fork`: in the parent, the child's pid; in the child, `nil`, or
+/// with a block, run the block and exit (0, or 1 if it raised).
+fn processFork(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, block: ?*value.Closure) EvalError!Value {
+    // Anything still buffered would otherwise be written by both processes.
+    writer.flush() catch {};
+    const pid = processes.fork() catch |err| return processError(env, allocator, err, "fork(2)");
+    if (pid != 0) return .{ .integer = pid };
+    const b = block orelse return .{ .nil = {} };
+    const status: u8 = if (invokeClosureValues(b, &.{}, allocator, writer)) |_| 0 else |_| 1;
+    writer.flush() catch {};
+    std.process.exit(status);
+}
+
+/// `Process.clock_gettime(clock_id, unit = :float_second)`.
+fn processClockGettime(env: *Environment, allocator: std.mem.Allocator, args: []const Value) EvalError!Value {
+    try expectArity(args, 1, 2);
+    const clock_id = try expectInteger(args[0]);
+    const clock: std.Io.Clock = switch (clock_id) {
+        0 => .real,
+        1 => .awake,
+        2 => .cpu_process,
+        3 => .cpu_thread,
+        else => return raiseNamed(env, allocator, "Errno::EINVAL", "Invalid argument", std.fmt.allocPrint(allocator, "clock_gettime({d})", .{clock_id}) catch return error.OutOfMemory),
+    };
+    const nanos: i128 = clock.now(fileIo(env)).nanoseconds;
+    const unit = if (args.len == 2) switch (args[1]) {
+        .symbol => |s| s,
+        else => return error.TypeMismatch,
+    } else "float_second";
+    const Unit = enum { float_second, float_millisecond, float_microsecond, second, millisecond, microsecond, nanosecond };
+    const per: i128 = switch (std.meta.stringToEnum(Unit, unit) orelse return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "unexpected unit: {s}", .{unit}) catch return error.OutOfMemory, null)) {
+        .float_second, .second => times.ns_per_s,
+        .float_millisecond, .millisecond => std.time.ns_per_ms,
+        .float_microsecond, .microsecond => std.time.ns_per_us,
+        .nanosecond => 1,
+    };
+    if (std.mem.startsWith(u8, unit, "float_")) return .{ .float = @as(f64, @floatFromInt(nanos)) / @as(f64, @floatFromInt(per)) };
+    return .{ .integer = @intCast(@divFloor(nanos, per)) };
+}
+
+const ProcessClassMethod = enum {
+    pid,
+    ppid,
+    uid,
+    gid,
+    euid,
+    egid,
+    exit,
+    @"exit!",
+    abort,
+    fork,
+    spawn,
+    wait,
+    waitpid,
+    wait2,
+    waitpid2,
+    kill,
+    clock_gettime,
+    last_status,
+    Status,
+    WNOHANG,
+    CLOCK_REALTIME,
+    CLOCK_MONOTONIC,
+    CLOCK_PROCESS_CPUTIME_ID,
+    CLOCK_THREAD_CPUTIME_ID,
+};
+
+/// Dispatch a method on the `Process` module; `null` for any other class or
+/// method.
+fn evalProcessClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, class_obj, "Process")) return null;
+    const method = std.meta.stringToEnum(ProcessClassMethod, n.method) orelse return null;
+    switch (method) {
+        .exit => return try evalExitOrAbort(n, env, allocator, writer, false),
+        .abort => return try evalExitOrAbort(n, env, allocator, writer, true),
+        .@"exit!" => {
+            // Like `exit`, but failing by default.
+            if (n.args.len == 0) {
+                writer.flush() catch {};
+                std.process.exit(1);
+            }
+            return try evalExitOrAbort(n, env, allocator, writer, false);
+        },
+        else => {},
+    }
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .exit, .@"exit!", .abort => unreachable,
+        .pid, .ppid, .uid, .gid, .euid, .egid => {
+            try expectArity(args, 0, 0);
+            return .{ .integer = switch (method) {
+                .pid => processes.pid(),
+                .ppid => processes.ppid(),
+                .uid => processes.uid(),
+                .gid => processes.gid(),
+                .euid => processes.euid(),
+                else => processes.egid(),
+            } };
+        },
+        .fork => {
+            try expectArity(args, 0, 0);
+            return try processFork(env, allocator, writer, block);
+        },
+        .spawn => return try processSpawn(env, allocator, writer, args),
+        .wait, .waitpid, .wait2, .waitpid2 => {
+            // `Process.wait(pid = -1, flags = 0)`: the reaped child's pid,
+            // or `nil` under `WNOHANG`; `wait2` pairs it with its status.
+            try expectArity(args, 0, 2);
+            const target = if (args.len > 0 and args[0] != .nil) try expectInteger(args[0]) else -1;
+            const flags = if (args.len > 1 and args[1] != .nil) try expectInteger(args[1]) else 0;
+            const status = (processes.wait(target, flags) catch |err| return processError(env, allocator, err, null)) orelse return .{ .nil = {} };
+            const status_value = try processStatusObject(env, allocator, status);
+            env.root().last_status = status_value;
+            if (method == .wait or method == .waitpid) return .{ .integer = status.pid };
+            const pair = [_]Value{ .{ .integer = status.pid }, status_value };
+            return .{ .array = array.copy(allocator, &pair) catch return error.OutOfMemory };
+        },
+        .kill => {
+            // `Process.kill(signal, *pids)`: the number of processes signaled.
+            try expectArity(args, 2, null);
+            const sig = try signalArg(env, allocator, args[0]);
+            for (args[1..]) |pid| processes.kill(try expectInteger(pid), sig) catch |err| return processError(env, allocator, err, null);
+            return .{ .integer = @intCast(args.len - 1) };
+        },
+        .clock_gettime => return try processClockGettime(env, allocator, args),
+        .last_status, .Status, .WNOHANG, .CLOCK_REALTIME, .CLOCK_MONOTONIC, .CLOCK_PROCESS_CPUTIME_ID, .CLOCK_THREAD_CPUTIME_ID => {
+            try expectArity(args, 0, 0);
+            return switch (method) {
+                .last_status => env.root().last_status,
+                .Status => .{ .class = try getBuiltinClass(env.root(), allocator, "Process::Status") },
+                .WNOHANG => .{ .integer = processes.wnohang },
+                .CLOCK_REALTIME => .{ .integer = 0 },
+                .CLOCK_MONOTONIC => .{ .integer = 1 },
+                .CLOCK_PROCESS_CPUTIME_ID => .{ .integer = 2 },
+                else => .{ .integer = 3 },
+            };
+        },
+    }
+}
+
+const ProcessStatusMethod = enum { pid, to_i, exitstatus, @"success?", @"exited?", @"signaled?", termsig, @"stopped?", stopsig, to_s, inspect, @"==" };
+
+/// Dispatch an instance method on a `Process::Status`; `null` for any other
+/// object or method name.
+fn evalProcessStatusCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, object.class, "Process::Status")) return null;
+    const status = processStatusOf(object) orelse return null;
+    const method = std.meta.stringToEnum(ProcessStatusMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, @intFromBool(method == .@"=="), @intFromBool(method == .@"=="));
+    const optional = struct {
+        fn int(v: ?u8) Value {
+            return if (v) |i| .{ .integer = i } else .{ .nil = {} };
+        }
+    };
+    var buf: [64]u8 = undefined;
+    return switch (method) {
+        .pid => .{ .integer = status.pid },
+        .to_i => .{ .integer = status.raw },
+        .exitstatus => optional.int(status.exitStatus()),
+        .@"success?" => if (status.success()) |ok| .{ .boolean = ok } else .{ .nil = {} },
+        .@"exited?" => .{ .boolean = status.exited() },
+        .@"signaled?" => .{ .boolean = status.signaled() },
+        .termsig => optional.int(status.termSig()),
+        .@"stopped?" => .{ .boolean = status.stopped() },
+        .stopsig => optional.int(status.stopSig()),
+        .to_s => .{ .string = allocator.dupe(u8, status.describe(&buf)) catch return error.OutOfMemory },
+        .inspect => .{ .string = std.fmt.allocPrint(allocator, "#<Process::Status: {s}>", .{status.describe(&buf)}) catch return error.OutOfMemory },
+        .@"==" => .{ .boolean = switch (args[0]) {
+            .integer => |i| i == status.raw,
+            .object => |o| if (processStatusOf(o)) |other| other.raw == status.raw and other.pid == status.pid else false,
+            else => false,
+        } },
+    };
+}
+
+//------------------------------------------------------------------------------
+// ENV and ARGV
+//
+// `ENV` is a single special object (of class `Object`) holding the
+// environment in an `env_table` Hash of Strings, built from the embedder's
+// `Environment.environ` on first use; `Process.spawn` hands it to the
+// child. Beyond the methods below it answers the non-mutating Hash methods
+// by forwarding to that table. `ARGV` is an Array of the script's
+// arguments, built from `Environment.argv` on first use.
+//------------------------------------------------------------------------------
+
+/// `ENV` and `ARGV`, or `null` for any other constant name.
+fn specialConstant(env: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!?Value {
+    if (std.mem.eql(u8, name, "ENV")) return .{ .object = try envObject(env, allocator) };
+    if (std.mem.eql(u8, name, "ARGV")) {
+        const root = env.root();
+        if (root.argv_array == null) {
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for (root.argv) |arg| list.append(allocator, .{ .string = arg }) catch return error.OutOfMemory;
+            root.argv_array = list;
+        }
+        return .{ .array = root.argv_array.? };
+    }
+    return null;
+}
+
+fn envObject(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    const root = env.root();
+    if (root.env_object) |object| return object;
+    const table = hash.create(allocator) catch return error.OutOfMemory;
+    if (root.environ) |map| {
+        var it = map.iterator();
+        while (it.next()) |entry| {
+            _ = hash.set(table, allocator, .{ .string = entry.key_ptr.* }, .{ .string = entry.value_ptr.* }) catch |err| return mapHashError(err);
+        }
+    }
+    const object = try specialObject(root, allocator, "Object");
+    try specialIvar(object, allocator, "env_table", .{ .hash = table });
+    root.env_object = object;
+    return object;
+}
+
+fn envTable(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Hash {
+    return envTableOf(try envObject(env, allocator)).?;
+}
+
+/// The variables `object` holds when it's `ENV`.
+fn envTableOf(object: *value.Object) ?*value.Hash {
+    const table = object.ivars.get("env_table") orelse return null;
+    return if (table == .hash) table.hash else null;
+}
+
+/// `ENV[name] = val`: a String sets the variable and `nil` unsets it.
+fn envStore(env: *Environment, allocator: std.mem.Allocator, table: *value.Hash, name_arg: Value, val: Value) EvalError!Value {
+    const name = try stringArg(name_arg);
+    switch (val) {
+        .nil => _ = hash.delete(table, allocator, .{ .string = name }) catch |err| return mapHashError(err),
+        .string => {
+            if (name.len == 0 or std.mem.indexOfScalar(u8, name, '=') != null) {
+                return raiseNamed(env, allocator, "Errno::EINVAL", "Invalid argument", std.fmt.allocPrint(allocator, "setenv({s})", .{name}) catch return error.OutOfMemory);
+            }
+            _ = hash.set(table, allocator, .{ .string = name }, val) catch |err| return mapHashError(err);
+        },
+        else => return error.TypeMismatch,
+    }
+    return val;
+}
+
+const EnvMethod = enum { @"[]", @"[]=", store, fetch, @"key?", @"has_key?", @"include?", @"member?", delete, update, @"merge!", to_h, to_hash, to_s, inspect };
+
+/// Dispatch a method on `ENV`; `null` for any other object, or a method
+/// neither `ENV` nor Hash defines.
+fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (env.root().env_object != object) return null;
+    const table = envTableOf(object).?;
+    const method = std.meta.stringToEnum(EnvMethod, n.method) orelse {
+        return evalHashCall(table, n, block, env, allocator, writer) catch |err| {
+            if (err == error.UnknownMethod) return null;
+            return err;
+        };
+    };
+    if (method == .to_h and block != null) return try evalHashCall(table, n, block, env, allocator, writer);
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .@"[]" => {
+            try expectArity(args, 1, 1);
+            return (hash.get(table, allocator, .{ .string = try stringArg(args[0]) }) catch |err| return mapHashError(err)) orelse .{ .nil = {} };
+        },
+        .@"[]=", .store => {
+            try expectArity(args, 2, 2);
+            return try envStore(env, allocator, table, args[0], args[1]);
+        },
+        .fetch => {
+            // `ENV.fetch(name, default)` or `ENV.fetch(name) { |name| ... }`.
+            try expectArity(args, 1, 2);
+            const name = try stringArg(args[0]);
+            if (hash.get(table, allocator, .{ .string = name }) catch |err| return mapHashError(err)) |found| return found;
+            if (block) |b| return try invokeClosureValues(b, &.{args[0]}, allocator, writer);
+            if (args.len == 2) return args[1];
+            return raiseNamed(env, allocator, "KeyError", std.fmt.allocPrint(allocator, "key not found: \"{s}\"", .{name}) catch return error.OutOfMemory, null);
+        },
+        .@"key?", .@"has_key?", .@"include?", .@"member?" => {
+            try expectArity(args, 1, 1);
+            return .{ .boolean = hash.hasKey(table, allocator, .{ .string = try stringArg(args[0]) }) catch |err| return mapHashError(err) };
+        },
+        .delete => {
+            try expectArity(args, 1, 1);
+            return (hash.delete(table, allocator, .{ .string = try stringArg(args[0]) }) catch |err| return mapHashError(err)) orelse .{ .nil = {} };
+        },
+        .update, .@"merge!" => {
+            for (args) |arg| {
+                if (arg != .hash) return error.TypeMismatch;
+                var it = arg.hash.entries.iterator();
+                while (it.next()) |entry| _ = try envStore(env, allocator, table, hash.decodeKey(entry.key_ptr.*), entry.value_ptr.*);
+            }
+            return .{ .object = object };
+        },
+        .to_h, .to_hash => {
+            try expectArity(args, 0, 0);
+            return .{ .hash = hash.copy(allocator, table) catch |err| return mapHashError(err) };
+        },
+        .to_s => {
+            try expectArity(args, 0, 0);
+            return .{ .string = "ENV" };
+        },
+        .inspect => {
+            try expectArity(args, 0, 0);
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            writeHashValue(&out.writer, table, allocator) catch return error.OutOfMemory;
+            return .{ .string = out.toOwnedSlice() catch return error.OutOfMemory };
+        },
+    }
+}
+
 /// `Kernel#require` for the standard libraries whose classes are builtin
 /// here (`fileutils`, `net/http`, `net/https`, `pathname`, `socket`,
-/// `tempfile`, `time`, `tmpdir`, `uri`): a no-op returning
+/// `tempfile`, `time`, `date`, `tmpdir`, `uri`): a no-op returning
 /// `true`. Any other feature raises `LoadError`, since there is no load
 /// path to search.
 fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -4790,7 +5869,7 @@ fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
         .string => |s| s,
         else => return error.TypeMismatch,
     };
-    const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "tmpdir", "uri" };
+    const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri" };
     for (builtin_features) |builtin_feature| {
         if (std.mem.eql(u8, feature, builtin_feature)) return .{ .boolean = true };
     }
@@ -4818,6 +5897,8 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalSocketClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalUriClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalTimeClassCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try evalDateClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalProcessClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalNetClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
@@ -4843,6 +5924,9 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalSocketObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalUriObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalTimeObjectCall(obj, n, env, allocator, writer)) |result| return result;
+            if (try evalDateObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalProcessStatusCall(obj, n, env, allocator, writer)) |result| return result;
+            if (try evalEnvCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalNetHttpObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalHttpMessageCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericObject(obj, n, env, allocator, writer)) |result| return result;
@@ -5212,7 +6296,11 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "TCPSocket");
     } else if (networkSuperclassName(name)) |superclass| {
         c.superclass = try getBuiltinClass(root, allocator, superclass);
-    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net")) {
+    } else if (std.mem.eql(u8, name, "DateTime")) {
+        c.superclass = try getBuiltinClass(root, allocator, "Date");
+    } else if (std.mem.eql(u8, name, "Date::Error")) {
+        c.superclass = try getBuiltinClass(root, allocator, "ArgumentError");
+    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -5238,7 +6326,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "File", "Dir", "FileTest", "FileUtils", "Pathname",
         "Tempfile", "BasicSocket", "IPSocket", "TCPSocket", "TCPServer",
         "UDPSocket", "Socket", "SocketError", "URI", "Net",
-        "Time",
+        "Time", "Date", "DateTime", "Process",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -7597,6 +8685,7 @@ fn invokeClosureValues(closure: *value.Closure, args: []const Value, allocator: 
 }
 
 fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) !void {
+    var status_buf: [64]u8 = undefined;
     switch (val) {
         .integer => |v| try writer.print("{d}", .{v}),
         .big_integer => |v| {
@@ -7617,6 +8706,14 @@ fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) 
             try writer.writeAll(text)
         else if (timeOf(o)) |m|
             try writer.writeAll(try times.toString(allocator, m, false))
+        else if (dateOf(o)) |d|
+            try writer.writeAll(try dateToString(allocator, d))
+        else if (rationalOf(o)) |r|
+            try writer.print("{d}/{d}", .{ r.numerator, r.denominator })
+        else if (processStatusOf(o)) |status|
+            try writer.writeAll(status.describe(&status_buf))
+        else if (envTableOf(o) != null)
+            try writer.writeAll("ENV")
         else
             try writer.print("#<{s}>", .{val.typeName()}),
         else => try writer.print("#<{s}>", .{val.typeName()}),
@@ -7636,6 +8733,7 @@ fn writeArrayValue(writer: *std.Io.Writer, items: []const Value, allocator: std.
 }
 
 fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
+    var status_buf: [64]u8 = undefined;
     switch (val) {
         .string => |v| try writer.print("\"{s}\"", .{v}),
         .symbol => |v| try writer.print(":{s}", .{v}),
@@ -7650,6 +8748,14 @@ fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allo
             try writer.writeAll(text)
         else if (timeOf(o)) |m|
             try writer.writeAll(try times.toString(allocator, m, true))
+        else if (dateOf(o)) |d|
+            try writer.writeAll(try dateInspect(allocator, d))
+        else if (rationalOf(o)) |r|
+            try writer.print("({d}/{d})", .{ r.numerator, r.denominator })
+        else if (processStatusOf(o)) |status|
+            try writer.print("#<Process::Status: {s}>", .{status.describe(&status_buf)})
+        else if (envTableOf(o)) |table|
+            try writeHashValue(writer, table, allocator)
         else
             try writeValue(writer, val, allocator),
         else => try writeValue(writer, val, allocator),
