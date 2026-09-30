@@ -99,7 +99,10 @@ pub fn main(init: std.process.Init) !void {
         env.environ = init.environ_map;
         env.argv = args[3..];
 
+        // The `EXIT` trap runs however the script ends, before an uncaught
+        // exception is reported (as in Ruby).
         _ = eval_mod.eval(fola_ast, &env, gpa, stdout) catch |err| {
+            eval_mod.runExitTrap(&env, gpa, stdout) catch {};
             try stdout.flush();
             switch (err) {
                 error.RaisedException => {
@@ -115,6 +118,12 @@ pub fn main(init: std.process.Init) !void {
                 error.Thrown => try stderr.print("{s}: uncaught throw\n", .{file_path}),
                 else => try stderr.print("{s}: {s}\n", .{ file_path, evalErrorMessage(err) }),
             }
+            try stderr.flush();
+            return err;
+        };
+        eval_mod.runExitTrap(&env, gpa, stdout) catch |err| {
+            try stdout.flush();
+            try stderr.print("{s}: {s}\n", .{ file_path, evalErrorMessage(err) });
             try stderr.flush();
             return err;
         };
@@ -291,6 +300,58 @@ test "CLI: spawned children see ENV and print in order with the parent" {
     defer gpa.free(result.stderr);
     try std.testing.expectEqual(@as(u8, 0), try exitCode(result.term));
     try std.testing.expectEqualStrings("before\nfrom ENV\noverridden\nafter\n", result.stdout);
+}
+
+test "CLI: Process.exec replaces the process, with ENV and chdir:" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\puts "before"
+        \\ENV["FOLA_EXEC_VAR"] = "from ENV"
+        \\trap("EXIT") { puts "not run" }
+        \\Process.exec({"FOLA_EXEC_EXTRA" => "extra"}, "sh", "-c", "echo $FOLA_EXEC_VAR $FOLA_EXEC_EXTRA; pwd; exit 6", chdir: "/")
+        \\puts "unreachable"
+        \\
+    ;
+    const result = try runFolaScript(gpa, source);
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqual(@as(u8, 6), try exitCode(result.term));
+    try std.testing.expectEqualStrings("before\nfrom ENV extra\n/\n", result.stdout);
+}
+
+test "CLI: the EXIT trap runs when the script ends, exits, or raises" {
+    const gpa = std.testing.allocator;
+    const Case = struct { source: []const u8, status: u8, stdout: []const u8 };
+    const cases = [_]Case{
+        .{ .source = "trap(\"EXIT\") { |signo| p signo }\nputs \"end\"\n", .status = 0, .stdout = "end\n0\n" },
+        .{ .source = "Signal.trap(0) { puts \"bye\" }\nexit 3\n", .status = 3, .stdout = "bye\n" },
+        .{ .source = "trap(:EXIT) { puts \"bye\" }\nraise \"boom\"\n", .status = 1, .stdout = "bye\n" },
+        .{ .source = "trap(:EXIT) { puts \"bye\" }\nProcess.exit!(2)\n", .status = 2, .stdout = "" },
+        // A signal trapped with "EXIT" ends the script, running the EXIT trap.
+        .{ .source = "trap(:TERM, \"EXIT\")\ntrap(:EXIT) { puts \"cleanup\" }\nProcess.kill(:TERM, Process.pid)\nputs \"unreachable\"\n", .status = 0, .stdout = "cleanup\n" },
+    };
+    for (cases) |case| {
+        const result = try runFolaScript(gpa, case.source);
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        try std.testing.expectEqual(case.status, try exitCode(result.term));
+        try std.testing.expectEqualStrings(case.stdout, result.stdout);
+    }
+}
+
+test "CLI: an ignored signal leaves the script running, and an untrapped one kills it" {
+    const gpa = std.testing.allocator;
+    const ignored = try runFolaScript(gpa, "trap(:TERM, \"IGNORE\")\nProcess.kill(:TERM, Process.pid)\nputs \"alive\"\n");
+    defer gpa.free(ignored.stdout);
+    defer gpa.free(ignored.stderr);
+    try std.testing.expectEqual(@as(u8, 0), try exitCode(ignored.term));
+    try std.testing.expectEqualStrings("alive\n", ignored.stdout);
+
+    const killed = try runFolaScript(gpa, "Process.kill(:TERM, Process.pid)\nputs \"unreachable\"\n");
+    defer gpa.free(killed.stdout);
+    defer gpa.free(killed.stderr);
+    try std.testing.expect(killed.term == .signal);
+    try std.testing.expectEqualStrings("", killed.stdout);
 }
 
 test "fuzz example" {

@@ -1,7 +1,8 @@
-//! Process-level OS calls backing the `Process` builtin: ids, `fork`,
-//! `waitpid`, `kill`, signal names, and decoding a wait status. POSIX
-//! only, through libc. Spawning a program goes through `std.process.spawn`
-//! in `eval.zig` instead, since it needs the host `std.Io`.
+//! Process-level OS calls backing the `Process` and `Signal` builtins: ids,
+//! `fork`, `waitpid`, `kill`, signal names, signal dispositions, and
+//! decoding a wait status. POSIX only, through libc. Spawning or `exec`ing
+//! a program goes through `std.process` in `eval.zig` instead, since it
+//! needs the host `std.Io`.
 
 const std = @import("std");
 
@@ -42,6 +43,10 @@ pub const Error = error{
     PermissionDenied,
     /// `EINVAL`: a bad signal or option.
     InvalidArgument,
+    /// `ENOENT`: no such file or directory.
+    FileNotFound,
+    /// `EACCES`: not allowed into a directory.
+    AccessDenied,
     Unexpected,
 };
 
@@ -52,6 +57,8 @@ fn errorFor(e: c.E) Error {
         .SRCH => error.NoSuchProcess,
         .PERM => error.PermissionDenied,
         .INVAL => error.InvalidArgument,
+        .NOENT, .NOTDIR => error.FileNotFound,
+        .ACCES => error.AccessDenied,
         else => error.Unexpected,
     };
 }
@@ -134,6 +141,83 @@ pub fn kill(target: i64, sig: u8) Error!void {
     if (rc < 0) return errorFor(c.errno(rc));
 }
 
+/// `chdir(2)`, for `Process.exec`'s `chdir:` option.
+pub fn chdir(path: []const u8) Error!void {
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (path.len >= buf.len) return error.InvalidArgument;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const rc = c.chdir(&buf);
+    if (rc < 0) return errorFor(c.errno(rc));
+}
+
+/// What happens when a signal arrives.
+pub const Disposition = enum {
+    /// The system's default action.
+    default,
+    /// Nothing.
+    ignore,
+    /// Mark it pending, for `takePending` to hand to the interpreter.
+    handle,
+};
+
+/// Signals that arrived under `.handle` and haven't been taken yet, one bit
+/// per signal number.
+var pending: std.atomic.Value(u64) = .init(0);
+
+fn markPending(sig: c.SIG) callconv(.c) void {
+    const n: u6 = @intCast(@intFromEnum(sig) & 63);
+    _ = pending.fetchOr(@as(u64, 1) << n, .seq_cst);
+}
+
+/// Set how signal `sig` is handled.
+pub fn setDisposition(sig: u8, disposition: Disposition) Error!void {
+    if (sig == 0 or sig >= 64) return error.InvalidArgument;
+    var action: c.Sigaction = .{
+        .handler = .{ .handler = switch (disposition) {
+            .default => c.SIG.DFL,
+            .ignore => c.SIG.IGN,
+            .handle => &markPending,
+        } },
+        .mask = std.mem.zeroes(c.sigset_t),
+        // Restart interrupted calls; the handler only sets a bit.
+        .flags = c.SA.RESTART,
+    };
+    _ = c.sigemptyset(&action.mask);
+    const rc = c.sigaction(@enumFromInt(sig), &action, null);
+    if (rc < 0) return errorFor(c.errno(rc));
+    if (disposition != .handle) clearPending(sig);
+}
+
+/// The signals that have arrived since the last call, lowest first, as a
+/// bit set, clearing them.
+pub fn takePending() u64 {
+    if (pending.load(.monotonic) == 0) return 0;
+    return pending.swap(0, .seq_cst);
+}
+
+fn clearPending(sig: u8) void {
+    _ = pending.fetchAnd(~(@as(u64, 1) << @intCast(sig)), .seq_cst);
+}
+
+/// Signals Ruby won't let a script trap, since the interpreter can't
+/// recover from them.
+pub fn isReserved(sig: u8) bool {
+    inline for (.{ "SEGV", "BUS", "ILL", "FPE", "VTALRM" }) |name| {
+        if (@hasField(c.SIG, name) and sig == @intFromEnum(@field(c.SIG, name))) return true;
+    }
+    return false;
+}
+
+/// Every signal name without `SIG`, with its number, lowest first; `EXIT`
+/// (0) is not included.
+pub const signals = blk: {
+    const fields = @typeInfo(c.SIG).@"enum".fields;
+    var list: [fields.len]struct { name: []const u8, number: u8 } = undefined;
+    for (fields, 0..) |field, i| list[i] = .{ .name = field.name, .number = field.value };
+    break :blk list;
+};
+
 /// The number of a signal named with or without `SIG` (`"TERM"`,
 /// `"SIGKILL"`), or `"EXIT"` for 0.
 pub fn signalNumber(name: []const u8) ?u8 {
@@ -208,4 +292,33 @@ test "kill and wait: signal 0 probes a process, and only children are waited on"
     try testing.expectError(error.NoSuchProcess, kill(999_999_999, 0));
     // Not `-1`: tests share a process, so any child might belong to another.
     try testing.expectError(error.NoChildProcesses, wait(pid(), wnohang));
+}
+
+test "dispositions: a handled signal is pending until taken, an ignored one never is" {
+    const usr1 = signalNumber("USR1").?;
+    const usr2 = signalNumber("USR2").?;
+    try setDisposition(usr1, .handle);
+    defer setDisposition(usr1, .default) catch {};
+    try setDisposition(usr2, .ignore);
+    defer setDisposition(usr2, .default) catch {};
+
+    try kill(pid(), usr1);
+    try kill(pid(), usr2);
+    try testing.expectEqual(@as(u64, 1) << @intCast(usr1), takePending());
+    try testing.expectEqual(@as(u64, 0), takePending());
+
+    try testing.expectError(error.InvalidArgument, setDisposition(signalNumber("KILL").?, .handle));
+    try testing.expectError(error.InvalidArgument, setDisposition(0, .handle));
+}
+
+test "chdir: a missing directory" {
+    try testing.expectError(error.FileNotFound, chdir("/no/such/dir/fola"));
+}
+
+test "signals: the list, and reserved signals" {
+    try testing.expect(signals.len >= 31);
+    try testing.expectEqualStrings("HUP", signals[0].name);
+    try testing.expectEqual(@as(u8, 1), signals[0].number);
+    try testing.expect(isReserved(signalNumber("SEGV").?));
+    try testing.expect(!isReserved(signalNumber("INT").?));
 }

@@ -130,6 +130,7 @@ fn evalStatements(statements: []ast.Node, env: *Environment, allocator: std.mem.
     var result: Value = .{ .nil = {} };
     for (statements) |stmt| {
         result = try eval(stmt, env, allocator, writer);
+        try runPendingTraps(env, allocator, writer);
     }
     return result;
 }
@@ -502,6 +503,12 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
     if (std.mem.eql(u8, m, "throw")) return try evalThrow(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "binding")) return try evalKernelBinding(env, allocator);
     if (std.mem.eql(u8, m, "require")) return try evalRequire(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "trap")) return try evalTrap(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "exec")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        return try processExec(env, allocator, writer, args);
+    }
     if (std.mem.eql(u8, m, "URI")) {
         // `URI(uri_or_string)`
         const args = try evalArguments(n.args, env, allocator, writer);
@@ -642,6 +649,7 @@ fn evalExitOrAbort(n: *ast.CallNode, env: *Environment, allocator: std.mem.Alloc
             };
         }
     }
+    try runExitTrap(env, allocator, writer);
     writer.flush() catch {};
     std.process.exit(status);
 }
@@ -5450,6 +5458,8 @@ fn processError(env: *Environment, allocator: std.mem.Allocator, err: processes.
         error.NoSuchProcess => .{ "Errno::ESRCH", "No such process" },
         error.PermissionDenied => .{ "Errno::EPERM", "Operation not permitted" },
         error.InvalidArgument => .{ "Errno::EINVAL", "Invalid argument" },
+        error.FileNotFound => .{ "Errno::ENOENT", "No such file or directory" },
+        error.AccessDenied => .{ "Errno::EACCES", "Permission denied" },
         error.Unexpected => .{ "SystemCallError", "unknown error" },
     };
     return raiseNamed(env, allocator, class_name, message, detail);
@@ -5505,22 +5515,28 @@ fn childEnviron(env: *Environment, allocator: std.mem.Allocator, overrides: ?*va
     return map;
 }
 
-/// `Process.spawn([env,] command... [, options])`: start a program and
-/// return its pid without waiting for it. The only option is `chdir:`.
-fn processSpawn(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, args: []const Value) EvalError!Value {
+/// The arguments of `spawn`/`exec`: `[env,] command... [, options]`.
+const Command = struct {
+    argv: []const []const u8,
+    overrides: ?*value.Hash,
+    /// The `chdir:` option.
+    cwd: ?[]const u8,
+};
+
+fn commandArgs(env: *Environment, allocator: std.mem.Allocator, args: []const Value) EvalError!Command {
     var rest = args;
     var overrides: ?*value.Hash = null;
     if (rest.len > 0 and rest[0] == .hash) {
         overrides = rest[0].hash;
         rest = rest[1..];
     }
-    var cwd: std.process.Child.Cwd = .inherit;
+    var cwd: ?[]const u8 = null;
     if (rest.len > 0 and rest[rest.len - 1] == .hash) {
         var it = rest[rest.len - 1].hash.entries.iterator();
         while (it.next()) |entry| {
             const key = hash.decodeKey(entry.key_ptr.*);
             if (key == .symbol and std.mem.eql(u8, key.symbol, "chdir")) {
-                cwd = .{ .path = try filePathArg(entry.value_ptr.*, env) };
+                cwd = try filePathArg(entry.value_ptr.*, env);
                 continue;
             }
             const shown = try valueToS(key, allocator);
@@ -5534,13 +5550,35 @@ fn processSpawn(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io
         for (rest, list) |arg, *slot| slot.* = try stringArg(arg);
         break :blk list;
     };
-    var map = try childEnviron(env, allocator, overrides);
+    return .{ .argv = argv, .overrides = overrides, .cwd = cwd };
+}
+
+/// `Process.spawn([env,] command... [, options])`: start a program and
+/// return its pid without waiting for it. The only option is `chdir:`.
+fn processSpawn(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, args: []const Value) EvalError!Value {
+    const command = try commandArgs(env, allocator, args);
+    var map = try childEnviron(env, allocator, command.overrides);
     defer map.deinit();
     // The child writes straight to the shared stdout, so what's buffered
     // here must come out first.
     writer.flush() catch {};
-    const child = std.process.spawn(fileIo(env), .{ .argv = argv, .environ_map = &map, .cwd = cwd }) catch |err| return fileError(env, allocator, err, argv[0]);
+    const cwd: std.process.Child.Cwd = if (command.cwd) |path| .{ .path = path } else .inherit;
+    const child = std.process.spawn(fileIo(env), .{ .argv = command.argv, .environ_map = &map, .cwd = cwd }) catch |err| return fileError(env, allocator, err, command.argv[0]);
     return .{ .integer = child.id.? };
+}
+
+/// `Process.exec([env,] command... [, options])`: replace this process
+/// with a program, taking the same arguments as `spawn`. Returns only by
+/// raising. Unlike Ruby, the `EXIT` trap doesn't run, since the process
+/// image is gone.
+fn processExec(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, args: []const Value) EvalError!Value {
+    const command = try commandArgs(env, allocator, args);
+    var map = try childEnviron(env, allocator, command.overrides);
+    defer map.deinit();
+    if (command.cwd) |path| processes.chdir(path) catch |err| return processError(env, allocator, err, path);
+    writer.flush() catch {};
+    const err = std.process.replace(fileIo(env), .{ .argv = command.argv, .environ_map = &map });
+    return fileError(env, allocator, err, command.argv[0]);
 }
 
 /// `Process.fork`: in the parent, the child's pid; in the child, `nil`, or
@@ -5551,7 +5589,10 @@ fn processFork(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.
     const pid = processes.fork() catch |err| return processError(env, allocator, err, "fork(2)");
     if (pid != 0) return .{ .integer = pid };
     const b = block orelse return .{ .nil = {} };
-    const status: u8 = if (invokeClosureValues(b, &.{}, allocator, writer)) |_| 0 else |_| 1;
+    var status: u8 = if (invokeClosureValues(b, &.{}, allocator, writer)) |_| 0 else |_| 1;
+    runExitTrap(env, allocator, writer) catch {
+        status = 1;
+    };
     writer.flush() catch {};
     std.process.exit(status);
 }
@@ -5595,6 +5636,7 @@ const ProcessClassMethod = enum {
     abort,
     fork,
     spawn,
+    exec,
     wait,
     waitpid,
     wait2,
@@ -5619,7 +5661,9 @@ fn evalProcessClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*valu
         .exit => return try evalExitOrAbort(n, env, allocator, writer, false),
         .abort => return try evalExitOrAbort(n, env, allocator, writer, true),
         .@"exit!" => {
-            // Like `exit`, but failing by default.
+            // Like `exit`, but failing by default and skipping the `EXIT`
+            // trap.
+            _ = env.root().traps.remove(0);
             if (n.args.len == 0) {
                 writer.flush() catch {};
                 std.process.exit(1);
@@ -5648,6 +5692,7 @@ fn evalProcessClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*valu
             return try processFork(env, allocator, writer, block);
         },
         .spawn => return try processSpawn(env, allocator, writer, args),
+        .exec => return try processExec(env, allocator, writer, args),
         .wait, .waitpid, .wait2, .waitpid2 => {
             // `Process.wait(pid = -1, flags = 0)`: the reaped child's pid,
             // or `nil` under `WNOHANG`; `wait2` pairs it with its status.
@@ -5719,6 +5764,137 @@ fn evalProcessStatusCall(object: *value.Object, n: *ast.CallNode, env: *Environm
             else => false,
         } },
     };
+}
+
+//------------------------------------------------------------------------------
+// Signal
+//
+// `Signal.trap` sets a signal's disposition in `process.zig`: a block or
+// `"EXIT"` handles it, which only marks it pending; the evaluator runs the
+// handlers for pending signals between statements (`runPendingTraps`), so
+// a handler never interrupts a statement halfway. Handlers are kept in the
+// root scope's `traps`, and run against the top-level scope rather than the
+// one `trap` was called from, which may be gone by the time one arrives.
+// `EXIT` (0) isn't a real signal: its handler runs when the script ends,
+// through `exit`/`abort`, or at the end of a forked block (`runExitTrap`).
+//------------------------------------------------------------------------------
+
+/// `Signal.trap(signal, command)` or `Signal.trap(signal) { |signo| ... }`,
+/// also `Kernel#trap`: install a handler, returning the previous one.
+fn evalTrap(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const root = env.root();
+    var handler: Value = undefined;
+    if (n.block) |block_node| {
+        try expectArity(args, 1, 1);
+        const closure = allocator.create(value.Closure) catch return error.OutOfMemory;
+        closure.* = .{ .params = block_node.block.params, .body = block_node.block.body, .env = root };
+        handler = .{ .closure = closure };
+    } else {
+        try expectArity(args, 2, 2);
+        handler = switch (args[1]) {
+            .nil => .{ .nil = {} },
+            .string => |command| .{ .string = trapCommand(command) orelse {
+                return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "unsupported trap command: {s}", .{command}) catch return error.OutOfMemory, null);
+            } },
+            else => return error.TypeMismatch,
+        };
+    }
+    const sig = try signalArg(env, allocator, args[0]);
+    const signame = processes.signalName(sig) orelse "EXIT";
+    if (processes.isReserved(sig)) {
+        return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "can't trap reserved signal: SIG{s}", .{signame}) catch return error.OutOfMemory, null);
+    }
+    if (sig != 0) {
+        const disposition: processes.Disposition = switch (handler) {
+            .nil => .ignore,
+            .string => |command| if (std.mem.eql(u8, command, "IGNORE"))
+                .ignore
+            else if (std.mem.eql(u8, command, "EXIT"))
+                .handle
+            else
+                .default,
+            else => .handle,
+        };
+        processes.setDisposition(sig, disposition) catch |err| {
+            return processError(env, allocator, err, std.fmt.allocPrint(allocator, "SIG{s}", .{signame}) catch return error.OutOfMemory);
+        };
+    }
+    const previous = root.traps.get(sig) orelse if (sig == 0) Value{ .nil = {} } else Value{ .string = "DEFAULT" };
+    root.traps.put(root.allocator, sig, handler) catch return error.OutOfMemory;
+    return previous;
+}
+
+/// A trap command String as `traps` keeps it, or `null` when unsupported.
+/// (Ruby would evaluate any other String as code.)
+fn trapCommand(command: []const u8) ?[]const u8 {
+    if (command.len == 0 or std.mem.eql(u8, command, "SIG_IGN") or std.mem.eql(u8, command, "IGNORE")) return "IGNORE";
+    if (std.mem.eql(u8, command, "SIG_DFL") or std.mem.eql(u8, command, "DEFAULT")) return "DEFAULT";
+    if (std.mem.eql(u8, command, "SYSTEM_DEFAULT")) return "SYSTEM_DEFAULT";
+    if (std.mem.eql(u8, command, "EXIT")) return "EXIT";
+    return null;
+}
+
+/// Run the handlers for the signals that have arrived, lowest first.
+fn runPendingTraps(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const root = env.root();
+    if (root.running_traps) return;
+    var set = processes.takePending();
+    if (set == 0) return;
+    root.running_traps = true;
+    defer root.running_traps = false;
+    while (set != 0) : (set &= set - 1) {
+        const sig: u8 = @intCast(@ctz(set));
+        switch (root.traps.get(sig) orelse continue) {
+            .closure => |closure| _ = try invokeClosureValues(closure, &.{.{ .integer = sig }}, allocator, writer),
+            .string => |command| if (std.mem.eql(u8, command, "EXIT")) {
+                try runExitTrap(env, allocator, writer);
+                writer.flush() catch {};
+                std.process.exit(0);
+            },
+            else => {},
+        }
+    }
+}
+
+/// Run the `EXIT` trap's block, if any, once.
+pub fn runExitTrap(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const root = env.root();
+    const handler = root.traps.fetchRemove(0) orelse return;
+    if (handler.value == .closure) _ = try invokeClosureValues(handler.value.closure, &.{.{ .integer = 0 }}, allocator, writer);
+}
+
+const SignalClassMethod = enum { trap, list, signame };
+
+/// Dispatch a method on the `Signal` module; `null` for any other class or
+/// method.
+fn evalSignalClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, class_obj, "Signal")) return null;
+    const method = std.meta.stringToEnum(SignalClassMethod, n.method) orelse return null;
+    if (method == .trap) return try evalTrap(n, env, allocator, writer);
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .trap => unreachable,
+        .list => {
+            // `{"EXIT" => 0, "HUP" => 1, ...}`
+            try expectArity(args, 0, 0);
+            const table = hash.create(allocator) catch return error.OutOfMemory;
+            _ = hash.set(table, allocator, .{ .string = "EXIT" }, .{ .integer = 0 }) catch |err| return mapHashError(err);
+            for (processes.signals) |sig| {
+                _ = hash.set(table, allocator, .{ .string = sig.name }, .{ .integer = sig.number }) catch |err| return mapHashError(err);
+            }
+            return .{ .hash = table };
+        },
+        .signame => {
+            try expectArity(args, 1, 1);
+            const number = try expectInteger(args[0]);
+            if (number == 0) return .{ .string = "EXIT" };
+            const sig = std.math.cast(u8, number) orelse return .{ .nil = {} };
+            return if (processes.signalName(sig)) |name| .{ .string = name } else .{ .nil = {} };
+        },
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -5898,6 +6074,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalUriClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalTimeClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalDateClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalSignalClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalProcessClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalNetClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
@@ -6300,7 +6477,7 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "Date");
     } else if (std.mem.eql(u8, name, "Date::Error")) {
         c.superclass = try getBuiltinClass(root, allocator, "ArgumentError");
-    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process")) {
+    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -6327,6 +6504,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "Tempfile", "BasicSocket", "IPSocket", "TCPSocket", "TCPServer",
         "UDPSocket", "Socket", "SocketError", "URI", "Net",
         "Time", "Date", "DateTime", "Process",
+        "Signal",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;

@@ -5471,6 +5471,58 @@ test "e2e: Process ids, spawn, wait, kill, and clock_gettime" {
     , try evalPrintedWithProcess(gpa, arena, source, &buf, &environ, &.{}));
 }
 
+test "e2e: Signal.list, signame, and trap handlers run between statements" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\p Signal.list["EXIT"], Signal.list["HUP"], Signal.list["KILL"], Signal.list["TERM"]
+        \\p Signal.list.size > 30
+        \\p Signal.signame(0), Signal.signame(2), Signal.signame(9), Signal.signame(99)
+        \\got = []
+        \\p Signal.trap("USR1") { |signo| got << signo }
+        \\Process.kill(:USR1, Process.pid)
+        \\Process.kill("SIGUSR1", Process.pid)
+        \\p got.size, got[0] == Signal.list["USR1"], got[1] == Signal.list["USR1"]
+        \\p trap(:SIGUSR1, "IGNORE") == nil
+        \\Process.kill(:USR1, Process.pid)
+        \\p got.size
+        \\p Signal.trap(Signal.list["USR1"], "SIG_DFL")
+        \\p Signal.trap(:USR2, nil), Signal.trap(:USR2, "")
+        \\Process.kill(:USR2, Process.pid)
+        \\p Signal.trap(:USR2, "SYSTEM_DEFAULT"), Signal.trap(:USR2, "DEFAULT")
+        \\p Signal.trap("EXIT") { }, Signal.trap(0, "DEFAULT").nil?
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\0
+        \\1
+        \\9
+        \\15
+        \\true
+        \\"EXIT"
+        \\"INT"
+        \\"KILL"
+        \\nil
+        \\"DEFAULT"
+        \\2
+        \\true
+        \\true
+        \\false
+        \\2
+        \\"IGNORE"
+        \\"DEFAULT"
+        \\nil
+        \\"IGNORE"
+        \\"SYSTEM_DEFAULT"
+        \\nil
+        \\false
+        \\
+    , try evalPrintedWithProcess(gpa, arena, source, &buf, null, &.{}));
+}
+
 test "e2e: failed Process and ENV calls raise Errno, ArgumentError, and KeyError" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);
@@ -5487,6 +5539,12 @@ test "e2e: failed Process and ENV calls raise Errno, ArgumentError, and KeyError
         .{ .body = "Process.clock_gettime(Process::CLOCK_MONOTONIC, :fortnight)\n", .class_name = "ArgumentError", .message = "unexpected unit: fortnight" },
         .{ .body = "ENV[\"A=B\"] = \"1\"\n", .class_name = "Errno::EINVAL", .message = "Invalid argument - setenv(A=B)" },
         .{ .body = "ENV.fetch(\"NOPE_FOLA\")\n", .class_name = "KeyError", .message = "key not found: \"NOPE_FOLA\"" },
+        .{ .body = "Process.exec(\"no-such-command-fola\")\n", .class_name = "Errno::ENOENT", .message = "No such file or directory - no-such-command-fola" },
+        .{ .body = "exec(\"true\", chdir: \"/no/such/dir/fola\")\n", .class_name = "Errno::ENOENT", .message = "No such file or directory - /no/such/dir/fola" },
+        .{ .body = "Signal.trap(:NOPE) { }\n", .class_name = "ArgumentError", .message = "unsupported signal 'SIGNOPE'" },
+        .{ .body = "trap(:KILL) { }\n", .class_name = "Errno::EINVAL", .message = "Invalid argument - SIGKILL" },
+        .{ .body = "trap(:SEGV) { }\n", .class_name = "ArgumentError", .message = "can't trap reserved signal: SIGSEGV" },
+        .{ .body = "trap(:USR1, \"puts 1\")\n", .class_name = "ArgumentError", .message = "unsupported trap command: puts 1" },
     };
     for (cases) |case| {
         var buf: [16]u8 = undefined;

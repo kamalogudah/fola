@@ -206,6 +206,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `exitstatus`, `success?`, `exited?`, `signaled?`, `termsig`, `stopped?`,
   `stopsig`, `to_i`). Failures raise `Errno::ECHILD`/`ESRCH`/`EPERM`/
   `EINVAL`/`ENOENT`
+- `Process.exec`/`Kernel#exec([env,] command... [, chdir:])`, replacing
+  the process with a program (arguments as for `spawn`; the `EXIT` trap
+  doesn't run)
+- `Signal` module (see `src/vm/process.zig`): `Signal.list` (`"EXIT" => 0`
+  and every signal name without `SIG`), `Signal.signame`, and
+  `Signal.trap`/`Kernel#trap(signal, command)` or `trap(signal) { |signo|
+  ... }`, returning the previous handler. The signal is a number, a String,
+  or a Symbol, with or without `SIG`; the command is `"IGNORE"`/`"SIG_IGN"`/
+  `""`/`nil`, `"DEFAULT"`/`"SIG_DFL"`, `"SYSTEM_DEFAULT"`, or `"EXIT"`.
+  Handlers run between statements after the signal arrives, against the
+  top-level scope. `trap("EXIT")` (signal 0) runs when the script ends,
+  through `exit`/`abort`, on an uncaught exception, or at the end of a
+  forked block, but not on `exit!`. Reserved signals (`SEGV`, `BUS`, `ILL`,
+  `FPE`, `VTALRM`) raise `ArgumentError`, and `KILL`/`STOP`
+  `Errno::EINVAL`
 - `ENV`, from the process environment: `[]`, `[]=`/`store` (`nil`
   unsets), `fetch`, `key?`/`has_key?`/`include?`/`member?`, `delete`,
   `update`/`merge!`, `to_h`, and the other Hash methods; spawned children

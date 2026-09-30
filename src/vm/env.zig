@@ -105,6 +105,14 @@ pub const Environment = struct {
     /// The `Process::Status` of the last child `Process.wait` reaped
     /// (`Process.last_status`), or `nil`.
     last_status: Value = .{ .nil = {} },
+    /// `Signal.trap` handlers by signal number (0 is `EXIT`): a block
+    /// (`.closure`) or a command String (`"IGNORE"`, `"DEFAULT"`,
+    /// `"SYSTEM_DEFAULT"`, `"EXIT"`); `nil` ignores the signal. A signal
+    /// with no entry has its default action.
+    traps: std.AutoHashMapUnmanaged(u8, Value) = .empty,
+    /// Set while trap handlers run, so a signal arriving meanwhile waits for
+    /// them to finish instead of nesting.
+    running_traps: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, parent: ?*Environment) Environment {
         return .{ .allocator = allocator, .parent = parent, .vars = .empty, .functions = .empty };
@@ -128,6 +136,7 @@ pub const Environment = struct {
         self.objects.deinit(self.allocator);
         self.builtin_classes.deinit(self.allocator);
         self.frozen.deinit(self.allocator);
+        self.traps.deinit(self.allocator);
     }
 
     /// Define/overwrite a binding in this scope only (does not touch parents).
