@@ -84,6 +84,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
             env.set(n.name, val) catch return error.OutOfMemory;
             break :blk val;
         },
+        .global_variable_read => |n| evalGlobalRead(n.name, env, allocator),
         .constant_read => |n| if (env.getConstant(n.name)) |v|
             v
         else if (try specialConstant(env, allocator, n.name)) |v|
@@ -503,6 +504,8 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
     if (std.mem.eql(u8, m, "throw")) return try evalThrow(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "binding")) return try evalKernelBinding(env, allocator);
     if (std.mem.eql(u8, m, "require")) return try evalRequire(n, env, allocator, writer);
+    // A method named `load` is common, so a user-defined one wins.
+    if (std.mem.eql(u8, m, "load") and !definesMethod(env, m)) return try evalLoad(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "trap")) return try evalTrap(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "exec")) {
         const args = try evalArguments(n.args, env, allocator, writer);
@@ -5911,6 +5914,7 @@ fn evalSignalClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environm
 /// `ENV` and `ARGV`, or `null` for any other constant name.
 fn specialConstant(env: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!?Value {
     if (std.mem.eql(u8, name, "ENV")) return .{ .object = try envObject(env, allocator) };
+    if (std.mem.eql(u8, name, "DATA")) return if (try dataObject(env, allocator)) |object| .{ .object = object } else null;
     if (std.mem.eql(u8, name, "ARGV")) {
         const root = env.root();
         if (root.argv_array == null) {
@@ -6032,25 +6036,223 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
     }
 }
 
-/// `Kernel#require` for the standard libraries whose classes are builtin
-/// here (`fileutils`, `net/http`, `net/https`, `pathname`, `socket`,
-/// `tempfile`, `time`, `date`, `tmpdir`, `uri`): a no-op returning
-/// `true`. Any other feature raises `LoadError`, since there is no load
-/// path to search.
+/// The standard libraries whose classes are builtin here, which `require`
+/// accepts without reading a file.
+const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri" };
+
+/// The extensions `require` tries, in order, on a feature named without one.
+const source_extensions = [_][]const u8{ ".fola", ".rb" };
+
+/// `Kernel#require(feature)`: load `feature` once. A builtin library is
+/// just recorded; anything else is looked up in each `$LOAD_PATH`
+/// directory (or, for an absolute, `./`, `../`, or `~` path, directly) as
+/// given with an extension, else with `.fola` then `.rb` appended. Returns
+/// `true` when it loads, `false` when `$LOADED_FEATURES` already holds it,
+/// and raises `LoadError` when nothing matches.
 fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
     try expectArity(args, 1, 1);
-    const feature = switch (args[0]) {
-        .string => |s| s,
-        else => return error.TypeMismatch,
-    };
-    const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri" };
+    const feature = try filePathArg(args[0], env);
+    const features = try loadedFeatures(env, allocator);
+
+    const bare = if (std.mem.eql(u8, file.extname(feature), ".rb")) feature[0 .. feature.len - 3] else feature;
     for (builtin_features) |builtin_feature| {
-        if (std.mem.eql(u8, feature, builtin_feature)) return .{ .boolean = true };
+        if (!std.mem.eql(u8, bare, builtin_feature)) continue;
+        const recorded = std.fmt.allocPrint(allocator, "{s}.rb", .{bare}) catch return error.OutOfMemory;
+        if (featureLoaded(features, recorded)) return .{ .boolean = false };
+        features.append(allocator, .{ .string = recorded }) catch return error.OutOfMemory;
+        return .{ .boolean = true };
     }
-    const message = std.fmt.allocPrint(allocator, "cannot load such file -- {s}", .{feature}) catch return error.OutOfMemory;
+
+    const path = try findFeature(env, allocator, feature) orelse return loadError(env, allocator, feature);
+    const real = file.realPath(fileIo(env), allocator, path) catch |err| return fileError(env, allocator, err, path);
+    if (featureLoaded(features, real)) return .{ .boolean = false };
+    // Recorded before the file runs, so a circular `require` of it is a
+    // no-op; dropped again if loading fails, so it can be retried.
+    features.append(allocator, .{ .string = real }) catch return error.OutOfMemory;
+    loadSourceFile(env, allocator, writer, path) catch |err| {
+        for (features.items, 0..) |item, i| {
+            if (item == .string and item.string.ptr == real.ptr) {
+                _ = features.orderedRemove(i);
+                break;
+            }
+        }
+        return err;
+    };
+    return .{ .boolean = true };
+}
+
+/// `Kernel#load(path, wrap = false)`: run the file at `path` every time it's
+/// called, without recording it in `$LOADED_FEATURES`. No extension is
+/// added; a relative path is looked up in `$LOAD_PATH`, then the current
+/// directory. Wrapping in an anonymous module isn't supported.
+fn evalLoad(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 1, 2);
+    const name = try filePathArg(args[0], env);
+    if (args.len == 2 and args[1].isTruthy()) return raiseNamed(env, allocator, "NotImplementedError", "load with wrap is not supported", null);
+    const path = if (try explicitPath(env, allocator, name)) |p|
+        (if (isSourceFile(env, p)) p else null)
+    else
+        try searchLoadPath(env, allocator, name) orelse (if (isSourceFile(env, name)) name else null);
+    try loadSourceFile(env, allocator, writer, path orelse return loadError(env, allocator, name));
+    return .{ .boolean = true };
+}
+
+/// Whether the program defines a method `name` that an implicit-receiver
+/// call would reach: a top-level `def`, or a method of `self`'s class.
+fn definesMethod(env: *Environment, name: []const u8) bool {
+    if (env.getFunction(name) != null) return true;
+    const self_val = env.findSelf() orelse return false;
+    return switch (self_val) {
+        .object => |o| findMethod(o.class, name) != null,
+        .class => |c| findSingletonMethod(c, name) != null,
+        else => false,
+    };
+}
+
+fn loadError(env: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError {
+    const message = std.fmt.allocPrint(allocator, "cannot load such file -- {s}", .{name}) catch return error.OutOfMemory;
     return raiseNamed(env, allocator, "LoadError", message, null);
+}
+
+/// Resolve `require`'s `feature` to the file it names, or `null`.
+fn findFeature(env: *Environment, allocator: std.mem.Allocator, feature: []const u8) EvalError!?[]const u8 {
+    const ext = file.extname(feature);
+    const has_extension = for (source_extensions) |e| {
+        if (std.mem.eql(u8, ext, e)) break true;
+    } else false;
+    const direct = try explicitPath(env, allocator, feature);
+    for (source_extensions) |e| {
+        const candidate = if (has_extension)
+            feature
+        else
+            std.fmt.allocPrint(allocator, "{s}{s}", .{ feature, e }) catch return error.OutOfMemory;
+        if (direct) |base| {
+            const path = if (has_extension) base else std.fmt.allocPrint(allocator, "{s}{s}", .{ base, e }) catch return error.OutOfMemory;
+            if (isSourceFile(env, path)) return path;
+        } else if (try searchLoadPath(env, allocator, candidate)) |path| {
+            return path;
+        }
+        if (has_extension) break;
+    }
+    return null;
+}
+
+/// `name` expanded, when it's a path `require`/`load` use as-is instead of
+/// searching `$LOAD_PATH`: absolute, `./`/`../`-relative, or `~`-prefixed.
+fn explicitPath(env: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!?[]const u8 {
+    if (file.isAbsolute(name) or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
+        std.mem.startsWith(u8, name, "./") or std.mem.startsWith(u8, name, "../"))
+    {
+        return name;
+    }
+    if (name.len > 0 and name[0] == '~') {
+        const cwd = file.currentPath(fileIo(env), allocator) catch |err| return fileError(env, allocator, err, ".");
+        return file.expandPath(allocator, name, null, cwd, env.root().home_dir) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => raiseNamed(env, allocator, "ArgumentError", "couldn't find home directory", name),
+        };
+    }
+    return null;
+}
+
+/// The first `$LOAD_PATH` directory holding a file `name`, joined to it.
+fn searchLoadPath(env: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!?[]const u8 {
+    const dirs_list = try loadPath(env, allocator);
+    for (dirs_list.items) |entry| {
+        const dir = try filePathArg(entry, env);
+        const path = file.join(allocator, &.{ dir, name }) catch return error.OutOfMemory;
+        if (isSourceFile(env, path)) return path;
+    }
+    return null;
+}
+
+fn isSourceFile(env: *Environment, path: []const u8) bool {
+    return file.kindOf(fileIo(env), path, true) == .file;
+}
+
+fn featureLoaded(features: *value.Array, feature: []const u8) bool {
+    for (features.items) |item| {
+        if (item == .string and std.mem.eql(u8, item.string, feature)) return true;
+    }
+    return false;
+}
+
+/// Read, parse, and run the file at `path` at the top level: its methods,
+/// classes, and constants join the program's, while its local variables
+/// stay in a scope of their own (as in Ruby). The parsed file lives as
+/// long as the root scope, since what it defines points into its AST.
+fn loadSourceFile(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, path: []const u8) EvalError!void {
+    const root = env.root();
+    const parser = root.source_parser orelse return loadError(env, allocator, path);
+    const source = file.readFile(fileIo(env), allocator, path) catch |err| return fileError(env, allocator, err, path);
+    defer allocator.free(source);
+    const parsed = switch (try parser(root.allocator, path, source)) {
+        .parsed => |p| p,
+        .syntax_error => |message| return raiseNamed(env, allocator, "SyntaxError", message, null),
+    };
+    root.parsed_sources.append(root.allocator, parsed) catch {
+        parsed.release(parsed.context);
+        return error.OutOfMemory;
+    };
+
+    const saved_vars = root.vars;
+    root.vars = .empty;
+    defer {
+        root.vars.deinit(root.allocator);
+        root.vars = saved_vars;
+    }
+    _ = try eval(parsed.root, root, allocator, writer);
+}
+
+/// `$LOAD_PATH` (`$:`, `$-I`), created from `Environment.lib_paths`.
+fn loadPath(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Array {
+    const root = env.root();
+    if (root.load_path) |list| return list;
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    for (root.lib_paths) |dir| list.append(allocator, .{ .string = dir }) catch return error.OutOfMemory;
+    root.load_path = list;
+    return list;
+}
+
+/// `$LOADED_FEATURES` (`$"`).
+fn loadedFeatures(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Array {
+    const root = env.root();
+    if (root.loaded_features) |list| return list;
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    root.loaded_features = list;
+    return list;
+}
+
+/// Read one of the global variables the runtime defines. Any other global
+/// is unsupported until global assignment is.
+fn evalGlobalRead(name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    if (std.mem.eql(u8, name, "$LOAD_PATH") or std.mem.eql(u8, name, "$:") or std.mem.eql(u8, name, "$-I")) {
+        return .{ .array = try loadPath(env, allocator) };
+    }
+    if (std.mem.eql(u8, name, "$LOADED_FEATURES") or std.mem.eql(u8, name, "$\"")) {
+        return .{ .array = try loadedFeatures(env, allocator) };
+    }
+    if (std.mem.eql(u8, name, "$0") or std.mem.eql(u8, name, "$PROGRAM_NAME")) {
+        return if (env.root().script_path) |p| .{ .string = p } else .{ .nil = {} };
+    }
+    return error.UnsupportedNode;
+}
+
+/// `DATA`: the main script opened for reading, positioned just past its
+/// `__END__` line. `null` (so `DATA` is undefined) without one.
+fn dataObject(env: *Environment, allocator: std.mem.Allocator) EvalError!?*value.Object {
+    const root = env.root();
+    if (root.data_object) |object| return object;
+    const offset = root.data_offset orelse return null;
+    const path = root.script_path orelse return null;
+    const object = try openFileObject(env, allocator, path, "r");
+    try specialIvar(object, allocator, "pos", .{ .integer = @intCast(offset) });
+    root.data_object = object;
+    return object;
 }
 
 

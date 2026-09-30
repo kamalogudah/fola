@@ -5,9 +5,31 @@
 //! `get()` walks to resolve names declared in an outer scope.
 
 const std = @import("std");
+const ast = @import("ast");
 const value = @import("value");
 const time = @import("time.zig");
 const Value = value.Value;
+
+/// A source file parsed for `require`/`load`. `root` borrows from state
+/// behind `context` (the source text, parser arena, and AST arena), which
+/// `release` frees; the root scope keeps every one alive until `deinit()`,
+/// since methods and classes the file defines point into its AST.
+pub const ParsedSource = struct {
+    root: ast.Node,
+    context: *anyopaque,
+    release: *const fn (context: *anyopaque) void,
+};
+
+/// The outcome of `SourceParser`: the parsed file, or a `SyntaxError`
+/// message (allocated with the allocator passed in).
+pub const ParseResult = union(enum) {
+    parsed: ParsedSource,
+    syntax_error: []const u8,
+};
+
+/// Parses `source` (read from `path`) into an AST. Supplied by the
+/// embedder, since the evaluator sits below the parser in the build graph.
+pub const SourceParser = *const fn (allocator: std.mem.Allocator, path: []const u8, source: []const u8) error{OutOfMemory}!ParseResult;
 
 pub const Environment = struct {
     allocator: std.mem.Allocator,
@@ -113,6 +135,26 @@ pub const Environment = struct {
     /// Set while trap handlers run, so a signal arriving meanwhile waits for
     /// them to finish instead of nesting.
     running_traps: bool = false,
+    /// Parses the files `require`/`load` read. Set by the embedder on the
+    /// root scope; `null` makes loading a source file raise `LoadError`.
+    source_parser: ?SourceParser = null,
+    /// The files `require`/`load` have parsed, released by `deinit()`.
+    parsed_sources: std.ArrayList(ParsedSource) = .empty,
+    /// The directories `$LOAD_PATH` starts with (e.g. from `-I` and
+    /// `$FOLALIB`). Set by the embedder on the root scope.
+    lib_paths: []const []const u8 = &.{},
+    /// The `$LOAD_PATH` array, built from `lib_paths` on first use.
+    load_path: ?*value.Array = null,
+    /// The `$LOADED_FEATURES` array: the feature `require` recorded for each
+    /// file it loaded. Created on first use.
+    loaded_features: ?*value.Array = null,
+    /// The main script's path (`$0`). Set by the embedder on the root scope.
+    script_path: ?[]const u8 = null,
+    /// Byte offset of the text after the main script's `__END__` line, which
+    /// `DATA` reads from. Set by the embedder; `null` leaves `DATA` undefined.
+    data_offset: ?usize = null,
+    /// The `DATA` File, opened on first use.
+    data_object: ?*value.Object = null,
 
     pub fn init(allocator: std.mem.Allocator, parent: ?*Environment) Environment {
         return .{ .allocator = allocator, .parent = parent, .vars = .empty, .functions = .empty };
@@ -137,6 +179,8 @@ pub const Environment = struct {
         self.builtin_classes.deinit(self.allocator);
         self.frozen.deinit(self.allocator);
         self.traps.deinit(self.allocator);
+        for (self.parsed_sources.items) |parsed| parsed.release(parsed.context);
+        self.parsed_sources.deinit(self.allocator);
     }
 
     /// Define/overwrite a binding in this scope only (does not touch parents).

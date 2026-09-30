@@ -6,6 +6,7 @@ const ast = fola.ast;
 const translator = fola.translator;
 const env_mod = fola.env;
 const eval_mod = fola.eval;
+const loader = fola.loader;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
@@ -28,7 +29,9 @@ pub fn main(init: std.process.Init) !void {
         try stderr.print(
             "Usage: fola <command> [args...]\n" ++
                 "Commands:\n" ++
-                "  run <file>       Parse and run a Fola source file\n" ++
+                "  run [-I dir]... <file>\n" ++
+                "                   Parse and run a Fola source file, with each\n" ++
+                "                   -I dir (then $FOLALIB) on $LOAD_PATH\n" ++
                 "  parse <file>     Parse a Fola source file and print the AST\n" ++
                 "  --version        Show version information\n",
             .{},
@@ -46,13 +49,30 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "parse") or std.mem.eql(u8, command, "run")) {
-        if (args.len < 3) {
+        // `-I dir` / `-Idir` options before the file add to `$LOAD_PATH`.
+        var lib_paths: std.ArrayList([]const u8) = .empty;
+        var file_index: usize = 2;
+        while (file_index < args.len and std.mem.startsWith(u8, args[file_index], "-I")) : (file_index += 1) {
+            if (args[file_index].len > 2) {
+                try lib_paths.append(gpa, args[file_index][2..]);
+            } else {
+                file_index += 1;
+                if (file_index >= args.len) break;
+                try lib_paths.append(gpa, args[file_index]);
+            }
+        }
+        if (init.environ_map.get("FOLALIB")) |folalib| {
+            var it = std.mem.tokenizeScalar(u8, folalib, ':');
+            while (it.next()) |dir| try lib_paths.append(gpa, dir);
+        }
+
+        if (file_index >= args.len) {
             try stderr.print("Error: {s} requires a file path\n", .{command});
             try stderr.flush();
             return error.InvalidUsage;
         }
 
-        const file_path = args[2];
+        const file_path = args[file_index];
         const cwd: std.Io.Dir = .cwd();
         const source = cwd.readFileAlloc(io, file_path, gpa, .limited(10 * 1024 * 1024)) catch |err| {
             try stderr.print("Error reading '{s}': {s}\n", .{ file_path, @errorName(err) });
@@ -97,7 +117,11 @@ pub fn main(init: std.process.Init) !void {
         env.tmp_dir = init.environ_map.get("TMPDIR");
         env.time_zone = init.environ_map.get("TZ");
         env.environ = init.environ_map;
-        env.argv = args[3..];
+        env.argv = args[file_index + 1 ..];
+        env.lib_paths = lib_paths.items;
+        env.script_path = file_path;
+        env.data_offset = loader.dataOffsetOf(source, root);
+        loader.install(&env);
 
         // The `EXIT` trap runs however the script ends, before an uncaught
         // exception is reported (as in Ruby).

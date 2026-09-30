@@ -10,6 +10,9 @@ pub const ast = @import("ast");
 /// Prism-to-Fola AST translator.
 pub const translator = @import("compiler/translator.zig");
 
+/// Source parsing for `require`/`load` and `__END__` detection for `DATA`.
+pub const loader = @import("compiler/loader.zig");
+
 /// Runtime value system for the tree-walking interpreter.
 pub const value = @import("value");
 
@@ -1104,6 +1107,7 @@ fn evalPrinted(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const
 
     var environment = env.Environment.init(arena, null);
     defer environment.deinit();
+    loader.install(&environment);
     var w: std.Io.Writer = .fixed(buf);
     _ = try eval.eval(fola_ast, &environment, arena, &w);
     return w.buffered();
@@ -1125,6 +1129,7 @@ fn evalExpectError(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []c
     try std.testing.expect(!trans.hasErrors());
 
     var environment = env.Environment.init(arena, null);
+    loader.install(&environment);
     var w: std.Io.Writer = .fixed(buf);
     try std.testing.expectError(expected, eval.eval(fola_ast, &environment, arena, &w));
     return environment;
@@ -3805,6 +3810,296 @@ test "e2e: require accepts the builtin file libraries and raises LoadError other
     const exc = environment.pending_exception.object;
     try std.testing.expectEqualStrings("LoadError", exc.class.name);
     try std.testing.expectEqualStrings("cannot load such file -- nokogiri", exc.ivars.get("@message").?.string);
+}
+
+//------------------------------------------------------------------------------
+// Loading code: require, load, $LOAD_PATH, $LOADED_FEATURES, DATA
+//
+// Each test writes the files it loads into a fresh temp dir from the script
+// itself (`File.write`), then puts that dir on `$LOAD_PATH`.
+//------------------------------------------------------------------------------
+
+test "acceptance: require \"json\" finds and loads the JSON module from the load path" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\File.write(File.join(dir, "json.fola"), "module JSON\n  def self.generate(n)\n    \"[\" + n.to_s + \"]\"\n  end\nend\nputs \"loaded\"\n")
+        \\$LOAD_PATH.unshift(dir)
+        \\puts require("json")
+        \\puts JSON.generate(1)
+        \\puts require("json")
+        \\puts $LOADED_FEATURES.length
+        \\puts $LOADED_FEATURES[0] == File.realpath(File.join(dir, "json.fola"))
+        \\
+    );
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("loaded\ntrue\n[1]\nfalse\n1\ntrue\n", try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: require resolves .fola then .rb, explicit extensions, subdirectories, and ./ paths" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\Dir.mkdir(File.join(dir, "lib"))
+        \\Dir.mkdir(File.join(dir, "lib/util"))
+        \\File.write(File.join(dir, "lib/both.fola"), "puts \"both.fola\"\n")
+        \\File.write(File.join(dir, "lib/both.rb"), "puts \"both.rb\"\n")
+        \\File.write(File.join(dir, "lib/plain.rb"), "puts \"plain.rb\"\n")
+        \\File.write(File.join(dir, "lib/util/deep.fola"), "puts \"deep\"\n")
+        \\File.write(File.join(dir, "local.fola"), "puts \"local\"\n")
+        \\$: << File.join(dir, "lib")
+        \\require "both"
+        \\require "both.rb"
+        \\require "plain"
+        \\puts require("plain.rb")
+        \\require "util/deep"
+        \\Dir.chdir(dir) do
+        \\  require "./local"
+        \\  puts require("./local.fola")
+        \\end
+        \\puts $LOADED_FEATURES.length
+        \\
+    );
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "both.fola\nboth.rb\nplain.rb\nfalse\ndeep\nlocal\nfalse\n5\n",
+        try evalPrinted(gpa, arena, source, &buf),
+    );
+}
+
+test "e2e: a required file shares its methods and classes but not its locals" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\File.write(File.join(dir, "shapes.fola"), "require \"sizes\"\nclass Square\n  def initialize(n)\n    @n = n\n  end\n  def area\n    square(@n)\n  end\nend\ndef square(n)\n  times(n, n)\nend\nsecret = 1\nputs Square.new(2).area\n")
+        \\File.write(File.join(dir, "sizes.fola"), "class Limit\n  def self.value\n    10\n  end\nend\ndef times(a, b)\n  a * b\nend\n")
+        \\$LOAD_PATH << dir
+        \\secret = "main"
+        \\require "shapes"
+        \\puts Square.new(3).area
+        \\puts Limit.value
+        \\puts secret
+        \\puts $LOADED_FEATURES.length
+        \\
+    );
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("4\n9\n10\nmain\n2\n", try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: load runs a file every time, searching $LOAD_PATH then the current directory" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\Dir.mkdir(File.join(dir, "lib"))
+        \\File.write(File.join(dir, "lib/tick.rb"), "puts \"tick\"\n")
+        \\File.write(File.join(dir, "here.fola"), "puts \"here\"\n")
+        \\$LOAD_PATH << File.join(dir, "lib")
+        \\puts load("tick.rb")
+        \\load "tick.rb"
+        \\load File.join(dir, "here.fola")
+        \\Dir.chdir(dir) { load "here.fola" }
+        \\puts $LOADED_FEATURES.length
+        \\
+    );
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("tick\ntrue\ntick\nhere\nhere\n0\n", try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: a user-defined load method takes precedence over Kernel#load" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\class Config
+        \\  def load(name)
+        \\    "config " + name
+        \\  end
+        \\  def run
+        \\    load("app")
+        \\  end
+        \\end
+        \\puts Config.new.run
+        \\def load(x)
+        \\  "top " + x
+        \\end
+        \\puts load("y")
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("config app\ntop y\n", try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: require and load raise LoadError for a missing file" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var buf: [64]u8 = undefined;
+    const cases = [_]struct { source: []const u8, message: []const u8 }{
+        .{ .source = "require \"no/such/lib\"\n", .message = "cannot load such file -- no/such/lib" },
+        .{ .source = "require \"./nope\"\n", .message = "cannot load such file -- ./nope" },
+        .{ .source = "load \"nope.rb\"\n", .message = "cannot load such file -- nope.rb" },
+    };
+    for (cases) |case| {
+        var environment = try evalExpectError(gpa, arena, case.source, &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings("LoadError", exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
+    }
+}
+
+test "e2e: requiring a file with a syntax error raises SyntaxError and leaves it unrecorded" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    var buf: [64]u8 = undefined;
+
+    const broken = try tmp.script(arena,
+        \\File.write(File.join(dir, "broken.fola"), "puts 1\ndef (\n")
+        \\$LOAD_PATH << dir
+        \\require "broken"
+        \\
+    );
+    var environment = try evalExpectError(gpa, arena, broken, &buf, error.RaisedException);
+    defer environment.deinit();
+    const exc = environment.pending_exception.object;
+    try std.testing.expectEqualStrings("SyntaxError", exc.class.name);
+    const message = exc.ivars.get("@message").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, message, "broken.fola:2: ") != null);
+    // Not recorded, so a later `require` tries the file again.
+    try std.testing.expectEqual(@as(usize, 0), environment.loaded_features.?.items.len);
+}
+
+test "e2e: $LOAD_PATH starts from the embedder's lib paths and $: / $-I alias it" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\p $LOAD_PATH
+        \\$: << "c"
+        \\$-I.unshift("z")
+        \\p $LOAD_PATH
+        \\p $LOADED_FEATURES == $"
+        \\p $0
+        \\
+    ;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(arena, null);
+    defer environment.deinit();
+    environment.lib_paths = &.{ "a", "b" };
+    environment.script_path = "main.fola";
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    _ = try eval.eval(fola_ast, &environment, arena, &w);
+    try std.testing.expectEqualStrings(
+        "[\"a\", \"b\"]\n[\"z\", \"a\", \"b\", \"c\"]\ntrue\n\"main.fola\"\n",
+        w.buffered(),
+    );
+}
+
+test "e2e: require records builtin libraries in $LOADED_FEATURES once" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nfalse\nfalse\n[\"time.rb\"]\n",
+        try evalPrinted(gpa, arena, "puts require(\"time\")\nputs require(\"time\")\nputs require(\"time.rb\")\np $LOADED_FEATURES\n", &buf),
+    );
+}
+
+/// Run the script file at `path` the way `fola run` does: with `$0` set and
+/// `DATA` reading whatever follows its `__END__` line.
+fn evalScriptFile(gpa: std.mem.Allocator, arena: std.mem.Allocator, path: []const u8, buf: []u8) ![]const u8 {
+    const source = try file.readFile(file.defaultIo(), arena, path);
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
+    defer trans.deinit();
+    const fola_ast = translator.translate(&trans, root);
+    try std.testing.expect(!trans.hasErrors());
+
+    var environment = env.Environment.init(arena, null);
+    defer environment.deinit();
+    loader.install(&environment);
+    environment.script_path = path;
+    environment.data_offset = loader.dataOffsetOf(source, root);
+    var w: std.Io.Writer = .fixed(buf);
+    _ = try eval.eval(fola_ast, &environment, arena, &w);
+    return w.buffered();
+}
+
+test "acceptance: DATA reads the main script's text after __END__" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const io = file.defaultIo();
+    var buf: [128]u8 = undefined;
+
+    const with_data = try file.join(arena, &.{ tmp_path, "data.fola" });
+    _ = try file.writeFile(io, with_data,
+        \\print DATA.gets
+        \\DATA.each_line { |line| print line.upcase }
+        \\puts DATA.eof?
+        \\puts DATA.rewind
+        \\print DATA.gets
+        \\__END__
+        \\first
+        \\second
+        \\third
+        \\
+    , false);
+    try std.testing.expectEqualStrings(
+        "first\nSECOND\nTHIRD\ntrue\n0\nprint DATA.gets\n",
+        try evalScriptFile(gpa, arena, with_data, &buf),
+    );
+
+    // A required file's own `__END__` doesn't define `DATA`.
+    const main_path = try file.join(arena, &.{ tmp_path, "main.fola" });
+    const lib_path = try file.join(arena, &.{ tmp_path, "lib.fola" });
+    _ = try file.writeFile(io, lib_path, "puts \"lib\"\n__END__\nignored\n", false);
+    _ = try file.writeFile(io, main_path, try std.fmt.allocPrint(arena, "require \"{s}\"\nputs DATA\n", .{try file.realPath(io, arena, lib_path)}), false);
+    const no_data = evalScriptFile(gpa, arena, main_path, &buf);
+    try std.testing.expectError(error.UndefinedConstant, no_data);
 }
 
 //------------------------------------------------------------------------------

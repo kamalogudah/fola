@@ -221,6 +221,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forked block, but not on `exit!`. Reserved signals (`SEGV`, `BUS`, `ILL`,
   `FPE`, `VTALRM`) raise `ArgumentError`, and `KILL`/`STOP`
   `Errno::EINVAL`
+- Loading code (see `src/compiler/loader.zig`): `Kernel#require(feature)`
+  loads a file once, searching each `$LOAD_PATH` directory for `feature`
+  as given with a `.fola`/`.rb` extension, else with `.fola` then `.rb`
+  appended (an absolute, `./`, `../`, or `~` path is used directly). It
+  returns `false` once `$LOADED_FEATURES` holds the file's real path, and
+  records builtin libraries (`time`, `socket`, ...) as `"time.rb"`.
+  `Kernel#load(path)` runs a file every time, searching `$LOAD_PATH` and
+  then the current directory (a user-defined `load` method wins). A loaded
+  file's methods and classes join the program's; its locals don't. A
+  missing file raises `LoadError`, and a parse error or unsupported
+  construct raises `SyntaxError` (`path:line: message`)
+- `$LOAD_PATH` (`$:`, `$-I`), seeded by `fola run -I dir` (repeatable, also
+  `-Idir`) and then the colon-separated `$FOLALIB`; `$LOADED_FEATURES`
+  (`$"`); `$0`/`$PROGRAM_NAME`
+- `DATA`: the main script opened as a `File` positioned just past its
+  `__END__` line (undefined without one, and for required files)
 - `ENV`, from the process environment: `[]`, `[]=`/`store` (`nil`
   unsets), `fetch`, `key?`/`has_key?`/`include?`/`member?`, `delete`,
   `update`/`merge!`, `to_h`, and the other Hash methods; spawned children
