@@ -91,6 +91,7 @@ pub fn main(init: std.process.Init) !void {
         defer env.deinit();
         env.io = io;
         env.home_dir = init.environ_map.get("HOME");
+        env.tmp_dir = init.environ_map.get("TMPDIR");
 
         _ = eval_mod.eval(fola_ast, &env, gpa, stdout) catch |err| {
             try stdout.flush();

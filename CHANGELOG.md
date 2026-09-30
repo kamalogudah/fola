@@ -49,6 +49,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - I/O failures raise Ruby-style exceptions: `Errno::ENOENT`,
   `Errno::EACCES`, ... for filesystem errors, and `IOError` for a closed
   stream or the wrong access mode
+- `Dir` class: `pwd`/`getwd`, `chdir` (restoring the old directory after
+  a block), `home`, `tmpdir`, `entries`, `children`, `each_child`,
+  `foreach`, `glob`/`[]` (`*`, `?`, `[a-z]`, `{a,b}`, recursive `**/`, a
+  trailing `/` for directories only, and `File::FNM_DOTMATCH`), `mkdir`,
+  `rmdir`/`delete`/`unlink`, `exist?`, `empty?`, and `mktmpdir` (which
+  removes the directory after a block) (see `src/vm/dir.zig`)
+- `FileTest` module: `exist?`, `file?`, `directory?`, `symlink?`,
+  `readable?`, `writable?`, `executable?`, `zero?`, `empty?`, `size`,
+  `size?`
+- `FileUtils` module: `pwd`, `cd`, `mkdir`, `mkdir_p`/`makedirs`/`mkpath`,
+  `rmdir`, `rm`/`remove`, `rm_f`, `rm_r`, `rm_rf`/`rmtree`, `touch`,
+  `cp`/`copy`, `cp_r`, `mv`/`move`, `ln`/`link`, `ln_s`/`symlink`, `ln_sf`,
+  `copy_file`, and `compare_file`/`identical?`/`cmp`. Each takes one path or
+  an array of paths, and an optional trailing `{force: true}`/`{mode: 0700}`
+  options hash
+- `Pathname` class (and `Kernel#Pathname`): `+`/`/`/`join`, `==`,
+  `absolute?`, `relative?`, `root?`, `basename`, `dirname`, `parent`,
+  `extname`, `split`, `cleanpath`, `sub_ext`, `each_filename`,
+  `expand_path`, `realpath`, `children`, `entries`, `glob`, `mkpath`,
+  `rmtree`, plus `File`'s queries and I/O (`exist?`, `read`, `write`,
+  `each_line`, `open`, `stat`, ...) on its path. `File`, `Dir`, and
+  `FileUtils` accept a `Pathname` anywhere they take a path
+- `Tempfile` class: `new(basename = "", tmpdir = Dir.tmpdir)` (a prefix or
+  a `[prefix, suffix]` pair) opens a fresh `0600` file for reading and
+  writing, with every `File` instance method plus `unlink`/`delete`,
+  `close(unlink_now)`, `close!`, `open`, and `length`; `Tempfile.open`
+  closes it after a block and `Tempfile.create` deletes it
+- `require` of `"fileutils"`, `"pathname"`, `"tempfile"`, and `"tmpdir"`
+  (all builtin, so a no-op returning `true`); any other feature raises
+  `LoadError`
 
 ### Changed
 - Renamed MethodCallNode to CallNode

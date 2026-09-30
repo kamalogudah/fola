@@ -24,6 +24,7 @@ const hash = @import("hash.zig");
 const string = @import("string.zig");
 const kernel = @import("kernel.zig");
 const file = @import("file.zig");
+const dirs = @import("dir.zig");
 const env_mod = @import("env.zig");
 
 const Value = value.Value;
@@ -154,6 +155,10 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
     const left = try eval(n.left, env, allocator, writer);
     const right = try eval(n.right, env, allocator, writer);
 
+    if (left == .object and isBuiltinClass(env, left.object.class, "Pathname")) {
+        if (try evalPathnameBinary(n.op, left.object, right, env, allocator)) |result| return result;
+    }
+
     return switch (n.op) {
         .add => left.add(right, allocator) catch |err| mapOpError(err),
         .sub => left.sub(right, allocator) catch |err| mapOpError(err),
@@ -184,7 +189,7 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
                 break :blk left;
             }
             // `file << obj` writes `obj.to_s` and evaluates to the file.
-            if (left == .object and isBuiltinClass(env, left.object.class, "File")) {
+            if (left == .object and isFileObject(env, left.object)) {
                 try fileWrite(left.object, try valueToS(right, allocator), env, allocator);
                 break :blk left;
             }
@@ -474,6 +479,12 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
     if (std.mem.eql(u8, m, "catch")) return try evalCatch(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "throw")) return try evalThrow(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "binding")) return try evalKernelBinding(env, allocator);
+    if (std.mem.eql(u8, m, "require")) return try evalRequire(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "Pathname")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        return try pathnameFromArgs(args, env, allocator);
+    }
     return null;
 }
 
@@ -1046,12 +1057,23 @@ fn expectInteger(val: Value) EvalError!i64 {
     };
 }
 
-/// A path argument: a `String`, or an open `File` (its `path`, like Ruby's
-/// `to_path` conversion).
+/// Whether `object` is an open-file object: a `File` or a `Tempfile`.
+fn isFileObject(env: *Environment, object: *value.Object) bool {
+    return isBuiltinClass(env, object.class, "File") or isBuiltinClass(env, object.class, "Tempfile");
+}
+
+/// A path argument: a `String`, a `Pathname`, or an open `File`/`Tempfile`
+/// (its `path`, like Ruby's `to_path` conversion).
 fn filePathArg(val: Value, env: *Environment) EvalError![]const u8 {
     return switch (val) {
         .string => |s| s,
-        .object => |o| if (isBuiltinClass(env, o.class, "File")) (try specialGet(o, "path")).string else error.TypeMismatch,
+        .object => |o| if (isFileObject(env, o) or isBuiltinClass(env, o.class, "Pathname"))
+            switch (try specialGet(o, "path")) {
+                .string => |s| s,
+                else => error.TypeMismatch,
+            }
+        else
+            error.TypeMismatch,
         else => error.TypeMismatch,
     };
 }
@@ -1131,6 +1153,13 @@ fn openFileObject(env: *Environment, allocator: std.mem.Allocator, path: []const
     const parsed = file.parseMode(mode) catch return raiseNamed(env, allocator, "ArgumentError", "invalid access mode", mode);
     const handle = file.open(fileIo(env), path, parsed) catch |err| return fileError(env, allocator, err, path);
     const object = try specialObject(env.root(), allocator, "File");
+    try setFileObjectHandle(object, allocator, path, handle, parsed);
+    return object;
+}
+
+/// Point the open-file object `object` (a `File` or `Tempfile`) at a newly
+/// opened `handle`, positioned at the start.
+fn setFileObjectHandle(object: *value.Object, allocator: std.mem.Allocator, path: []const u8, handle: std.Io.File, parsed: file.OpenMode) EvalError!void {
     try specialIvar(object, allocator, "path", .{ .string = path });
     try specialIvar(object, allocator, "fd", .{ .integer = handle.handle });
     try specialIvar(object, allocator, "pos", .{ .integer = 0 });
@@ -1138,7 +1167,6 @@ fn openFileObject(env: *Environment, allocator: std.mem.Allocator, path: []const
     try specialIvar(object, allocator, "writable", .{ .boolean = parsed.write });
     try specialIvar(object, allocator, "append", .{ .boolean = parsed.append });
     try specialIvar(object, allocator, "closed", .{ .boolean = false });
-    return object;
 }
 
 /// Write `bytes` at the file's position (or its end, in append mode) and
@@ -1213,6 +1241,7 @@ const FileClassMethod = enum {
     Separator,
     ALT_SEPARATOR,
     PATH_SEPARATOR,
+    FNM_DOTMATCH,
 };
 
 /// Dispatch a `File` class method (`File.read`, `File.exist?`, ...). Returns
@@ -1222,12 +1251,19 @@ fn evalFileClassCall(n: *ast.CallNode, block: ?*value.Closure, env: *Environment
     const method = std.meta.stringToEnum(FileClassMethod, n.method) orelse return null;
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
+    return try fileClassCall(method, args, block, env, allocator, writer);
+}
+
+/// `File` class method `method` on already-evaluated `args` (shared with
+/// `FileTest` and `Pathname`, which delegate here).
+fn fileClassCall(method: FileClassMethod, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const io = fileIo(env);
 
     switch (method) {
-        .SEPARATOR, .Separator, .ALT_SEPARATOR, .PATH_SEPARATOR => {
+        .SEPARATOR, .Separator, .ALT_SEPARATOR, .PATH_SEPARATOR, .FNM_DOTMATCH => {
             try expectArity(args, 0, 0);
             return switch (method) {
+                .FNM_DOTMATCH => .{ .integer = fnm_dotmatch },
                 .ALT_SEPARATOR => .{ .nil = {} },
                 .PATH_SEPARATOR => .{ .string = file.path_separator },
                 else => .{ .string = file.separator },
@@ -1680,13 +1716,796 @@ fn evalFileStatCall(object: *value.Object, n: *ast.CallNode) EvalError!?Value {
     };
 }
 
-/// Dispatch a method on a `File` or `File::Stat` object; `null` for any
-/// other object or method name.
+/// Dispatch a method on a `File`, `File::Stat`, `Tempfile`, or `Pathname`
+/// object; `null` for any other object or method name.
 fn evalFileLikeObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     if (isBuiltinClass(env, object.class, "File")) return evalFileObjectCall(object, n, block, env, allocator, writer);
     if (isBuiltinClass(env, object.class, "File::Stat")) return evalFileStatCall(object, n);
+    if (isBuiltinClass(env, object.class, "Tempfile")) return evalTempfileCall(object, n, block, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Pathname")) return evalPathnameCall(object, n, block, env, allocator, writer);
     return null;
 }
+
+//------------------------------------------------------------------------------
+// Dir, FileTest, FileUtils, Pathname, and Tempfile
+//
+// More lazily-created builtin pseudo-classes alongside `File` (see
+// `getBuiltinClass`): `Dir` and the `FileTest`/`FileUtils` modules only
+// have class methods; a `Pathname` is a special object holding its `path`
+// string; a `Tempfile` is an open-file object with the same ivars as a
+// `File` (so it shares `evalFileObjectCall`) that can also delete itself.
+// Globbing and tree operations live in `dir.zig`.
+//------------------------------------------------------------------------------
+
+/// `File::FNM_DOTMATCH`, the one `Dir.glob` flag honored: let wildcards
+/// match hidden (dot) files.
+const fnm_dotmatch: i64 = 4;
+
+/// Dispatch a class method on one of the builtin file-system classes
+/// (`File`, `Dir`, `FileTest`, `FileUtils`, `Pathname`, `Tempfile`); `null`
+/// for any other class or method name.
+fn evalFileLikeClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (isBuiltinClass(env, class_obj, "File")) return evalFileClassCall(n, block, env, allocator, writer);
+    if (isBuiltinClass(env, class_obj, "Dir")) return evalDirClassCall(n, block, env, allocator, writer);
+    if (isBuiltinClass(env, class_obj, "FileTest")) return evalFileTestCall(n, env, allocator, writer);
+    if (isBuiltinClass(env, class_obj, "FileUtils")) return evalFileUtilsCall(n, block, env, allocator, writer);
+    if (isBuiltinClass(env, class_obj, "Pathname")) return evalPathnameClassCall(n, block, env, allocator, writer);
+    if (isBuiltinClass(env, class_obj, "Tempfile")) return evalTempfileClassCall(n, block, env, allocator, writer);
+    return null;
+}
+
+fn stringArrayValue(allocator: std.mem.Allocator, items: []const []const u8) EvalError!Value {
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    for (items) |item| list.append(allocator, .{ .string = item }) catch return error.OutOfMemory;
+    return .{ .array = list };
+}
+
+fn currentDirPath(env: *Environment, allocator: std.mem.Allocator) EvalError![]const u8 {
+    return file.currentPath(fileIo(env), allocator) catch |err| fileError(env, allocator, err, ".");
+}
+
+/// `Dir.tmpdir`: `$TMPDIR` when the embedder provided it, else `/tmp`.
+fn tmpDir(env: *Environment) []const u8 {
+    return env.root().tmp_dir orelse "/tmp";
+}
+
+fn homeDir(env: *Environment, allocator: std.mem.Allocator) EvalError![]const u8 {
+    return env.root().home_dir orelse raiseNamed(env, allocator, "ArgumentError", "couldn't find HOME environment", null);
+}
+
+/// A permission-bits argument (`0755`).
+fn modeArg(val: Value) EvalError!u32 {
+    const mode = try expectInteger(val);
+    if (mode < 0 or mode > 0o7777) return error.ArgumentError;
+    return @intCast(mode);
+}
+
+/// The `(prefix, suffix)` of a temporary name from `Tempfile.new`'s or
+/// `Dir.mktmpdir`'s first argument: `nil` (use `default_prefix`), a prefix
+/// string, or a `[prefix, suffix]` array.
+fn tempNameParts(val: Value, default_prefix: []const u8) EvalError!struct { []const u8, []const u8 } {
+    return switch (val) {
+        .nil => .{ default_prefix, "" },
+        .string => |s| .{ s, "" },
+        .array => |list| blk: {
+            if (list.items.len != 2 or list.items[0] != .string or list.items[1] != .string) return error.ArgumentError;
+            break :blk .{ list.items[0].string, list.items[1].string };
+        },
+        else => error.TypeMismatch,
+    };
+}
+
+/// Change directory to `path`. With a block, run it there (passing `path`)
+/// and change back afterward however it exits, returning its value
+/// (`Dir.chdir`/`FileUtils.cd`); without one, return `0`.
+fn chdirCall(path: []const u8, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const io = fileIo(env);
+    const b = block orelse {
+        dirs.changeDir(io, path) catch |err| return fileError(env, allocator, err, path);
+        return .{ .integer = 0 };
+    };
+    const saved = try currentDirPath(env, allocator);
+    dirs.changeDir(io, path) catch |err| return fileError(env, allocator, err, path);
+    defer dirs.changeDir(io, saved) catch {};
+    return invokeClosureValues(b, &.{.{ .string = path }}, allocator, writer);
+}
+
+/// Append the paths matching the glob `pattern` (a string, a `Pathname`, or
+/// an array of either) to `list`.
+fn appendGlobMatches(list: *value.Array, pattern: Value, options: dirs.MatchOptions, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if (pattern == .array) {
+        for (pattern.array.items) |item| try appendGlobMatches(list, item, options, env, allocator);
+        return;
+    }
+    const text = try filePathArg(pattern, env);
+    const matches = dirs.glob(fileIo(env), allocator, text, options) catch |err| return fileError(env, allocator, err, text);
+    for (matches) |match| list.append(allocator, .{ .string = match }) catch return error.OutOfMemory;
+}
+
+fn globOptions(flags: ?Value) EvalError!dirs.MatchOptions {
+    const f = flags orelse return .{};
+    return .{ .dotmatch = (try expectInteger(f)) & fnm_dotmatch != 0 };
+}
+
+const DirClassMethod = enum {
+    pwd,
+    getwd,
+    chdir,
+    home,
+    tmpdir,
+    entries,
+    children,
+    each_child,
+    foreach,
+    glob,
+    @"[]",
+    mkdir,
+    rmdir,
+    delete,
+    unlink,
+    @"exist?",
+    @"empty?",
+    mktmpdir,
+};
+
+/// Dispatch a `Dir` class method; `null` for any other name.
+fn evalDirClassCall(n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(DirClassMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const io = fileIo(env);
+
+    switch (method) {
+        .pwd, .getwd => {
+            try expectArity(args, 0, 0);
+            return .{ .string = try currentDirPath(env, allocator) };
+        },
+        .home => {
+            try expectArity(args, 0, 0);
+            return .{ .string = try homeDir(env, allocator) };
+        },
+        .tmpdir => {
+            try expectArity(args, 0, 0);
+            return .{ .string = tmpDir(env) };
+        },
+        .chdir => {
+            try expectArity(args, 0, 1);
+            const path = if (args.len == 1) try filePathArg(args[0], env) else try homeDir(env, allocator);
+            return try chdirCall(path, block, env, allocator, writer);
+        },
+        .entries, .children, .each_child, .foreach => {
+            try expectArity(args, 1, 1);
+            const path = try filePathArg(args[0], env);
+            // `entries`/`foreach` include `.` and `..`; `children`/`each_child` don't.
+            const with_dots = method == .entries or method == .foreach;
+            const names = (if (with_dots) dirs.entries(io, allocator, path) else dirs.children(io, allocator, path)) catch |err|
+                return fileError(env, allocator, err, path);
+            if (method == .entries or method == .children) return try stringArrayValue(allocator, names);
+            const b = block orelse return error.NoBlockGiven;
+            for (names) |name| _ = try invokeClosureValues(b, &.{.{ .string = name }}, allocator, writer);
+            return .{ .nil = {} };
+        },
+        .glob, .@"[]" => {
+            try expectArity(args, 1, if (method == .glob) 2 else null);
+            // `Dir.glob(pattern, flags)` takes one pattern (or array);
+            // `Dir[*patterns]` takes any number.
+            const patterns = if (method == .glob) args[0..1] else args;
+            const options = try globOptions(if (method == .glob and args.len == 2) args[1] else null);
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for (patterns) |pattern| try appendGlobMatches(list, pattern, options, env, allocator);
+            const b = (if (method == .glob) block else null) orelse return .{ .array = list };
+            for (list.items) |path| _ = try invokeClosureValues(b, &.{path}, allocator, writer);
+            return .{ .nil = {} };
+        },
+        .mkdir => {
+            try expectArity(args, 1, 2);
+            const path = try filePathArg(args[0], env);
+            const mode: ?u32 = if (args.len == 2) try modeArg(args[1]) else null;
+            dirs.makeDir(io, path, mode) catch |err| return fileError(env, allocator, err, path);
+            return .{ .integer = 0 };
+        },
+        .rmdir, .delete, .unlink => {
+            try expectArity(args, 1, 1);
+            const path = try filePathArg(args[0], env);
+            dirs.removeDir(io, path) catch |err| return fileError(env, allocator, err, path);
+            return .{ .integer = 0 };
+        },
+        .@"exist?" => {
+            try expectArity(args, 1, 1);
+            return .{ .boolean = file.kindOf(io, try filePathArg(args[0], env), true) == .directory };
+        },
+        .@"empty?" => {
+            try expectArity(args, 1, 1);
+            return .{ .boolean = dirs.isEmpty(io, try filePathArg(args[0], env)) catch false };
+        },
+        .mktmpdir => {
+            try expectArity(args, 0, 2);
+            const prefix, const suffix = try tempNameParts(if (args.len >= 1) args[0] else .{ .nil = {} }, "d");
+            const parent = if (args.len == 2 and args[1] != .nil) try filePathArg(args[1], env) else tmpDir(env);
+            const path = dirs.createTempDir(io, allocator, parent, prefix, suffix) catch |err| return fileError(env, allocator, err, parent);
+            // With a block, the directory and everything in it is removed
+            // once the block finishes.
+            const b = block orelse return .{ .string = path };
+            defer dirs.removeTree(io, path) catch {};
+            return try invokeClosureValues(b, &.{.{ .string = path }}, allocator, writer);
+        },
+    }
+}
+
+const FileTestMethod = enum {
+    @"exist?",
+    @"file?",
+    @"directory?",
+    @"symlink?",
+    @"readable?",
+    @"writable?",
+    @"executable?",
+    @"zero?",
+    @"empty?",
+    size,
+    @"size?",
+};
+
+/// Dispatch a `FileTest` module function: each is the `File` class method
+/// of the same name.
+fn evalFileTestCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(FileTestMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const file_method = std.meta.stringToEnum(FileClassMethod, @tagName(method)).?;
+    return try fileClassCall(file_method, args, null, env, allocator, writer);
+}
+
+const FileUtilsMethod = enum {
+    pwd,
+    cd,
+    chdir,
+    mkdir,
+    mkdir_p,
+    makedirs,
+    mkpath,
+    rmdir,
+    rm,
+    remove,
+    rm_f,
+    safe_unlink,
+    rm_r,
+    rm_rf,
+    rmtree,
+    remove_dir,
+    remove_entry,
+    touch,
+    cp,
+    copy,
+    cp_r,
+    mv,
+    move,
+    ln,
+    link,
+    ln_s,
+    symlink,
+    ln_sf,
+    copy_file,
+    compare_file,
+    @"identical?",
+    cmp,
+};
+
+/// The options hash some `FileUtils` methods take last (`{force: true}`,
+/// `{mode: 0700}`); other keys (`verbose:`, `noop:`, ...) are ignored.
+const FileUtilsOptions = struct {
+    force: bool = false,
+    mode: ?u32 = null,
+};
+
+/// Split a trailing options hash off `args`.
+fn fileUtilsOptions(args: []const Value, allocator: std.mem.Allocator) EvalError!struct { []const Value, FileUtilsOptions } {
+    if (args.len == 0 or args[args.len - 1] != .hash) return .{ args, .{} };
+    const table = args[args.len - 1].hash;
+    var options: FileUtilsOptions = .{};
+    if (hash.get(table, allocator, .{ .symbol = "force" }) catch return error.OutOfMemory) |force| options.force = force.isTruthy();
+    if (hash.get(table, allocator, .{ .symbol = "mode" }) catch return error.OutOfMemory) |mode| options.mode = try modeArg(mode);
+    return .{ args[0 .. args.len - 1], options };
+}
+
+/// A `FileUtils` path-list argument: one path, or an array of them.
+fn pathListArg(val: Value, env: *Environment, allocator: std.mem.Allocator) EvalError![]const []const u8 {
+    const items: []const Value = if (val == .array) val.array.items else &.{val};
+    const paths = allocator.alloc([]const u8, items.len) catch return error.OutOfMemory;
+    for (items, paths) |item, *path| path.* = try filePathArg(item, env);
+    return paths;
+}
+
+/// Where `source` lands when copied, moved, or linked to `dest`: inside
+/// `dest` when that's an existing directory, otherwise `dest` itself.
+fn destinationFor(io: std.Io, allocator: std.mem.Allocator, source: []const u8, dest: []const u8) EvalError![]const u8 {
+    if (file.kindOf(io, dest, true) != .directory) return dest;
+    return file.join(allocator, &.{ dest, file.basename(source, null) }) catch error.OutOfMemory;
+}
+
+/// Dispatch a `FileUtils` module function; `null` for any other name.
+fn evalFileUtilsCall(n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(FileUtilsMethod, n.method) orelse return null;
+    const all_args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(all_args);
+    const args, const options = try fileUtilsOptions(all_args, allocator);
+    const io = fileIo(env);
+
+    switch (method) {
+        .pwd => {
+            try expectArity(args, 0, 0);
+            return .{ .string = try currentDirPath(env, allocator) };
+        },
+        .cd, .chdir => {
+            try expectArity(args, 1, 1);
+            return try chdirCall(try filePathArg(args[0], env), block, env, allocator, writer);
+        },
+        .mkdir, .mkdir_p, .makedirs, .mkpath, .rmdir, .rm, .remove, .rm_f, .safe_unlink, .rm_r, .rm_rf, .rmtree, .remove_dir, .remove_entry, .touch => {
+            try expectArity(args, 1, 1);
+            const paths = try pathListArg(args[0], env, allocator);
+            // `force` ignores every failure, including a missing path.
+            const force = options.force or switch (method) {
+                .rm_f, .safe_unlink, .rm_rf, .rmtree => true,
+                else => false,
+            };
+            for (paths) |path| {
+                const result = switch (method) {
+                    .mkdir => dirs.makeDir(io, path, options.mode),
+                    .mkdir_p, .makedirs, .mkpath => dirs.makePath(io, path),
+                    .rmdir => dirs.removeDir(io, path),
+                    .rm, .remove, .rm_f, .safe_unlink => file.delete(io, path),
+                    .touch => dirs.touch(io, path),
+                    else => dirs.removeTreeExisting(io, path),
+                };
+                result catch |err| {
+                    if (force and err != error.OutOfMemory) continue;
+                    return fileError(env, allocator, err, path);
+                };
+            }
+            return try stringArrayValue(allocator, paths);
+        },
+        .cp, .copy, .cp_r, .mv, .move, .ln, .link, .ln_s, .symlink, .ln_sf => {
+            try expectArity(args, 2, 2);
+            const sources = try pathListArg(args[0], env, allocator);
+            const dest = try filePathArg(args[1], env);
+            if (sources.len > 1 and file.kindOf(io, dest, true) != .directory) {
+                return raiseNamed(env, allocator, "Errno::ENOTDIR", "Not a directory", dest);
+            }
+            for (sources) |source| {
+                const target = try destinationFor(io, allocator, source, dest);
+                const result = switch (method) {
+                    .cp, .copy => dirs.copyFile(io, source, target),
+                    .cp_r => dirs.copyTree(io, allocator, source, target),
+                    .mv, .move => dirs.move(io, allocator, source, target),
+                    .ln, .link => file.link(io, source, target),
+                    else => dirs.symlink(io, source, target, options.force or method == .ln_sf),
+                };
+                result catch |err| return fileError(env, allocator, err, source);
+            }
+            return .{ .nil = {} };
+        },
+        .copy_file => {
+            try expectArity(args, 2, 2);
+            const source = try filePathArg(args[0], env);
+            dirs.copyFile(io, source, try filePathArg(args[1], env)) catch |err| return fileError(env, allocator, err, source);
+            return .{ .nil = {} };
+        },
+        .compare_file, .@"identical?", .cmp => {
+            try expectArity(args, 2, 2);
+            const a = try filePathArg(args[0], env);
+            const b = try filePathArg(args[1], env);
+            return .{ .boolean = dirs.sameContents(io, allocator, a, b) catch |err| return fileError(env, allocator, err, a) };
+        },
+    }
+}
+
+/// A new `Pathname` object for `path`.
+fn pathnameValue(env: *Environment, allocator: std.mem.Allocator, path: []const u8) EvalError!Value {
+    const object = try specialObject(env.root(), allocator, "Pathname");
+    try specialIvar(object, allocator, "path", .{ .string = path });
+    return .{ .object = object };
+}
+
+/// `Pathname.new(path)` / `Kernel#Pathname(path)`, from a `String`,
+/// `Pathname`, or open `File`.
+fn pathnameFromArgs(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    try expectArity(args, 1, 1);
+    const path = try filePathArg(args[0], env);
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return raiseNamed(env, allocator, "ArgumentError", "pathname contains null byte", null);
+    return pathnameValue(env, allocator, path);
+}
+
+/// The `path` of a builtin `Pathname` object, for printing without an
+/// `Environment` (a user-defined class's ivars carry an `@` prefix, so a
+/// user class named `Pathname` never matches).
+fn pathnamePath(object: *value.Object) ?[]const u8 {
+    if (!std.mem.eql(u8, object.class.name, "Pathname")) return null;
+    const path = object.ivars.get("path") orelse return null;
+    return if (path == .string) path.string else null;
+}
+
+fn pathnameEquals(env: *Environment, path: []const u8, other: Value) bool {
+    if (other != .object or !isBuiltinClass(env, other.object.class, "Pathname")) return false;
+    const other_path = specialGet(other.object, "path") catch return false;
+    return std.mem.eql(u8, path, other_path.string);
+}
+
+/// The binary operators a `Pathname` supports (`+`, `/`, `==`, `!=`);
+/// `null` for the rest.
+fn evalPathnameBinary(op: ast.BinOp, object: *value.Object, right: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
+    const path = (try specialGet(object, "path")).string;
+    return switch (op) {
+        .add, .div => try pathnameValue(env, allocator, file.plus(allocator, path, try filePathArg(right, env)) catch return error.OutOfMemory),
+        .eq => .{ .boolean = pathnameEquals(env, path, right) },
+        .neq => .{ .boolean = !pathnameEquals(env, path, right) },
+        else => null,
+    };
+}
+
+const PathnameClassMethod = enum { new, pwd, getwd, glob };
+
+fn evalPathnameClassCall(n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(PathnameClassMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .new => return try pathnameFromArgs(args, env, allocator),
+        .pwd, .getwd => {
+            try expectArity(args, 0, 0);
+            return try pathnameValue(env, allocator, try currentDirPath(env, allocator));
+        },
+        .glob => {
+            try expectArity(args, 1, 2);
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            try appendGlobMatches(list, args[0], try globOptions(if (args.len == 2) args[1] else null), env, allocator);
+            return try pathnameList(list, block, env, allocator, writer);
+        },
+    }
+}
+
+/// Turn a list of path strings into `Pathname`s in place. With a block,
+/// yield each one and return `nil`; otherwise return the list.
+fn pathnameList(list: *value.Array, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    for (list.items) |*item| item.* = try pathnameValue(env, allocator, item.string);
+    const b = block orelse return .{ .array = list };
+    for (list.items) |item| _ = try invokeClosureValues(b, &.{item}, allocator, writer);
+    return .{ .nil = {} };
+}
+
+const PathnameMethod = enum {
+    to_s,
+    to_path,
+    inspect,
+    @"==",
+    @"===",
+    @"eql?",
+    @"+",
+    @"/",
+    join,
+    @"absolute?",
+    @"relative?",
+    @"root?",
+    basename,
+    dirname,
+    parent,
+    extname,
+    split,
+    cleanpath,
+    sub_ext,
+    each_filename,
+    expand_path,
+    realpath,
+    readlink,
+    children,
+    entries,
+    each_child,
+    glob,
+    mkdir,
+    mkpath,
+    rmdir,
+    rmtree,
+    @"empty?",
+    // Delegated to the `File` class method of the same name, with the
+    // path as the first argument.
+    @"exist?",
+    @"file?",
+    @"directory?",
+    @"symlink?",
+    @"readable?",
+    @"writable?",
+    @"executable?",
+    @"zero?",
+    size,
+    @"size?",
+    read,
+    binread,
+    readlines,
+    write,
+    binwrite,
+    open,
+    delete,
+    unlink,
+    rename,
+    truncate,
+    stat,
+    lstat,
+    mtime,
+    atime,
+    ctime,
+    ftype,
+    // Delegated to `File` under a different name or argument order.
+    each_line,
+    chmod,
+};
+
+/// Dispatch a `Pathname` instance method; `null` for any other name, so
+/// generic object builtins (`class`, `is_a?`, ...) still apply.
+fn evalPathnameCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(PathnameMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const io = fileIo(env);
+    const path = (try specialGet(object, "path")).string;
+    const self_value: Value = .{ .object = object };
+
+    switch (method) {
+        .to_s, .to_path => {
+            try expectArity(args, 0, 0);
+            return .{ .string = path };
+        },
+        .inspect => {
+            try expectArity(args, 0, 0);
+            return .{ .string = std.fmt.allocPrint(allocator, "#<Pathname:{s}>", .{path}) catch return error.OutOfMemory };
+        },
+        .@"==", .@"===", .@"eql?" => {
+            try expectArity(args, 1, 1);
+            return .{ .boolean = pathnameEquals(env, path, args[0]) };
+        },
+        .@"+", .@"/", .join => {
+            if (method != .join) try expectArity(args, 1, 1);
+            var result = path;
+            for (args) |arg| result = file.plus(allocator, result, try filePathArg(arg, env)) catch return error.OutOfMemory;
+            return try pathnameValue(env, allocator, result);
+        },
+        .@"absolute?", .@"relative?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = file.isAbsolute(path) == (method == .@"absolute?") };
+        },
+        .@"root?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = path.len > 0 and std.mem.trimStart(u8, path, "/").len == 0 };
+        },
+        .basename => {
+            try expectArity(args, 0, 1);
+            const suffix: ?[]const u8 = if (args.len == 1) switch (args[0]) {
+                .string => |s| s,
+                else => return error.TypeMismatch,
+            } else null;
+            return try pathnameValue(env, allocator, file.basename(path, suffix));
+        },
+        .dirname => {
+            try expectArity(args, 0, 0);
+            return try pathnameValue(env, allocator, file.dirname(path));
+        },
+        .parent => {
+            try expectArity(args, 0, 0);
+            return try pathnameValue(env, allocator, file.plus(allocator, path, "..") catch return error.OutOfMemory);
+        },
+        .extname => {
+            try expectArity(args, 0, 0);
+            return .{ .string = file.extname(path) };
+        },
+        .split => {
+            try expectArity(args, 0, 0);
+            const pair = array.create(allocator) catch return error.OutOfMemory;
+            pair.append(allocator, try pathnameValue(env, allocator, file.dirname(path))) catch return error.OutOfMemory;
+            pair.append(allocator, try pathnameValue(env, allocator, file.basename(path, null))) catch return error.OutOfMemory;
+            return .{ .array = pair };
+        },
+        .cleanpath => {
+            try expectArity(args, 0, 0);
+            return try pathnameValue(env, allocator, file.cleanPath(allocator, path) catch return error.OutOfMemory);
+        },
+        .sub_ext => {
+            try expectArity(args, 1, 1);
+            const replacement = switch (args[0]) {
+                .string => |s| s,
+                else => return error.TypeMismatch,
+            };
+            const stem = path[0 .. path.len - file.extname(path).len];
+            return try pathnameValue(env, allocator, std.mem.concat(allocator, u8, &.{ stem, replacement }) catch return error.OutOfMemory);
+        },
+        .each_filename => {
+            try expectArity(args, 0, 0);
+            const b = block orelse return error.NoBlockGiven;
+            var it = std.mem.tokenizeScalar(u8, path, '/');
+            while (it.next()) |component| _ = try invokeClosureValues(b, &.{.{ .string = component }}, allocator, writer);
+            return .{ .nil = {} };
+        },
+        .children, .entries, .each_child => {
+            // `children(with_directory = true)`: with the flag, each child
+            // is joined onto this path; `entries` are bare names.
+            try expectArity(args, 0, if (method == .entries) 0 else 1);
+            const with_directory = method != .entries and (args.len == 0 or args[0].isTruthy());
+            const names = (if (method == .entries) dirs.entries(io, allocator, path) else dirs.children(io, allocator, path)) catch |err|
+                return fileError(env, allocator, err, path);
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for (names) |name| {
+                const child = if (with_directory) file.plus(allocator, path, name) catch return error.OutOfMemory else name;
+                list.append(allocator, .{ .string = child }) catch return error.OutOfMemory;
+            }
+            const result = try pathnameList(list, if (method == .each_child) block else null, env, allocator, writer);
+            return if (method == .each_child) .{ .array = list } else result;
+        },
+        .glob => {
+            try expectArity(args, 1, 2);
+            const pattern = file.plus(allocator, path, try filePathArg(args[0], env)) catch return error.OutOfMemory;
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            try appendGlobMatches(list, .{ .string = pattern }, try globOptions(if (args.len == 2) args[1] else null), env, allocator);
+            return try pathnameList(list, block, env, allocator, writer);
+        },
+        .mkdir => {
+            try expectArity(args, 0, 1);
+            const mode: ?u32 = if (args.len == 1) try modeArg(args[0]) else null;
+            dirs.makeDir(io, path, mode) catch |err| return fileError(env, allocator, err, path);
+            return .{ .integer = 0 };
+        },
+        .mkpath, .rmtree => {
+            try expectArity(args, 0, 0);
+            const result = if (method == .mkpath) dirs.makePath(io, path) else dirs.removeTree(io, path);
+            result catch |err| return fileError(env, allocator, err, path);
+            return self_value;
+        },
+        .rmdir => {
+            try expectArity(args, 0, 0);
+            dirs.removeDir(io, path) catch |err| return fileError(env, allocator, err, path);
+            return .{ .integer = 0 };
+        },
+        .@"empty?" => {
+            // An empty directory, or a zero-length file.
+            try expectArity(args, 0, 0);
+            if (file.kindOf(io, path, true) == .directory) return .{ .boolean = dirs.isEmpty(io, path) catch false };
+            return try fileClassCall(.@"empty?", &.{.{ .string = path }}, null, env, allocator, writer);
+        },
+        .expand_path, .realpath, .readlink => {
+            const file_args = std.mem.concat(allocator, Value, &.{ &.{.{ .string = path }}, args }) catch return error.OutOfMemory;
+            const file_method = std.meta.stringToEnum(FileClassMethod, @tagName(method)).?;
+            const result = try fileClassCall(file_method, file_args, null, env, allocator, writer);
+            return try pathnameValue(env, allocator, result.string);
+        },
+        .chmod => {
+            try expectArity(args, 1, 1);
+            return try fileClassCall(.chmod, &.{ args[0], .{ .string = path } }, null, env, allocator, writer);
+        },
+        else => {
+            const file_args = std.mem.concat(allocator, Value, &.{ &.{.{ .string = path }}, args }) catch return error.OutOfMemory;
+            const file_method: FileClassMethod = if (method == .each_line) .foreach else std.meta.stringToEnum(FileClassMethod, @tagName(method)).?;
+            return try fileClassCall(file_method, file_args, block, env, allocator, writer);
+        },
+    }
+}
+
+const TempfileClassMethod = enum { new, open, create };
+
+/// `Tempfile.new(basename = "", tmpdir = Dir.tmpdir)` creates and opens (for
+/// reading and writing) a fresh owner-only file; `basename` is a prefix or
+/// a `[prefix, suffix]` pair. `Tempfile.open` with a block yields it and
+/// closes it afterward; `Tempfile.create` yields a plain `File` and deletes
+/// it afterward.
+fn evalTempfileClassCall(n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(TempfileClassMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 0, 2);
+    const io = fileIo(env);
+    const prefix, const suffix = try tempNameParts(if (args.len >= 1) args[0] else .{ .nil = {} }, "");
+    const parent = if (args.len == 2 and args[1] != .nil) try filePathArg(args[1], env) else tmpDir(env);
+    const created = dirs.createTempFile(io, allocator, parent, prefix, suffix) catch |err| return fileError(env, allocator, err, parent);
+    const object = try specialObject(env.root(), allocator, if (method == .create) "File" else "Tempfile");
+    const read_write: file.OpenMode = .{ .read = true, .write = true, .append = false, .create = true, .truncate = false };
+    try setFileObjectHandle(object, allocator, created.path, created.handle, read_write);
+
+    const b = block orelse return .{ .object = object };
+    switch (method) {
+        .new => return .{ .object = object },
+        .open => {
+            defer closeFileObject(env, allocator, object) catch {};
+            return try invokeClosureValues(b, &.{.{ .object = object }}, allocator, writer);
+        },
+        .create => {
+            defer {
+                closeFileObject(env, allocator, object) catch {};
+                file.delete(io, created.path) catch {};
+            }
+            return try invokeClosureValues(b, &.{.{ .object = object }}, allocator, writer);
+        },
+    }
+}
+
+const TempfileMethod = enum { path, inspect, unlink, delete, close, @"close!", open, size, length };
+
+/// Dispatch a `Tempfile` instance method: its own (`unlink`, `close!`,
+/// `open`, ...) here, everything else as on a `File`.
+fn evalTempfileCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(TempfileMethod, n.method) orelse return evalFileObjectCall(object, n, block, env, allocator, writer);
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const io = fileIo(env);
+    const path = (try specialGet(object, "path")).string;
+    const closed = (try specialGet(object, "closed")).boolean;
+    const unlinked = if (object.ivars.get("unlinked")) |v| v.boolean else false;
+
+    switch (method) {
+        .path => {
+            // Ruby reports no path once the file has been unlinked.
+            try expectArity(args, 0, 0);
+            return if (unlinked) .{ .nil = {} } else .{ .string = path };
+        },
+        .inspect => {
+            try expectArity(args, 0, 0);
+            const suffix = if (closed) " (closed)" else "";
+            return .{ .string = std.fmt.allocPrint(allocator, "#<Tempfile:{s}{s}>", .{ path, suffix }) catch return error.OutOfMemory };
+        },
+        .unlink, .delete => {
+            try expectArity(args, 0, 0);
+            try unlinkTempfile(object, path, env, allocator);
+            return .{ .nil = {} };
+        },
+        .close, .@"close!" => {
+            // `close(true)` and `close!` also delete the file.
+            try expectArity(args, 0, if (method == .close) 1 else 0);
+            try closeFileObject(env, allocator, object);
+            if (method == .@"close!" or (args.len == 1 and args[0].isTruthy())) try unlinkTempfile(object, path, env, allocator);
+            return .{ .nil = {} };
+        },
+        .open => {
+            // Reopen (closing first if needed) for reading and writing, at
+            // the start of the file.
+            try expectArity(args, 0, 0);
+            try closeFileObject(env, allocator, object);
+            const read_write = file.parseMode("r+") catch unreachable;
+            const handle = file.open(io, path, read_write) catch |err| return fileError(env, allocator, err, path);
+            try setFileObjectHandle(object, allocator, path, handle, read_write);
+            return .{ .object = object };
+        },
+        .size, .length => {
+            try expectArity(args, 0, 0);
+            if (!closed) {
+                const length = file.fromHandle((try specialGet(object, "fd")).integer).length(io) catch |err| return fileError(env, allocator, err, path);
+                return .{ .integer = @intCast(length) };
+            }
+            const s = file.stat(io, path) catch |err| return fileError(env, allocator, err, path);
+            return .{ .integer = @intCast(s.size) };
+        },
+    }
+}
+
+fn unlinkTempfile(object: *value.Object, path: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if (object.ivars.get("unlinked")) |v| if (v.boolean) return;
+    file.delete(fileIo(env), path) catch |err| if (err != error.FileNotFound) return fileError(env, allocator, err, path);
+    try specialIvar(object, allocator, "unlinked", .{ .boolean = true });
+}
+
+/// `Kernel#require` for the standard libraries whose classes are builtin
+/// here (`fileutils`, `pathname`, `tempfile`, `tmpdir`): a no-op returning
+/// `true`. Any other feature raises `LoadError`, since there is no load
+/// path to search.
+fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 1, 1);
+    const feature = switch (args[0]) {
+        .string => |s| s,
+        else => return error.TypeMismatch,
+    };
+    const builtin_features = [_][]const u8{ "fileutils", "pathname", "tempfile", "tmpdir" };
+    for (builtin_features) |builtin_feature| {
+        if (std.mem.eql(u8, feature, builtin_feature)) return .{ .boolean = true };
+    }
+    const message = std.fmt.allocPrint(allocator, "cannot load such file -- {s}", .{feature}) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "LoadError", message, null);
+}
+
 
 /// Dispatch a method call on an explicit receiver value. Class receivers
 /// (`Point.new`) instantiate; object receivers dispatch to an instance
@@ -1703,9 +2522,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
 
     switch (receiver) {
         .class => |class_obj| {
-            if (isBuiltinClass(env, class_obj, "File")) {
-                if (try evalFileClassCall(n, block, env, allocator, writer)) |result| return result;
-            }
+            if (try evalFileLikeClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
@@ -2084,6 +2901,9 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "Numeric");
     } else if (std.mem.eql(u8, name, "File")) {
         c.superclass = try getBuiltinClass(root, allocator, "IO");
+    } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
+        // Modules, which have no superclass.
+        c.is_module = true;
     } else if (!std.mem.eql(u8, name, "Object")) {
         c.superclass = try getBuiltinClass(root, allocator, "Object");
     }
@@ -2102,7 +2922,8 @@ fn isBuiltinClassName(name: []const u8) bool {
         "Object", "Numeric", "Integer", "Float",  "String", "Symbol", "Boolean",
         "NilClass", "Array", "Hash",   "Class",  "Module", "Proc",
         "Builtin", "Random", "Complex", "Rational", "IO",
-        "File",
+        "File", "Dir", "FileTest", "FileUtils", "Pathname",
+        "Tempfile",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -4475,6 +5296,7 @@ fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) 
         .nil => try writer.writeAll(""),
         .array => |list| try writeArrayValue(writer, list.items, allocator),
         .hash => |table| try writeHashValue(writer, table, allocator),
+        .object => |o| if (pathnamePath(o)) |path| try writer.writeAll(path) else try writer.print("#<{s}>", .{val.typeName()}),
         else => try writer.print("#<{s}>", .{val.typeName()}),
     }
 }
@@ -4498,6 +5320,7 @@ fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allo
         .nil => try writer.writeAll("nil"),
         .array => |list| try writeArrayValue(writer, list.items, allocator),
         .hash => |table| try writeHashValue(writer, table, allocator),
+        .object => |o| if (pathnamePath(o)) |path| try writer.print("#<Pathname:{s}>", .{path}) else try writeValue(writer, val, allocator),
         else => try writeValue(writer, val, allocator),
     }
 }

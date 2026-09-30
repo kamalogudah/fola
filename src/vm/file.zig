@@ -124,6 +124,73 @@ pub fn normalize(allocator: std.mem.Allocator, path: []const u8) error{OutOfMemo
     return out.toOwnedSlice(allocator);
 }
 
+/// Build a path from its components, prefixed with `/` when `absolute`;
+/// no components at all is `"/"` or `"."`.
+fn fromComponents(allocator: std.mem.Allocator, absolute: bool, components: []const []const u8) error{OutOfMemory}![]const u8 {
+    if (components.len == 0) return allocator.dupe(u8, if (absolute) "/" else ".");
+    const joined = try std.mem.join(allocator, "/", components);
+    if (!absolute) return joined;
+    defer allocator.free(joined);
+    return std.mem.concat(allocator, u8, &.{ "/", joined });
+}
+
+/// `Pathname#cleanpath`: resolve `.` and `..` lexically and collapse
+/// repeated separators. Leading `..` components of a relative path are
+/// kept, and `..` at the root stays at the root.
+pub fn cleanPath(allocator: std.mem.Allocator, path: []const u8) error{OutOfMemory}![]const u8 {
+    var components: std.ArrayList([]const u8) = .empty;
+    defer components.deinit(allocator);
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |component| {
+        if (std.mem.eql(u8, component, ".")) continue;
+        if (std.mem.eql(u8, component, "..")) {
+            const top = components.getLastOrNull();
+            if (top != null and !std.mem.eql(u8, top.?, "..")) {
+                _ = components.pop();
+                continue;
+            }
+            if (isAbsolute(path)) continue;
+        }
+        try components.append(allocator, component);
+    }
+    return fromComponents(allocator, isAbsolute(path), components.items);
+}
+
+/// `Pathname#+`: `other` appended to `base`, where an absolute `other`
+/// replaces `base`, and each leading `..` of `other` cancels a trailing
+/// component of `base` (`"a/b" + "../c"` is `"a/c"`). Other `.`/`..`
+/// components are left as written.
+pub fn plus(allocator: std.mem.Allocator, base: []const u8, other: []const u8) error{OutOfMemory}![]const u8 {
+    if (isAbsolute(other)) return allocator.dupe(u8, other);
+    var base_parts: std.ArrayList([]const u8) = .empty;
+    defer base_parts.deinit(allocator);
+    var base_it = std.mem.tokenizeScalar(u8, base, '/');
+    while (base_it.next()) |component| try base_parts.append(allocator, component);
+    var other_parts: std.ArrayList([]const u8) = .empty;
+    defer other_parts.deinit(allocator);
+    var other_it = std.mem.tokenizeScalar(u8, other, '/');
+    while (other_it.next()) |component| try other_parts.append(allocator, component);
+
+    var skip: usize = 0;
+    while (true) {
+        while (skip < other_parts.items.len and std.mem.eql(u8, other_parts.items[skip], ".")) skip += 1;
+        const last = base_parts.getLastOrNull() orelse break;
+        if (std.mem.eql(u8, last, ".")) {
+            _ = base_parts.pop();
+            continue;
+        }
+        if (std.mem.eql(u8, last, "..") or skip == other_parts.items.len or !std.mem.eql(u8, other_parts.items[skip], "..")) break;
+        _ = base_parts.pop();
+        skip += 1;
+    }
+    // `..` can't climb above the root.
+    if (base_parts.items.len == 0 and isAbsolute(base)) {
+        while (skip < other_parts.items.len and std.mem.eql(u8, other_parts.items[skip], "..")) skip += 1;
+    }
+    try base_parts.appendSlice(allocator, other_parts.items[skip..]);
+    return fromComponents(allocator, isAbsolute(base), base_parts.items);
+}
+
 pub const ExpandError = error{ OutOfMemory, NoHomeDirectory };
 
 /// `File.expand_path(path, dir = nil)`: an absolute, normalized form of
@@ -452,6 +519,44 @@ test "absolutePath: resolves like expandPath but leaves ~ literal" {
     const rel = try absolutePath(a, "../y", "/a/b", "/work");
     defer a.free(rel);
     try testing.expectEqualStrings("/a/y", rel);
+}
+
+test "cleanPath: lexical . and .. resolution" {
+    const a = testing.allocator;
+    const cases = [_]struct { path: []const u8, want: []const u8 }{
+        .{ .path = "a/./b/../c", .want = "a/c" },
+        .{ .path = "a//b/", .want = "a/b" },
+        .{ .path = "../a/..", .want = ".." },
+        .{ .path = "a/..", .want = "." },
+        .{ .path = "/../x", .want = "/x" },
+        .{ .path = "/", .want = "/" },
+        .{ .path = "", .want = "." },
+    };
+    for (cases) |case| {
+        const got = try cleanPath(a, case.path);
+        defer a.free(got);
+        try testing.expectEqualStrings(case.want, got);
+    }
+}
+
+test "plus: Pathname#+ joins, replaces on absolute, and cancels .." {
+    const a = testing.allocator;
+    const cases = [_]struct { base: []const u8, other: []const u8, want: []const u8 }{
+        .{ .base = "/usr", .other = "bin", .want = "/usr/bin" },
+        .{ .base = "/usr", .other = "/etc", .want = "/etc" },
+        .{ .base = "a/b", .other = "../c", .want = "a/c" },
+        .{ .base = "a", .other = "..", .want = "." },
+        .{ .base = "..", .other = "..", .want = "../.." },
+        .{ .base = "/", .other = "../x", .want = "/x" },
+        .{ .base = ".", .other = "x", .want = "x" },
+        .{ .base = "a/", .other = "./b", .want = "a/b" },
+        .{ .base = "a", .other = "", .want = "a" },
+    };
+    for (cases) |case| {
+        const got = try plus(a, case.base, case.other);
+        defer a.free(got);
+        try testing.expectEqualStrings(case.want, got);
+    }
 }
 
 test "parseMode: read, write, append, plus, and binary flags" {

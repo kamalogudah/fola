@@ -31,6 +31,10 @@ pub const kernel = @import("vm/kernel.zig");
 /// Path helpers and filesystem wrappers backing the File builtin class.
 pub const file = @import("vm/file.zig");
 
+/// Globbing, directory listing, and tree operations backing the Dir,
+/// FileUtils, and Tempfile builtins.
+pub const dir = @import("vm/dir.zig");
+
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
 
@@ -3292,4 +3296,494 @@ test "e2e: a user-defined class File keeps its own methods" {
     ;
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("mine\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+//------------------------------------------------------------------------------
+// File & Directory I/O: Dir, FileTest, FileUtils, Pathname, Tempfile
+//------------------------------------------------------------------------------
+
+test "acceptance: Dir.entries(\".\").include?(\"test.txt\") after File.write" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    // `Dir.chdir` with a block restores the working directory afterward, so
+    // the script can use the acceptance criteria's bare relative paths.
+    const source = try tmp.script(arena,
+        \\Dir.chdir(dir) do
+        \\  File.write("test.txt", "hello")
+        \\  puts File.read("test.txt")
+        \\  puts Dir.entries(".").include?("test.txt")
+        \\end
+        \\puts File.exist?("test.txt")
+        \\
+    );
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("hello\ntrue\nfalse\n", try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Dir.mkdir, entries, children, each_child, exist?, empty?, and rmdir" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\sub = File.join(dir, "sub")
+        \\puts Dir.mkdir(sub)
+        \\puts Dir.exist?(sub)
+        \\puts Dir.exist?(File.join(dir, "missing"))
+        \\puts Dir.empty?(sub)
+        \\File.write(File.join(sub, "b.txt"), "b")
+        \\File.write(File.join(sub, "a.txt"), "a")
+        \\puts Dir.empty?(sub)
+        \\p Dir.entries(sub).sort
+        \\p Dir.children(sub).sort
+        \\names = []
+        \\Dir.each_child(sub) { |name| names << name }
+        \\p names.sort
+        \\File.delete(File.join(sub, "a.txt"), File.join(sub, "b.txt"))
+        \\puts Dir.rmdir(sub)
+        \\puts Dir.exist?(sub)
+        \\puts Dir.pwd == File.expand_path(".")
+        \\
+    );
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "0\ntrue\nfalse\ntrue\nfalse\n[\".\", \"..\", \"a.txt\", \"b.txt\"]\n[\"a.txt\", \"b.txt\"]\n[\"a.txt\", \"b.txt\"]\n0\nfalse\ntrue\n",
+        try evalPrinted(gpa, arena, source, &buf),
+    );
+}
+
+test "e2e: Dir.glob and Dir[] - wildcards, **, braces, hidden files, and blocks" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\Dir.chdir(dir) do
+        \\  Dir.mkdir("lib")
+        \\  Dir.mkdir("lib/nested")
+        \\  File.write("main.rb", "")
+        \\  File.write("notes.txt", "")
+        \\  File.write(".hidden.rb", "")
+        \\  File.write("lib/util.rb", "")
+        \\  File.write("lib/nested/deep.rb", "")
+        \\  p Dir.glob("*.rb")
+        \\  p Dir.glob("**/*.rb")
+        \\  p Dir.glob("*.{rb,txt}")
+        \\  p Dir.glob("*.rb", File::FNM_DOTMATCH)
+        \\  p Dir["lib/*", "*.txt"]
+        \\  p Dir.glob(["m*", "n?tes.txt"])
+        \\  p Dir.glob("*/")
+        \\  p Dir.glob("missing/*")
+        \\  Dir.glob("lib/**/*.rb") { |path| puts File.basename(path) }
+        \\end
+        \\
+    );
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\["main.rb"]
+        \\["lib/nested/deep.rb", "lib/util.rb", "main.rb"]
+        \\["main.rb", "notes.txt"]
+        \\[".hidden.rb", "main.rb"]
+        \\["lib/nested", "lib/util.rb", "notes.txt"]
+        \\["main.rb", "notes.txt"]
+        \\["lib/"]
+        \\[]
+        \\deep.rb
+        \\util.rb
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Dir.mktmpdir removes its directory after the block" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\made = Dir.mktmpdir("work", dir) do |path|
+        \\  File.write(File.join(path, "x.txt"), "x")
+        \\  puts File.basename(path).start_with?("work")
+        \\  puts Dir.exist?(path)
+        \\  path
+        \\end
+        \\puts Dir.exist?(made)
+        \\kept = Dir.mktmpdir(nil, dir)
+        \\puts File.basename(kept).start_with?("d")
+        \\puts Dir.exist?(kept)
+        \\
+    );
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("true\ntrue\nfalse\ntrue\ntrue\n", try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Dir errors raise Errno exceptions" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const cases = [_]struct { body: []const u8, class_name: []const u8 }{
+        .{ .body = "Dir.entries(File.join(dir, \"missing\"))\n", .class_name = "Errno::ENOENT" },
+        .{ .body = "Dir.mkdir(dir)\n", .class_name = "Errno::EEXIST" },
+        .{ .body = "File.write(File.join(dir, \"f\"), \"\")\nDir.rmdir(dir)\n", .class_name = "Errno::ENOTEMPTY" },
+    };
+    for (cases) |case| {
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena, try tmp.script(arena, case.body), &buf, error.RaisedException);
+        defer environment.deinit();
+        try std.testing.expectEqualStrings(case.class_name, environment.pending_exception.object.class.name);
+    }
+}
+
+test "e2e: FileTest predicates mirror File's" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\path = File.join(dir, "f.txt")
+        \\empty = File.join(dir, "e.txt")
+        \\File.write(path, "abcd")
+        \\File.write(empty, "")
+        \\puts FileTest.exist?(path)
+        \\puts FileTest.exist?(File.join(dir, "missing"))
+        \\puts FileTest.file?(path)
+        \\puts FileTest.directory?(dir)
+        \\puts FileTest.directory?(path)
+        \\puts FileTest.size(path)
+        \\puts FileTest.size?(path)
+        \\p FileTest.size?(empty)
+        \\puts FileTest.zero?(empty)
+        \\puts FileTest.readable?(path)
+        \\puts FileTest.symlink?(path)
+        \\puts FileTest.class == Module
+        \\
+    );
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nfalse\ntrue\ntrue\nfalse\n4\n4\nnil\ntrue\ntrue\nfalse\ntrue\n",
+        try evalPrinted(gpa, arena, source, &buf),
+    );
+}
+
+test "e2e: FileUtils mkdir_p, touch, cp, cp_r, mv, ln_s, rm, and rm_rf" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\require "fileutils"
+        \\Dir.chdir(dir) do
+        \\  p FileUtils.mkdir_p("a/b/c")
+        \\  FileUtils.mkdir_p("a/b/c")
+        \\  puts Dir.exist?("a/b/c")
+        \\  p FileUtils.touch(["a/one.txt", "a/two.txt"])
+        \\  File.write("a/one.txt", "1")
+        \\  FileUtils.cp("a/one.txt", "a/b")
+        \\  puts File.read("a/b/one.txt")
+        \\  FileUtils.cp("a/one.txt", "copy.txt")
+        \\  puts FileUtils.compare_file("a/one.txt", "copy.txt")
+        \\  puts FileUtils.identical?("a/one.txt", "a/two.txt")
+        \\  FileUtils.cp_r("a", "backup")
+        \\  p Dir.glob("backup/**/*")
+        \\  FileUtils.mv("copy.txt", "moved.txt")
+        \\  puts File.exist?("copy.txt")
+        \\  FileUtils.mv(["moved.txt", "a/two.txt"], "a/b/c")
+        \\  p Dir.children("a/b/c").sort
+        \\  FileUtils.ln_s("a/one.txt", "link.txt")
+        \\  puts File.symlink?("link.txt")
+        \\  FileUtils.ln_sf("backup/one.txt", "link.txt")
+        \\  puts File.readlink("link.txt")
+        \\  p FileUtils.rm("link.txt")
+        \\  FileUtils.rm_f("never-existed")
+        \\  FileUtils.rm_r("backup")
+        \\  FileUtils.rm_rf(["a", "also-missing"])
+        \\  p Dir.children(".")
+        \\  FileUtils.mkdir("m", {mode: 0700})
+        \\  bits = File.stat("m").mode & 0777
+        \\  puts bits.to_s(8)
+        \\  FileUtils.rmdir("m")
+        \\  puts FileUtils.pwd == Dir.pwd
+        \\end
+        \\
+    );
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\["a/b/c"]
+        \\true
+        \\["a/one.txt", "a/two.txt"]
+        \\1
+        \\true
+        \\false
+        \\["backup/b", "backup/b/c", "backup/b/one.txt", "backup/one.txt", "backup/two.txt"]
+        \\false
+        \\["moved.txt", "two.txt"]
+        \\true
+        \\backup/one.txt
+        \\["link.txt"]
+        \\[]
+        \\700
+        \\true
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: FileUtils errors - rm and rm_r of a missing path, cp of many to a file" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const cases = [_]struct { body: []const u8, class_name: []const u8 }{
+        .{ .body = "FileUtils.rm(File.join(dir, \"missing\"))\n", .class_name = "Errno::ENOENT" },
+        .{ .body = "FileUtils.rm_r(File.join(dir, \"missing\"))\n", .class_name = "Errno::ENOENT" },
+        .{ .body = "f = File.join(dir, \"f\")\nFile.write(f, \"\")\nFileUtils.cp([f, f], f)\n", .class_name = "Errno::ENOTDIR" },
+    };
+    for (cases) |case| {
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena, try tmp.script(arena, case.body), &buf, error.RaisedException);
+        defer environment.deinit();
+        try std.testing.expectEqualStrings(case.class_name, environment.pending_exception.object.class.name);
+    }
+}
+
+test "e2e: Pathname join, absolute?, relative?, and path decomposition" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require "pathname"
+        \\pn = Pathname.new("/usr/local")
+        \\puts pn.join("lib", "ruby.rb")
+        \\puts pn + "bin"
+        \\puts pn / "../share"
+        \\puts pn + "/etc"
+        \\p Pathname("a") + ".."
+        \\puts pn.absolute?
+        \\puts pn.relative?
+        \\puts Pathname("a/b").relative?
+        \\puts Pathname("/").root?
+        \\puts pn.root?
+        \\p Pathname("x/y.tar.gz").basename
+        \\puts Pathname("x/y.tar.gz").basename(".gz")
+        \\puts Pathname("x/y.tar.gz").dirname
+        \\puts Pathname("x/y.tar.gz").extname
+        \\puts Pathname("x/y.rb").sub_ext(".py")
+        \\puts Pathname("a/b").parent
+        \\puts Pathname("a").parent
+        \\p Pathname("/a/b").split
+        \\puts Pathname("a/./b/../c//d").cleanpath
+        \\Pathname("/usr/bin/ruby").each_filename { |part| print part, " " }
+        \\print "\n"
+        \\puts Pathname("a") == Pathname("a")
+        \\puts Pathname("a") != Pathname("b")
+        \\puts Pathname("a") == "a"
+        \\puts Pathname.new(Pathname("a/b")).to_s
+        \\puts Pathname("a").inspect
+        \\puts Pathname("a").is_a?(Pathname)
+        \\puts Pathname.new("rel").expand_path("/base")
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\/usr/local/lib/ruby.rb
+        \\/usr/local/bin
+        \\/usr/share
+        \\/etc
+        \\#<Pathname:.>
+        \\true
+        \\false
+        \\true
+        \\true
+        \\false
+        \\#<Pathname:y.tar.gz>
+        \\y.tar
+        \\x
+        \\.gz
+        \\x/y.py
+        \\a
+        \\.
+        \\[#<Pathname:/a>, #<Pathname:b>]
+        \\a/c/d
+        \\usr bin ruby 
+        \\true
+        \\true
+        \\false
+        \\a/b
+        \\#<Pathname:a>
+        \\true
+        \\/base/rel
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Pathname filesystem methods - write, read, children, glob, mkpath, rmtree" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\root = Pathname.new(dir)
+        \\tree = root + "tree"
+        \\sub = tree / "sub"
+        \\sub.mkpath
+        \\notes = tree + "notes.txt"
+        \\puts notes.write("one\ntwo\n")
+        \\puts notes.exist?
+        \\puts notes.file?
+        \\puts tree.directory?
+        \\puts notes.size
+        \\print notes.read
+        \\notes.each_line { |l| print "> ", l }
+        \\puts notes.readlines.size
+        \\p tree.children.map { |c| c.basename.to_s }.sort
+        \\p tree.children(false).map { |c| c.to_s }.sort
+        \\p tree.entries.size
+        \\p tree.glob("*.txt").map { |c| c.basename.to_s }
+        \\p Pathname.glob(tree + "*").size
+        \\puts sub.empty?
+        \\puts File.exist?(notes)
+        \\notes.open("a") { |f| f.write("three\n") }
+        \\puts notes.readlines.size
+        \\notes.rename(tree + "renamed.txt")
+        \\puts notes.exist?
+        \\renamed = tree + "renamed.txt"
+        \\puts renamed.stat.size
+        \\tree.rmtree
+        \\puts tree.exist?
+        \\
+    );
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\8
+        \\true
+        \\true
+        \\true
+        \\8
+        \\one
+        \\two
+        \\> one
+        \\> two
+        \\2
+        \\["notes.txt", "sub"]
+        \\["notes.txt", "sub"]
+        \\4
+        \\["notes.txt"]
+        \\2
+        \\true
+        \\true
+        \\3
+        \\false
+        \\14
+        \\false
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Tempfile.new writes, rewinds, reads, closes, and unlinks" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\require "tempfile"
+        \\t = Tempfile.new(["report", ".csv"], dir)
+        \\path = t.path
+        \\puts File.basename(path).start_with?("report")
+        \\puts File.extname(path)
+        \\puts File.dirname(path) == dir
+        \\bits = File.stat(path).mode & 0777
+        \\puts bits.to_s(8)
+        \\t.puts "a,b"
+        \\t << "1,2\n"
+        \\puts t.size
+        \\t.rewind
+        \\print t.gets
+        \\print t.read
+        \\t.close
+        \\puts t.closed?
+        \\puts File.read(path).size
+        \\t.open
+        \\print t.readline
+        \\t.close!
+        \\puts File.exist?(path)
+        \\p t.path
+        \\
+    );
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\n.csv\ntrue\n600\n8\na,b\n1,2\ntrue\n8\na,b\nfalse\nnil\n",
+        try evalPrinted(gpa, arena, source, &buf),
+    );
+}
+
+test "e2e: Tempfile.open closes and Tempfile.create deletes after the block" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\opened = Tempfile.open("o", dir) do |t|
+        \\  t.write("kept")
+        \\  t
+        \\end
+        \\puts opened.closed?
+        \\puts File.read(opened.path)
+        \\opened.unlink
+        \\created = Tempfile.create("c", dir) do |f|
+        \\  f.write("gone")
+        \\  puts f.class == File
+        \\  f.path
+        \\end
+        \\puts File.exist?(created)
+        \\t = Tempfile.new
+        \\puts File.dirname(t.path) == Dir.tmpdir
+        \\t.close(true)
+        \\p Dir.children(dir)
+        \\
+    );
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nkept\ntrue\nfalse\ntrue\n[]\n",
+        try evalPrinted(gpa, arena, source, &buf),
+    );
+}
+
+test "e2e: require accepts the builtin file libraries and raises LoadError otherwise" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\ntrue\ntrue\ntrue\n",
+        try evalPrinted(gpa, arena, "puts require(\"fileutils\")\nputs require(\"pathname\")\nputs require(\"tempfile\")\nputs require(\"tmpdir\")\n", &buf),
+    );
+    var environment = try evalExpectError(gpa, arena, "require \"nokogiri\"\n", &buf, error.RaisedException);
+    defer environment.deinit();
+    const exc = environment.pending_exception.object;
+    try std.testing.expectEqualStrings("LoadError", exc.class.name);
+    try std.testing.expectEqualStrings("cannot load such file -- nokogiri", exc.ivars.get("@message").?.string);
 }

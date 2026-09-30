@@ -82,6 +82,10 @@ pub const Environment = struct {
     /// `$HOME`, used by `File.expand_path` to expand a leading `~`. Set by
     /// the embedder on the root scope; `null` makes `~` expansion an error.
     home_dir: ?[]const u8 = null,
+    /// `$TMPDIR`, returned by `Dir.tmpdir` and used as the default location
+    /// for `Tempfile`/`Dir.mktmpdir`. Set by the embedder on the root scope;
+    /// `null` falls back to `/tmp`.
+    tmp_dir: ?[]const u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, parent: ?*Environment) Environment {
         return .{ .allocator = allocator, .parent = parent, .vars = .empty, .functions = .empty };
