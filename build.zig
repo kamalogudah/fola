@@ -450,6 +450,17 @@ pub fn build(b: *std.Build) void {
     const process_tests = b.addTest(.{ .root_module = process_test_mod });
     const run_process_tests = b.addRunArtifact(process_tests);
 
+    const json_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/json.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
+        },
+    });
+    const json_tests = b.addTest(.{ .root_module = json_test_mod });
+    const run_json_tests = b.addRunArtifact(json_tests);
+
     const collections_test_mod = b.createModule(.{
         .root_source_file = b.path("src/vm/collections.zig"),
         .target = target,
@@ -635,6 +646,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_http_tests.step);
     test_step.dependOn(&run_time_tests.step);
     test_step.dependOn(&run_collections_tests.step);
+    test_step.dependOn(&run_json_tests.step);
     test_step.dependOn(&run_date_tests.step);
     test_step.dependOn(&run_process_tests.step);
     test_step.dependOn(&run_instructions_tests.step);

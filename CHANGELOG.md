@@ -279,8 +279,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `longest_prefix(text)`, `delete` (pruning empty branches),
     `words`/`keys`/`to_a`, `values`, `to_h`, and `each`, in lexicographic
     order
+- `JSON` (see `src/vm/json.zig` and the e2e tests in `src/root.zig`;
+  `require "json"` is accepted but not needed):
+  - `JSON.parse(source, symbolize_names: true, max_nesting: 100,
+    allow_nan: false)`, a recursive-descent parser over a small lexer.
+    Objects become Hashes keyed by Symbol (unlike Ruby's String keys, so
+    `JSON.parse(JSON.generate(h)) == h` for a symbol-keyed Hash; pass
+    `symbolize_names: false` for String keys), numbers become Integers
+    (big integers past 64 bits) or Floats, and `\uXXXX` escapes, including
+    surrogate pairs, decode to UTF-8. Malformed input raises
+    `JSON::ParserError` ("unexpected token at '...'", "unexpected end of
+    input"), and nesting past `max_nesting` (`false` for no limit) raises
+    `JSON::NestingError`
+  - `JSON.generate(obj, opts = nil)` and `JSON.pretty_generate(obj, opts =
+    nil)`, with Ruby's `indent:`, `space:`, `object_nl:`, `array_nl:`,
+    `max_nesting:`, and `allow_nan:` options. Symbol keys and values are
+    written as strings, other keys in `to_s` form, and Floats as Ruby
+    writes them (`1.0`, `1.0e+20`). NaN and infinities raise
+    `JSON::GeneratorError` unless `allow_nan: true`
+  - `#to_json(opts = nil)` on every value. An object that defines
+    `to_json` is serialized through it, else as its `to_s` string
+  - `JSON::JSONError`, `JSON::ParserError`, `JSON::NestingError`, and
+    `JSON::GeneratorError`, nested as in Ruby
 
 ### Changed
+- `Array#==` and `Hash#==` compare contents (element by element, and
+  key/value pairs in any order) rather than identity, as in Ruby, and so
+  do `include?`, `index`, and the other methods built on `==`
+- `require` looks a feature up on `$LOAD_PATH` before falling back to a
+  builtin library, so a `json.fola` (or `uri.rb`, ...) there shadows the
+  builtin, as in Ruby
 - Renamed MethodCallNode to CallNode
 - Renamed MethodDefNode to DefNode
 - Renamed HashElement to HashPair

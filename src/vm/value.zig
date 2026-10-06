@@ -789,8 +789,10 @@ pub const Value = union(enum) {
         };
     }
 
-    /// Structural equality. Numeric types compare across int/float. Objects
-    /// and functions compare by identity (pointer equality).
+    /// Structural equality. Numeric types compare across int/float; Arrays
+    /// compare element by element and Hashes by their key/value pairs, in
+    /// any order (Ruby's `Array#==` and `Hash#==`). Objects and functions
+    /// compare by identity (pointer equality).
     pub fn equals(self: Value, other: Value) bool {
         return switch (self) {
             .integer => |a| switch (other) {
@@ -851,11 +853,11 @@ pub const Value = union(enum) {
                 else => false,
             },
             .array => |a| switch (other) {
-                .array => |b| a == b,
+                .array => |b| a == b or itemsEqual(a.items, b.items),
                 else => false,
             },
             .hash => |a| switch (other) {
-                .hash => |b| a == b,
+                .hash => |b| a == b or hashesEqual(a, b),
                 else => false,
             },
             .method => |a| switch (other) {
@@ -867,6 +869,26 @@ pub const Value = union(enum) {
                 else => false,
             },
         };
+    }
+
+    fn itemsEqual(a: []const Value, b: []const Value) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (!x.equals(y)) return false;
+        }
+        return true;
+    }
+
+    /// Hash keys are stored type-tagged (see `hash.zig`), so matching
+    /// stored keys means `eql?` keys, as Ruby requires.
+    fn hashesEqual(a: *const Hash, b: *const Hash) bool {
+        if (a.entries.count() != b.entries.count()) return false;
+        var it = a.entries.iterator();
+        while (it.next()) |entry| {
+            const other = b.entries.get(entry.key_ptr.*) orelse return false;
+            if (!entry.value_ptr.equals(other)) return false;
+        }
+        return true;
     }
 
     /// Numeric (cross int/float) or lexicographic string ordering.

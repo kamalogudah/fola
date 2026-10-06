@@ -27,6 +27,7 @@ const file = @import("file.zig");
 const dirs = @import("dir.zig");
 const sockets = @import("socket.zig");
 const uris = @import("uri.zig");
+const json = @import("json.zig");
 const http = @import("http.zig");
 const times = @import("time.zig");
 const dates = @import("date.zig");
@@ -5950,6 +5951,158 @@ fn evalSignalClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environm
 }
 
 //------------------------------------------------------------------------------
+// JSON
+//
+// The `JSON` module's `parse`, `generate`, and `pretty_generate`, its
+// `JSON::ParserError`/`NestingError`/`GeneratorError` classes, and
+// `#to_json` on every value; the lexer, parser, and generator live in
+// `json.zig`. `JSON.parse` keys objects by Symbol unless given
+// `symbolize_names: false`, so `JSON.parse(JSON.generate(h)) == h` holds
+// for a symbol-keyed Hash. An object serializes through its own `to_json`
+// when it defines one, else as its `to_s` string.
+//------------------------------------------------------------------------------
+
+const JsonClassMethod = enum { parse, generate, pretty_generate, JSONError, ParserError, NestingError, GeneratorError };
+
+/// Dispatch a method on the `JSON` module; `null` for any other class or
+/// method.
+fn evalJsonClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, class_obj, "JSON")) return null;
+    const method = std.meta.stringToEnum(JsonClassMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .JSONError, .ParserError, .NestingError, .GeneratorError => {
+            try expectArity(args, 0, 0);
+            return .{ .class = try getBuiltinClass(env.root(), allocator, switch (method) {
+                .JSONError => "JSON::JSONError",
+                .ParserError => "JSON::ParserError",
+                .NestingError => "JSON::NestingError",
+                else => "JSON::GeneratorError",
+            }) };
+        },
+        .parse => {
+            // `JSON.parse(source, symbolize_names: true, max_nesting: 100,
+            // allow_nan: false)`
+            try expectArity(args, 1, 2);
+            var options: json.ParseOptions = .{};
+            if (args.len == 2) if (try jsonOptions(args[1])) |table| {
+                if (try jsonOption(table, allocator, "symbolize_names")) |v| options.symbolize_names = v.isTruthy();
+                if (try jsonOption(table, allocator, "max_nesting")) |v| options.max_nesting = try jsonMaxNesting(v);
+                if (try jsonOption(table, allocator, "allow_nan")) |v| options.allow_nan = v.isTruthy();
+            };
+            var failure: json.Failure = .{};
+            return json.parse(allocator, try stringArg(args[0]), options, &failure) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.SyntaxError => raiseNamed(env, allocator, "JSON::ParserError", failure.message, null),
+                error.NestingError => raiseNamed(env, allocator, "JSON::NestingError", failure.message, null),
+            };
+        },
+        .generate, .pretty_generate => {
+            // `JSON.generate(obj, opts = nil)`, where `opts` overrides the
+            // layout (`indent:`, `space:`, `object_nl:`, `array_nl:`) and
+            // limits (`max_nesting:`, `allow_nan:`).
+            try expectArity(args, 1, 2);
+            const format = try jsonFormat(if (method == .pretty_generate) json.Format.pretty else .{}, if (args.len == 2) args[1] else .{ .nil = {} }, allocator);
+            return .{ .string = try generateJson(args[0], format, env, allocator, writer) };
+        },
+    }
+}
+
+/// `#to_json(opts = nil)` on any value: `JSON.generate(self, opts)`.
+fn evalToJson(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 0, 1);
+    const format = try jsonFormat(.{}, if (args.len == 1) args[0] else .{ .nil = {} }, allocator);
+    return .{ .string = try generateJson(receiver, format, env, allocator, writer) };
+}
+
+/// An options argument: a Hash, or `nil` for none.
+fn jsonOptions(opts: Value) EvalError!?*value.Hash {
+    return switch (opts) {
+        .hash => |table| table,
+        .nil => null,
+        else => error.TypeMismatch,
+    };
+}
+
+fn jsonOption(table: *value.Hash, allocator: std.mem.Allocator, name: []const u8) EvalError!?Value {
+    return hash.get(table, allocator, .{ .symbol = name }) catch |err| mapHashError(err);
+}
+
+/// `max_nesting:` is a depth limit, or `false`/`nil`/`0` for none.
+fn jsonMaxNesting(v: Value) EvalError!usize {
+    if (!v.isTruthy()) return 0;
+    return std.math.cast(usize, try expectInteger(v)) orelse error.ArgumentError;
+}
+
+/// `base` with the generator options in `opts` (a Hash or `nil`) applied.
+fn jsonFormat(base: json.Format, opts: Value, allocator: std.mem.Allocator) EvalError!json.Format {
+    var format = base;
+    const table = try jsonOptions(opts) orelse return format;
+    inline for (.{ "indent", "space", "object_nl", "array_nl" }) |name| {
+        if (try jsonOption(table, allocator, name)) |v| @field(format, name) = try stringArg(v);
+    }
+    if (try jsonOption(table, allocator, "max_nesting")) |v| format.max_nesting = try jsonMaxNesting(v);
+    if (try jsonOption(table, allocator, "allow_nan")) |v| format.allow_nan = v.isTruthy();
+    return format;
+}
+
+/// `val` as JSON text, raising `JSON::GeneratorError` for NaN, infinities,
+/// or malformed UTF-8 and `JSON::NestingError` past `max_nesting`.
+fn generateJson(val: Value, format: json.Format, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    var generator: json.Generator(JsonHooks) = .{
+        .hooks = .{ .env = env, .allocator = allocator, .writer = writer },
+        .writer = &out.writer,
+        .allocator = allocator,
+        .format = format,
+    };
+    generator.write(val) catch |err| return switch (err) {
+        error.GeneratorError => raiseNamed(env, allocator, "JSON::GeneratorError", generator.failure, null),
+        error.NestingError => raiseNamed(env, allocator, "JSON::NestingError", generator.failure, null),
+        // Writing to an allocating writer fails only for lack of memory.
+        error.WriteFailed => error.OutOfMemory,
+        else => |e| e,
+    };
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
+/// How `generateJson` serializes values that aren't plain JSON data.
+const JsonHooks = struct {
+    env: *Environment,
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+
+    pub const Error = EvalError;
+
+    /// An object's own `to_json` (whose String result is used as is), else
+    /// its `to_s` — user-defined or builtin — as a JSON string.
+    pub fn convert(self: JsonHooks, val: Value) EvalError!json.Conversion {
+        if (val == .object) {
+            if (findMethod(val.object.class, "to_json")) |func| {
+                // Ruby passes a generator state, which a `to_json(*)` may
+                // require; there's none to give here.
+                const state = [_]Value{.{ .nil = {} }};
+                const wants_state = func.params.len > 0 and func.params[0].default_value == null;
+                const text = try self.invoke(func, val, if (wants_state) &state else &.{});
+                return .{ .raw = try stringArg(text) };
+            }
+            if (findMethod(val.object.class, "to_s")) |func| {
+                return .{ .value = .{ .string = try stringArg(try self.invoke(func, val, &.{})) } };
+            }
+        }
+        return .{ .value = .{ .string = try valueToS(val, self.allocator) } };
+    }
+
+    fn invoke(self: JsonHooks, func: *value.UserFunction, receiver: Value, args: []const Value) EvalError!Value {
+        return invokeFunctionValues(func, args, null, receiver, self.env, self.allocator, self.writer);
+    }
+};
+
+//------------------------------------------------------------------------------
 // ENV and ARGV
 //
 // `ENV` is a single special object (of class `Object`) holding the
@@ -6086,16 +6239,17 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 }
 
 /// The standard libraries whose classes are builtin here, which `require`
-/// accepts without reading a file.
-const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri" };
+/// accepts without reading a file when no file on `$LOAD_PATH` shadows
+/// them.
+const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
 const source_extensions = [_][]const u8{ ".fola", ".rb" };
 
-/// `Kernel#require(feature)`: load `feature` once. A builtin library is
-/// just recorded; anything else is looked up in each `$LOAD_PATH`
-/// directory (or, for an absolute, `./`, `../`, or `~` path, directly) as
-/// given with an extension, else with `.fola` then `.rb` appended. Returns
+/// `Kernel#require(feature)`: load `feature` once. It's looked up in each
+/// `$LOAD_PATH` directory (or, for an absolute, `./`, `../`, or `~` path,
+/// directly) as given with an extension, else with `.fola` then `.rb`
+/// appended; failing that, a builtin library is just recorded. Returns
 /// `true` when it loads, `false` when `$LOADED_FEATURES` already holds it,
 /// and raises `LoadError` when nothing matches.
 fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -6105,16 +6259,17 @@ fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
     const feature = try filePathArg(args[0], env);
     const features = try loadedFeatures(env, allocator);
 
-    const bare = if (std.mem.eql(u8, file.extname(feature), ".rb")) feature[0 .. feature.len - 3] else feature;
-    for (builtin_features) |builtin_feature| {
-        if (!std.mem.eql(u8, bare, builtin_feature)) continue;
-        const recorded = std.fmt.allocPrint(allocator, "{s}.rb", .{bare}) catch return error.OutOfMemory;
-        if (featureLoaded(features, recorded)) return .{ .boolean = false };
-        features.append(allocator, .{ .string = recorded }) catch return error.OutOfMemory;
-        return .{ .boolean = true };
-    }
-
-    const path = try findFeature(env, allocator, feature) orelse return loadError(env, allocator, feature);
+    const path = try findFeature(env, allocator, feature) orelse {
+        const bare = if (std.mem.eql(u8, file.extname(feature), ".rb")) feature[0 .. feature.len - 3] else feature;
+        for (builtin_features) |builtin_feature| {
+            if (!std.mem.eql(u8, bare, builtin_feature)) continue;
+            const recorded = std.fmt.allocPrint(allocator, "{s}.rb", .{bare}) catch return error.OutOfMemory;
+            if (featureLoaded(features, recorded)) return .{ .boolean = false };
+            features.append(allocator, .{ .string = recorded }) catch return error.OutOfMemory;
+            return .{ .boolean = true };
+        }
+        return loadError(env, allocator, feature);
+    };
     const real = file.realPath(fileIo(env), allocator, path) catch |err| return fileError(env, allocator, err, path);
     if (featureLoaded(features, real)) return .{ .boolean = false };
     // Recorded before the file runs, so a circular `require` of it is a
@@ -6335,6 +6490,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalDateClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSignalClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalProcessClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalJsonClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalNetClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalCollectionClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
@@ -7518,6 +7674,7 @@ fn evalObjectBuiltin(receiver: Value, n: *ast.CallNode, env: *Environment, alloc
     if (std.mem.eql(u8, m, "instance_variables")) return try evalInstanceVariablesList(receiver, allocator);
     if (std.mem.eql(u8, m, "respond_to?")) return try evalRespondTo(receiver, n, env, allocator, writer);
     if (std.mem.eql(u8, m, "method")) return try evalMethodOf(receiver, n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "to_json")) return try evalToJson(receiver, n, env, allocator, writer);
     return null;
 }
 
@@ -7662,7 +7819,13 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "Date");
     } else if (std.mem.eql(u8, name, "Date::Error")) {
         c.superclass = try getBuiltinClass(root, allocator, "ArgumentError");
-    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal")) {
+    } else if (std.mem.eql(u8, name, "JSON::JSONError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "StandardError");
+    } else if (std.mem.eql(u8, name, "JSON::ParserError") or std.mem.eql(u8, name, "JSON::GeneratorError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
+    } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
+    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -7688,7 +7851,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "FileUtils",     "Pathname",  "Tempfile",    "BasicSocket", "IPSocket", "TCPSocket", "TCPServer",
         "UDPSocket",     "Socket",    "SocketError", "URI",         "Net",      "Time",      "Date",
         "DateTime",      "Process",   "Signal",      "Enumerator",  "Heap",     "MinHeap",   "MaxHeap",
-        "PriorityQueue", "SortedSet", "SortedMap",   "LRUCache",    "Trie",
+        "PriorityQueue", "SortedSet", "SortedMap",   "LRUCache",    "Trie",     "JSON",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;

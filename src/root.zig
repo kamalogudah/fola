@@ -6200,3 +6200,217 @@ test "e2e: failed Process and ENV calls raise Errno, ArgumentError, and KeyError
     var environment = try evalProcessExpectError(gpa, arena, "ENV[\"X\"] = 1\n", &buf, error.TypeMismatch);
     environment.deinit();
 }
+
+//------------------------------------------------------------------------------
+// JSON: JSON.parse, JSON.generate, JSON.pretty_generate, and #to_json
+//
+// Output matches Ruby's `json`, except that `JSON.parse` keys objects by
+// Symbol unless given `symbolize_names: false`, so a symbol-keyed Hash
+// round-trips.
+//------------------------------------------------------------------------------
+
+test "acceptance: JSON.parse(JSON.generate({a: 1, b: [2, 3]})) == {a: 1, b: [2, 3]} is true" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require "json"
+        \\puts JSON.parse(JSON.generate({a: 1, b: [2, 3]})) == {a: 1, b: [2, 3]}
+        \\
+    ;
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Array and Hash == compare contents" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\p [[1, [2, "x"]] == [1, [2, "x"]], [1, 2] == [2, 1], [1, 2] == [1, 2, 3], [1] != [1.0]]
+        \\p [{a: 1, b: {c: [2]}} == {b: {c: [2]}, a: 1}, {a: 1} == {"a" => 1}, {a: 1} == {a: 2}, {} == {}]
+        \\a = [1]
+        \\a << a
+        \\p [a == a, [[1], [1]].include?([1]), [[1], [2]].index([2])]
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\[true, false, false, false]
+        \\[true, false, false, true]
+        \\[true, true, 1]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: JSON.generate, pretty_generate, and to_json" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts JSON.generate({name: "Fola", version: 1.0, tags: ["fast", :ruby_like], none: nil, ok: true})
+        \\puts JSON.generate({"q" => "a\"b\\c\n\t\u0001", 1 => 2, 1.5 => [], nil => {}})
+        \\puts JSON.generate([0.1, 1e20, 1.5e-7, -0.0, 2**70, -3])
+        \\puts JSON.generate("héllo"), JSON.generate(nil)
+        \\puts JSON.pretty_generate({a: 1, b: [2, {c: []}], d: {}})
+        \\puts JSON.pretty_generate([]), JSON.pretty_generate({})
+        \\puts JSON.generate({a: [1, 2]}, space: " ", array_nl: " ")
+        \\puts JSON.generate([Float::NAN, Float::INFINITY], allow_nan: true)
+        \\puts({name: "Fola"}.to_json, [1, "x", nil].to_json, "hi".to_json, :sym.to_json, 42.to_json, nil.to_json)
+        \\puts({a: [1]}.to_json(indent: "  ", object_nl: "\n", array_nl: "\n", space: " "))
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\{"name":"Fola","version":1.0,"tags":["fast","ruby_like"],"none":null,"ok":true}
+        \\{"q":"a\"b\\c\n\t\u0001","1":2,"1.5":[],"":{}}
+        \\[0.1,1.0e+20,1.5e-07,-0.0,1180591620717411303424,-3]
+        \\"héllo"
+        \\null
+        \\{
+        \\  "a": 1,
+        \\  "b": [
+        \\    2,
+        \\    {
+        \\      "c": []
+        \\    }
+        \\  ],
+        \\  "d": {}
+        \\}
+        \\[]
+        \\{}
+        \\{"a": [ 1, 2 ]}
+        \\[NaN,Infinity]
+        \\{"name":"Fola"}
+        \\[1,"x",null]
+        \\"hi"
+        \\"sym"
+        \\42
+        \\null
+        \\{
+        \\  "a": [
+        \\    1
+        \\  ]
+        \\}
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: JSON.parse values, escapes, and Symbol or String keys" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\p JSON.parse('{"name": "Fola", "version": 1.0, "tags": ["fast"], "meta": {"stars": -3, "ok": false, "none": null}}')
+        \\p JSON.parse('{"name": "Fola", "n": {"x": 1}}', symbolize_names: false)
+        \\p JSON.parse(' [1, 2.5e3, "q\\u00e9\\ud83d\\ude00", true] ')
+        \\p JSON.parse('"q\\"\\\\\\/\\n\\t"') == "q\"\\/\n\t"
+        \\p JSON.parse("12345678901234567890123"), JSON.parse('"x"'), JSON.parse("null")
+        \\p JSON.parse('{"a": 1, "a": 2}')
+        \\p JSON.parse("[NaN]", allow_nan: true)[0].nan?
+        \\p JSON.parse("[[[1]]]", max_nesting: false)
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\{:name=>"Fola", :version=>1, :tags=>["fast"], :meta=>{:stars=>-3, :ok=>false, :none=>nil}}
+        \\{"name"=>"Fola", "n"=>{"x"=>1}}
+        \\[1, 2500, "qé😀", true]
+        \\true
+        \\12345678901234567890123
+        \\"x"
+        \\nil
+        \\{:a=>2}
+        \\true
+        \\[[[1]]]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: JSON round-trips documents and objects with to_json or to_s" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Point
+        \\  def initialize(x, y)
+        \\    @x = x
+        \\    @y = y
+        \\  end
+        \\  def to_json(state = nil)
+        \\    {x: @x, y: @y}.to_json
+        \\  end
+        \\end
+        \\class Tag
+        \\  def to_s
+        \\    "tag"
+        \\  end
+        \\end
+        \\class Plain
+        \\end
+        \\doc = {name: "Fola", version: 1.5, tags: ["a", "b"], meta: {nested: [[], {}, nil, true, -2]}}
+        \\p JSON.parse(JSON.generate(doc)) == doc
+        \\p JSON.parse(JSON.pretty_generate(doc)) == doc
+        \\p JSON.parse(doc.to_json) == doc
+        \\p JSON.parse(JSON.generate({"s" => 1}), symbolize_names: false) == {"s" => 1}
+        \\p JSON.generate({k: :v}) == JSON.generate({"k" => "v"})
+        \\puts JSON.generate([Point.new(1, 2), Tag.new, Plain.new])
+        \\puts Point.new(3, 4).to_json
+        \\p JSON.parse(JSON.generate([Point.new(1, 2)])) == [{x: 1, y: 2}]
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\[{"x":1,"y":2},"tag","#<Plain>"]
+        \\{"x":3,"y":4}
+        \\true
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: bad JSON raises JSON::ParserError, NestingError, and GeneratorError" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const Case = struct { body: []const u8, class_name: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{ .body = "JSON.parse(\"\")\n", .class_name = "JSON::ParserError", .message = "unexpected end of input" },
+        .{ .body = "JSON.parse(\"{\\\"a\\\" 1}\")\n", .class_name = "JSON::ParserError", .message = "unexpected token at '1}'" },
+        .{ .body = "JSON.parse(\"[1, 2,]\")\n", .class_name = "JSON::ParserError", .message = "unexpected token at ']'" },
+        .{ .body = "JSON.parse(\"{a: 1}\")\n", .class_name = "JSON::ParserError", .message = "unexpected token at 'a: 1}'" },
+        .{ .body = "JSON.parse(\"[NaN]\")\n", .class_name = "JSON::ParserError", .message = "unexpected token at 'NaN]'" },
+        .{ .body = "JSON.parse(\"[1] [2]\")\n", .class_name = "JSON::ParserError", .message = "unexpected token at '[2]'" },
+        .{ .body = "JSON.parse(\"[[1]]\", max_nesting: 1)\n", .class_name = "JSON::NestingError", .message = "nesting of 2 is too deep" },
+        .{ .body = "JSON.generate([[1]], max_nesting: 1)\n", .class_name = "JSON::NestingError", .message = "nesting of 2 is too deep" },
+        .{ .body = "a = []\na << a\nJSON.generate(a)\n", .class_name = "JSON::NestingError", .message = "nesting of 101 is too deep" },
+        .{ .body = "JSON.generate([Float::NAN])\n", .class_name = "JSON::GeneratorError", .message = "NaN not allowed in JSON" },
+        .{ .body = "Float::INFINITY.to_json\n", .class_name = "JSON::GeneratorError", .message = "Infinity not allowed in JSON" },
+    };
+    for (cases) |case| {
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena, case.body, &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings(case.class_name, exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
+    }
+    // The error classes nest as in Ruby.
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\true
+        \\true
+        \\
+    , try evalPrinted(gpa, arena,
+        \\p JSON::NestingError.superclass == JSON::ParserError
+        \\p JSON::ParserError.superclass == JSON::JSONError
+        \\p JSON::GeneratorError.superclass == JSON::JSONError
+        \\
+    , &buf));
+}
