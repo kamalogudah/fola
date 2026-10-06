@@ -1237,6 +1237,52 @@ test "e2e: array each, map, select, reject, and find with blocks" {
     );
 }
 
+test "e2e: lazy enumerator streams infinite range" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts (1..Float::INFINITY).lazy.map { |n| n * n }.select { |n| n > 100 }.first(5)
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("[121, 144, 169, 196, 225]\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: lazy map, select, reject, flat_map, zip, take, and drop" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\seq = [1, 2, 3, 4].lazy
+        \\puts seq.class == Enumerator::Lazy
+        \\puts seq.map { |n| n * 2 }.reject { |n| n == 4 }.take(2).force
+        \\puts seq.select { |n| n > 2 }.flat_map { |n| [n, n * 10] }.to_a
+        \\puts seq.drop(1).zip([8, 9]).first(3)
+        \\puts seq.first(2)
+        \\puts seq.first(2)
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n[2, 6]\n[3, 30, 4, 40]\n[[2, 8], [3, 9], [4, nil]]\n[1, 2]\n[1, 2]\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: lazy stages defer blocks and pull only requested values" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\seen = []
+        \\seq = (1..Float::INFINITY).lazy.map { |n| seen.push(n); n }.drop(2).take(2)
+        \\puts seen
+        \\puts seq.force
+        \\puts seen
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("[]\n[3, 4]\n[1, 2, 3, 4]\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
 test "e2e: array sort, reverse, uniq, compact, flatten, and membership" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);
@@ -4572,7 +4618,7 @@ const MockHttpServer = struct {
             const head = got[0..head_end];
             const length = if (header(head, "content-length")) |v| std.fmt.parseInt(usize, v, 10) catch 0 else 0;
             if (got.len < head_end + length) continue;
-            var parts = std.mem.splitScalar(u8, head[0 .. std.mem.indexOf(u8, head, "\r\n").?], ' ');
+            var parts = std.mem.splitScalar(u8, head[0..std.mem.indexOf(u8, head, "\r\n").?], ' ');
             return .{ .method = parts.next().?, .target = parts.next() orelse "/", .head = head, .body = got[head_end .. head_end + length] };
         }
         return null;

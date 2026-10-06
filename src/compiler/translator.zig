@@ -125,6 +125,11 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         // Literals
         prism.PM_INTEGER_NODE => return translateIntegerNode(ctx, node),
         prism.PM_FLOAT_NODE => return translateFloatNode(ctx, node),
+        prism.PM_RANGE_NODE => return translateRangeNode(ctx, node),
+        prism.PM_PARENTHESES_NODE => {
+            const parens = @as(*prism.pm_parentheses_node_t, @ptrCast(@alignCast(node)));
+            return if (parens.body) |body| translateNode(ctx, body) else ast.makeNil(ctx.arena);
+        },
         prism.PM_STRING_NODE => return translateStringNode(ctx, node),
         prism.PM_SYMBOL_NODE => return translateSymbolNode(ctx, node),
         prism.PM_ARRAY_NODE => return translateArrayNode(ctx, node),
@@ -262,6 +267,21 @@ fn translateFloatNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     return ast.makeNode(ctx.arena, ast.FloatLiteralNode{
         .loc = loc,
         .value = float_node.value,
+    });
+}
+
+fn translateRangeNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const range = @as(*prism.pm_range_node_t, @ptrCast(@alignCast(node)));
+    const loc = locationFromPrism(node.location);
+    if (range.left == null or range.right == null) {
+        ctx.reportError(.UnsupportedNode, loc, "beginless and endless ranges are unsupported", .{});
+        return ast.makeNode(ctx.arena, ast.NoOpNode{ .loc = loc });
+    }
+    return ast.makeNode(ctx.arena, ast.RangeNode{
+        .loc = loc,
+        .start = translateNode(ctx, range.left.?),
+        .end = translateNode(ctx, range.right.?),
+        .inclusive = range.operator_loc.length == 2,
     });
 }
 
@@ -1514,13 +1534,7 @@ test "unsupported node reports a diagnostic with line/column info" {
     try std.testing.expectEqual(@as(u32, 2), diag.line);
 }
 
-// Range has no translator support yet — `1..5` parses fine in Prism but has
-// no case in `translate`, so it reports `UnsupportedNode` like any other
-// unhandled construct (see `alias` above). `RangeNode`/`makeRange` exist in
-// the AST layer for when Range gets built out (see fola_plan.md's Range
-// entry), but nothing produces or evaluates them yet. This test documents
-// the current gap; it should be revisited once Range support lands.
-test "range literals have no translator support yet" {
+test "translate range literal" {
     const gpa = std.testing.allocator;
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
@@ -1535,9 +1549,7 @@ test "range literals have no translator support yet" {
     defer translator.deinit();
     _ = translate(&translator, root);
 
-    try std.testing.expect(translator.hasErrors());
-    const diag = translator.errors.items[0];
-    try std.testing.expectEqual(TranslationError.UnsupportedNode, diag.kind);
+    try std.testing.expect(!translator.hasErrors());
 }
 
 test "translate program wraps statements in a ProgramNode" {
@@ -2889,8 +2901,7 @@ test "translate deeply nested arithmetic expression" {
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
 
-    // Parentheses (PM_PARENTHESES_NODE) have no translator support yet, so
-    // nesting here comes from `-`'s left-associativity rather than parens.
+    // Left-associative subtraction produces the nested expression here.
     const source = "1 - 2 - 3 - 4 - 5";
     const prism_arena = prism.pm_arena_new();
     defer prism.pm_arena_free(prism_arena);

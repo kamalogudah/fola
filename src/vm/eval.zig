@@ -111,6 +111,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .call => |n| evalCall(n, env, allocator, writer),
         .array_literal => |n| evalArrayLiteral(n, env, allocator, writer),
         .hash_literal => |n| evalHashLiteral(n, env, allocator, writer),
+        .range => |n| evalRange(n, env, allocator, writer),
 
         .if_node => |n| evalIf(n, env, allocator, writer),
         .unless_node => |n| evalUnless(n, env, allocator, writer),
@@ -876,7 +877,6 @@ fn evalMathModuleCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Al
     return .{ .float = result };
 }
 
-
 fn specialObject(root: *Environment, allocator: std.mem.Allocator, class_name: []const u8) EvalError!*value.Object {
     const class_obj = try getBuiltinClass(root, allocator, class_name);
     const object = allocator.create(value.Object) catch return error.OutOfMemory;
@@ -897,7 +897,10 @@ fn evalComplexConstructor(n: *const ast.CallNode, env: *Environment, allocator: 
     if (n.args.len < 1 or n.args.len > 2) return error.ArgumentError;
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
-    for (args) |arg| switch (arg) { .integer, .float => {}, else => return error.TypeMismatch };
+    for (args) |arg| switch (arg) {
+        .integer, .float => {},
+        else => return error.TypeMismatch,
+    };
     const object = try specialObject(env.root(), allocator, "Complex");
     try specialIvar(object, allocator, "real", args[0]);
     try specialIvar(object, allocator, "imag", if (args.len == 2) args[1] else .{ .integer = 0 });
@@ -908,8 +911,14 @@ fn evalRationalConstructor(n: *const ast.CallNode, env: *Environment, allocator:
     if (n.args.len < 1 or n.args.len > 2) return error.ArgumentError;
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
-    const numerator = switch (args[0]) { .integer => |v| v, else => return error.TypeMismatch };
-    const denominator = if (args.len == 2) switch (args[1]) { .integer => |v| v, else => return error.TypeMismatch } else 1;
+    const numerator = switch (args[0]) {
+        .integer => |v| v,
+        else => return error.TypeMismatch,
+    };
+    const denominator = if (args.len == 2) switch (args[1]) {
+        .integer => |v| v,
+        else => return error.TypeMismatch,
+    } else 1;
     return rationalValue(env, allocator, numerator, denominator);
 }
 
@@ -978,7 +987,10 @@ fn evalSpecialNumericClass(class_obj: *value.Class, n: *const ast.CallNode, env:
 
 fn evalSpecialNumericObject(object: *value.Object, n: *const ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     if (std.mem.eql(u8, object.class.name, "Random")) {
-        var state = switch (try specialGet(object, "state")) { .integer => |v| v, else => return error.TypeMismatch };
+        var state = switch (try specialGet(object, "state")) {
+            .integer => |v| v,
+            else => return error.TypeMismatch,
+        };
         if (std.mem.eql(u8, n.method, "seed")) {
             if (n.args.len != 0) return error.ArgumentError;
             return try specialGet(object, "seed");
@@ -987,14 +999,22 @@ fn evalSpecialNumericObject(object: *value.Object, n: *const ast.CallNode, env: 
             if (n.args.len > 1) return error.ArgumentError;
             state = state *% 1103515245 +% 12345;
             try specialIvar(object, allocator, "state", .{ .integer = state });
-            if (n.args.len == 0) { return .{ .float = @as(f64, @floatFromInt(@as(u64, @bitCast(state)) % 1000000)) / 1000000.0 }; }
-            const limit = switch (try eval(n.args[0], env, allocator, writer)) { .integer => |v| v, else => return error.TypeMismatch };
+            if (n.args.len == 0) {
+                return .{ .float = @as(f64, @floatFromInt(@as(u64, @bitCast(state)) % 1000000)) / 1000000.0 };
+            }
+            const limit = switch (try eval(n.args[0], env, allocator, writer)) {
+                .integer => |v| v,
+                else => return error.TypeMismatch,
+            };
             if (limit <= 0) return error.ArgumentError;
             return .{ .integer = @intCast(@as(u64, @bitCast(state)) % @as(u64, @intCast(limit))) };
         }
         if (std.mem.eql(u8, n.method, "bytes")) {
             if (n.args.len != 1) return error.ArgumentError;
-            const count = switch (try eval(n.args[0], env, allocator, writer)) { .integer => |v| v, else => return error.TypeMismatch };
+            const count = switch (try eval(n.args[0], env, allocator, writer)) {
+                .integer => |v| v,
+                else => return error.TypeMismatch,
+            };
             if (count < 0 or count > std.math.maxInt(usize)) return error.ArgumentError;
             const bytes = allocator.alloc(u8, std.math.cast(usize, count).?) catch return error.OutOfMemory;
             for (bytes) |*byte| {
@@ -1009,8 +1029,14 @@ fn evalSpecialNumericObject(object: *value.Object, n: *const ast.CallNode, env: 
     if (std.mem.eql(u8, object.class.name, "Complex")) {
         const real = try specialGet(object, "real");
         const imag = try specialGet(object, "imag");
-        const real_int = switch (real) { .integer => |v| v, else => return error.TypeMismatch };
-        const imag_int = switch (imag) { .integer => |v| v, else => return error.TypeMismatch };
+        const real_int = switch (real) {
+            .integer => |v| v,
+            else => return error.TypeMismatch,
+        };
+        const imag_int = switch (imag) {
+            .integer => |v| v,
+            else => return error.TypeMismatch,
+        };
         if (n.args.len == 0 and std.mem.eql(u8, n.method, "real")) return real;
         if (n.args.len == 0 and (std.mem.eql(u8, n.method, "imag") or std.mem.eql(u8, n.method, "imaginary"))) return imag;
         if (n.args.len == 0 and std.mem.eql(u8, n.method, "to_s")) {
@@ -1022,10 +1048,22 @@ fn evalSpecialNumericObject(object: *value.Object, n: *const ast.CallNode, env: 
         if (rhs != .object or !std.mem.eql(u8, rhs.object.class.name, "Complex")) return error.TypeMismatch;
         const rr = try specialGet(rhs.object, "real");
         const ri = try specialGet(rhs.object, "imag");
-        const a = switch (real) { .integer => |v| v, else => return error.TypeMismatch };
-        const b = switch (imag) { .integer => |v| v, else => return error.TypeMismatch };
-        const c = switch (rr) { .integer => |v| v, else => return error.TypeMismatch };
-        const d = switch (ri) { .integer => |v| v, else => return error.TypeMismatch };
+        const a = switch (real) {
+            .integer => |v| v,
+            else => return error.TypeMismatch,
+        };
+        const b = switch (imag) {
+            .integer => |v| v,
+            else => return error.TypeMismatch,
+        };
+        const c = switch (rr) {
+            .integer => |v| v,
+            else => return error.TypeMismatch,
+        };
+        const d = switch (ri) {
+            .integer => |v| v,
+            else => return error.TypeMismatch,
+        };
         if (std.mem.eql(u8, n.method, "==")) return .{ .boolean = a == c and b == d };
         if (!std.mem.eql(u8, n.method, "+") and !std.mem.eql(u8, n.method, "-")) return error.UnknownMethod;
         const result = try evalComplexConstructorFromInts(env, allocator, if (std.mem.eql(u8, n.method, "+")) a + c else a - c, if (std.mem.eql(u8, n.method, "+")) b + d else b - d);
@@ -1034,8 +1072,14 @@ fn evalSpecialNumericObject(object: *value.Object, n: *const ast.CallNode, env: 
     if (std.mem.eql(u8, object.class.name, "Rational")) {
         const numerator = try specialGet(object, "numerator");
         const denominator = try specialGet(object, "denominator");
-        const numerator_int = switch (numerator) { .integer => |v| v, else => return error.TypeMismatch };
-        const denominator_int = switch (denominator) { .integer => |v| v, else => return error.TypeMismatch };
+        const numerator_int = switch (numerator) {
+            .integer => |v| v,
+            else => return error.TypeMismatch,
+        };
+        const denominator_int = switch (denominator) {
+            .integer => |v| v,
+            else => return error.TypeMismatch,
+        };
         if (n.args.len == 0 and std.mem.eql(u8, n.method, "numerator")) return numerator;
         if (n.args.len == 0 and std.mem.eql(u8, n.method, "denominator")) return denominator;
         if (n.args.len == 0 and std.mem.eql(u8, n.method, "to_s")) return .{ .string = try std.fmt.allocPrint(allocator, "{d}/{d}", .{ numerator_int, denominator_int }) };
@@ -4741,9 +4785,9 @@ fn evalTimeObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment
         .to_a => {
             // `[sec, min, hour, day, month, year, wday, yday, isdst, zone]`.
             const items = [_]Value{
-                .{ .integer = f.sec },  .{ .integer = f.min },  .{ .integer = f.hour },
-                .{ .integer = f.day },  .{ .integer = f.month }, .{ .integer = f.year },
-                .{ .integer = f.wday }, .{ .integer = f.yday }, object.ivars.get("isdst").?,
+                .{ .integer = f.sec },      .{ .integer = f.min },   .{ .integer = f.hour },
+                .{ .integer = f.day },      .{ .integer = f.month }, .{ .integer = f.year },
+                .{ .integer = f.wday },     .{ .integer = f.yday },  object.ivars.get("isdst").?,
                 object.ivars.get("zone").?,
             };
             return .{ .array = array.copy(allocator, &items) catch return error.OutOfMemory };
@@ -6255,7 +6299,6 @@ fn dataObject(env: *Environment, allocator: std.mem.Allocator) EvalError!?*value
     return object;
 }
 
-
 /// Dispatch a method call on an explicit receiver value. Class receivers
 /// (`Point.new`) instantiate; object receivers dispatch to an instance
 /// method defined on the object's class (or its ancestors, in a later
@@ -6269,8 +6312,17 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
         block = &closure;
     }
 
+    if (try evalEnumerableCall(receiver, n, block, env, allocator, writer)) |result| return result;
+
     switch (receiver) {
         .class => |class_obj| {
+            if (isBuiltinClass(env, class_obj, "Enumerator") and std.mem.eql(u8, n.method, "Lazy")) {
+                return .{ .class = try getBuiltinClass(env.root(), allocator, "Enumerator::Lazy") };
+            }
+            if (isBuiltinClass(env, class_obj, "Float")) {
+                if (std.mem.eql(u8, n.method, "INFINITY")) return .{ .float = std.math.inf(f64) };
+                if (std.mem.eql(u8, n.method, "NAN")) return .{ .float = std.math.nan(f64) };
+            }
             if (try evalFileLikeClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSocketClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalUriClassCall(class_obj, n, env, allocator, writer)) |result| return result;
@@ -6368,6 +6420,220 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             return error.UnknownMethod;
         },
     }
+}
+
+fn evalRange(n: *ast.RangeNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const start = try eval(n.start, env, allocator, writer);
+    const finish = try eval(n.end, env, allocator, writer);
+    if (start != .integer) return error.TypeMismatch;
+    const end: ?i64 = switch (finish) {
+        .integer => |v| v,
+        .float => |v| if (std.math.isInf(v) and v > 0) null else return error.TypeMismatch,
+        else => return error.TypeMismatch,
+    };
+    const object = try specialObject(env.root(), allocator, "Range");
+    object.native_range = .{ .start = start.integer, .end = end, .inclusive = n.inclusive };
+    return .{ .object = object };
+}
+
+fn enumerableSource(v: Value) bool {
+    return switch (v) {
+        .array => true,
+        .object => |o| o.native_range != null or o.native_lazy != null,
+        else => false,
+    };
+}
+
+fn makeLazy(env: *Environment, allocator: std.mem.Allocator, stage: value.Lazy) EvalError!Value {
+    const object = try specialObject(env.root(), allocator, "Enumerator::Lazy");
+    const lazy = allocator.create(value.Lazy) catch return error.OutOfMemory;
+    lazy.* = stage;
+    object.native_lazy = lazy;
+    return .{ .object = object };
+}
+
+const LazyCursor = struct {
+    source: Value,
+    parent: ?*LazyCursor = null,
+    zip: []const *LazyCursor = &.{},
+    index: usize = 0,
+    emitted: usize = 0,
+    flat_items: ?*value.Array = null,
+    flat_index: usize = 0,
+};
+
+fn newCursor(source: Value, allocator: std.mem.Allocator) EvalError!*LazyCursor {
+    const cursor = allocator.create(LazyCursor) catch return error.OutOfMemory;
+    cursor.* = .{ .source = source };
+    if (source == .object) {
+        if (source.object.native_lazy) |stage| {
+            cursor.parent = try newCursor(stage.source, allocator);
+            if (stage.operation == .zip) {
+                if (stage.zip_sources.len > 0) {
+                    const others = allocator.alloc(*LazyCursor, stage.zip_sources.len) catch return error.OutOfMemory;
+                    for (stage.zip_sources, 0..) |other, i| others[i] = try newCursor(other, allocator);
+                    cursor.zip = others;
+                }
+            }
+        }
+    }
+    return cursor;
+}
+
+fn freeCursor(cursor: *LazyCursor, allocator: std.mem.Allocator) void {
+    if (cursor.parent) |parent| freeCursor(parent, allocator);
+    for (cursor.zip) |other| freeCursor(other, allocator);
+    if (cursor.zip.len > 0) allocator.free(cursor.zip);
+    allocator.destroy(cursor);
+}
+
+fn cursorNext(cursor: *LazyCursor, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    switch (cursor.source) {
+        .array => |items| {
+            if (cursor.index >= items.items.len) return null;
+            defer cursor.index += 1;
+            return items.items[cursor.index];
+        },
+        .object => |object| {
+            if (object.native_range) |range| {
+                const offset = std.math.cast(i64, cursor.index) orelse return null;
+                const current = std.math.add(i64, range.start, offset) catch return null;
+                if (range.end) |end| {
+                    if (current > end or (!range.inclusive and current == end)) return null;
+                }
+                cursor.index += 1;
+                return .{ .integer = current };
+            }
+            const stage = object.native_lazy orelse return error.TypeMismatch;
+            const parent = cursor.parent.?;
+            switch (stage.operation) {
+                .source => return cursorNext(parent, allocator, writer),
+                .map => {
+                    const item = (try cursorNext(parent, allocator, writer)) orelse return null;
+                    return try invokeClosureValues(&stage.block.?, &.{item}, allocator, writer);
+                },
+                .select, .reject => {
+                    while (try cursorNext(parent, allocator, writer)) |item| {
+                        const matched = (try invokeClosureValues(&stage.block.?, &.{item}, allocator, writer)).isTruthy();
+                        if (matched == (stage.operation == .select)) return item;
+                    }
+                    return null;
+                },
+                .flat_map => {
+                    while (true) {
+                        if (cursor.flat_items) |items| {
+                            if (cursor.flat_index < items.items.len) {
+                                defer cursor.flat_index += 1;
+                                return items.items[cursor.flat_index];
+                            }
+                            cursor.flat_items = null;
+                        }
+                        const item = (try cursorNext(parent, allocator, writer)) orelse return null;
+                        const mapped = try invokeClosureValues(&stage.block.?, &.{item}, allocator, writer);
+                        if (mapped == .array) {
+                            cursor.flat_items = mapped.array;
+                            cursor.flat_index = 0;
+                        } else return mapped;
+                    }
+                },
+                .take => {
+                    if (cursor.emitted >= stage.count) return null;
+                    const item = (try cursorNext(parent, allocator, writer)) orelse return null;
+                    cursor.emitted += 1;
+                    return item;
+                },
+                .drop => {
+                    while (cursor.index < stage.count) : (cursor.index += 1) {
+                        if ((try cursorNext(parent, allocator, writer)) == null) return null;
+                    }
+                    return cursorNext(parent, allocator, writer);
+                },
+                .zip => {
+                    const item = (try cursorNext(parent, allocator, writer)) orelse return null;
+                    const tuple = array.create(allocator) catch return error.OutOfMemory;
+                    tuple.append(allocator, item) catch return error.OutOfMemory;
+                    for (cursor.zip) |other| {
+                        tuple.append(allocator, (try cursorNext(other, allocator, writer)) orelse .{ .nil = {} }) catch return error.OutOfMemory;
+                    }
+                    return .{ .array = tuple };
+                },
+            }
+        },
+        else => return error.TypeMismatch,
+    }
+}
+
+fn evalEnumerableCall(receiver: Value, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!enumerableSource(receiver)) return null;
+    const is_lazy = receiver == .object and receiver.object.native_lazy != null;
+    if (std.mem.eql(u8, n.method, "lazy")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return if (is_lazy) receiver else try makeLazy(env, allocator, .{ .source = receiver });
+    }
+    if (!is_lazy) return null;
+    const method = n.method;
+    var operation: ?value.Lazy.Operation = null;
+    if (std.mem.eql(u8, method, "map") or std.mem.eql(u8, method, "collect")) operation = .map;
+    if (std.mem.eql(u8, method, "select") or std.mem.eql(u8, method, "filter")) operation = .select;
+    if (std.mem.eql(u8, method, "reject")) operation = .reject;
+    if (std.mem.eql(u8, method, "flat_map") or std.mem.eql(u8, method, "collect_concat")) operation = .flat_map;
+    if (std.mem.eql(u8, method, "take")) operation = .take;
+    if (std.mem.eql(u8, method, "drop")) operation = .drop;
+    if (std.mem.eql(u8, method, "zip")) operation = .zip;
+    if (operation) |op| {
+        var stage: value.Lazy = .{ .source = receiver, .operation = op };
+        switch (op) {
+            .map, .select, .reject, .flat_map => {
+                if (n.args.len != 0) return error.ArgumentError;
+                stage.block = (block orelse return error.NoBlockGiven).*;
+            },
+            .take, .drop => {
+                if (n.args.len != 1) return error.ArgumentError;
+                const count = try evalInt(n.args[0], env, allocator, writer);
+                if (count < 0) return error.ArgumentError;
+                stage.count = @intCast(count);
+            },
+            .zip => {
+                if (n.args.len > 0) {
+                    const sources = allocator.alloc(Value, n.args.len) catch return error.OutOfMemory;
+                    for (n.args, 0..) |arg, i| {
+                        sources[i] = try eval(arg, env, allocator, writer);
+                        if (!enumerableSource(sources[i])) return error.TypeMismatch;
+                    }
+                    stage.zip_sources = sources;
+                }
+            },
+            .source => unreachable,
+        }
+        return try makeLazy(env, allocator, stage);
+    }
+    if (std.mem.eql(u8, method, "first") or std.mem.eql(u8, method, "force") or std.mem.eql(u8, method, "to_a") or std.mem.eql(u8, method, "entries") or std.mem.eql(u8, method, "each")) {
+        const first = std.mem.eql(u8, method, "first");
+        const each = std.mem.eql(u8, method, "each");
+        if ((!first and n.args.len != 0) or (first and n.args.len > 1)) return error.ArgumentError;
+        var limit: ?usize = null;
+        if (first) {
+            if (n.args.len == 0) limit = 1 else {
+                const count = try evalInt(n.args[0], env, allocator, writer);
+                if (count < 0) return error.ArgumentError;
+                limit = @intCast(count);
+            }
+        }
+        if (each and block == null) return receiver;
+        const cursor = try newCursor(receiver, allocator);
+        defer freeCursor(cursor, allocator);
+        const result = array.create(allocator) catch return error.OutOfMemory;
+        while (limit == null or result.items.len < limit.?) {
+            const item = (try cursorNext(cursor, allocator, writer)) orelse break;
+            if (each) {
+                _ = try invokeClosureValues(block.?, &.{item}, allocator, writer);
+            } else result.append(allocator, item) catch return error.OutOfMemory;
+        }
+        if (each) return receiver;
+        if (first and n.args.len == 0) return if (result.items.len == 0) .{ .nil = {} } else result.items[0];
+        return .{ .array = result };
+    }
+    return null;
 }
 
 /// `Class` introspection special forms (`allocate`, `superclass`,
@@ -6496,13 +6762,13 @@ fn containsModule(container: *value.Class, sought: *value.Class) bool {
 //------------------------------------------------------------------------------
 
 const object_method_names: []const []const u8 = &.{
-    "class",     "singleton_class", "nil?",
-    "is_a?",     "kind_of?",        "instance_of?",
-    "tap",       "then",            "yield_self",
-    "dup",       "clone",           "freeze",
-    "frozen?",   "methods",         "singleton_methods",
-    "instance_variables", "send",   "__send__",
-    "public_send", "respond_to?",   "method",
+    "class",              "singleton_class", "nil?",
+    "is_a?",              "kind_of?",        "instance_of?",
+    "tap",                "then",            "yield_self",
+    "dup",                "clone",           "freeze",
+    "frozen?",            "methods",         "singleton_methods",
+    "instance_variables", "send",            "__send__",
+    "public_send",        "respond_to?",     "method",
 };
 
 fn isObjectMethodName(name: []const u8) bool {
@@ -6663,6 +6929,8 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
     // Ruby's numeric tower, rather than chaining straight to `Object`.
     if (std.mem.eql(u8, name, "Integer") or std.mem.eql(u8, name, "Float") or std.mem.eql(u8, name, "Complex") or std.mem.eql(u8, name, "Rational")) {
         c.superclass = try getBuiltinClass(root, allocator, "Numeric");
+    } else if (std.mem.eql(u8, name, "Enumerator::Lazy")) {
+        c.superclass = try getBuiltinClass(root, allocator, "Enumerator");
     } else if (std.mem.eql(u8, name, "File")) {
         c.superclass = try getBuiltinClass(root, allocator, "IO");
     } else if (std.mem.eql(u8, name, "BasicSocket")) {
@@ -6699,14 +6967,12 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
 /// real constant lookup finds nothing.
 fn isBuiltinClassName(name: []const u8) bool {
     const names: []const []const u8 = &.{
-        "Object", "Numeric", "Integer", "Float",  "String", "Symbol", "Boolean",
-        "NilClass", "Array", "Hash",   "Class",  "Module", "Proc",
-        "Builtin", "Random", "Complex", "Rational", "IO",
-        "File", "Dir", "FileTest", "FileUtils", "Pathname",
-        "Tempfile", "BasicSocket", "IPSocket", "TCPSocket", "TCPServer",
-        "UDPSocket", "Socket", "SocketError", "URI", "Net",
-        "Time", "Date", "DateTime", "Process",
-        "Signal",
+        "Object",    "Numeric",  "Integer",     "Float",       "String",   "Symbol",    "Boolean",
+        "NilClass",  "Array",    "Hash",        "Class",       "Module",   "Proc",      "Builtin",
+        "Random",    "Complex",  "Rational",    "IO",          "File",     "Dir",       "FileTest",
+        "FileUtils", "Pathname", "Tempfile",    "BasicSocket", "IPSocket", "TCPSocket", "TCPServer",
+        "UDPSocket", "Socket",   "SocketError", "URI",         "Net",      "Time",      "Date",
+        "DateTime",  "Process",  "Signal",      "Enumerator",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -6863,28 +7129,29 @@ fn evalFreeze(receiver: Value, env: *Environment, allocator: std.mem.Allocator) 
 /// `Object#methods` to list them, since those functions take a name and
 /// return an enum rather than exposing an enumerable name list.
 const array_method_surface_names: []const []const u8 = &.{
-    "[]",  "[]=",     "at", "fetch", "push",   "pop",     "shift",  "unshift", "length",
-    "size", "empty?", "each",   "map",     "select", "reject",  "find",
-    "include?", "index", "find_index", "sort", "sort!", "reverse", "reverse!", "clear", "uniq",  "join",    "split",
-    "first", "last", "compact", "compact!", "reduce", "inject", "flatten", "flatten!", "uniq!",
-    "intersection", "union", "&", "|", "zip", "product", "permutation", "combination", "sample", "shuffle", "shuffle!",
-    "rotate", "rotate!", "transpose", "sum", "pack",
+    "[]",           "[]=",      "at",      "fetch",    "push",      "pop",     "shift",       "unshift",     "length",
+    "size",         "empty?",   "each",    "map",      "select",    "reject",  "find",        "include?",    "index",
+    "find_index",   "sort",     "sort!",   "reverse",  "reverse!",  "clear",   "uniq",        "join",        "split",
+    "first",        "last",     "compact", "compact!", "reduce",    "inject",  "flatten",     "flatten!",    "uniq!",
+    "intersection", "union",    "&",       "|",        "zip",       "product", "permutation", "combination", "sample",
+    "shuffle",      "shuffle!", "rotate",  "rotate!",  "transpose", "sum",     "pack",
 };
 const hash_method_surface_names: []const []const u8 = &.{
-    "[]",       "[]=",        "keys",     "values",    "each",
-    "each_key", "each_value", "has_key?", "key?",      "has_value?",
-    "value?",   "delete",     "clear",    "merge",     "merge!",
-    "to_a",     "to_h",       "length",   "size",      "empty?",
-    "fetch",    "dig", "except", "all?", "any?", "none?", "one?", "count", "group_by",
+    "[]",       "[]=",        "keys",     "values",   "each",
+    "each_key", "each_value", "has_key?", "key?",     "has_value?",
+    "value?",   "delete",     "clear",    "merge",    "merge!",
+    "to_a",     "to_h",       "length",   "size",     "empty?",
+    "fetch",    "dig",        "except",   "all?",     "any?",
+    "none?",    "one?",       "count",    "group_by",
 };
 const string_method_surface_names: []const []const u8 = &.{
-    "[]",     "[]=",     "length",      "size",        "empty?",
-    "bytes",  "bytesize",
-    "upcase", "downcase", "capitalize", "strip",       "lstrip",
-    "rstrip", "split",   "include?",    "start_with?", "end_with?",
-    "gsub",   "sub",     "scan", "match", "match?", "tr", "tr!", "squeeze", "reverse",     "to_i",        "to_f",
-    "clear",  "replace",
-    "to_s",   "inspect", "intern",
+    "[]",          "[]=",       "length", "size",     "empty?",
+    "bytes",       "bytesize",  "upcase", "downcase", "capitalize",
+    "strip",       "lstrip",    "rstrip", "split",    "include?",
+    "start_with?", "end_with?", "gsub",   "sub",      "scan",
+    "match",       "match?",    "tr",     "tr!",      "squeeze",
+    "reverse",     "to_i",      "to_f",   "clear",    "replace",
+    "to_s",        "inspect",   "intern",
 };
 
 /// The instance methods callable on an instance of `class_obj` — its own
@@ -7064,10 +7331,29 @@ const ArrayMethod = enum {
     compact,
     reduce, // reduce / inject
     flatten,
-    all, any, none, one, count, group_by,
-    flatten_mut, compact_mut, uniq_mut, intersection, union_op, zip, product,
-    permutation, combination, sample, shuffle, shuffle_mut, rotate, rotate_mut,
-    transpose, sum, pack,
+    all,
+    any,
+    none,
+    one,
+    count,
+    group_by,
+    flatten_mut,
+    compact_mut,
+    uniq_mut,
+    intersection,
+    union_op,
+    zip,
+    product,
+    permutation,
+    combination,
+    sample,
+    shuffle,
+    shuffle_mut,
+    rotate,
+    rotate_mut,
+    transpose,
+    sum,
+    pack,
 };
 
 fn arrayMethod(name: []const u8) ?ArrayMethod {
@@ -7146,7 +7432,10 @@ fn evalInt(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writ
 }
 
 fn evalArrayList(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!*value.Array {
-    return switch (try eval(node, env, allocator, writer)) { .array => |a| a, else => error.TypeMismatch };
+    return switch (try eval(node, env, allocator, writer)) {
+        .array => |a| a,
+        else => error.TypeMismatch,
+    };
 }
 
 fn evalArrayLists(nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]*value.Array {
@@ -7399,36 +7688,60 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         },
         .all => {
             if (n.args.len != 0) return error.ArgumentError;
-            if (block) |b| { for (list.items) |item| if (!(try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) return .{ .boolean = false }; } else { for (list.items) |item| if (!item.isTruthy()) return .{ .boolean = false }; }
+            if (block) |b| {
+                for (list.items) |item| if (!(try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) return .{ .boolean = false };
+            } else {
+                for (list.items) |item| if (!item.isTruthy()) return .{ .boolean = false };
+            }
             return .{ .boolean = true };
         },
         .any => {
             if (n.args.len != 0) return error.ArgumentError;
-            if (block) |b| { for (list.items) |item| if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) return .{ .boolean = true }; } else { for (list.items) |item| if (item.isTruthy()) return .{ .boolean = true }; }
+            if (block) |b| {
+                for (list.items) |item| if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) return .{ .boolean = true };
+            } else {
+                for (list.items) |item| if (item.isTruthy()) return .{ .boolean = true };
+            }
             return .{ .boolean = false };
         },
         .none => {
             if (n.args.len != 0) return error.ArgumentError;
-            if (block) |b| { for (list.items) |item| if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) return .{ .boolean = false }; } else { for (list.items) |item| if (item.isTruthy()) return .{ .boolean = false }; }
+            if (block) |b| {
+                for (list.items) |item| if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) return .{ .boolean = false };
+            } else {
+                for (list.items) |item| if (item.isTruthy()) return .{ .boolean = false };
+            }
             return .{ .boolean = true };
         },
         .one => {
             if (n.args.len != 0) return error.ArgumentError;
             var matches: usize = 0;
-            if (block) |b| { for (list.items) |item| { if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) matches += 1; } } else { for (list.items) |item| { if (item.isTruthy()) matches += 1; } }
+            if (block) |b| {
+                for (list.items) |item| {
+                    if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) matches += 1;
+                }
+            } else {
+                for (list.items) |item| {
+                    if (item.isTruthy()) matches += 1;
+                }
+            }
             return .{ .boolean = matches == 1 };
         },
         .count => {
             if (n.args.len > 1) return error.ArgumentError;
             if (block) |b| {
                 var matches: i64 = 0;
-                for (list.items) |item| { if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) matches += 1; }
+                for (list.items) |item| {
+                    if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) matches += 1;
+                }
                 return .{ .integer = matches };
             }
             if (n.args.len == 0) return .{ .integer = @intCast(list.items.len) };
             const needle = try eval(n.args[0], env, allocator, writer);
             var matches: i64 = 0;
-            for (list.items) |item| { if (item.equals(needle)) matches += 1; }
+            for (list.items) |item| {
+                if (item.equals(needle)) matches += 1;
+            }
             return .{ .integer = matches };
         },
         .group_by => {
@@ -7549,7 +7862,10 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         },
         .pack => {
             if (n.args.len != 1) return error.ArgumentError;
-            const format = switch (try eval(n.args[0], env, allocator, writer)) { .string => |s| s, else => return error.TypeMismatch };
+            const format = switch (try eval(n.args[0], env, allocator, writer)) {
+                .string => |s| s,
+                else => return error.TypeMismatch,
+            };
             return array.pack(allocator, list.items, format) catch return error.ArgumentError;
         },
     }
@@ -7626,7 +7942,13 @@ const HashMethod = enum {
     empty, // empty?
     fetch,
     dig,
-    except, all, any, none, one, count, group_by,
+    except,
+    all,
+    any,
+    none,
+    one,
+    count,
+    group_by,
 };
 
 fn hashMethod(name: []const u8) ?HashMethod {
@@ -7818,7 +8140,10 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
             for (table.entries.keys(), table.entries.values()) |encoded, val| {
                 const key = hash.decodeKey(encoded);
                 var skip = false;
-                for (excluded) |candidate| if (key.equals(candidate)) { skip = true; break; };
+                for (excluded) |candidate| if (key.equals(candidate)) {
+                    skip = true;
+                    break;
+                };
                 if (!skip) _ = hash.set(result, allocator, key, val) catch |err| return mapHashError(err);
             }
             return .{ .hash = result };
@@ -7830,15 +8155,29 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
                 for (table.entries.keys(), table.entries.values()) |encoded, val| {
                     if ((try invokeClosureValues(b, &.{ hash.decodeKey(encoded), val }, allocator, writer)).isTruthy()) matches += 1;
                 }
-                return .{ .boolean = switch (method) { .all => matches == table.entries.count(), .any => matches > 0, .none => matches == 0, .one => matches == 1, else => unreachable } };
+                return .{ .boolean = switch (method) {
+                    .all => matches == table.entries.count(),
+                    .any => matches > 0,
+                    .none => matches == 0,
+                    .one => matches == 1,
+                    else => unreachable,
+                } };
             }
-            return .{ .boolean = switch (method) { .all => true, .any => table.entries.count() > 0, .none => table.entries.count() == 0, .one => table.entries.count() == 1, else => unreachable } };
+            return .{ .boolean = switch (method) {
+                .all => true,
+                .any => table.entries.count() > 0,
+                .none => table.entries.count() == 0,
+                .one => table.entries.count() == 1,
+                else => unreachable,
+            } };
         },
         .count => {
             if (n.args.len != 0) return error.ArgumentError;
             if (block) |b| {
                 var matches: i64 = 0;
-                for (table.entries.keys(), table.entries.values()) |encoded, val| { if ((try invokeClosureValues(b, &.{ hash.decodeKey(encoded), val }, allocator, writer)).isTruthy()) matches += 1; }
+                for (table.entries.keys(), table.entries.values()) |encoded, val| {
+                    if ((try invokeClosureValues(b, &.{ hash.decodeKey(encoded), val }, allocator, writer)).isTruthy()) matches += 1;
+                }
                 return .{ .integer = matches };
             }
             return .{ .integer = @intCast(table.entries.count()) };
@@ -8019,7 +8358,11 @@ fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: 
     if (std.mem.eql(u8, n.method, "<=>")) {
         if (n.args.len != 1) return error.ArgumentError;
         const other = try eval(n.args[0], env, allocator, writer);
-        return .{ .integer = switch ((Value{ .string = s }).compare(other) catch return error.TypeMismatch) { .lt => -1, .eq => 0, .gt => 1 } };
+        return .{ .integer = switch ((Value{ .string = s }).compare(other) catch return error.TypeMismatch) {
+            .lt => -1,
+            .eq => 0,
+            .gt => 1,
+        } };
     }
     const method = stringMethod(n.method) orelse return error.UnknownMethod;
     switch (method) {
@@ -8164,7 +8507,12 @@ fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: 
             if (n.args.len != 1) return error.ArgumentError;
             const pattern = try evalStringArg(n.args[0], env, allocator, writer);
             const result = string.scan(allocator, s, pattern) catch return error.OutOfMemory;
-            if (block != null) { const b = block.?; var i: usize = 0; while (i < result.items.len) : (i += 1) _ = try invokeClosureValues(b, &.{result.items[i]}, allocator, writer); return .{ .string = s }; }
+            if (block != null) {
+                const b = block.?;
+                var i: usize = 0;
+                while (i < result.items.len) : (i += 1) _ = try invokeClosureValues(b, &.{result.items[i]}, allocator, writer);
+                return .{ .string = s };
+            }
             return .{ .array = result };
         },
         .match => {
@@ -8439,7 +8787,11 @@ fn evalIntegerCall(receiver: Value, n: *ast.CallNode, block: ?*value.Closure, en
     if (std.mem.eql(u8, n.method, "<=>")) {
         if (n.args.len != 1) return error.ArgumentError;
         const other = try eval(n.args[0], env, allocator, writer);
-        return .{ .integer = switch (receiver.compare(other) catch return error.TypeMismatch) { .lt => -1, .eq => 0, .gt => 1 } };
+        return .{ .integer = switch (receiver.compare(other) catch return error.TypeMismatch) {
+            .lt => -1,
+            .eq => 0,
+            .gt => 1,
+        } };
     }
     const method = integerMethod(n.method) orelse return error.UnknownMethod;
     if (receiver == .big_integer) return evalBigIntegerCall(receiver.big_integer, method, n, allocator);
@@ -8780,7 +9132,11 @@ fn evalFloatCall(v: f64, n: *ast.CallNode, env: *Environment, allocator: std.mem
     if (std.mem.eql(u8, n.method, "<=>")) {
         if (n.args.len != 1) return error.ArgumentError;
         const other = try eval(n.args[0], env, allocator, writer);
-        return .{ .integer = switch ((Value{ .float = v }).compare(other) catch return error.TypeMismatch) { .lt => -1, .eq => 0, .gt => 1 } };
+        return .{ .integer = switch ((Value{ .float = v }).compare(other) catch return error.TypeMismatch) {
+            .lt => -1,
+            .eq => 0,
+            .gt => 1,
+        } };
     }
     const method = floatMethod(n.method) orelse return error.UnknownMethod;
     switch (method) {
@@ -10773,7 +11129,6 @@ test "acceptance: map, select, and reduce iterate with a block" {
     const sum = try eval(ast.makeCall(arena, ast.makeLocalVarRead(arena, "arr"), "reduce", sum_args, reduce_block), &env, alloc, &w);
     try std.testing.expectEqual(@as(i64, 10), sum.integer);
 }
-
 
 test "eval: symbol reducers" {
     var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);

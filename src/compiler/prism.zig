@@ -70,6 +70,8 @@ pub const PM_PROGRAM_NODE: pm_node_type_t = 122;
 pub const PM_STATEMENTS_NODE: pm_node_type_t = 141;
 pub const PM_INTEGER_NODE: pm_node_type_t = 83;
 pub const PM_FLOAT_NODE: pm_node_type_t = 55;
+pub const PM_RANGE_NODE: pm_node_type_t = 123;
+pub const PM_PARENTHESES_NODE: pm_node_type_t = 117;
 pub const PM_STRING_NODE: pm_node_type_t = 142;
 pub const PM_SYMBOL_NODE: pm_node_type_t = 144;
 pub const PM_ARRAY_NODE: pm_node_type_t = 6;
@@ -197,6 +199,20 @@ pub const pm_string_t = extern struct {
 pub const pm_float_node_t = extern struct {
     base: pm_node_t,
     value: f64,
+};
+
+pub const pm_range_node_t = extern struct {
+    base: pm_node_t,
+    left: ?*pm_node_t,
+    right: ?*pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+pub const pm_parentheses_node_t = extern struct {
+    base: pm_node_t,
+    body: ?*pm_node_t,
+    opening_loc: pm_location_t,
+    closing_loc: pm_location_t,
 };
 
 /// StringNode — a string literal.

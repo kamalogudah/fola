@@ -68,6 +68,8 @@ pub const Class = struct {
 pub const Object = struct {
     class: *Class,
     ivars: std.StringHashMapUnmanaged(Value) = .empty,
+    native_range: ?Range = null,
+    native_lazy: ?*Lazy = null,
     /// Set by `gc.GC`'s mark phase while an object is reachable from a
     /// root; cleared again by the sweep phase once it's used (see
     /// `gc.zig`). Always `false` outside of a collection in progress.
@@ -78,8 +80,30 @@ pub const Object = struct {
     singleton_class: ?*Class = null,
 
     pub fn deinit(self: *Object, allocator: std.mem.Allocator) void {
+        if (self.native_lazy) |lazy| {
+            if (lazy.zip_sources.len > 0) allocator.free(lazy.zip_sources);
+            allocator.destroy(lazy);
+        }
         self.ivars.deinit(allocator);
     }
+};
+
+pub const Range = struct {
+    start: i64,
+    end: ?i64,
+    inclusive: bool,
+};
+
+/// A lazy stage stores its source and operation; iteration state belongs to
+/// a fresh cursor, so repeated terminal calls start at the beginning.
+pub const Lazy = struct {
+    source: Value,
+    operation: Operation = .source,
+    block: ?Closure = null,
+    count: usize = 0,
+    zip_sources: []const Value = &.{},
+
+    pub const Operation = enum { source, map, select, reject, flat_map, take, drop, zip };
 };
 
 pub const UserFunction = struct {
