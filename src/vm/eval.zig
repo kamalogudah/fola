@@ -30,6 +30,7 @@ const uris = @import("uri.zig");
 const http = @import("http.zig");
 const times = @import("time.zig");
 const dates = @import("date.zig");
+const collections = value.collections;
 const processes = @import("process.zig");
 const env_mod = @import("env.zig");
 
@@ -212,6 +213,10 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
             if (left == .object and isFileObject(env, left.object)) {
                 try fileWrite(left.object, try valueToS(right, allocator), env, allocator);
                 break :blk left;
+            }
+            // `heap << item`, `set << item`, and `trie << word` add in place.
+            if (left == .object and left.object.native_collection != null) {
+                if (try collectionCall(left.object, "<<", &.{right}, null, env, allocator, writer)) |result| break :blk result;
             }
             // `socket << obj` likewise writes to the peer.
             if (left == .object and isStreamSocket(env, left.object)) {
@@ -6332,6 +6337,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalProcessClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalNetClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try evalCollectionClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
             }
@@ -6351,6 +6357,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             return error.UnknownMethod;
         },
         .object => |obj| {
+            if (try evalCollectionObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalFileLikeObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSocketObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalUriObjectCall(obj, n, env, allocator, writer)) |result| return result;
@@ -6419,6 +6426,712 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
             return error.UnknownMethod;
         },
+    }
+}
+
+//------------------------------------------------------------------------------
+// Heap, PriorityQueue, SortedSet, SortedMap, LRUCache, and Trie
+//
+// Builtin pseudo-classes whose instances keep their elements in
+// `Object.native_collection` (see `value.Collection`); the data structures
+// themselves live in `collections.zig`. Elements are ordered by `<=>`
+// (`Value.compare`: numbers with numbers, strings with strings), except
+// that a heap may take an ordering block. `LRUCache` keys are scalars, like
+// `Hash` keys, and `Trie` keys are strings.
+//------------------------------------------------------------------------------
+
+const Collection = value.Collection;
+const HeapData = collections.BinaryHeap(Collection.HeapEntry);
+
+const CollectionKind = enum { heap, min_heap, max_heap, priority_queue, sorted_set, sorted_map, lru_cache, trie };
+
+const collection_classes = [_]struct { []const u8, CollectionKind }{
+    .{ "Heap", .heap },            .{ "MinHeap", .min_heap },     .{ "MaxHeap", .max_heap },   .{ "PriorityQueue", .priority_queue },
+    .{ "SortedSet", .sorted_set }, .{ "SortedMap", .sorted_map }, .{ "LRUCache", .lru_cache }, .{ "Trie", .trie },
+};
+
+fn collectionKindOf(env: *Environment, class_obj: *value.Class) ?CollectionKind {
+    for (collection_classes) |entry| {
+        if (isBuiltinClass(env, class_obj, entry[0])) return entry[1];
+    }
+    return null;
+}
+
+fn comparisonFailed(env: *Environment, allocator: std.mem.Allocator, a: Value, b: Value) EvalError {
+    const message = std.fmt.allocPrint(allocator, "comparison of {s} with {s} failed", .{ a.typeName(), b.typeName() }) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "ArgumentError", message, null);
+}
+
+/// Orders values by `<=>`, raising `ArgumentError` for incomparable ones.
+const ValueOrder = struct {
+    env: *Environment,
+    allocator: std.mem.Allocator,
+
+    pub fn order(self: ValueOrder, a: Value, b: Value) EvalError!std.math.Order {
+        return a.compare(b) catch return comparisonFailed(self.env, self.allocator, a, b);
+    }
+};
+
+/// Orders `SortedMap` entries by key.
+const PairOrder = struct {
+    values: ValueOrder,
+
+    pub fn order(self: PairOrder, a: Collection.Pair, b: Collection.Pair) EvalError!std.math.Order {
+        return self.values.order(a.key, b.key);
+    }
+};
+
+/// Orders heap entries by key — through the heap's block when it has one,
+/// otherwise by `<=>` (reversed for a max-heap) — then by insertion, so
+/// equal keys come out first in, first out.
+const HeapOrder = struct {
+    values: ValueOrder,
+    collection: *Collection,
+    writer: *std.Io.Writer,
+
+    pub fn before(self: HeapOrder, a: Collection.HeapEntry, b: Collection.HeapEntry) EvalError!bool {
+        const ord = try self.keyOrder(a.key, b.key);
+        return if (ord == .eq) a.seq < b.seq else ord == .lt;
+    }
+
+    fn keyOrder(self: HeapOrder, a: Value, b: Value) EvalError!std.math.Order {
+        if (self.collection.block) |*block| {
+            // The block answers either like `<=>` (an Integer) or with
+            // whether `a` comes out before `b`; a falsy answer is asked the
+            // other way round to tell "after" from "tied".
+            const allocator = self.values.allocator;
+            const verdict = try invokeClosureValues(block, &.{ a, b }, allocator, self.writer);
+            if (verdict == .integer) return std.math.order(verdict.integer, 0);
+            if (verdict.isTruthy()) return .lt;
+            return if ((try invokeClosureValues(block, &.{ b, a }, allocator, self.writer)).isTruthy()) .gt else .eq;
+        }
+        const ord = try self.values.order(a, b);
+        return if (self.collection.descending) ord.invert() else ord;
+    }
+};
+
+fn heapOrder(collection: *Collection, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) HeapOrder {
+    return .{ .values = .{ .env = env, .allocator = allocator }, .collection = collection, .writer = writer };
+}
+
+fn heapPush(collection: *Collection, key: Value, item: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const entry: Collection.HeapEntry = .{ .key = key, .item = item, .seq = collection.next_seq };
+    collection.next_seq += 1;
+    const heap = switch (collection.data) {
+        .heap, .priority_queue => |*heap| heap,
+        else => unreachable,
+    };
+    heap.push(allocator, entry, heapOrder(collection, env, allocator, writer)) catch |err| return err;
+}
+
+fn newCollection(env: *Environment, allocator: std.mem.Allocator, class_name: []const u8, data: Collection.Data) EvalError!*value.Object {
+    const object = try specialObject(env.root(), allocator, class_name);
+    const collection = allocator.create(Collection) catch return error.OutOfMemory;
+    collection.* = .{ .data = data };
+    object.native_collection = collection;
+    return object;
+}
+
+/// A `Trie` key: a String, or a Symbol's name.
+fn trieKeyArg(val: Value) EvalError![]const u8 {
+    return switch (val) {
+        .string, .symbol => |s| s,
+        else => error.TypeMismatch,
+    };
+}
+
+fn positiveCapacity(env: *Environment, allocator: std.mem.Allocator, val: Value) EvalError!usize {
+    const n = try expectInteger(val);
+    if (n <= 0) return raiseNamed(env, allocator, "ArgumentError", "capacity must be positive", null);
+    return @intCast(n);
+}
+
+/// Dispatch `new` on a collection class; `null` for any other class or
+/// method.
+fn evalCollectionClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const kind = collectionKindOf(env, class_obj) orelse return null;
+    if (!std.mem.eql(u8, n.method, "new")) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, if (kind == .lru_cache) 1 else 0, 1);
+    switch (kind) {
+        .heap, .min_heap, .max_heap => {
+            // `Heap.new(items = []) { |a, b| ... }`.
+            const object = try newCollection(env, allocator, class_obj.name, .{ .heap = .{} });
+            const collection = object.native_collection.?;
+            collection.descending = kind == .max_heap;
+            if (block) |b| collection.block = b.*;
+            if (args.len == 1) {
+                if (args[0] != .array) return error.TypeMismatch;
+                for (args[0].array.items) |item| try heapPush(collection, item, item, env, allocator, writer);
+            }
+            return .{ .object = object };
+        },
+        .priority_queue => {
+            // `PriorityQueue.new(:max)` (highest priority first, the
+            // default) or `PriorityQueue.new(:min)`.
+            const order: []const u8 = if (args.len == 1) switch (args[0]) {
+                .symbol => |s| s,
+                else => return error.TypeMismatch,
+            } else "max";
+            if (!std.mem.eql(u8, order, "max") and !std.mem.eql(u8, order, "min")) {
+                return raiseNamed(env, allocator, "ArgumentError", "order must be :min or :max", null);
+            }
+            const object = try newCollection(env, allocator, class_obj.name, .{ .priority_queue = .{} });
+            object.native_collection.?.descending = std.mem.eql(u8, order, "max");
+            return .{ .object = object };
+        },
+        .sorted_set => {
+            // `SortedSet.new(items = [])`.
+            const object = try newCollection(env, allocator, class_obj.name, .{ .sorted_set = .{} });
+            if (args.len == 1) {
+                if (args[0] != .array) return error.TypeMismatch;
+                const set = &object.native_collection.?.data.sorted_set;
+                const ctx: ValueOrder = .{ .env = env, .allocator = allocator };
+                for (args[0].array.items) |item| _ = set.add(allocator, item, ctx) catch |err| return err;
+            }
+            return .{ .object = object };
+        },
+        .sorted_map => {
+            // `SortedMap.new(hash = {})`.
+            const object = try newCollection(env, allocator, class_obj.name, .{ .sorted_map = .{} });
+            if (args.len == 1) {
+                if (args[0] != .hash) return error.TypeMismatch;
+                const map = &object.native_collection.?.data.sorted_map;
+                const ctx: PairOrder = .{ .values = .{ .env = env, .allocator = allocator } };
+                var it = args[0].hash.entries.iterator();
+                while (it.next()) |entry| {
+                    _ = map.put(allocator, .{ .key = hash.decodeKey(entry.key_ptr.*), .value = entry.value_ptr.* }, ctx) catch |err| return err;
+                }
+            }
+            return .{ .object = object };
+        },
+        .lru_cache => {
+            // `LRUCache.new(capacity)`.
+            const capacity = try positiveCapacity(env, allocator, args[0]);
+            const object = try newCollection(env, allocator, class_obj.name, .{ .lru = .init(capacity) });
+            return .{ .object = object };
+        },
+        .trie => {
+            // `Trie.new(words = [])`, each word mapped to `true`, or
+            // `Trie.new(hash)` mapping each key to its value.
+            const object = try newCollection(env, allocator, class_obj.name, .{ .trie = .{} });
+            const trie = &object.native_collection.?.data.trie;
+            if (args.len == 1) switch (args[0]) {
+                .array => |words| for (words.items) |word| {
+                    _ = trie.put(allocator, try trieKeyArg(word), .{ .boolean = true }) catch return error.OutOfMemory;
+                },
+                .hash => |table| {
+                    var it = table.entries.iterator();
+                    while (it.next()) |entry| {
+                        const key = try trieKeyArg(hash.decodeKey(entry.key_ptr.*));
+                        _ = trie.put(allocator, key, entry.value_ptr.*) catch return error.OutOfMemory;
+                    }
+                },
+                else => return error.TypeMismatch,
+            };
+            return .{ .object = object };
+        },
+    }
+}
+
+/// Dispatch a method call on a collection instance; `null` when `object`
+/// isn't one or `n.method` isn't one of its methods.
+fn evalCollectionObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const collection = object.native_collection orelse return null;
+    // Check the method first, so a call that falls through to the generic
+    // `Object` methods doesn't evaluate its arguments twice.
+    const known = switch (collection.data) {
+        .heap => std.meta.stringToEnum(HeapMethod, n.method) != null,
+        .priority_queue => std.meta.stringToEnum(PriorityQueueMethod, n.method) != null,
+        .sorted_set => std.meta.stringToEnum(SortedSetMethod, n.method) != null,
+        .sorted_map => std.meta.stringToEnum(SortedMapMethod, n.method) != null,
+        .lru => std.meta.stringToEnum(LruMethod, n.method) != null,
+        .trie => std.meta.stringToEnum(TrieMethod, n.method) != null,
+    };
+    if (!known) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    return collectionCall(object, n.method, args, block, env, allocator, writer);
+}
+
+fn collectionCall(object: *value.Object, method: []const u8, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const collection = object.native_collection.?;
+    return switch (collection.data) {
+        .heap => heapCall(object, collection, method, args, env, allocator, writer),
+        .priority_queue => priorityQueueCall(object, collection, method, args, env, allocator, writer),
+        .sorted_set => |*set| sortedSetCall(object, set, method, args, block, env, allocator, writer),
+        .sorted_map => |*map| sortedMapCall(object, map, method, args, block, env, allocator, writer),
+        .lru => |*cache| lruCall(object, cache, method, args, block, env, allocator, writer),
+        .trie => |*trie| trieCall(object, trie, method, args, block, env, allocator, writer),
+    };
+}
+
+/// `collection.inspect`/`to_s` as a String.
+fn collectionString(object: *value.Object, allocator: std.mem.Allocator) EvalError!Value {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    _ = writeCollection(&out.writer, object, allocator) catch return error.OutOfMemory;
+    return .{ .string = out.toOwnedSlice() catch return error.OutOfMemory };
+}
+
+/// `#<SortedSet: {1, 2}>` and friends, for `puts`/`p`/`inspect`. Heaps
+/// show only their size and top, since listing them in order could call an
+/// ordering block. `false` when `object` isn't a collection.
+fn writeCollection(writer: *std.Io.Writer, object: *value.Object, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!bool {
+    const collection = object.native_collection orelse return false;
+    const name = object.class.name;
+    switch (collection.data) {
+        .heap, .priority_queue => |*heap| {
+            try writer.print("#<{s} size={d}", .{ name, heap.len() });
+            if (heap.peek()) |top| {
+                try writer.writeAll(" top=");
+                try writeInspectValue(writer, top.item, allocator);
+            }
+            try writer.writeAll(">");
+        },
+        .sorted_set => |*set| {
+            try writer.print("#<{s}: {{", .{name});
+            for (set.items.items, 0..) |item, i| {
+                if (i > 0) try writer.writeAll(", ");
+                try writeInspectValue(writer, item, allocator);
+            }
+            try writer.writeAll("}>");
+        },
+        .sorted_map => |*map| {
+            try writer.print("#<{s}: {{", .{name});
+            for (map.items.items, 0..) |pair, i| {
+                if (i > 0) try writer.writeAll(", ");
+                try writeInspectValue(writer, pair.key, allocator);
+                try writer.writeAll("=>");
+                try writeInspectValue(writer, pair.value, allocator);
+            }
+            try writer.writeAll("}>");
+        },
+        .lru => |*cache| {
+            try writer.print("#<{s} capacity={d}: {{", .{ name, cache.capacity });
+            var it = cache.iterator();
+            var first = true;
+            while (it.next()) |entry| {
+                if (!first) try writer.writeAll(", ");
+                first = false;
+                try writeInspectValue(writer, entry.value.key, allocator);
+                try writer.writeAll("=>");
+                try writeInspectValue(writer, entry.value.value, allocator);
+            }
+            try writer.writeAll("}>");
+        },
+        .trie => |*trie| {
+            const entries = try trie.collect(allocator, "");
+            defer {
+                for (entries) |entry| allocator.free(entry.key);
+                allocator.free(entries);
+            }
+            try writer.print("#<{s}: {{", .{name});
+            for (entries, 0..) |entry, i| {
+                if (i > 0) try writer.writeAll(", ");
+                try writeInspectValue(writer, .{ .string = entry.key }, allocator);
+                try writer.writeAll("=>");
+                try writeInspectValue(writer, entry.value, allocator);
+            }
+            try writer.writeAll("}>");
+        },
+    }
+    return true;
+}
+
+/// The first or last `count` of `items` (`first(n)`/`last(n)`), or the
+/// single first/last element (`nil` when empty) with no count.
+fn endItems(items: []const Value, args: []const Value, from_end: bool, allocator: std.mem.Allocator) EvalError!Value {
+    try expectArity(args, 0, 1);
+    if (args.len == 0) {
+        if (items.len == 0) return .{ .nil = {} };
+        return if (from_end) items[items.len - 1] else items[0];
+    }
+    const count = try expectInteger(args[0]);
+    if (count < 0) return error.ArgumentError;
+    const take = @min(items.len, @as(usize, @intCast(count)));
+    const slice = if (from_end) items[items.len - take ..] else items[0..take];
+    return .{ .array = array.copy(allocator, slice) catch return error.OutOfMemory };
+}
+
+fn comparable(a: Value, b: Value) bool {
+    _ = a.compare(b) catch return false;
+    return true;
+}
+
+fn pairArray(allocator: std.mem.Allocator, key: Value, val: Value) EvalError!Value {
+    return .{ .array = array.copy(allocator, &.{ key, val }) catch return error.OutOfMemory };
+}
+
+const HeapMethod = enum { push, @"<<", insert, add, pop, peek, top, size, length, count, @"empty?", clear, to_a, @"include?", @"member?", inspect, to_s };
+
+fn heapCall(object: *value.Object, collection: *Collection, method_name: []const u8, args: []const Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(HeapMethod, method_name) orelse return null;
+    const heap = &collection.data.heap;
+    switch (method) {
+        .push, .insert, .add => try expectArity(args, 1, null),
+        .@"<<", .@"include?", .@"member?" => try expectArity(args, 1, 1),
+        else => try expectArity(args, 0, 0),
+    }
+    switch (method) {
+        .push, .@"<<", .insert, .add => {
+            for (args) |item| try heapPush(collection, item, item, env, allocator, writer);
+            return .{ .object = object };
+        },
+        .pop => {
+            const entry = (heap.pop(heapOrder(collection, env, allocator, writer)) catch |err| return err) orelse return .{ .nil = {} };
+            return entry.item;
+        },
+        .peek, .top => return if (heap.peek()) |entry| entry.item else .{ .nil = {} },
+        .size, .length, .count => return .{ .integer = @intCast(heap.len()) },
+        .@"empty?" => return .{ .boolean = heap.len() == 0 },
+        .clear => {
+            heap.clear();
+            return .{ .object = object };
+        },
+        .to_a => {
+            // In the order repeated `pop`s would return them.
+            const entries = heap.sorted(allocator, heapOrder(collection, env, allocator, writer)) catch |err| return err;
+            defer allocator.free(entries);
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            list.ensureTotalCapacity(allocator, entries.len) catch return error.OutOfMemory;
+            for (entries) |entry| list.appendAssumeCapacity(entry.item);
+            return .{ .array = list };
+        },
+        .@"include?", .@"member?" => {
+            for (heap.items.items) |entry| {
+                if (entry.item.equals(args[0])) return .{ .boolean = true };
+            }
+            return .{ .boolean = false };
+        },
+        .inspect, .to_s => return try collectionString(object, allocator),
+    }
+}
+
+const PriorityQueueMethod = enum { push, pop, pop_with_priority, peek, peek_priority, size, length, count, @"empty?", clear, to_a, @"include?", inspect, to_s };
+
+fn priorityQueueCall(object: *value.Object, collection: *Collection, method_name: []const u8, args: []const Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(PriorityQueueMethod, method_name) orelse return null;
+    const heap = &collection.data.priority_queue;
+    switch (method) {
+        .push => try expectArity(args, 2, 2),
+        .@"include?" => try expectArity(args, 1, 1),
+        else => try expectArity(args, 0, 0),
+    }
+    switch (method) {
+        .push => {
+            // `push(item, priority)`.
+            try heapPush(collection, args[1], args[0], env, allocator, writer);
+            return .{ .object = object };
+        },
+        .pop, .pop_with_priority => {
+            const entry = (heap.pop(heapOrder(collection, env, allocator, writer)) catch |err| return err) orelse return .{ .nil = {} };
+            return if (method == .pop) entry.item else try pairArray(allocator, entry.item, entry.key);
+        },
+        .peek => return if (heap.peek()) |entry| entry.item else .{ .nil = {} },
+        .peek_priority => return if (heap.peek()) |entry| entry.key else .{ .nil = {} },
+        .size, .length, .count => return .{ .integer = @intCast(heap.len()) },
+        .@"empty?" => return .{ .boolean = heap.len() == 0 },
+        .clear => {
+            heap.clear();
+            return .{ .object = object };
+        },
+        .to_a => {
+            const entries = heap.sorted(allocator, heapOrder(collection, env, allocator, writer)) catch |err| return err;
+            defer allocator.free(entries);
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            list.ensureTotalCapacity(allocator, entries.len) catch return error.OutOfMemory;
+            for (entries) |entry| list.appendAssumeCapacity(entry.item);
+            return .{ .array = list };
+        },
+        .@"include?" => {
+            for (heap.items.items) |entry| {
+                if (entry.item.equals(args[0])) return .{ .boolean = true };
+            }
+            return .{ .boolean = false };
+        },
+        .inspect, .to_s => return try collectionString(object, allocator),
+    }
+}
+
+const SortedSetMethod = enum { add, @"<<", push, @"add?", delete, @"delete?", @"include?", @"member?", size, length, count, @"empty?", first, min, last, max, shift, pop, to_a, entries, each, floor, ceil, between, clear, inspect, to_s };
+
+fn sortedSetCall(object: *value.Object, set: *collections.SortedList(Value), method_name: []const u8, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(SortedSetMethod, method_name) orelse return null;
+    const ctx: ValueOrder = .{ .env = env, .allocator = allocator };
+    switch (method) {
+        .add, .push => try expectArity(args, 1, null),
+        .first, .last => {},
+        .between => try expectArity(args, 2, 2),
+        .@"<<", .@"add?", .delete, .@"delete?", .@"include?", .@"member?", .floor, .ceil => try expectArity(args, 1, 1),
+        else => try expectArity(args, 0, 0),
+    }
+    switch (method) {
+        .add, .@"<<", .push => {
+            for (args) |item| _ = set.add(allocator, item, ctx) catch |err| return err;
+            return .{ .object = object };
+        },
+        .@"add?" => return if (set.add(allocator, args[0], ctx) catch |err| return err) .{ .object = object } else .{ .nil = {} },
+        .delete => {
+            _ = set.remove(args[0], ctx) catch |err| return err;
+            return .{ .object = object };
+        },
+        .@"delete?" => return if (set.remove(args[0], ctx) catch |err| return err) |_| .{ .object = object } else .{ .nil = {} },
+        .@"include?", .@"member?" => {
+            // Elements of another type simply aren't members.
+            if (set.len() > 0 and !comparable(set.items.items[0], args[0])) return .{ .boolean = false };
+            return .{ .boolean = (set.find(args[0], ctx) catch |err| return err).found };
+        },
+        .size, .length, .count => return .{ .integer = @intCast(set.len()) },
+        .@"empty?" => return .{ .boolean = set.len() == 0 },
+        .first, .last => return try endItems(set.items.items, args, method == .last, allocator),
+        .min => return try endItems(set.items.items, args, false, allocator),
+        .max => return try endItems(set.items.items, args, true, allocator),
+        .shift => return if (set.len() == 0) .{ .nil = {} } else set.items.orderedRemove(0),
+        .pop => return set.items.pop() orelse .{ .nil = {} },
+        .to_a, .entries => return .{ .array = array.copy(allocator, set.items.items) catch return error.OutOfMemory },
+        .each => {
+            const b = block orelse return error.NoBlockGiven;
+            // Iterate a snapshot, so the block may change the set.
+            const snapshot = allocator.dupe(Value, set.items.items) catch return error.OutOfMemory;
+            defer allocator.free(snapshot);
+            for (snapshot) |item| _ = try invokeClosureValues(b, &.{item}, allocator, writer);
+            return .{ .object = object };
+        },
+        .floor => return (set.floor(args[0], ctx) catch |err| return err) orelse .{ .nil = {} },
+        .ceil => return (set.ceil(args[0], ctx) catch |err| return err) orelse .{ .nil = {} },
+        .between => return .{ .array = array.copy(allocator, set.range(args[0], args[1], ctx) catch |err| return err) catch return error.OutOfMemory },
+        .clear => {
+            set.clear();
+            return .{ .object = object };
+        },
+        .inspect, .to_s => return try collectionString(object, allocator),
+    }
+}
+
+const SortedMapMethod = enum { @"[]", @"[]=", store, fetch, delete, @"key?", @"has_key?", @"include?", @"member?", size, length, count, @"empty?", keys, values, first, last, min_key, max_key, floor, ceil, between, each, each_pair, to_a, to_h, clear, inspect, to_s };
+
+fn sortedMapCall(object: *value.Object, map: *collections.SortedList(Collection.Pair), method_name: []const u8, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(SortedMapMethod, method_name) orelse return null;
+    const ctx: PairOrder = .{ .values = .{ .env = env, .allocator = allocator } };
+    const items = map.items.items;
+    switch (method) {
+        .@"[]=", .store, .between => try expectArity(args, 2, 2),
+        .fetch => try expectArity(args, 1, 2),
+        .@"[]", .delete, .@"key?", .@"has_key?", .@"include?", .@"member?", .floor, .ceil => try expectArity(args, 1, 1),
+        else => try expectArity(args, 0, 0),
+    }
+    const probe: Collection.Pair = .{ .key = if (args.len > 0) args[0] else .{ .nil = {} }, .value = .{ .nil = {} } };
+    switch (method) {
+        .@"[]=", .store => {
+            _ = map.put(allocator, .{ .key = args[0], .value = args[1] }, ctx) catch |err| return err;
+            return args[1];
+        },
+        .@"[]" => return if (map.get(probe, ctx) catch |err| return err) |pair| pair.value else .{ .nil = {} },
+        .fetch => {
+            if (map.get(probe, ctx) catch |err| return err) |pair| return pair.value;
+            if (args.len == 2) return args[1];
+            if (block) |b| return try invokeClosureValues(b, &.{args[0]}, allocator, writer);
+            var shown: std.Io.Writer.Allocating = .init(allocator);
+            writeInspectValue(&shown.writer, args[0], allocator) catch return error.OutOfMemory;
+            return raiseNamed(env, allocator, "KeyError", std.fmt.allocPrint(allocator, "key not found: {s}", .{shown.written()}) catch return error.OutOfMemory, null);
+        },
+        .delete => return if (map.remove(probe, ctx) catch |err| return err) |pair| pair.value else .{ .nil = {} },
+        .@"key?", .@"has_key?", .@"include?", .@"member?" => {
+            if (items.len > 0 and !comparable(items[0].key, args[0])) return .{ .boolean = false };
+            return .{ .boolean = (map.find(probe, ctx) catch |err| return err).found };
+        },
+        .size, .length, .count => return .{ .integer = @intCast(items.len) },
+        .@"empty?" => return .{ .boolean = items.len == 0 },
+        .keys, .values => {
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            list.ensureTotalCapacity(allocator, items.len) catch return error.OutOfMemory;
+            for (items) |pair| list.appendAssumeCapacity(if (method == .keys) pair.key else pair.value);
+            return .{ .array = list };
+        },
+        .first => return if (items.len == 0) .{ .nil = {} } else try pairArray(allocator, items[0].key, items[0].value),
+        .last => return if (items.len == 0) .{ .nil = {} } else try pairArray(allocator, items[items.len - 1].key, items[items.len - 1].value),
+        .min_key => return if (items.len == 0) .{ .nil = {} } else items[0].key,
+        .max_key => return if (items.len == 0) .{ .nil = {} } else items[items.len - 1].key,
+        .floor, .ceil => {
+            const found = (if (method == .floor) map.floor(probe, ctx) else map.ceil(probe, ctx)) catch |err| return err;
+            return if (found) |pair| try pairArray(allocator, pair.key, pair.value) else .{ .nil = {} };
+        },
+        .between, .to_a => {
+            const slice = if (method == .between)
+                map.range(probe, .{ .key = args[1], .value = .{ .nil = {} } }, ctx) catch |err| return err
+            else
+                items;
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            list.ensureTotalCapacity(allocator, slice.len) catch return error.OutOfMemory;
+            for (slice) |pair| list.appendAssumeCapacity(try pairArray(allocator, pair.key, pair.value));
+            return .{ .array = list };
+        },
+        .each, .each_pair => {
+            const b = block orelse return error.NoBlockGiven;
+            const snapshot = allocator.dupe(Collection.Pair, items) catch return error.OutOfMemory;
+            defer allocator.free(snapshot);
+            for (snapshot) |pair| _ = try invokeClosureValues(b, &.{ pair.key, pair.value }, allocator, writer);
+            return .{ .object = object };
+        },
+        .to_h => {
+            const table = hash.create(allocator) catch return error.OutOfMemory;
+            for (items) |pair| _ = hash.set(table, allocator, pair.key, pair.value) catch |err| return mapHashError(err);
+            return .{ .hash = table };
+        },
+        .clear => {
+            map.clear();
+            return .{ .object = object };
+        },
+        .inspect, .to_s => return try collectionString(object, allocator),
+    }
+}
+
+const LruMethod = enum { @"[]", get, @"[]=", set, store, fetch, getset, peek, @"key?", @"has_key?", @"include?", delete, size, length, count, capacity, max_size, @"capacity=", @"max_size=", resize, @"empty?", keys, values, to_a, each, clear, inspect, to_s };
+
+fn lruCall(object: *value.Object, cache: *collections.LruCache(Collection.Pair), method_name: []const u8, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(LruMethod, method_name) orelse return null;
+    switch (method) {
+        .@"[]=", .set, .store => try expectArity(args, 2, 2),
+        .fetch => try expectArity(args, 1, 2),
+        .@"[]", .get, .getset, .peek, .@"key?", .@"has_key?", .@"include?", .delete, .@"capacity=", .@"max_size=", .resize => try expectArity(args, 1, 1),
+        else => try expectArity(args, 0, 0),
+    }
+    const key: ?[]const u8 = switch (method) {
+        .@"[]", .get, .@"[]=", .set, .store, .fetch, .getset, .peek, .@"key?", .@"has_key?", .@"include?", .delete => hash.encodeKey(allocator, args[0]) catch |err| return mapHashError(err),
+        else => null,
+    };
+    defer if (key) |k| allocator.free(k);
+    switch (method) {
+        .@"[]=", .set, .store => {
+            _ = cache.put(allocator, key.?, .{ .key = args[0], .value = args[1] }) catch return error.OutOfMemory;
+            return args[1];
+        },
+        .@"[]", .get => return if (cache.get(key.?)) |pair| pair.value else .{ .nil = {} },
+        .peek => return if (cache.peek(key.?)) |pair| pair.value else .{ .nil = {} },
+        .fetch => {
+            // Like `Hash#fetch`: a miss falls back to the default or block
+            // without storing it.
+            if (cache.get(key.?)) |pair| return pair.value;
+            if (args.len == 2) return args[1];
+            if (block) |b| return try invokeClosureValues(b, &.{args[0]}, allocator, writer);
+            var shown: std.Io.Writer.Allocating = .init(allocator);
+            writeInspectValue(&shown.writer, args[0], allocator) catch return error.OutOfMemory;
+            return raiseNamed(env, allocator, "KeyError", std.fmt.allocPrint(allocator, "key not found: {s}", .{shown.written()}) catch return error.OutOfMemory, null);
+        },
+        .getset => {
+            // A miss stores (and returns) the block's value.
+            if (cache.get(key.?)) |pair| return pair.value;
+            const b = block orelse return error.NoBlockGiven;
+            const computed = try invokeClosureValues(b, &.{args[0]}, allocator, writer);
+            _ = cache.put(allocator, key.?, .{ .key = args[0], .value = computed }) catch return error.OutOfMemory;
+            return computed;
+        },
+        .@"key?", .@"has_key?", .@"include?" => return .{ .boolean = cache.peek(key.?) != null },
+        .delete => return if (cache.remove(allocator, key.?)) |pair| pair.value else .{ .nil = {} },
+        .size, .length, .count => return .{ .integer = @intCast(cache.len()) },
+        .capacity, .max_size => return .{ .integer = @intCast(cache.capacity) },
+        .@"capacity=", .@"max_size=", .resize => {
+            cache.resize(allocator, try positiveCapacity(env, allocator, args[0]));
+            return if (method == .resize) .{ .object = object } else args[0];
+        },
+        .@"empty?" => return .{ .boolean = cache.len() == 0 },
+        .keys, .values, .to_a => {
+            // Most recently used first.
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            list.ensureTotalCapacity(allocator, cache.len()) catch return error.OutOfMemory;
+            var it = cache.iterator();
+            while (it.next()) |entry| list.appendAssumeCapacity(switch (method) {
+                .keys => entry.value.key,
+                .values => entry.value.value,
+                else => try pairArray(allocator, entry.value.key, entry.value.value),
+            });
+            return .{ .array = list };
+        },
+        .each => {
+            const b = block orelse return error.NoBlockGiven;
+            const snapshot = allocator.alloc(Collection.Pair, cache.len()) catch return error.OutOfMemory;
+            defer allocator.free(snapshot);
+            var it = cache.iterator();
+            for (snapshot) |*slot| slot.* = it.next().?.value;
+            for (snapshot) |pair| _ = try invokeClosureValues(b, &.{ pair.key, pair.value }, allocator, writer);
+            return .{ .object = object };
+        },
+        .clear => {
+            cache.clear(allocator);
+            return .{ .object = object };
+        },
+        .inspect, .to_s => return try collectionString(object, allocator),
+    }
+}
+
+const TrieMethod = enum { insert, add, push, @"<<", @"[]=", @"[]", get, @"include?", @"key?", @"member?", @"start_with?", @"prefix?", with_prefix, words_with_prefix, keys_with_prefix, count_prefix, longest_prefix, delete, size, length, count, @"empty?", words, keys, to_a, values, to_h, each, clear, inspect, to_s };
+
+fn trieCall(object: *value.Object, trie: *collections.Trie(Value), method_name: []const u8, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    _ = env;
+    const method = std.meta.stringToEnum(TrieMethod, method_name) orelse return null;
+    switch (method) {
+        .insert, .add => try expectArity(args, 1, 2),
+        .@"[]=" => try expectArity(args, 2, 2),
+        .push => try expectArity(args, 1, null),
+        .@"<<", .@"[]", .get, .@"include?", .@"key?", .@"member?", .@"start_with?", .@"prefix?", .count_prefix, .longest_prefix, .delete => try expectArity(args, 1, 1),
+        .with_prefix, .words_with_prefix, .keys_with_prefix => try expectArity(args, 0, 1),
+        else => try expectArity(args, 0, 0),
+    }
+    switch (method) {
+        .insert, .add, .@"[]=" => {
+            // `insert(word, value = true)`; `trie[word] = value`.
+            const val: Value = if (args.len == 2) args[1] else .{ .boolean = true };
+            _ = trie.put(allocator, try trieKeyArg(args[0]), val) catch return error.OutOfMemory;
+            return if (method == .@"[]=") val else .{ .object = object };
+        },
+        .push, .@"<<" => {
+            for (args) |word| _ = trie.put(allocator, try trieKeyArg(word), .{ .boolean = true }) catch return error.OutOfMemory;
+            return .{ .object = object };
+        },
+        .@"[]", .get => return trie.get(try trieKeyArg(args[0])) orelse .{ .nil = {} },
+        .@"include?", .@"key?", .@"member?" => return .{ .boolean = trie.get(try trieKeyArg(args[0])) != null },
+        .@"start_with?", .@"prefix?" => return .{ .boolean = trie.hasPrefix(try trieKeyArg(args[0])) },
+        .count_prefix => return .{ .integer = @intCast(trie.countPrefix(try trieKeyArg(args[0]))) },
+        .longest_prefix => {
+            const text = try trieKeyArg(args[0]);
+            const len = trie.longestPrefix(text) orelse return .{ .nil = {} };
+            return .{ .string = allocator.dupe(u8, text[0..len]) catch return error.OutOfMemory };
+        },
+        .delete => return trie.remove(allocator, try trieKeyArg(args[0])) orelse .{ .nil = {} },
+        .size, .length, .count => return .{ .integer = @intCast(trie.len()) },
+        .@"empty?" => return .{ .boolean = trie.len() == 0 },
+        .with_prefix, .words_with_prefix, .keys_with_prefix, .words, .keys, .to_a, .values, .to_h, .each => {
+            // In lexicographic (byte) order.
+            const prefix = if (args.len == 1) try trieKeyArg(args[0]) else "";
+            const entries = trie.collect(allocator, prefix) catch return error.OutOfMemory;
+            defer allocator.free(entries);
+            // Keys that don't become Strings are freed again.
+            defer if (method == .values or method == .to_h) for (entries) |entry| allocator.free(entry.key);
+            switch (method) {
+                .to_h => {
+                    const table = hash.create(allocator) catch return error.OutOfMemory;
+                    for (entries) |entry| _ = hash.set(table, allocator, .{ .string = entry.key }, entry.value) catch |err| return mapHashError(err);
+                    return .{ .hash = table };
+                },
+                .each => {
+                    const b = block orelse return error.NoBlockGiven;
+                    for (entries) |entry| _ = try invokeClosureValues(b, &.{ .{ .string = entry.key }, entry.value }, allocator, writer);
+                    return .{ .object = object };
+                },
+                else => {
+                    const list = array.create(allocator) catch return error.OutOfMemory;
+                    list.ensureTotalCapacity(allocator, entries.len) catch return error.OutOfMemory;
+                    for (entries) |entry| list.appendAssumeCapacity(if (method == .values) entry.value else .{ .string = entry.key });
+                    return .{ .array = list };
+                },
+            }
+        },
+        .clear => {
+            trie.clear(allocator);
+            return .{ .object = object };
+        },
+        .inspect, .to_s => return try collectionString(object, allocator),
     }
 }
 
@@ -6943,6 +7656,8 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "TCPSocket");
     } else if (networkSuperclassName(name)) |superclass| {
         c.superclass = try getBuiltinClass(root, allocator, superclass);
+    } else if (std.mem.eql(u8, name, "MinHeap") or std.mem.eql(u8, name, "MaxHeap")) {
+        c.superclass = try getBuiltinClass(root, allocator, "Heap");
     } else if (std.mem.eql(u8, name, "DateTime")) {
         c.superclass = try getBuiltinClass(root, allocator, "Date");
     } else if (std.mem.eql(u8, name, "Date::Error")) {
@@ -6967,12 +7682,13 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
 /// real constant lookup finds nothing.
 fn isBuiltinClassName(name: []const u8) bool {
     const names: []const []const u8 = &.{
-        "Object",    "Numeric",  "Integer",     "Float",       "String",   "Symbol",    "Boolean",
-        "NilClass",  "Array",    "Hash",        "Class",       "Module",   "Proc",      "Builtin",
-        "Random",    "Complex",  "Rational",    "IO",          "File",     "Dir",       "FileTest",
-        "FileUtils", "Pathname", "Tempfile",    "BasicSocket", "IPSocket", "TCPSocket", "TCPServer",
-        "UDPSocket", "Socket",   "SocketError", "URI",         "Net",      "Time",      "Date",
-        "DateTime",  "Process",  "Signal",      "Enumerator",
+        "Object",        "Numeric",   "Integer",     "Float",       "String",   "Symbol",    "Boolean",
+        "NilClass",      "Array",     "Hash",        "Class",       "Module",   "Proc",      "Builtin",
+        "Random",        "Complex",   "Rational",    "IO",          "File",     "Dir",       "FileTest",
+        "FileUtils",     "Pathname",  "Tempfile",    "BasicSocket", "IPSocket", "TCPSocket", "TCPServer",
+        "UDPSocket",     "Socket",    "SocketError", "URI",         "Net",      "Time",      "Date",
+        "DateTime",      "Process",   "Signal",      "Enumerator",  "Heap",     "MinHeap",   "MaxHeap",
+        "PriorityQueue", "SortedSet", "SortedMap",   "LRUCache",    "Trie",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -9450,8 +10166,7 @@ fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) 
             try writer.writeAll(status.describe(&status_buf))
         else if (envTableOf(o) != null)
             try writer.writeAll("ENV")
-        else
-            try writer.print("#<{s}>", .{val.typeName()}),
+        else if (try writeCollection(writer, o, allocator)) {} else try writer.print("#<{s}>", .{val.typeName()}),
         else => try writer.print("#<{s}>", .{val.typeName()}),
     }
 }
@@ -9492,8 +10207,7 @@ fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allo
             try writer.print("#<Process::Status: {s}>", .{status.describe(&status_buf)})
         else if (envTableOf(o)) |table|
             try writeHashValue(writer, table, allocator)
-        else
-            try writeValue(writer, val, allocator),
+        else if (try writeCollection(writer, o, allocator)) {} else try writeValue(writer, val, allocator),
         else => try writeValue(writer, val, allocator),
     }
 }

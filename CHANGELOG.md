@@ -244,6 +244,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ARGV`, the arguments after the script path in `fola run <file> ...`
 - `Rational#to_i`, `to_f`, `to_r`, `inspect`, and `==`, and `puts`/`p`
   show a Rational as `3/4`/`(3/4)`
+- Advanced data structures (see `src/vm/collections.zig` and the e2e tests
+  in `src/root.zig`). Elements are ordered by `<=>`, and incomparable
+  ones raise `ArgumentError` ("comparison of Integer with String failed"):
+  - `Heap`, `MinHeap`, and `MaxHeap` (binary heaps, O(log n) `push`/`pop`):
+    `new(items = [])`, or `Heap.new { |a, b| ... }` with a block answering
+    whether `a` comes out first (or `a <=> b`); `push`/`<<`/`insert`/`add`,
+    `pop`, `peek`/`top`, `size`/`length`/`count`, `empty?`, `clear`,
+    `to_a` (in pop order), and `include?`/`member?`. Equal elements come
+    out first in, first out
+  - `PriorityQueue.new(:max)` (the default) or `.new(:min)`:
+    `push(item, priority)`, `pop`, `pop_with_priority`, `peek`,
+    `peek_priority`, `to_a`, `include?`, `size`, `empty?`, and `clear`;
+    equal priorities come out first in, first out
+  - `SortedSet.new(items = [])` (binary search, O(log n) lookups): `add`/
+    `<<`, `add?`, `delete`/`delete?`, `include?`/`member?`, `first(n)`/
+    `min`, `last(n)`/`max`, `shift`/`pop` (smallest/largest), `floor`,
+    `ceil`, `between(lo, hi)`, `each`, `to_a`, `size`, `empty?`, `clear`
+  - `SortedMap.new(hash = {})`, ordered by key: `[]`, `[]=`/`store`,
+    `fetch` (with a default or block, else `KeyError`), `delete`, `key?`/
+    `has_key?`/`include?`/`member?`, `keys`, `values`, `first`/`last`
+    (`[key, value]`), `min_key`/`max_key`, `floor`/`ceil`, `between(lo,
+    hi)`, `each`/`each_pair`, `to_a`, `to_h`, `size`, `empty?`, `clear`
+  - `LRUCache.new(capacity)` with O(1) access and eviction of the least
+    recently used entry: `[]`/`get` (marks it used), `peek`/`key?` (don't),
+    `[]=`/`set`/`store`, `fetch` (a miss returns the default or block value
+    without storing it), `getset(key) { ... }` (a miss stores the block
+    value), `delete`, `capacity`/`max_size` and `capacity=`/`max_size=`/
+    `resize`, and `keys`/`values`/`to_a`/`each`, most recently used first
+  - `Trie.new(words = [])` or `Trie.new(hash)`: `insert`/`add(word, value =
+    true)`, `[]=`, `<<`/`push`, `[]`/`get`, `include?`/`key?`/`member?`,
+    `start_with?`/`prefix?`, `with_prefix`/`words_with_prefix`/
+    `keys_with_prefix`, `count_prefix` (O(prefix length)),
+    `longest_prefix(text)`, `delete` (pruning empty branches),
+    `words`/`keys`/`to_a`, `values`, `to_h`, and `each`, in lexicographic
+    order
 
 ### Changed
 - Renamed MethodCallNode to CallNode

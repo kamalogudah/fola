@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const ast = @import("ast");
+pub const collections = @import("collections.zig");
 
 /// Heap-allocated arbitrary-precision integer. Stored by pointer so that `Value`
 /// copies remain cheap and the backing `std.math.big.int.Managed` is not
@@ -70,6 +71,7 @@ pub const Object = struct {
     ivars: std.StringHashMapUnmanaged(Value) = .empty,
     native_range: ?Range = null,
     native_lazy: ?*Lazy = null,
+    native_collection: ?*Collection = null,
     /// Set by `gc.GC`'s mark phase while an object is reachable from a
     /// root; cleared again by the sweep phase once it's used (see
     /// `gc.zig`). Always `false` outside of a collection in progress.
@@ -83,6 +85,10 @@ pub const Object = struct {
         if (self.native_lazy) |lazy| {
             if (lazy.zip_sources.len > 0) allocator.free(lazy.zip_sources);
             allocator.destroy(lazy);
+        }
+        if (self.native_collection) |collection| {
+            collection.deinit(allocator);
+            allocator.destroy(collection);
         }
         self.ivars.deinit(allocator);
     }
@@ -104,6 +110,39 @@ pub const Lazy = struct {
     zip_sources: []const Value = &.{},
 
     pub const Operation = enum { source, map, select, reject, flat_map, take, drop, zip };
+};
+
+/// The native storage behind `Heap`/`MinHeap`/`MaxHeap`/`PriorityQueue`,
+/// `SortedSet`, `SortedMap`, `LRUCache`, and `Trie` (see `collections.zig`).
+pub const Collection = struct {
+    data: Data,
+    /// Heaps only: whether the greatest element comes out first.
+    descending: bool = false,
+    /// Heaps only: a `{ |a, b| ... }` ordering block, overriding `<=>`.
+    block: ?Closure = null,
+    /// Heaps only: the next insertion number, which breaks ties so equal
+    /// elements come out first in, first out.
+    next_seq: u64 = 0,
+
+    pub const HeapEntry = struct { key: Value, item: Value, seq: u64 };
+    pub const Pair = struct { key: Value, value: Value };
+
+    pub const Data = union(enum) {
+        heap: collections.BinaryHeap(HeapEntry),
+        priority_queue: collections.BinaryHeap(HeapEntry),
+        sorted_set: collections.SortedList(Value),
+        sorted_map: collections.SortedList(Pair),
+        /// Keyed by `hash.zig`'s encoding of the key; `Pair.key` keeps the
+        /// original for `keys`/`each`.
+        lru: collections.LruCache(Pair),
+        trie: collections.Trie(Value),
+    };
+
+    pub fn deinit(self: *Collection, allocator: std.mem.Allocator) void {
+        switch (self.data) {
+            inline else => |*data| data.deinit(allocator),
+        }
+    }
 };
 
 pub const UserFunction = struct {

@@ -1283,6 +1283,307 @@ test "e2e: lazy stages defer blocks and pull only requested values" {
     try std.testing.expectEqualStrings("[]\n[3, 4]\n[1, 2, 3, 4]\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }
 
+test "e2e: min, max, and block-ordered heaps" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = MinHeap.new([5, 3, 8])
+        \\h << 1
+        \\h.push(9, 0)
+        \\p h
+        \\puts h.pop, h.peek, h.size, h.include?(8), h.empty?
+        \\puts h.to_a
+        \\puts h.size
+        \\puts MaxHeap.new([5, 3, 8]).pop
+        \\puts MaxHeap.new.is_a?(Heap)
+        \\words = Heap.new(["pear", "fig", "banana", "kiwi"]) { |a, b| a.length < b.length }
+        \\puts words.to_a
+        \\desc = Heap.new { |a, b| b <=> a }
+        \\desc.push(1, 7, 3)
+        \\puts desc.pop
+        \\p Heap.new.pop
+        \\puts h.clear.size
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<MinHeap size=6 top=0>
+        \\0
+        \\1
+        \\5
+        \\true
+        \\false
+        \\[1, 3, 5, 8, 9]
+        \\5
+        \\8
+        \\true
+        \\["fig", "pear", "kiwi", "banana"]
+        \\7
+        \\nil
+        \\0
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: priority queue pops by priority, ties first in first out" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\pq = PriorityQueue.new
+        \\pq.push("low", 1)
+        \\pq.push("high", 10)
+        \\pq.push("high2", 10)
+        \\p pq
+        \\puts pq.pop, pq.pop_with_priority, pq.peek_priority, pq.size
+        \\jobs = PriorityQueue.new(:min)
+        \\jobs.push("b", 2)
+        \\jobs.push("a", 1)
+        \\jobs.push("c", 3)
+        \\puts jobs.to_a
+        \\puts jobs.pop, jobs.peek
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<PriorityQueue size=3 top="high">
+        \\high
+        \\["high2", 10]
+        \\1
+        \\1
+        \\["a", "b", "c"]
+        \\a
+        \\b
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: sorted set keeps unique elements in order" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\s = SortedSet.new([5, 1, 3, 1])
+        \\s << 4
+        \\s.add(2.5)
+        \\puts s
+        \\puts s.include?(3), s.include?("x"), s.size
+        \\puts s.first, s.last(2), s.min, s.max
+        \\puts s.floor(2), s.ceil(4.5), s.between(2, 4)
+        \\p s.floor(0)
+        \\s.each { |x| print x, " " }
+        \\puts
+        \\p s.add?(3)
+        \\puts s.shift, s.pop, s.to_a
+        \\puts s.delete(3).to_a
+        \\words = SortedSet.new(["pear", "apple", "fig"])
+        \\puts words.to_a
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<SortedSet: {1, 2.5, 3, 4, 5}>
+        \\true
+        \\false
+        \\5
+        \\1
+        \\[4, 5]
+        \\1
+        \\5
+        \\1
+        \\5
+        \\[2.5, 3, 4]
+        \\nil
+        \\1 2.5 3 4 5 
+        \\nil
+        \\1
+        \\5
+        \\[2.5, 3, 4]
+        \\[2.5, 4]
+        \\["apple", "fig", "pear"]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: sorted map orders entries by key" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\m = SortedMap.new({ "b" => 2, "d" => 4 })
+        \\m["a"] = 1
+        \\m["c"] = 3
+        \\m["b"] = 20
+        \\p m
+        \\puts m["b"], m.keys, m.values, m.size
+        \\puts m.first, m.last, m.min_key, m.max_key
+        \\puts m.floor("bb"), m.ceil("bb"), m.between("b", "c")
+        \\puts m.fetch("z", 0), m.fetch("z") { |k| k * 2 }, m.key?("a"), m.key?(1)
+        \\m.each { |k, v| print k, v, " " }
+        \\puts
+        \\puts m.delete("a"), m.to_h
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<SortedMap: {"a"=>1, "b"=>20, "c"=>3, "d"=>4}>
+        \\20
+        \\["a", "b", "c", "d"]
+        \\[1, 20, 3, 4]
+        \\4
+        \\["a", 1]
+        \\["d", 4]
+        \\a
+        \\d
+        \\["b", 20]
+        \\["c", 3]
+        \\[["b", 20], ["c", 3]]
+        \\0
+        \\zz
+        \\true
+        \\false
+        \\a1 b20 c3 d4 
+        \\1
+        \\{"b"=>20, "c"=>3, "d"=>4}
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: LRU cache evicts the least recently used entry" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\c = LRUCache.new(2)
+        \\c[:a] = 1
+        \\c[:b] = 2
+        \\c[:a]
+        \\c[:c] = 3
+        \\p c
+        \\puts c.key?(:b), c.keys, c.size, c.capacity
+        \\c.peek(:c)
+        \\puts c.getset(:d) { |k| k.to_s * 2 }, c.to_a
+        \\puts c.fetch(:zz, 0), c.fetch(:d)
+        \\c.max_size = 1
+        \\p c
+        \\puts c.delete(:d), c.empty?
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<LRUCache capacity=2: {:c=>3, :a=>1}>
+        \\false
+        \\[:c, :a]
+        \\2
+        \\2
+        \\dd
+        \\[[:d, "dd"], [:c, 3]]
+        \\0
+        \\dd
+        \\#<LRUCache capacity=1: {:d=>"dd"}>
+        \\dd
+        \\true
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: trie stores words and answers prefix queries" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\t = Trie.new(["car", "cart", "care", "cat", "dog"])
+        \\t["do"] = 42
+        \\p t
+        \\puts t.include?("car"), t.include?("ca"), t.start_with?("ca"), t.start_with?("cow")
+        \\puts t.with_prefix("car"), t.count_prefix("ca"), t["do"], t.longest_prefix("cartoon")
+        \\p t.longest_prefix("c")
+        \\puts t.delete("cart"), t.size, t.with_prefix("car")
+        \\t << "zebra"
+        \\t.insert("ant", 1)
+        \\puts t.words
+        \\t.each { |word, val| print word, "=", val, " " if word.start_with?("d") }
+        \\puts
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<Trie: {"car"=>true, "care"=>true, "cart"=>true, "cat"=>true, "do"=>42, "dog"=>true}>
+        \\true
+        \\false
+        \\true
+        \\false
+        \\["car", "care", "cart"]
+        \\4
+        \\42
+        \\cart
+        \\nil
+        \\true
+        \\5
+        \\["car", "care"]
+        \\["ant", "car", "care", "cat", "do", "dog", "zebra"]
+        \\do=42 dog=true 
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: collections stay correct at scale" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    // 20k pseudo-random heap pushes come out sorted; a 20k-operation LRU
+    // keeps exactly its capacity, most recent first; and a SortedSet and a
+    // Trie with thousands of entries answer lookups.
+    const source =
+        \\h = MinHeap.new
+        \\x = 7
+        \\20000.times { x = (x * 1103515245 + 12345) % 2147483648; h << x }
+        \\last = -1
+        \\ok = true
+        \\until h.empty?
+        \\  v = h.pop
+        \\  ok = false if v < last
+        \\  last = v
+        \\end
+        \\puts ok
+        \\c = LRUCache.new(100)
+        \\20000.times { |i| c[i] = i * i; c[i - 50] }
+        \\puts c.size, c.keys.first, c[19950]
+        \\s = SortedSet.new
+        \\5000.times { |i| s << (i * 7919) % 5000 }
+        \\puts s.size, s.first, s.last, s.floor(2500)
+        \\t = Trie.new
+        \\3000.times { |i| t << "key" + i.to_s }
+        \\puts t.size, t.count_prefix("key29"), t.include?("key2999")
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n100\n19949\n398002500\n5000\n0\n4999\n2500\n3000\n111\ntrue\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: bad collection arguments raise ArgumentError" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const Case = struct { body: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{ .body = "MinHeap.new([1, \"a\"])\n", .message = "comparison of String with Integer failed" },
+        .{ .body = "SortedSet.new([1]) << \"a\"\n", .message = "comparison of Integer with String failed" },
+        .{ .body = "LRUCache.new(0)\n", .message = "capacity must be positive" },
+        .{ .body = "PriorityQueue.new(:middle)\n", .message = "order must be :min or :max" },
+    };
+    for (cases) |case| {
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena, case.body, &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings("ArgumentError", exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
+    }
+}
+
 test "e2e: array sort, reverse, uniq, compact, flatten, and membership" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);

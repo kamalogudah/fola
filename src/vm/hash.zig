@@ -60,7 +60,7 @@ pub fn create(allocator: std.mem.Allocator) Error!*Table {
 /// (arrays, hashes, objects, …) are a `TypeMismatch`. Callers that use the
 /// result only transiently (a lookup) must free it; callers that insert it
 /// into a map must keep it, because the backing map references key bytes.
-fn encodeKey(allocator: std.mem.Allocator, key: Value) Error![]const u8 {
+pub fn encodeKey(allocator: std.mem.Allocator, key: Value) Error![]const u8 {
     const tag = tagByte(key) orelse return error.TypeMismatch;
     const extra: usize = switch (key) {
         .symbol, .string => |s| s.len,
