@@ -73,6 +73,8 @@ pub const PM_FLOAT_NODE: pm_node_type_t = 55;
 pub const PM_RANGE_NODE: pm_node_type_t = 123;
 pub const PM_PARENTHESES_NODE: pm_node_type_t = 117;
 pub const PM_STRING_NODE: pm_node_type_t = 142;
+pub const PM_REGULAR_EXPRESSION_NODE: pm_node_type_t = 126;
+pub const PM_MATCH_WRITE_NODE: pm_node_type_t = 103;
 pub const PM_SYMBOL_NODE: pm_node_type_t = 144;
 pub const PM_ARRAY_NODE: pm_node_type_t = 6;
 pub const PM_HASH_NODE: pm_node_type_t = 66;
@@ -222,6 +224,20 @@ pub const pm_string_node_t = extern struct {
     content_loc: pm_location_t,
     closing_loc: pm_location_t,
     unescaped: pm_string_t,
+};
+
+pub const pm_regular_expression_node_t = extern struct {
+    base: pm_node_t,
+    opening_loc: pm_location_t,
+    content_loc: pm_location_t,
+    closing_loc: pm_location_t,
+    unescaped: pm_string_t,
+};
+
+pub const pm_match_write_node_t = extern struct {
+    base: pm_node_t,
+    call: *pm_node_t,
+    targets: pm_node_list_t,
 };
 
 /// SymbolNode — a symbol literal.

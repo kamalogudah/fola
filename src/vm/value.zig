@@ -72,6 +72,8 @@ pub const Object = struct {
     native_range: ?Range = null,
     native_lazy: ?*Lazy = null,
     native_collection: ?*Collection = null,
+    native_match_data: ?*anyopaque = null,
+    native_match_data_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
     /// Set by `gc.GC`'s mark phase while an object is reachable from a
     /// root; cleared again by the sweep phase once it's used (see
     /// `gc.zig`). Always `false` outside of a collection in progress.
@@ -90,6 +92,7 @@ pub const Object = struct {
             collection.deinit(allocator);
             allocator.destroy(collection);
         }
+        if (self.native_match_data) |data| self.native_match_data_deinit.?(data, allocator);
         self.ivars.deinit(allocator);
     }
 };

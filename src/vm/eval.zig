@@ -22,6 +22,7 @@ const value = @import("value");
 const array = @import("array.zig");
 const hash = @import("hash.zig");
 const string = @import("string.zig");
+const regexp = @import("regexp.zig");
 const kernel = @import("kernel.zig");
 const file = @import("file.zig");
 const dirs = @import("dir.zig");
@@ -898,6 +899,100 @@ fn specialIvar(object: *value.Object, allocator: std.mem.Allocator, name: []cons
 
 fn specialGet(object: *value.Object, name: []const u8) EvalError!Value {
     return object.ivars.get(name) orelse error.TypeMismatch;
+}
+
+fn regexpPattern(arg: Value, env: *Environment) EvalError![]const u8 {
+    return switch (arg) {
+        .string => |s| s,
+        .object => |o| if (isBuiltinClass(env, o.class, "Regexp"))
+            (try specialGet(o, "source")).string
+        else
+            error.TypeMismatch,
+        else => error.TypeMismatch,
+    };
+}
+
+fn makeMatchData(data: regexp.MatchData, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const object = try specialObject(env, allocator, "MatchData");
+    const ptr = allocator.create(regexp.MatchData) catch return error.OutOfMemory;
+    ptr.* = data;
+    object.native_match_data = ptr;
+    object.native_match_data_deinit = struct {
+        fn deinit(raw: *anyopaque, a: std.mem.Allocator) void {
+            a.destroy(@as(*regexp.MatchData, @ptrCast(@alignCast(raw))));
+        }
+    }.deinit;
+    return .{ .object = object };
+}
+
+fn matchDataCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const data: *regexp.MatchData = @ptrCast(@alignCast(object.native_match_data orelse return null));
+    const method = n.method;
+    if (std.mem.eql(u8, method, "captures") or std.mem.eql(u8, method, "to_a")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        const list = try array.create(allocator);
+        const first: usize = if (std.mem.eql(u8, method, "to_a")) 0 else 1;
+        for (first..data.count + 1) |i| {
+            list.append(allocator, if (data.get(i)) |s| .{ .string = s } else .{ .nil = {} }) catch return error.OutOfMemory;
+        }
+        return .{ .array = list };
+    }
+    if (std.mem.eql(u8, method, "[]") or std.mem.eql(u8, method, "begin") or std.mem.eql(u8, method, "end")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const arg = try eval(n.args[0], env, allocator, writer);
+        const index: usize = switch (arg) {
+            .integer => |i| blk: {
+                if (i < 0) {
+                    const adjusted = @as(i64, @intCast(data.count + 1)) + i;
+                    if (adjusted < 0) return .{ .nil = {} };
+                    break :blk @intCast(adjusted);
+                }
+                break :blk @intCast(i);
+            },
+            .string, .symbol => |name| blk: {
+                for (data.names[1 .. data.count + 1], 1..) |entry, i| {
+                    if (entry) |candidate| if (std.mem.eql(u8, candidate, name)) break :blk i;
+                }
+                return .{ .nil = {} };
+            },
+            else => return error.TypeMismatch,
+        };
+        if (std.mem.eql(u8, method, "begin")) return if (data.begin(index)) |p| .{ .integer = @intCast(p) } else .{ .nil = {} };
+        if (std.mem.eql(u8, method, "end")) return if (data.end(index)) |p| .{ .integer = @intCast(p) } else .{ .nil = {} };
+        return if (data.get(index)) |s| .{ .string = s } else .{ .nil = {} };
+    }
+    if (std.mem.eql(u8, method, "to_s")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return .{ .string = data.get(0).? };
+    }
+    return null;
+}
+
+fn regexpObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, object.class, "Regexp")) return null;
+    const pattern = (try specialGet(object, "source")).string;
+    if (std.mem.eql(u8, n.method, "source")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return .{ .string = pattern };
+    }
+    if (std.mem.eql(u8, n.method, "match") or std.mem.eql(u8, n.method, "match?") or std.mem.eql(u8, n.method, "=~")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const input = try evalStringArg(n.args[0], env, allocator, writer);
+        const found = regexp.Regexp.init(pattern).matchData(input);
+        if (std.mem.eql(u8, n.method, "match?")) return .{ .boolean = found != null };
+        if (std.mem.eql(u8, n.method, "=~")) return if (found) |d| .{ .integer = @intCast(d.begin(0).?) } else .{ .nil = {} };
+        return if (found) |d| try makeMatchData(d, env, allocator) else .{ .nil = {} };
+    }
+    return null;
+}
+
+fn regexpClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, class_obj, "Regexp") or !std.mem.eql(u8, n.method, "new")) return null;
+    if (n.args.len != 1) return error.ArgumentError;
+    const pattern = try evalStringArg(n.args[0], env, allocator, writer);
+    const object = try specialObject(env, allocator, "Regexp");
+    try specialIvar(object, allocator, "source", .{ .string = pattern });
+    return .{ .object = object };
 }
 
 fn evalComplexConstructor(n: *const ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -6521,6 +6616,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalNetClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalCollectionClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try regexpClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
             }
@@ -6540,6 +6636,8 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             return error.UnknownMethod;
         },
         .object => |obj| {
+            if (try regexpObjectCall(obj, n, env, allocator, writer)) |result| return result;
+            if (try matchDataCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalCollectionObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalFileLikeObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSocketObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
@@ -7879,7 +7977,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "UDPSocket",     "Socket",    "SocketError", "URI",         "Net",      "Time",      "Date",
         "DateTime",      "Process",   "Signal",      "Enumerator",  "Heap",     "MinHeap",   "MaxHeap",
         "PriorityQueue", "SortedSet", "SortedMap",   "LRUCache",    "Trie",     "JSON",      "YAML",
-        "CSV",           "INI",
+        "CSV",           "INI",       "Regexp",      "MatchData",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -9184,6 +9282,7 @@ const StringMethod = enum {
     scan,
     match,
     matches,
+    match_index,
     tr,
     squeeze,
     reverse,
@@ -9221,6 +9320,7 @@ fn stringMethod(name: []const u8) ?StringMethod {
         .{ "scan", StringMethod.scan },
         .{ "match", StringMethod.match },
         .{ "match?", StringMethod.matches },
+        .{ "=~", StringMethod.match_index },
         .{ "tr", StringMethod.tr },
         .{ "tr!", StringMethod.tr },
         .{ "squeeze", StringMethod.squeeze },
@@ -9403,7 +9503,14 @@ fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: 
         },
         .gsub => {
             if (n.args.len == 0 or n.args.len > 2) return error.ArgumentError;
-            const pattern = try evalStringArg(n.args[0], env, allocator, writer);
+            const pattern_value = try eval(n.args[0], env, allocator, writer);
+            const pattern = try regexpPattern(pattern_value, env);
+            if (pattern_value == .object) {
+                if (block) |b| return regexGsubWithBlock(s, pattern, b, allocator, writer);
+                if (n.args.len != 2) return error.ArgumentError;
+                const replacement = try evalStringArg(n.args[1], env, allocator, writer);
+                return .{ .string = try regexGsub(s, pattern, replacement, allocator) };
+            }
             if (block) |b| return gsubWithBlock(s, pattern, b, allocator, writer);
             if (n.args.len != 2) return error.ArgumentError;
             const replacement = try evalStringArg(n.args[1], env, allocator, writer);
@@ -9424,14 +9531,20 @@ fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: 
         },
         .match => {
             if (n.args.len != 1) return error.ArgumentError;
-            const pattern = try evalStringArg(n.args[0], env, allocator, writer);
-            const found = string.match(s, pattern) orelse return .{ .nil = {} };
-            return .{ .string = found };
+            const pattern = try regexpPattern(try eval(n.args[0], env, allocator, writer), env);
+            const found = regexp.Regexp.init(pattern).matchData(s) orelse return .{ .nil = {} };
+            return try makeMatchData(found, env, allocator);
         },
         .matches => {
             if (n.args.len != 1) return error.ArgumentError;
-            const pattern = try evalStringArg(n.args[0], env, allocator, writer);
-            return .{ .boolean = string.matches(s, pattern) };
+            const pattern = try regexpPattern(try eval(n.args[0], env, allocator, writer), env);
+            return .{ .boolean = regexp.Regexp.init(pattern).matches(s) };
+        },
+        .match_index => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const pattern = try regexpPattern(try eval(n.args[0], env, allocator, writer), env);
+            const found = regexp.Regexp.init(pattern).matchData(s) orelse return .{ .nil = {} };
+            return .{ .integer = @intCast(found.begin(0).?) };
         },
         .tr => {
             if (n.args.len != 2) return error.ArgumentError;
@@ -9527,6 +9640,52 @@ fn gsubWithBlock(s: []const u8, pattern: []const u8, b: *value.Closure, allocato
     out.writer.writeAll(s[start..]) catch return error.OutOfMemory;
     const buf = out.toOwnedSlice() catch return error.OutOfMemory;
     return .{ .string = buf };
+}
+
+fn regexGsub(s: []const u8, pattern: []const u8, replacement: []const u8, allocator: std.mem.Allocator) EvalError![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    var cursor: usize = 0;
+    var search: usize = 0;
+    while (search <= s.len) {
+        const data = regexp.Regexp.init(pattern).matchFrom(s, search) orelse break;
+        const start = data.begin(0).?;
+        const end = data.end(0).?;
+        out.writer.writeAll(s[cursor..start]) catch return error.OutOfMemory;
+        var i: usize = 0;
+        while (i < replacement.len) : (i += 1) {
+            if (replacement[i] == '\\' and i + 1 < replacement.len) {
+                i += 1;
+                if (replacement[i] >= '0' and replacement[i] <= '9') {
+                    out.writer.writeAll(data.get(replacement[i] - '0') orelse "") catch return error.OutOfMemory;
+                } else {
+                    out.writer.writeByte(replacement[i]) catch return error.OutOfMemory;
+                }
+            } else out.writer.writeByte(replacement[i]) catch return error.OutOfMemory;
+        }
+        cursor = end;
+        search = if (end == start) end + 1 else end;
+    }
+    out.writer.writeAll(s[cursor..]) catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch return error.OutOfMemory;
+}
+
+fn regexGsubWithBlock(s: []const u8, pattern: []const u8, block: *value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    var cursor: usize = 0;
+    var search: usize = 0;
+    while (search <= s.len) {
+        const data = regexp.Regexp.init(pattern).matchFrom(s, search) orelse break;
+        const start = data.begin(0).?;
+        const end = data.end(0).?;
+        out.writer.writeAll(s[cursor..start]) catch return error.OutOfMemory;
+        const rep = try invokeClosureValues(block, &.{.{ .string = data.get(0).? }}, allocator, writer);
+        if (rep != .string) return error.TypeMismatch;
+        out.writer.writeAll(rep.string) catch return error.OutOfMemory;
+        cursor = end;
+        search = if (end == start) end + 1 else end;
+    }
+    out.writer.writeAll(s[cursor..]) catch return error.OutOfMemory;
+    return .{ .string = out.toOwnedSlice() catch return error.OutOfMemory };
 }
 
 /// `s.sub(pattern) { |m| … }`: replace only the first occurrence with the

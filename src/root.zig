@@ -2036,6 +2036,32 @@ test "e2e: string gsub and sub with string and block replacements" {
     );
 }
 
+test "e2e: Regexp and MatchData integration" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\m = "hello world".match(/(\w+) (\w+)/)
+        \\puts m.captures == ["hello", "world"]
+        \\puts m[0]
+        \\puts m[1]
+        \\puts m.begin(2)
+        \\puts m.end(2)
+        \\puts "hello world" =~ /world/
+        \\puts /(?<word>cat)\k<word>/.match("catcat")[:word]
+        \\puts "foobar".match(/foo(?=bar)/)[0]
+        \\puts "foobar".match(/(?<=foo)bar/)[0]
+        \\puts "catcat".match(/(cat)\1/)[0]
+        \\puts "a1 b2".gsub(/(\w)(\d)/, "\\2\\1")
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "true\nhello world\nhello\n6\n11\n6\ncat\nfoo\nbar\ncatcat\n1a 2b\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}
+
 test "e2e: string reverse, to_i, to_f, to_s, inspect, and intern" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);
