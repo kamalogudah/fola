@@ -28,6 +28,7 @@ const dirs = @import("dir.zig");
 const sockets = @import("socket.zig");
 const uris = @import("uri.zig");
 const json = @import("json.zig");
+const formats = @import("formats.zig");
 const http = @import("http.zig");
 const times = @import("time.zig");
 const dates = @import("date.zig");
@@ -6009,6 +6010,31 @@ fn evalJsonClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environmen
     }
 }
 
+fn evalFormatClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const yaml = isBuiltinClass(env, class_obj, "YAML");
+    const csv = isBuiltinClass(env, class_obj, "CSV");
+    const ini = isBuiltinClass(env, class_obj, "INI");
+    if (!yaml and !csv and !ini) return null;
+    if (!std.mem.eql(u8, n.method, "parse") and !std.mem.eql(u8, n.method, "generate")) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 1, 1);
+    if (std.mem.eql(u8, n.method, "parse")) {
+        const source = try stringArg(args[0]);
+        const result = if (yaml) formats.parseYaml(allocator, source) else if (csv) formats.parseCsv(allocator, source) else formats.parseIni(allocator, source);
+        return result catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => raiseNamed(env, allocator, "ArgumentError", "invalid data format", null),
+        };
+    }
+    if (ini) return null;
+    const result = if (yaml) formats.generateYaml(allocator, args[0]) else formats.generateCsv(allocator, args[0]);
+    return .{ .string = result catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return raiseNamed(env, allocator, "ArgumentError", "unsupported data format value", null),
+    } };
+}
+
 /// `#to_json(opts = nil)` on any value: `JSON.generate(self, opts)`.
 fn evalToJson(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const args = try evalArguments(n.args, env, allocator, writer);
@@ -6491,6 +6517,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalSignalClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalProcessClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalJsonClassCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try evalFormatClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalNetClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalCollectionClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
@@ -7825,7 +7852,7 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON")) {
+    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -7851,7 +7878,8 @@ fn isBuiltinClassName(name: []const u8) bool {
         "FileUtils",     "Pathname",  "Tempfile",    "BasicSocket", "IPSocket", "TCPSocket", "TCPServer",
         "UDPSocket",     "Socket",    "SocketError", "URI",         "Net",      "Time",      "Date",
         "DateTime",      "Process",   "Signal",      "Enumerator",  "Heap",     "MinHeap",   "MaxHeap",
-        "PriorityQueue", "SortedSet", "SortedMap",   "LRUCache",    "Trie",     "JSON",
+        "PriorityQueue", "SortedSet", "SortedMap",   "LRUCache",    "Trie",     "JSON",      "YAML",
+        "CSV",           "INI",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;

@@ -6209,6 +6209,25 @@ test "e2e: failed Process and ENV calls raise Errno, ArgumentError, and KeyError
 // round-trips.
 //------------------------------------------------------------------------------
 
+test "e2e: YAML CSV and INI parsing and generation" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\y = YAML.parse("name: Ada\nitems:\n  - one\n  - two\n")
+        \\puts y["name"], y["items"][1]
+        \\puts YAML.parse(YAML.generate(y)) == y
+        \\c = CSV.parse("a,\"b,c\"\nx,y\n")
+        \\puts c[0][1]
+        \\puts CSV.parse(CSV.generate(c)) == c
+        \\i = INI.parse("[server]\nport=8080\n")
+        \\puts i["server"]["port"]
+        \\
+    ;
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("Ada\ntwo\ntrue\nb,c\ntrue\n8080\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
 test "acceptance: JSON.parse(JSON.generate({a: 1, b: [2, 3]})) == {a: 1, b: [2, 3]} is true" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);
