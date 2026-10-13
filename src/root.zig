@@ -10,6 +10,9 @@ pub const ast = @import("ast");
 /// Parser for the type expressions used by optional annotations.
 pub const type_syntax = @import("compiler/type_syntax.zig");
 
+/// Best-effort type inference for Fola AST expressions and local bindings.
+pub const type_inference = @import("compiler/type_inference.zig");
+
 /// Prism-to-Fola AST translator.
 pub const translator = @import("compiler/translator.zig");
 
@@ -103,6 +106,25 @@ pub fn add(a: i32, b: i32) i32 {
 
 test "basic add functionality" {
     try std.testing.expect(add(3, 7) == 10);
+}
+
+test "e2e: unannotated assignment infers Integer" {
+    const source = "x = 10\n";
+    var tree = ast.Ast.init(std.testing.allocator);
+    defer tree.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const parsed = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(std.testing.allocator, &tree, source);
+    defer trans.deinit();
+    const program = translator.translate(&trans, parsed);
+    try std.testing.expect(!trans.hasErrors());
+
+    var inference = type_inference.Engine.init(std.testing.allocator);
+    defer inference.deinit();
+    _ = try inference.infer(program);
+    const inferred = inference.local("x") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("Integer", inferred.named.name);
 }
 
 //------------------------------------------------------------------------------

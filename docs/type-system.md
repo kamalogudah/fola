@@ -5,10 +5,12 @@ type system. It is the contract for the annotation frontend and the later
 inference and checking passes (#130 and #131).
 
 **Implementation status:** `src/compiler/type_syntax.zig` parses and validates
-type expressions, and the Fola AST has optional annotation fields. The CLI
-still sends whole programs directly to Prism, so the declaration forms below
-are not yet accepted as source programs. Compile-time type errors also await
-the checking pass.
+type expressions, and the Fola AST has optional annotation fields.
+`src/compiler/type_inference.zig` infers local bindings, expressions, selected
+built-in method calls, block parameters, and method return types from calls.
+Unknown calls yield `Any`. The CLI still sends whole programs directly to
+Prism, so the declaration forms below are not yet accepted as source programs.
+Compile-time type errors await the checking pass.
 
 ## Declaration syntax
 
