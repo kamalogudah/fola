@@ -29,6 +29,7 @@ const dirs = @import("dir.zig");
 const sockets = @import("socket.zig");
 const uris = @import("uri.zig");
 const json = @import("json.zig");
+const marshal = @import("marshal.zig");
 const formats = @import("formats.zig");
 const http = @import("http.zig");
 const times = @import("time.zig");
@@ -6047,6 +6048,180 @@ fn evalSignalClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environm
 }
 
 //------------------------------------------------------------------------------
+// Persistence
+//------------------------------------------------------------------------------
+
+fn persistenceError(env: *Environment, allocator: std.mem.Allocator, err: marshal.Error) EvalError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidData => raiseNamed(env, allocator, "ArgumentError", "invalid Marshal data", null),
+        error.UnsupportedType => raiseNamed(env, allocator, "TypeError", "unsupported Marshal type or circular reference", null),
+        error.TooDeep => raiseNamed(env, allocator, "ArgumentError", "Marshal data is too deeply nested", null),
+    };
+}
+
+fn storeData(object: *value.Object) EvalError!*value.Hash {
+    const data = try specialGet(object, "data");
+    if (data != .hash) return error.TypeMismatch;
+    return data.hash;
+}
+
+fn storePath(object: *value.Object) EvalError![]const u8 {
+    const path = try specialGet(object, "path");
+    if (path != .string) return error.TypeMismatch;
+    return path.string;
+}
+
+fn saveStore(object: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const bytes = marshal.dump(allocator, .{ .hash = try storeData(object) }) catch |err| return persistenceError(env, allocator, err);
+    defer allocator.free(bytes);
+    const path = try storePath(object);
+    const temporary = std.fmt.allocPrint(allocator, "{s}.tmp", .{path}) catch return error.OutOfMemory;
+    defer allocator.free(temporary);
+    _ = file.writeFile(fileIo(env), temporary, bytes, false) catch |err| return fileError(env, allocator, err, temporary);
+    file.rename(fileIo(env), temporary, path) catch |err| {
+        file.delete(fileIo(env), temporary) catch {};
+        return fileError(env, allocator, err, path);
+    };
+}
+
+fn newStore(class_obj: *value.Class, path: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const object = try specialObject(env.root(), allocator, class_obj.name);
+    try specialIvar(object, allocator, "path", .{ .string = try allocator.dupe(u8, path) });
+    const bytes = file.readFile(fileIo(env), allocator, path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return fileError(env, allocator, err, path),
+    };
+    var data = try hash.create(allocator);
+    if (bytes) |contents| {
+        defer allocator.free(contents);
+        const loaded = marshal.load(allocator, contents) catch |err| return persistenceError(env, allocator, err);
+        if (loaded != .hash) return raiseNamed(env, allocator, "ArgumentError", "invalid store data", null);
+        data = loaded.hash;
+    }
+    try specialIvar(object, allocator, "data", .{ .hash = data });
+    try specialIvar(object, allocator, "transaction", .{ .boolean = false });
+    try specialIvar(object, allocator, "readonly", .{ .boolean = false });
+    try specialIvar(object, allocator, "closed", .{ .boolean = false });
+    if (bytes == null and !isBuiltinClass(env, class_obj, "PStore")) try saveStore(object, env, allocator);
+    return .{ .object = object };
+}
+
+fn evalPersistenceClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (isBuiltinClass(env, class_obj, "Marshal")) {
+        if (!std.mem.eql(u8, n.method, "dump") and !std.mem.eql(u8, n.method, "load")) return null;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 1, 1);
+        if (std.mem.eql(u8, n.method, "dump")) return .{ .string = marshal.dump(allocator, args[0]) catch |err| return persistenceError(env, allocator, err) };
+        return marshal.load(allocator, try stringArg(args[0])) catch |err| return persistenceError(env, allocator, err);
+    }
+    if (!isBuiltinClass(env, class_obj, "DBM") and !isBuiltinClass(env, class_obj, "SDBM") and !isBuiltinClass(env, class_obj, "PStore")) return null;
+    if (!std.mem.eql(u8, n.method, "new") and !std.mem.eql(u8, n.method, "open")) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 1, 1);
+    const result = try newStore(class_obj, try stringArg(args[0]), env, allocator);
+    if (block) |b| {
+        defer result.object.ivars.put(allocator, "closed", .{ .boolean = true }) catch {};
+        return try invokeClosureValues(b, &.{result}, allocator, writer);
+    }
+    return result;
+}
+
+fn evalStoreObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const pstore = isBuiltinClass(env, object.class, "PStore");
+    if (!pstore and !isBuiltinClass(env, object.class, "DBM") and !isBuiltinClass(env, object.class, "SDBM")) return null;
+    const Method = enum { @"[]", @"[]=", fetch, delete, keys, roots, @"root?", @"key?", @"has_key?", length, size, close, @"closed?", transaction, path };
+    const method = std.meta.stringToEnum(Method, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    if ((try specialGet(object, "closed")).boolean and method != .@"closed?") return raiseNamed(env, allocator, "IOError", "closed store", null);
+    const table = try storeData(object);
+    switch (method) {
+        .@"[]", .fetch => {
+            try expectArity(args, 1, if (method == .fetch) 2 else 1);
+            const key: Value = .{ .string = try stringArg(args[0]) };
+            if (try hash.get(table, allocator, key)) |found| return found;
+            if (method == .fetch) {
+                if (args.len == 2) return args[1];
+                return error.KeyError;
+            }
+            return .{ .nil = {} };
+        },
+        .@"[]=" => {
+            try expectArity(args, 2, 2);
+            if (pstore and !(try specialGet(object, "transaction")).boolean) return raiseNamed(env, allocator, "RuntimeError", "not in transaction", null);
+            if (pstore and (try specialGet(object, "readonly")).boolean) return raiseNamed(env, allocator, "RuntimeError", "read-only transaction", null);
+            const key: Value = .{ .string = try stringArg(args[0]) };
+            const val: Value = if (pstore) args[1] else .{ .string = try stringArg(args[1]) };
+            _ = try hash.set(table, allocator, key, val);
+            if (!pstore) try saveStore(object, env, allocator);
+            return val;
+        },
+        .delete => {
+            try expectArity(args, 1, 1);
+            if (pstore and !(try specialGet(object, "transaction")).boolean) return raiseNamed(env, allocator, "RuntimeError", "not in transaction", null);
+            if (pstore and (try specialGet(object, "readonly")).boolean) return raiseNamed(env, allocator, "RuntimeError", "read-only transaction", null);
+            const result: Value = (try hash.delete(table, allocator, .{ .string = try stringArg(args[0]) })) orelse .{ .nil = {} };
+            if (!pstore) try saveStore(object, env, allocator);
+            return result;
+        },
+        .keys, .roots => {
+            try expectArity(args, 0, 0);
+            return .{ .array = try hash.keys(allocator, table) };
+        },
+        .@"root?", .@"key?", .@"has_key?" => {
+            try expectArity(args, 1, 1);
+            return .{ .boolean = try hash.hasKey(table, allocator, .{ .string = try stringArg(args[0]) }) };
+        },
+        .length, .size => {
+            try expectArity(args, 0, 0);
+            return .{ .integer = @intCast(table.entries.count()) };
+        },
+        .path => {
+            try expectArity(args, 0, 0);
+            return .{ .string = try storePath(object) };
+        },
+        .close => {
+            try expectArity(args, 0, 0);
+            try specialIvar(object, allocator, "closed", .{ .boolean = true });
+            return .{ .nil = {} };
+        },
+        .@"closed?" => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, "closed");
+        },
+        .transaction => {
+            if (!pstore) return null;
+            try expectArity(args, 0, 1);
+            const b = block orelse return error.NoBlockGiven;
+            if ((try specialGet(object, "transaction")).boolean) return raiseNamed(env, allocator, "RuntimeError", "nested transaction", null);
+            const readonly = args.len == 1 and args[0].isTruthy();
+            const snapshot = marshal.dump(allocator, .{ .hash = table }) catch |err| return persistenceError(env, allocator, err);
+            defer allocator.free(snapshot);
+            try specialIvar(object, allocator, "transaction", .{ .boolean = true });
+            try specialIvar(object, allocator, "readonly", .{ .boolean = readonly });
+            defer {
+                object.ivars.put(allocator, "transaction", .{ .boolean = false }) catch {};
+                object.ivars.put(allocator, "readonly", .{ .boolean = false }) catch {};
+            }
+            const result = invokeClosureValues(b, &.{.{ .object = object }}, allocator, writer) catch |err| {
+                const restored = marshal.load(allocator, snapshot) catch return err;
+                object.ivars.put(allocator, "data", restored) catch {};
+                return err;
+            };
+            if (readonly) {
+                // Values returned by [] may be mutable arrays or hashes.
+                const restored = marshal.load(allocator, snapshot) catch |err| return persistenceError(env, allocator, err);
+                try specialIvar(object, allocator, "data", restored);
+            } else try saveStore(object, env, allocator);
+            return result;
+        },
+    }
+}
+
+//------------------------------------------------------------------------------
 // JSON
 //
 // The `JSON` module's `parse`, `generate`, and `pretty_generate`, its
@@ -6362,7 +6537,7 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 /// The standard libraries whose classes are builtin here, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json" };
+const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
 const source_extensions = [_][]const u8{ ".fola", ".rb" };
@@ -6612,6 +6787,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalSignalClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalProcessClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalJsonClassCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try evalPersistenceClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalFormatClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalNetClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
@@ -6640,6 +6816,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try matchDataCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalCollectionObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalFileLikeObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalStoreObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSocketObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalUriObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalTimeObjectCall(obj, n, env, allocator, writer)) |result| return result;
@@ -7950,7 +8127,7 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI")) {
+    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -7977,7 +8154,8 @@ fn isBuiltinClassName(name: []const u8) bool {
         "UDPSocket",     "Socket",    "SocketError", "URI",         "Net",      "Time",      "Date",
         "DateTime",      "Process",   "Signal",      "Enumerator",  "Heap",     "MinHeap",   "MaxHeap",
         "PriorityQueue", "SortedSet", "SortedMap",   "LRUCache",    "Trie",     "JSON",      "YAML",
-        "CSV",           "INI",       "Regexp",      "MatchData",
+        "CSV",           "INI",       "Regexp",      "MatchData",   "Marshal",  "DBM",       "SDBM",
+        "PStore",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;

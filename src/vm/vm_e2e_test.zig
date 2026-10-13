@@ -21,6 +21,56 @@ const env_mod = @import("env.zig");
 const Value = value.Value;
 const VM = vm_mod.VM;
 
+test "Marshal source round trip preserves a symbol-keyed hash" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalker(arena.allocator(), "data = {a: 1, b: [2, 3]}\nMarshal.load(Marshal.dump(data)) == data\n");
+    try testing.expect(result.value.boolean);
+}
+
+test "DBM, SDBM and PStore persist across reopened handles" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const file = @import("file.zig");
+    const io = file.defaultIo();
+    const paths = [_][]const u8{
+        ".zig-cache/fola-test-dbm", ".zig-cache/fola-test-sdbm", ".zig-cache/fola-test-pstore",
+    };
+    for (paths) |path| file.delete(io, path) catch {};
+    defer for (paths) |path| file.delete(io, path) catch {};
+    const result = try runTreeWalker(alloc,
+        \\require 'dbm'
+        \\require 'sdbm'
+        \\require 'pstore'
+        \\d = DBM.open('.zig-cache/fola-test-dbm')
+        \\d['x'] = 'one'
+        \\d.close
+        \\d = DBM.open('.zig-cache/fola-test-dbm')
+        \\s = SDBM.open('.zig-cache/fola-test-sdbm')
+        \\s['x'] = 'two'
+        \\s.close
+        \\s = SDBM.open('.zig-cache/fola-test-sdbm')
+        \\p = PStore.new('.zig-cache/fola-test-pstore')
+        \\p.transaction do |store|
+        \\  store['numbers'] = [2, 3]
+        \\end
+        \\p = PStore.new('.zig-cache/fola-test-pstore')
+        \\ok = p.transaction(true) do |store|
+        \\  store['numbers'] == [2, 3]
+        \\end
+        \\p.transaction(true) do |store|
+        \\  store['numbers'][0] = 99
+        \\end
+        \\p = PStore.new('.zig-cache/fola-test-pstore')
+        \\again = p.transaction(true) do |store|
+        \\  store['numbers'] == [2, 3]
+        \\end
+        \\[d['x'], s['x'], ok, again] == ['one', 'two', true, true]
+    );
+    try testing.expect(result.value.boolean);
+}
+
 /// Runs `source` through the tree-walking evaluator, returning its result
 /// value and whatever it wrote to stdout (via `puts`/`print`).
 fn runTreeWalker(gpa: std.mem.Allocator, source: [:0]const u8) !struct { value: Value, output: []u8 } {
