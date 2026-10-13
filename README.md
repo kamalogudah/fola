@@ -40,6 +40,10 @@ Fola aims to combine the expressive, developer-friendly syntax of Ruby with the 
 | **Arena allocation for AST** | Entire parse trees freed at once, no individual node tracking |
 | **Optional gradual typing** | Type annotations where you want them, inference where you don't |
 
+The proposed annotation grammar and typing rules are specified in
+[docs/type-system.md](docs/type-system.md). Source-level annotations are not
+accepted by the current Prism frontend yet.
+
 ---
 
 ## Getting Started

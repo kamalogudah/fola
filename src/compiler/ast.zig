@@ -140,6 +140,19 @@ pub const Location = struct {
     }
 };
 
+/// A source-level type expression. Names and argument slices are owned by the
+/// AST arena or borrow from the source buffer, just like other AST fields.
+/// Type checking resolves names and normalizes unions in a later pass.
+pub const TypeExpr = union(enum) {
+    named: NamedType,
+    union_type: []const *TypeExpr,
+};
+
+pub const NamedType = struct {
+    name: []const u8,
+    arguments: []const *TypeExpr = &.{},
+};
+
 //------------------------------------------------------------------------------
 // Operator types
 //------------------------------------------------------------------------------
@@ -356,6 +369,8 @@ pub const LocalVariableWriteNode = struct {
     loc: Location,
     name: []const u8,
     value: Node,
+    /// Present on the declaration `name: Type = value`; absent on later writes.
+    type_annotation: ?*TypeExpr = null,
 };
 
 /// Read an instance variable (e.g. `@name`).
@@ -401,6 +416,7 @@ pub const DefNode = struct {
     params: []ParameterNode,
     body: Node,
     kind: MethodKind = .instance,
+    return_type: ?*TypeExpr = null,
 };
 
 pub const MethodKind = enum { instance, singleton };
@@ -411,6 +427,7 @@ pub const ParameterNode = struct {
     name: []const u8,
     default_value: ?Node,
     kind: ParamKind,
+    type_annotation: ?*TypeExpr = null,
 };
 
 /// The kind of a method parameter.

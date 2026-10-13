@@ -107,6 +107,7 @@ Node (tagged union)
 | `UnOp` | Enum of unary operators (`neg`, `not`, `bitwise_not`) |
 | `Location` | Source location (offset, length, line, column) |
 | `ParameterNode` | Method parameter with name, default value, and kind |
+| `TypeExpr` | Named/generic type or union; optional metadata on local declarations, parameters, and method returns |
 | `ParamKind` | Parameter category (`positional`, `keyword`, `rest`, ...) |
 | `ElsifBranch` | An elsif clause in an `IfNode` (condition + body) |
 | `HashPair` | Key-value pair in a `HashLiteralNode` |

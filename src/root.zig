@@ -7,6 +7,9 @@ pub const prism = @import("compiler/prism.zig");
 /// Fola Abstract Syntax Tree definitions.
 pub const ast = @import("ast");
 
+/// Parser for the type expressions used by optional annotations.
+pub const type_syntax = @import("compiler/type_syntax.zig");
+
 /// Prism-to-Fola AST translator.
 pub const translator = @import("compiler/translator.zig");
 

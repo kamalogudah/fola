@@ -302,6 +302,14 @@ pub fn build(b: *std.Build) void {
     const ast_tests = b.addTest(.{ .root_module = ast_mod });
     const run_ast_tests = b.addRunArtifact(ast_tests);
 
+    const type_syntax_mod = b.createModule(.{
+        .root_source_file = b.path("src/compiler/type_syntax.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "ast", .module = ast_mod }},
+    });
+    const type_syntax_tests = b.addTest(.{ .root_module = type_syntax_mod });
+    const run_type_syntax_tests = b.addRunArtifact(type_syntax_tests);
+
     const translator_test_mod = b.createModule(.{
         .root_source_file = b.path("src/compiler/translator.zig"),
         .target = target,
@@ -665,6 +673,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_prism_tests.step);
     test_step.dependOn(&run_ast_tests.step);
+    test_step.dependOn(&run_type_syntax_tests.step);
     test_step.dependOn(&run_translator_tests.step);
     test_step.dependOn(&run_value_tests.step);
     test_step.dependOn(&run_env_tests.step);
