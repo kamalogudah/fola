@@ -131,6 +131,11 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
             return if (parens.body) |body| translateNode(ctx, body) else ast.makeNil(ctx.arena);
         },
         prism.PM_STRING_NODE => return translateStringNode(ctx, node),
+        prism.PM_REGULAR_EXPRESSION_NODE => return translateRegexpNode(ctx, node),
+        prism.PM_MATCH_WRITE_NODE => {
+            const match = @as(*prism.pm_match_write_node_t, @ptrCast(@alignCast(node)));
+            return translateCallNode(ctx, match.call);
+        },
         prism.PM_SYMBOL_NODE => return translateSymbolNode(ctx, node),
         prism.PM_ARRAY_NODE => return translateArrayNode(ctx, node),
         prism.PM_HASH_NODE => return translateHashNode(ctx, node),
@@ -291,6 +296,19 @@ fn translateStringNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     return ast.makeNode(ctx.arena, ast.StringLiteralNode{
         .loc = loc,
         .value = prism.stringValue(string_node.unescaped),
+    });
+}
+
+fn translateRegexpNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const regex = @as(*prism.pm_regular_expression_node_t, @ptrCast(@alignCast(node)));
+    const args = ctx.arena.alloc(ast.Node, 1);
+    args[0] = ast.makeString(ctx.arena, prism.stringValue(regex.unescaped));
+    return ast.makeNode(ctx.arena, ast.CallNode{
+        .loc = locationFromPrism(node.location),
+        .receiver = ast.makeConstantRead(ctx.arena, "Regexp"),
+        .method = "new",
+        .args = args,
+        .block = null,
     });
 }
 
