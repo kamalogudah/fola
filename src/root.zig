@@ -45,6 +45,12 @@ pub const socket = @import("vm/socket.zig");
 /// URI parsing, formatting, and escaping backing the URI builtins.
 pub const uri = @import("vm/uri.zig");
 
+/// SQLite binding (loaded at runtime) backing the `SQLite3` builtins.
+pub const sqlite = @import("vm/sqlite.zig");
+
+/// The Redis wire protocol backing the `Redis` builtin client.
+pub const redis = @import("vm/redis.zig");
+
 /// The HTTP client and response-class table backing Net::HTTP.
 pub const http = @import("vm/http.zig");
 
@@ -6456,6 +6462,463 @@ test "e2e: bad JSON raises JSON::ParserError, NestingError, and GeneratorError" 
         \\p JSON::NestingError.superclass == JSON::ParserError
         \\p JSON::ParserError.superclass == JSON::JSONError
         \\p JSON::GeneratorError.superclass == JSON::JSONError
+        \\
+    , &buf));
+}
+
+//------------------------------------------------------------------------------
+// Databases: SQLite3 and Redis
+//
+// The SQLite tests skip when `libsqlite3` can't be loaded. The Redis tests
+// talk to `MockRedisServer`, an in-memory RESP server on a background
+// thread; each script starts with `port = <n>`.
+//------------------------------------------------------------------------------
+
+/// Whether `class_name` is `class_obj` or one of its superclasses.
+fn classChainHas(class_obj: *value.Class, class_name: []const u8) bool {
+    var current: ?*value.Class = class_obj;
+    while (current) |c| : (current = c.superclass) {
+        if (std.mem.eql(u8, c.name, class_name)) return true;
+    }
+    return false;
+}
+
+fn requireSqlite() !void {
+    _ = sqlite.api() catch return error.SkipZigTest;
+}
+
+test "e2e: SQLite3 CRUD with execute, binds, prepare, and results_as_hash" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require "sqlite3"
+        \\db = SQLite3::Database.new(":memory:")
+        \\db.execute_batch("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score REAL); CREATE UNIQUE INDEX by_name ON users (name);")
+        \\db.execute("INSERT INTO users (name, score) VALUES (?, ?)", ["ada", 9.5])
+        \\db.execute("INSERT INTO users (name, score) VALUES (?, ?)", "bob", nil)
+        \\p db.last_insert_row_id
+        \\p db.execute("SELECT id, name, score FROM users ORDER BY id")
+        \\db.execute("UPDATE users SET score = :score WHERE name = :name", {score: 7, name: "bob"})
+        \\p db.changes
+        \\p db.get_first_row("SELECT name, score FROM users WHERE id = ?", 2)
+        \\p db.get_first_value("SELECT count(*) FROM users")
+        \\p db.get_first_value("SELECT name FROM users WHERE id = 99")
+        \\stmt = db.prepare("SELECT name FROM users WHERE score > ? ORDER BY name")
+        \\p stmt.columns
+        \\p stmt.execute(8)
+        \\p stmt.execute(0)
+        \\stmt.close
+        \\p stmt.closed?
+        \\db.prepare("SELECT ?, ?") { |s| p s.bind_params(1, "x").execute }
+        \\db.results_as_hash = true
+        \\db.query("SELECT name, score FROM users ORDER BY id") { |row| p row }
+        \\db.execute("DELETE FROM users WHERE name = ?", "ada")
+        \\p db.changes
+        \\p db.execute("SELECT name FROM users")
+        \\db.close
+        \\p db.closed?
+        \\p SQLite3::Database.open(":memory:") { |d| d.execute("SELECT 1 + 1, 'x', NULL, 2.5") }
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\2
+        \\[[1, "ada", 9.5], [2, "bob", nil]]
+        \\1
+        \\["bob", 7]
+        \\2
+        \\nil
+        \\["name"]
+        \\[["ada"]]
+        \\[["ada"], ["bob"]]
+        \\true
+        \\[[1, "x"]]
+        \\{"name"=>"ada", "score"=>9.5}
+        \\{"name"=>"bob", "score"=>7}
+        \\1
+        \\[{"name"=>"bob"}]
+        \\true
+        \\[[2, "x", nil, 2.5]]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: SQLite3 transactions commit, roll back explicitly, and roll back on a raise" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const path = ".zig-cache/fola-test-sqlite-tx.db";
+    file.delete(file.defaultIo(), path) catch {};
+    defer file.delete(file.defaultIo(), path) catch {};
+
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n1\nfalse\ntrue\n1\n", try evalPrinted(gpa, arena,
+        \\db = SQLite3::Database.new(".zig-cache/fola-test-sqlite-tx.db")
+        \\db.execute("CREATE TABLE t (n INTEGER)")
+        \\p db.transaction { |t| t.execute("INSERT INTO t VALUES (1)") }
+        \\p db.get_first_value("SELECT count(*) FROM t")
+        \\p db.transaction_active?
+        \\db.transaction
+        \\db.execute("INSERT INTO t VALUES (2)")
+        \\p db.transaction_active?
+        \\db.rollback
+        \\p db.get_first_value("SELECT count(*) FROM t")
+        \\db.close
+        \\
+    , &buf));
+
+    // `begin`/`rescue` isn't wired into the evaluator, so the raise ends
+    // the script; a second run sees the rolled-back table.
+    var environment = try evalExpectError(gpa, arena,
+        \\db = SQLite3::Database.new(".zig-cache/fola-test-sqlite-tx.db")
+        \\db.transaction do |t|
+        \\  t.execute("INSERT INTO t VALUES (3)")
+        \\  raise "boom"
+        \\end
+        \\
+    , &buf, error.RaisedException);
+    environment.deinit();
+    try std.testing.expectEqualStrings("1\n", try evalPrinted(gpa, arena,
+        \\db = SQLite3::Database.new(".zig-cache/fola-test-sqlite-tx.db")
+        \\p db.get_first_value("SELECT count(*) FROM t")
+        \\
+    , &buf));
+}
+
+test "e2e: SQLite3 failures raise the sqlite3 gem's exception classes" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const Case = struct { body: []const u8, class_name: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{ .body = "SQLite3::Database.new(\":memory:\").execute(\"SELEC 1\")\n", .class_name = "SQLite3::SQLException", .message = "near \"SELEC\": syntax error" },
+        .{ .body = "db = SQLite3::Database.new(\":memory:\")\ndb.execute(\"CREATE TABLE u (k UNIQUE)\")\ndb.execute(\"INSERT INTO u VALUES (1)\")\ndb.execute(\"INSERT INTO u VALUES (?)\", 1)\n", .class_name = "SQLite3::ConstraintException", .message = "UNIQUE constraint failed: u.k" },
+        .{ .body = "SQLite3::Database.new(\"/nonexistent-dir/fola.db\", readonly: true)\n", .class_name = "SQLite3::CantOpenException", .message = "unable to open database file - /nonexistent-dir/fola.db" },
+        .{ .body = "db = SQLite3::Database.new(\":memory:\")\ndb.close\ndb.execute(\"SELECT 1\")\n", .class_name = "SQLite3::Exception", .message = "cannot use a closed database" },
+        .{ .body = "SQLite3::Database.new(\":memory:\").execute(\"SELECT :a\", {b: 1})\n", .class_name = "SQLite3::Exception", .message = "no such bind parameter 'b'" },
+        .{ .body = "SQLite3::Database.new(\":memory:\").execute(\"SELECT ?\", 1, 2)\n", .class_name = "SQLite3::RangeException", .message = "column index out of range" },
+    };
+    for (cases) |case| {
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena, case.body, &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings(case.class_name, exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
+        try std.testing.expect(classChainHas(exc.class, "StandardError"));
+    }
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("true\ntrue\n", try evalPrinted(gpa, arena,
+        \\p SQLite3::ConstraintException.superclass == SQLite3::Exception
+        \\p SQLite3::Database.new(":memory:").is_a?(SQLite3::Database)
+        \\
+    , &buf));
+}
+
+/// An in-memory Redis on a loopback port, serving one connection at a time
+/// on a background thread. It understands the commands the `Redis` client
+/// sends, plus `DROP`, which closes the connection without a reply. It
+/// requires `AUTH secret` when started with `requirepass`.
+const MockRedisServer = struct {
+    listener: std.Io.net.Socket,
+    thread: std.Thread,
+    requirepass: bool,
+    quitting: std.atomic.Value(bool) = .init(false),
+    /// The connection being served, or -1; `stop` shuts it down so a
+    /// script that never closed its client can't block the thread.
+    current: std.atomic.Value(i64) = .init(-1),
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    strings: std.StringHashMapUnmanaged([]const u8) = .empty,
+    lists: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
+
+    fn start(requirepass: bool) !*MockRedisServer {
+        const server = try std.testing.allocator.create(MockRedisServer);
+        errdefer std.testing.allocator.destroy(server);
+        server.* = .{
+            .listener = try socket.listen(std.testing.io, socket.literalAddress("127.0.0.1", 0, null).?, 16),
+            .thread = undefined,
+            .requirepass = requirepass,
+        };
+        server.thread = try std.Thread.spawn(.{}, run, .{server});
+        return server;
+    }
+
+    fn port(server: *const MockRedisServer) u16 {
+        return server.listener.address.getPort();
+    }
+
+    fn stop(server: *MockRedisServer) void {
+        const io = std.testing.io;
+        server.quitting.store(true, .seq_cst);
+        const current = server.current.load(.seq_cst);
+        if (current >= 0) socket.shutdown(io, @intCast(current), .both) catch {};
+        // Wake a blocked `accept`.
+        if (socket.connect(io, socket.literalAddress("127.0.0.1", server.port(), null).?)) |conn| {
+            socket.close(io, conn.handle);
+        } else |_| {}
+        server.thread.join();
+        socket.close(io, server.listener.handle);
+        server.arena.deinit();
+        std.testing.allocator.destroy(server);
+    }
+
+    fn run(server: *MockRedisServer) void {
+        const io = std.testing.io;
+        while (!server.quitting.load(.seq_cst)) {
+            const conn = socket.accept(io, server.listener.handle) catch return;
+            server.current.store(conn.handle, .seq_cst);
+            if (!server.quitting.load(.seq_cst)) server.serve(conn.handle) catch {};
+            server.current.store(-1, .seq_cst);
+            socket.close(io, conn.handle);
+        }
+    }
+
+    fn serve(server: *MockRedisServer, handle: socket.Handle) !void {
+        const io = std.testing.io;
+        const a = server.arena.allocator();
+        var pending: std.ArrayList(u8) = .empty;
+        var authed = !server.requirepass;
+        while (true) {
+            const parsed = redis.parseReply(a, pending.items) catch |err| switch (err) {
+                error.Incomplete => {
+                    var chunk: [4096]u8 = undefined;
+                    const n = try socket.read(io, handle, &chunk);
+                    if (n == 0) return;
+                    try pending.appendSlice(a, chunk[0..n]);
+                    continue;
+                },
+                else => return err,
+            };
+            var args: std.ArrayList([]const u8) = .empty;
+            for (parsed.reply.array.?) |item| try args.append(a, try a.dupe(u8, item.bulk.?));
+            pending.replaceRangeAssumeCapacity(0, parsed.len, &.{});
+            const name = try std.ascii.allocUpperString(a, args.items[0]);
+            if (std.mem.eql(u8, name, "DROP")) return;
+            var reply: std.Io.Writer.Allocating = .init(a);
+            if (std.mem.eql(u8, name, "AUTH")) {
+                authed = std.mem.eql(u8, args.items[args.items.len - 1], "secret");
+                try reply.writer.writeAll(if (authed) "+OK\r\n" else "-WRONGPASS invalid username-password pair\r\n");
+            } else if (!authed) {
+                try reply.writer.writeAll("-NOAUTH Authentication required.\r\n");
+            } else try server.execute(&reply.writer, name, args.items[1..]);
+            try socket.writeAll(io, handle, reply.written());
+        }
+    }
+
+    fn execute(server: *MockRedisServer, w: *std.Io.Writer, name: []const u8, args: []const []const u8) !void {
+        const a = server.arena.allocator();
+        const eql = std.mem.eql;
+        if (eql(u8, name, "PING")) {
+            if (args.len == 1) try bulk(w, args[0]) else try w.writeAll("+PONG\r\n");
+        } else if (eql(u8, name, "ECHO")) {
+            try bulk(w, args[0]);
+        } else if (eql(u8, name, "SELECT") or eql(u8, name, "FLUSHDB")) {
+            if (eql(u8, name, "FLUSHDB")) {
+                server.strings.clearRetainingCapacity();
+                server.lists.clearRetainingCapacity();
+            }
+            try w.writeAll("+OK\r\n");
+        } else if (eql(u8, name, "SET")) {
+            const exists = server.strings.contains(args[0]);
+            for (args[2..]) |opt| {
+                if ((std.ascii.eqlIgnoreCase(opt, "NX") and exists) or (std.ascii.eqlIgnoreCase(opt, "XX") and !exists)) return w.writeAll("$-1\r\n");
+            }
+            try server.strings.put(a, args[0], args[1]);
+            try w.writeAll("+OK\r\n");
+        } else if (eql(u8, name, "GET")) {
+            if (server.lists.contains(args[0])) return w.writeAll("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n");
+            if (server.strings.get(args[0])) |v| try bulk(w, v) else try w.writeAll("$-1\r\n");
+        } else if (eql(u8, name, "MGET")) {
+            try w.print("*{d}\r\n", .{args.len});
+            for (args) |key| if (server.strings.get(key)) |v| try bulk(w, v) else try w.writeAll("$-1\r\n");
+        } else if (eql(u8, name, "DEL") or eql(u8, name, "EXISTS")) {
+            var count: usize = 0;
+            for (args) |key| {
+                const found = if (eql(u8, name, "DEL")) server.strings.remove(key) or server.lists.remove(key) else server.strings.contains(key) or server.lists.contains(key);
+                if (found) count += 1;
+            }
+            try w.print(":{d}\r\n", .{count});
+        } else if (eql(u8, name, "INCR") or eql(u8, name, "INCRBY")) {
+            const current = std.fmt.parseInt(i64, server.strings.get(args[0]) orelse "0", 10) catch return w.writeAll("-ERR value is not an integer or out of range\r\n");
+            const by = if (args.len > 1) try std.fmt.parseInt(i64, args[1], 10) else 1;
+            const next = current + by;
+            try server.strings.put(a, args[0], try std.fmt.allocPrint(a, "{d}", .{next}));
+            try w.print(":{d}\r\n", .{next});
+        } else if (eql(u8, name, "LPUSH") or eql(u8, name, "RPUSH")) {
+            const entry = try server.lists.getOrPut(a, args[0]);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            for (args[1..]) |item| {
+                if (eql(u8, name, "LPUSH")) try entry.value_ptr.insert(a, 0, item) else try entry.value_ptr.append(a, item);
+            }
+            try w.print(":{d}\r\n", .{entry.value_ptr.items.len});
+        } else if (eql(u8, name, "LLEN")) {
+            try w.print(":{d}\r\n", .{if (server.lists.get(args[0])) |l| l.items.len else 0});
+        } else if (eql(u8, name, "LRANGE")) {
+            const items = if (server.lists.get(args[0])) |l| l.items else &.{};
+            const len: i64 = @intCast(items.len);
+            var first = try std.fmt.parseInt(i64, args[1], 10);
+            var stop_at = try std.fmt.parseInt(i64, args[2], 10);
+            if (first < 0) first = @max(0, len + first);
+            if (stop_at < 0) stop_at = len + stop_at;
+            stop_at = @min(stop_at, len - 1);
+            if (first > stop_at) return w.writeAll("*0\r\n");
+            try w.print("*{d}\r\n", .{stop_at - first + 1});
+            for (items[@intCast(first)..@intCast(stop_at + 1)]) |item| try bulk(w, item);
+        } else {
+            try w.print("-ERR unknown command '{s}'\r\n", .{name});
+        }
+    }
+
+    fn bulk(w: *std.Io.Writer, data: []const u8) !void {
+        try w.print("${d}\r\n{s}\r\n", .{ data.len, data });
+    }
+};
+
+fn withRedisPort(arena: std.mem.Allocator, server: *const MockRedisServer, source: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "port = {d}\n{s}", .{ server.port(), source });
+}
+
+test "e2e: Redis get, set, del, lpush, and lrange against a RESP server" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const server = try MockRedisServer.start(false);
+    defer server.stop();
+    const source = try withRedisPort(arena, server,
+        \\require "redis"
+        \\r = Redis.new(host: "127.0.0.1", port: port)
+        \\p r.connected?
+        \\p r.ping
+        \\p r.set("name", "fola")
+        \\p r.connected?
+        \\p r.get("name")
+        \\p r.get("missing")
+        \\p r.set("name", "other", nx: true)
+        \\p r.set(:count, 41)
+        \\p r.incr("count")
+        \\p r.mget("name", "count", "missing")
+        \\p r.exists?("name")
+        \\p r.del("name", "count", "missing")
+        \\p r.get("name")
+        \\p r.lpush("queue", "b")
+        \\p r.lpush("queue", ["c", "d"])
+        \\p r.rpush("queue", "a")
+        \\p r.llen("queue")
+        \\p r.lrange("queue", 0, -1)
+        \\p r.lrange("queue", 1, 2)
+        \\p r.call("ECHO", "raw")
+        \\r.close
+        \\p r.connected?
+        \\p r.get("missing")
+        \\r.close
+        \\
+    );
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\false
+        \\"PONG"
+        \\"OK"
+        \\true
+        \\"fola"
+        \\nil
+        \\false
+        \\"OK"
+        \\42
+        \\["fola", "42", nil]
+        \\true
+        \\2
+        \\nil
+        \\1
+        \\3
+        \\4
+        \\4
+        \\["d", "c", "b", "a"]
+        \\["c", "b"]
+        \\"raw"
+        \\false
+        \\nil
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Redis authenticates from a redis:// URL and reconnects after a lost connection" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const server = try MockRedisServer.start(true);
+    defer server.stop();
+    const source = try withRedisPort(arena, server,
+        \\r = Redis.new(url: "redis://:secret@127.0.0.1:" + port.to_s + "/1")
+        \\p r.set("k", "v")
+        \\p r.get("k")
+        \\r.close
+        \\
+    );
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("\"OK\"\n\"v\"\n", try evalPrinted(gpa, arena, source, &buf));
+
+    // A dropped connection raises Redis::ConnectionError and leaves the
+    // client disconnected, so the next command would reconnect.
+    var environment = try evalExpectError(gpa, arena, try withRedisPort(arena, server,
+        \\r = Redis.new(port: port, password: "secret")
+        \\r.get("k")
+        \\r.call("DROP")
+        \\
+    ), &buf, error.RaisedException);
+    defer environment.deinit();
+    const exc = environment.pending_exception.object;
+    try std.testing.expectEqualStrings("Redis::ConnectionError", exc.class.name);
+    try std.testing.expectEqualStrings("Connection lost (EOF)", exc.ivars.get("@message").?.string);
+}
+
+test "e2e: Redis connection and command failures raise redis-rb's exception classes" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+
+    // A port that was just released has nothing listening on it.
+    const closed = try socket.listen(std.testing.io, socket.literalAddress("127.0.0.1", 0, null).?, 1);
+    const closed_port = closed.address.getPort();
+    socket.close(std.testing.io, closed.handle);
+
+    // A raise leaves the client connected, and the mock serves one
+    // connection at a time, so each case gets its own server.
+    const Case = struct { body: []const u8, class_name: []const u8, message: []const u8 };
+    const cases = [_]Case{
+        .{
+            .body = try std.fmt.allocPrint(arena, "port = 0\nRedis.new(port: {d}).get(\"k\")\n", .{closed_port}),
+            .class_name = "Redis::CannotConnectError",
+            .message = try std.fmt.allocPrint(arena, "Error connecting to Redis on 127.0.0.1:{d} (Errno::ECONNREFUSED)", .{closed_port}),
+        },
+        .{ .body = "Redis.new(port: port).get(\"k\")\n", .class_name = "Redis::CommandError", .message = "NOAUTH Authentication required." },
+        .{ .body = "Redis.new(port: port, password: \"wrong\").get(\"k\")\n", .class_name = "Redis::CommandError", .message = "WRONGPASS invalid username-password pair" },
+        .{ .body = "r = Redis.new(port: port, password: \"secret\")\nr.lpush(\"l\", \"x\")\nr.get(\"l\")\n", .class_name = "Redis::CommandError", .message = "WRONGTYPE Operation against a key holding the wrong kind of value" },
+        .{ .body = "Redis.new(url: \"http://localhost\")\n", .class_name = "ArgumentError", .message = "invalid Redis URL - http://localhost" },
+    };
+    for (cases) |case| {
+        const server = try MockRedisServer.start(true);
+        defer server.stop();
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena, try withRedisPort(arena, server, case.body), &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings(case.class_name, exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
+        if (std.mem.startsWith(u8, case.class_name, "Redis::")) try std.testing.expect(classChainHas(exc.class, "StandardError"));
+    }
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("true\ntrue\n", try evalPrinted(gpa, arena,
+        \\p Redis::CannotConnectError.superclass == Redis::BaseConnectionError
+        \\p Redis::CommandError.superclass == Redis::BaseError
         \\
     , &buf));
 }

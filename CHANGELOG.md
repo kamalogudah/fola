@@ -301,6 +301,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `to_json` is serialized through it, else as its `to_s` string
   - `JSON::JSONError`, `JSON::ParserError`, `JSON::NestingError`, and
     `JSON::GeneratorError`, nested as in Ruby
+- SQLite binding, available after the builtin `require "sqlite3"` (see
+  `docs/databases.md`). `libsqlite3` is loaded at runtime with `dlopen`, so
+  building Fola needs no SQLite headers
+  - `SQLite3::Database.new`/`open(path, readonly:, results_as_hash:)`,
+    with a block form that closes the database
+  - `execute`/`query` (positional, Array, or named Hash binds; rows as
+    Arrays or Hashes, yielded to a block when given), `execute_batch`,
+    `get_first_row`, `get_first_value`, `last_insert_row_id`, `changes`,
+    `transaction` (rolled back when its block raises), `commit`,
+    `rollback`, `transaction_active?`, `close`, `closed?`
+  - `prepare` returning a `SQLite3::Statement` with `execute`,
+    `bind_params`, `columns`, `column_count`, `reset!`, `close`, `closed?`
+  - Failures raise the sqlite3 gem's classes (`SQLite3::SQLException`,
+    `SQLite3::ConstraintException`, `SQLite3::CantOpenException`, ...),
+    all under `SQLite3::Exception`
+- Redis client, available after the builtin `require "redis"`, speaking
+  RESP2 over TCP (see `docs/databases.md`)
+  - `Redis.new(host:, port:, db:, username:, password:, url:)`; the
+    connection opens lazily on the first command and reopens after `close`
+    or a lost connection
+  - `get`, `set` (`ex:`, `px:`, `nx:`, `xx:`), `mget`, `del`, `exists`,
+    `exists?`, `incr`, `decr`, `incrby`, `decrby`, `expire`, `ttl`, `keys`,
+    `lpush`, `rpush`, `lpop`, `rpop`, `llen`, `lrange`, `ping`, `echo`,
+    `select`, `dbsize`, `flushdb`, and a raw `call`
+  - `Redis::CannotConnectError`, `Redis::ConnectionError`,
+    `Redis::CommandError`, and `Redis::ProtocolError`, nested as in redis-rb
 
 ### Changed
 - `Array#==` and `Hash#==` compare contents (element by element, and

@@ -30,6 +30,8 @@ const sockets = @import("socket.zig");
 const uris = @import("uri.zig");
 const json = @import("json.zig");
 const marshal = @import("marshal.zig");
+const sqlite = @import("sqlite.zig");
+const redis = @import("redis.zig");
 const formats = @import("formats.zig");
 const http = @import("http.zig");
 const times = @import("time.zig");
@@ -6222,6 +6224,687 @@ fn evalStoreObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.C
 }
 
 //------------------------------------------------------------------------------
+// Databases: SQLite3 and Redis
+//
+// `SQLite3::Database` and `SQLite3::Statement` follow the sqlite3 gem. A
+// database object keeps its raw `sqlite3 *` in the `handle` ivar (nil once
+// closed) and a statement keeps its `sqlite3_stmt *` in `stmt` plus the
+// database object it came from in `db`. The library is loaded at runtime;
+// see `sqlite.zig`.
+//
+// `Redis` follows redis-rb: `Redis.new` only records where to connect, and
+// the first command opens the connection (reopening it after `close` or a
+// lost connection). Replies are read into the `rbuf` ivar until a whole
+// RESP reply has arrived. The protocol lives in `redis.zig`, the socket
+// calls in `socket.zig`.
+//------------------------------------------------------------------------------
+
+/// The exception classes reachable as `Redis::<name>`, with their
+/// superclasses.
+const redis_exceptions = [_]struct { name: []const u8, superclass: []const u8 }{
+    .{ .name = "Redis::BaseError", .superclass = "StandardError" },
+    .{ .name = "Redis::CommandError", .superclass = "Redis::BaseError" },
+    .{ .name = "Redis::ProtocolError", .superclass = "Redis::BaseError" },
+    .{ .name = "Redis::BaseConnectionError", .superclass = "Redis::BaseError" },
+    .{ .name = "Redis::CannotConnectError", .superclass = "Redis::BaseConnectionError" },
+    .{ .name = "Redis::ConnectionError", .superclass = "Redis::BaseConnectionError" },
+    .{ .name = "Redis::TimeoutError", .superclass = "Redis::BaseConnectionError" },
+};
+
+/// The superclass of a `SQLite3::`/`Redis::` exception class (see
+/// `getBuiltinClass`).
+fn databaseSuperclassName(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "SQLite3::Exception")) return "StandardError";
+    for (sqlite.exception_classes) |class_name| if (std.mem.eql(u8, name, class_name)) return "SQLite3::Exception";
+    for (redis_exceptions) |e| if (std.mem.eql(u8, name, e.name)) return e.superclass;
+    return null;
+}
+
+/// A raw C pointer stored in an ivar.
+fn pointerValue(ptr: *const anyopaque) Value {
+    return .{ .integer = @bitCast(@as(u64, @intFromPtr(ptr))) };
+}
+
+fn pointerIvar(comptime T: type, object: *value.Object, name: []const u8) ?*T {
+    const v = object.ivars.get(name) orelse return null;
+    if (v != .integer) return null;
+    return @ptrFromInt(@as(usize, @intCast(@as(u64, @bitCast(v.integer)))));
+}
+
+fn sqliteApi(env: *Environment, allocator: std.mem.Allocator) EvalError!*const sqlite.Api {
+    return sqlite.api() catch raiseNamed(env, allocator, "SQLite3::Exception", "libsqlite3 could not be loaded", null);
+}
+
+/// Raise the `SQLite3::` exception for the last failure on `db`.
+fn sqliteError(env: *Environment, allocator: std.mem.Allocator, db: sqlite.Database) EvalError {
+    const failure = db.lastError();
+    const message = allocator.dupe(u8, failure.message) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, sqlite.exceptionClass(failure.code), message, null);
+}
+
+/// The open connection behind a `SQLite3::Database` object.
+fn sqliteDatabase(object: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!sqlite.Database {
+    const handle = pointerIvar(sqlite.RawDb, object, "handle") orelse return raiseNamed(env, allocator, "SQLite3::Exception", "cannot use a closed database", null);
+    return .{ .api = try sqliteApi(env, allocator), .handle = handle };
+}
+
+/// The prepared statement behind a `SQLite3::Statement` object.
+fn sqliteStatement(object: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!sqlite.Statement {
+    const handle = pointerIvar(sqlite.RawStmt, object, "stmt") orelse return raiseNamed(env, allocator, "SQLite3::Exception", "cannot use a closed statement", null);
+    const db_object = (try specialGet(object, "db")).object;
+    return .{ .db = try sqliteDatabase(db_object, env, allocator), .handle = handle };
+}
+
+fn sqliteBindValue(val: Value) EvalError!sqlite.Bind {
+    return switch (val) {
+        .integer => |i| .{ .integer = i },
+        .float => |f| .{ .float = f },
+        .string => |s| .{ .text = s },
+        .symbol => |s| .{ .text = s },
+        .boolean => |b| .{ .integer = @intFromBool(b) },
+        .nil => .null,
+        else => error.TypeMismatch,
+    };
+}
+
+/// Bind `args` to `stmt`: positional values, one Array of them, or a Hash
+/// of named parameters (`{id: 1}` binds `:id`, `@id`, or `$id`).
+fn sqliteBindParams(stmt: sqlite.Statement, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if (args.len == 1 and args[0] == .hash) {
+        var it = args[0].hash.entries.iterator();
+        while (it.next()) |entry| {
+            const key = hash.decodeKey(entry.key_ptr.*);
+            const index: usize = switch (key) {
+                .integer => |i| std.math.cast(usize, i) orelse return error.ArgumentError,
+                .string, .symbol => |name| try sqliteParameterIndex(stmt, name, env, allocator),
+                else => return error.TypeMismatch,
+            };
+            stmt.bind(index, try sqliteBindValue(entry.value_ptr.*)) catch return sqliteError(env, allocator, stmt.db);
+        }
+        return;
+    }
+    const values = if (args.len == 1 and args[0] == .array) args[0].array.items else args;
+    for (values, 1..) |val, index| {
+        stmt.bind(index, try sqliteBindValue(val)) catch return sqliteError(env, allocator, stmt.db);
+    }
+}
+
+fn sqliteParameterIndex(stmt: sqlite.Statement, name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!usize {
+    if (name.len > 0 and std.mem.indexOfScalar(u8, ":@$", name[0]) != null) {
+        if (try stmt.parameterIndex(allocator, name)) |index| return index;
+    } else for ([_][]const u8{ ":", "@", "$" }) |prefix| {
+        const full = std.mem.concat(allocator, u8, &.{ prefix, name }) catch return error.OutOfMemory;
+        if (try stmt.parameterIndex(allocator, full)) |index| return index;
+    }
+    const message = std.fmt.allocPrint(allocator, "no such bind parameter '{s}'", .{name}) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "SQLite3::Exception", message, null);
+}
+
+/// The current row of `stmt`: an Array, or a Hash keyed by column name
+/// when `as_hash`.
+fn sqliteRow(stmt: sqlite.Statement, as_hash: bool, allocator: std.mem.Allocator) EvalError!Value {
+    const count = stmt.columnCount();
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    const table = if (as_hash) hash.create(allocator) catch return error.OutOfMemory else null;
+    for (0..count) |i| {
+        const cell: Value = switch (stmt.column(i)) {
+            .integer => |v| .{ .integer = v },
+            .float => |v| .{ .float = v },
+            .text, .blob => |bytes| .{ .string = allocator.dupe(u8, bytes) catch return error.OutOfMemory },
+            .null => .{ .nil = {} },
+        };
+        if (table) |t| {
+            const name = allocator.dupe(u8, stmt.columnName(i)) catch return error.OutOfMemory;
+            _ = hash.set(t, allocator, .{ .string = name }, cell) catch |err| return mapHashError(err);
+        } else list.append(allocator, cell) catch return error.OutOfMemory;
+    }
+    return if (table) |t| .{ .hash = t } else .{ .array = list };
+}
+
+/// Step `stmt` to completion, yielding each row to `block` (and returning
+/// `nil`) or collecting the rows into an Array. `limit` stops early.
+fn sqliteRows(stmt: sqlite.Statement, as_hash: bool, limit: ?usize, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const rows = array.create(allocator) catch return error.OutOfMemory;
+    while (limit == null or rows.items.len < limit.?) {
+        const has_row = stmt.step() catch return sqliteError(env, allocator, stmt.db);
+        if (!has_row) break;
+        const row = try sqliteRow(stmt, as_hash, allocator);
+        if (block) |b| {
+            _ = try invokeClosureValues(b, &.{row}, allocator, writer);
+        } else rows.append(allocator, row) catch return error.OutOfMemory;
+    }
+    return if (block != null) .{ .nil = {} } else .{ .array = rows };
+}
+
+/// Prepare `sql`, bind `binds`, and run it (see `sqliteRows`); a `sql`
+/// holding no statement yields no rows.
+fn sqliteExecute(object: *value.Object, sql: []const u8, binds: []const Value, limit: ?usize, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const db = try sqliteDatabase(object, env, allocator);
+    const stmt = (db.prepare(sql, null) catch return sqliteError(env, allocator, db)) orelse
+        return if (block != null) .{ .nil = {} } else .{ .array = array.create(allocator) catch return error.OutOfMemory };
+    defer stmt.finalize();
+    try sqliteBindParams(stmt, binds, env, allocator);
+    return sqliteRows(stmt, (try specialGet(object, "results_as_hash")).isTruthy(), limit, block, env, allocator, writer);
+}
+
+fn sqliteExecBatch(object: *value.Object, sql: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const db = try sqliteDatabase(object, env, allocator);
+    db.execBatch(sql) catch return sqliteError(env, allocator, db);
+}
+
+fn closeSqliteDatabase(object: *value.Object, allocator: std.mem.Allocator) EvalError!void {
+    const handle = pointerIvar(sqlite.RawDb, object, "handle") orelse return;
+    // `close_v2` defers the real close until every statement is finalized.
+    _ = (sqlite.api() catch unreachable).close_v2(handle);
+    try specialIvar(object, allocator, "handle", .{ .nil = {} });
+}
+
+fn closeSqliteStatement(object: *value.Object, allocator: std.mem.Allocator) EvalError!void {
+    const handle = pointerIvar(sqlite.RawStmt, object, "stmt") orelse return;
+    _ = (sqlite.api() catch unreachable).finalize(handle);
+    try specialIvar(object, allocator, "stmt", .{ .nil = {} });
+}
+
+fn openSqliteDatabase(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    try expectArity(args, 1, 2);
+    const path = try filePathArg(args[0], env);
+    var options: sqlite.OpenOptions = .{};
+    var as_hash = false;
+    if (args.len == 2) if (try jsonOptions(args[1])) |table| {
+        if (try jsonOption(table, allocator, "readonly")) |v| options.readonly = v.isTruthy();
+        if (try jsonOption(table, allocator, "results_as_hash")) |v| as_hash = v.isTruthy();
+    };
+    const a = try sqliteApi(env, allocator);
+    const db = sqlite.Database.open(a, allocator, path, options) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return raiseNamed(env, allocator, "SQLite3::CantOpenException", "unable to open database file", path),
+    };
+    const object = try specialObject(env.root(), allocator, "SQLite3::Database");
+    try specialIvar(object, allocator, "handle", pointerValue(db.handle));
+    try specialIvar(object, allocator, "path", .{ .string = allocator.dupe(u8, path) catch return error.OutOfMemory });
+    try specialIvar(object, allocator, "results_as_hash", .{ .boolean = as_hash });
+    return object;
+}
+
+/// `SQLite3.libversion`, the `SQLite3::`/`Redis::` class constants, and
+/// `SQLite3::Database.new`/`open` and `Redis.new`; `null` for anything else.
+fn evalDatabaseClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (isBuiltinClass(env, class_obj, "SQLite3")) {
+        if (n.args.len != 0) return null;
+        if (std.mem.eql(u8, n.method, "libversion")) {
+            return .{ .string = std.mem.span((try sqliteApi(env, allocator)).libversion()) };
+        }
+        const name = std.fmt.allocPrint(allocator, "SQLite3::{s}", .{n.method}) catch return error.OutOfMemory;
+        if (std.mem.eql(u8, n.method, "Database") or std.mem.eql(u8, n.method, "Statement") or databaseSuperclassName(name) != null) {
+            return .{ .class = try getBuiltinClass(env.root(), allocator, name) };
+        }
+        return null;
+    }
+    if (isBuiltinClass(env, class_obj, "SQLite3::Database")) {
+        if (!std.mem.eql(u8, n.method, "new") and !std.mem.eql(u8, n.method, "open")) return null;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        const object = try openSqliteDatabase(args, env, allocator);
+        const b = block orelse return .{ .object = object };
+        defer closeSqliteDatabase(object, allocator) catch {};
+        return try invokeClosureValues(b, &.{.{ .object = object }}, allocator, writer);
+    }
+    if (isBuiltinClass(env, class_obj, "Redis")) {
+        if (n.args.len == 0 and !std.mem.eql(u8, n.method, "new")) {
+            const name = std.fmt.allocPrint(allocator, "Redis::{s}", .{n.method}) catch return error.OutOfMemory;
+            if (databaseSuperclassName(name) == null) return null;
+            return .{ .class = try getBuiltinClass(env.root(), allocator, name) };
+        }
+        if (!std.mem.eql(u8, n.method, "new")) return null;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 0, 1);
+        return .{ .object = try newRedis(if (args.len == 1) args[0] else .{ .nil = {} }, env, allocator) };
+    }
+    return null;
+}
+
+const SqliteDatabaseMethod = enum {
+    execute,
+    query,
+    execute_batch,
+    get_first_row,
+    get_first_value,
+    prepare,
+    last_insert_row_id,
+    changes,
+    transaction,
+    commit,
+    rollback,
+    @"transaction_active?",
+    results_as_hash,
+    @"results_as_hash=",
+    close,
+    @"closed?",
+};
+
+const SqliteStatementMethod = enum { execute, bind_params, columns, column_count, @"reset!", close, @"closed?" };
+
+/// Dispatch an instance method on a `SQLite3::Database`, `SQLite3::Statement`,
+/// or `Redis`; `null` for any other object or method.
+fn evalDatabaseObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (isBuiltinClass(env, object.class, "SQLite3::Database")) {
+        const method = std.meta.stringToEnum(SqliteDatabaseMethod, n.method) orelse return null;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        return try evalSqliteDatabaseMethod(object, method, args, block, env, allocator, writer);
+    }
+    if (isBuiltinClass(env, object.class, "SQLite3::Statement")) {
+        const method = std.meta.stringToEnum(SqliteStatementMethod, n.method) orelse return null;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        return try evalSqliteStatementMethod(object, method, args, block, env, allocator, writer);
+    }
+    if (isBuiltinClass(env, object.class, "Redis")) {
+        const method = std.meta.stringToEnum(RedisMethod, n.method) orelse return null;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        return try evalRedisMethod(object, method, args, env, allocator);
+    }
+    return null;
+}
+
+fn evalSqliteDatabaseMethod(object: *value.Object, method: SqliteDatabaseMethod, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    switch (method) {
+        .execute, .query => {
+            // `execute(sql, *binds) { |row| ... }`
+            try expectArity(args, 1, null);
+            return try sqliteExecute(object, try stringArg(args[0]), args[1..], null, block, env, allocator, writer);
+        },
+        .execute_batch => {
+            try expectArity(args, 1, 1);
+            try sqliteExecBatch(object, try stringArg(args[0]), env, allocator);
+            return .{ .nil = {} };
+        },
+        .get_first_row, .get_first_value => {
+            try expectArity(args, 1, null);
+            const rows = try sqliteExecute(object, try stringArg(args[0]), args[1..], 1, null, env, allocator, writer);
+            if (rows.array.items.len == 0) return .{ .nil = {} };
+            const row = rows.array.items[0];
+            if (method == .get_first_row) return row;
+            return switch (row) {
+                .array => |cells| if (cells.items.len > 0) cells.items[0] else .{ .nil = {} },
+                .hash => |table| if (table.entries.count() > 0) table.entries.values()[0] else .{ .nil = {} },
+                else => unreachable,
+            };
+        },
+        .prepare => {
+            try expectArity(args, 1, 1);
+            const db = try sqliteDatabase(object, env, allocator);
+            const stmt = (db.prepare(try stringArg(args[0]), null) catch return sqliteError(env, allocator, db)) orelse
+                return raiseNamed(env, allocator, "SQLite3::Exception", "no SQL statement to prepare", null);
+            const stmt_object = try specialObject(env.root(), allocator, "SQLite3::Statement");
+            try specialIvar(stmt_object, allocator, "stmt", pointerValue(stmt.handle));
+            try specialIvar(stmt_object, allocator, "db", .{ .object = object });
+            const b = block orelse return .{ .object = stmt_object };
+            defer closeSqliteStatement(stmt_object, allocator) catch {};
+            return try invokeClosureValues(b, &.{.{ .object = stmt_object }}, allocator, writer);
+        },
+        .last_insert_row_id, .changes => {
+            try expectArity(args, 0, 0);
+            const db = try sqliteDatabase(object, env, allocator);
+            return .{ .integer = if (method == .changes) db.changes() else db.lastInsertRowId() };
+        },
+        .transaction => {
+            // `transaction(mode = :deferred) { |db| ... }`: committed when
+            // the block finishes, rolled back (and re-raised) when it fails.
+            try expectArity(args, 0, 1);
+            const mode = if (args.len == 1) try valueToS(args[0], allocator) else "deferred";
+            const begin = std.fmt.allocPrint(allocator, "BEGIN {s} TRANSACTION", .{mode}) catch return error.OutOfMemory;
+            try sqliteExecBatch(object, begin, env, allocator);
+            const b = block orelse return .{ .boolean = true };
+            _ = invokeClosureValues(b, &.{.{ .object = object }}, allocator, writer) catch |err| {
+                if (pointerIvar(sqlite.RawDb, object, "handle")) |handle| {
+                    const db: sqlite.Database = .{ .api = sqlite.api() catch unreachable, .handle = handle };
+                    if (db.inTransaction()) db.execBatch("ROLLBACK") catch {};
+                }
+                return err;
+            };
+            if ((try sqliteDatabase(object, env, allocator)).inTransaction()) try sqliteExecBatch(object, "COMMIT", env, allocator);
+            return .{ .boolean = true };
+        },
+        .commit, .rollback => {
+            try expectArity(args, 0, 0);
+            try sqliteExecBatch(object, if (method == .commit) "COMMIT" else "ROLLBACK", env, allocator);
+            return .{ .boolean = true };
+        },
+        .@"transaction_active?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = (try sqliteDatabase(object, env, allocator)).inTransaction() };
+        },
+        .results_as_hash => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, "results_as_hash");
+        },
+        .@"results_as_hash=" => {
+            try expectArity(args, 1, 1);
+            try specialIvar(object, allocator, "results_as_hash", .{ .boolean = args[0].isTruthy() });
+            return args[0];
+        },
+        .close => {
+            try expectArity(args, 0, 0);
+            try closeSqliteDatabase(object, allocator);
+            return .{ .nil = {} };
+        },
+        .@"closed?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = pointerIvar(sqlite.RawDb, object, "handle") == null };
+        },
+    }
+}
+
+fn evalSqliteStatementMethod(object: *value.Object, method: SqliteStatementMethod, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (method == .@"closed?") {
+        try expectArity(args, 0, 0);
+        return .{ .boolean = pointerIvar(sqlite.RawStmt, object, "stmt") == null };
+    }
+    if (method == .close) {
+        try expectArity(args, 0, 0);
+        try closeSqliteStatement(object, allocator);
+        return .{ .nil = {} };
+    }
+    const stmt = try sqliteStatement(object, env, allocator);
+    switch (method) {
+        .execute => {
+            // `execute(*binds)`: with no binds, those from `bind_params` stay.
+            stmt.reset();
+            if (args.len > 0) {
+                stmt.clearBindings();
+                try sqliteBindParams(stmt, args, env, allocator);
+            }
+            const db_object = (try specialGet(object, "db")).object;
+            const as_hash = (try specialGet(db_object, "results_as_hash")).isTruthy();
+            defer stmt.reset();
+            return try sqliteRows(stmt, as_hash, null, block, env, allocator, writer);
+        },
+        .bind_params => {
+            stmt.reset();
+            stmt.clearBindings();
+            try sqliteBindParams(stmt, args, env, allocator);
+            return .{ .object = object };
+        },
+        .columns => {
+            try expectArity(args, 0, 0);
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for (0..stmt.columnCount()) |i| {
+                const name = allocator.dupe(u8, stmt.columnName(i)) catch return error.OutOfMemory;
+                list.append(allocator, .{ .string = name }) catch return error.OutOfMemory;
+            }
+            return .{ .array = list };
+        },
+        .column_count => {
+            try expectArity(args, 0, 0);
+            return .{ .integer = @intCast(stmt.columnCount()) };
+        },
+        .@"reset!" => {
+            try expectArity(args, 0, 0);
+            stmt.reset();
+            return .{ .object = object };
+        },
+        .close, .@"closed?" => unreachable,
+    }
+}
+
+/// `Redis.new(host:, port:, db:, username:, password:, url:)`; explicit
+/// options override the parts of `url:`.
+fn newRedis(opts: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    var config: redis.Config = .{};
+    if (try jsonOptions(opts)) |table| {
+        if (try jsonOption(table, allocator, "url")) |url| {
+            config = redis.parseUrl(try stringArg(url)) catch return raiseNamed(env, allocator, "ArgumentError", "invalid Redis URL", url.string);
+        }
+        if (try jsonOption(table, allocator, "host")) |v| config.host = try stringArg(v);
+        if (try jsonOption(table, allocator, "port")) |v| config.port = try portArg(v);
+        if (try jsonOption(table, allocator, "db")) |v| config.db = try expectInteger(v);
+        if (try jsonOption(table, allocator, "username")) |v| config.username = if (v == .nil) null else try stringArg(v);
+        if (try jsonOption(table, allocator, "password")) |v| config.password = if (v == .nil) null else try stringArg(v);
+    }
+    const object = try specialObject(env.root(), allocator, "Redis");
+    try specialIvar(object, allocator, "host", .{ .string = config.host });
+    try specialIvar(object, allocator, "port", .{ .integer = config.port });
+    try specialIvar(object, allocator, "db", .{ .integer = config.db });
+    try specialIvar(object, allocator, "username", if (config.username) |u| .{ .string = u } else .{ .nil = {} });
+    try specialIvar(object, allocator, "password", if (config.password) |p| .{ .string = p } else .{ .nil = {} });
+    try specialIvar(object, allocator, "fd", .{ .nil = {} });
+    try specialIvar(object, allocator, "rbuf", .{ .string = "" });
+    return object;
+}
+
+fn redisDisconnect(object: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if (socketHandle(object)) |handle| sockets.close(fileIo(env), handle);
+    try specialIvar(object, allocator, "fd", .{ .nil = {} });
+    try specialIvar(object, allocator, "rbuf", .{ .string = "" });
+}
+
+/// Raise `class_name` with `prefix (Errno::X)`, the way redis-rb reports a
+/// socket failure.
+fn redisSocketError(env: *Environment, allocator: std.mem.Allocator, class_name: []const u8, prefix: []const u8, err: anyerror) EvalError {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    const message = std.fmt.allocPrint(allocator, "{s} ({s})", .{ prefix, sockets.errnoFor(err).class_name }) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, class_name, message, null);
+}
+
+/// Open the connection unless it's already open, authenticating and
+/// selecting the configured database.
+fn redisConnect(object: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if (socketHandle(object) != null) return;
+    const host = (try specialGet(object, "host")).string;
+    const port: u16 = @intCast((try specialGet(object, "port")).integer);
+    const io = fileIo(env);
+    const prefix = std.fmt.allocPrint(allocator, "Error connecting to Redis on {s}:{d}", .{ host, port }) catch return error.OutOfMemory;
+    const address = sockets.resolve(io, host, port, null) catch |err| return redisSocketError(env, allocator, "Redis::CannotConnectError", prefix, err);
+    const socket = sockets.connect(io, address) catch |err| return redisSocketError(env, allocator, "Redis::CannotConnectError", prefix, err);
+    try specialIvar(object, allocator, "fd", .{ .integer = socket.handle });
+    try specialIvar(object, allocator, "rbuf", .{ .string = "" });
+    errdefer redisDisconnect(object, env, allocator) catch {};
+    const password = try specialGet(object, "password");
+    if (password != .nil) {
+        const username = try specialGet(object, "username");
+        if (username != .nil) {
+            _ = try redisReplyValue(try redisRoundTrip(object, &.{ "AUTH", username.string, password.string }, env, allocator), env, allocator);
+        } else {
+            _ = try redisReplyValue(try redisRoundTrip(object, &.{ "AUTH", password.string }, env, allocator), env, allocator);
+        }
+    }
+    const db = (try specialGet(object, "db")).integer;
+    if (db != 0) {
+        const index = std.fmt.allocPrint(allocator, "{d}", .{db}) catch return error.OutOfMemory;
+        _ = try redisReplyValue(try redisRoundTrip(object, &.{ "SELECT", index }, env, allocator), env, allocator);
+    }
+}
+
+/// Send one command on the open connection and read its reply.
+fn redisRoundTrip(object: *value.Object, parts: []const []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!redis.Reply {
+    const io = fileIo(env);
+    const handle = socketHandle(object).?;
+    const bytes = try redis.encodeCommand(allocator, parts);
+    sockets.writeAll(io, handle, bytes) catch |err| {
+        try redisDisconnect(object, env, allocator);
+        return redisSocketError(env, allocator, "Redis::ConnectionError", "Connection lost", err);
+    };
+    while (true) {
+        const rbuf = (try specialGet(object, "rbuf")).string;
+        if (redis.parseReply(allocator, rbuf)) |parsed| {
+            try specialIvar(object, allocator, "rbuf", .{ .string = rbuf[parsed.len..] });
+            return parsed.reply;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Protocol => {
+                try redisDisconnect(object, env, allocator);
+                return raiseNamed(env, allocator, "Redis::ProtocolError", "Protocol error: invalid reply from server", null);
+            },
+            error.Incomplete => {},
+        }
+        var chunk: [socket_read_chunk]u8 = undefined;
+        const n = sockets.read(io, handle, &chunk) catch |err| {
+            try redisDisconnect(object, env, allocator);
+            return redisSocketError(env, allocator, "Redis::ConnectionError", "Connection lost", err);
+        };
+        if (n == 0) {
+            try redisDisconnect(object, env, allocator);
+            return raiseNamed(env, allocator, "Redis::ConnectionError", "Connection lost (EOF)", null);
+        }
+        const joined = std.mem.concat(allocator, u8, &.{ rbuf, chunk[0..n] }) catch return error.OutOfMemory;
+        try specialIvar(object, allocator, "rbuf", .{ .string = joined });
+    }
+}
+
+/// Run one command, connecting first if needed.
+fn redisCommand(object: *value.Object, parts: []const []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    try redisConnect(object, env, allocator);
+    return redisReplyValue(try redisRoundTrip(object, parts, env, allocator), env, allocator);
+}
+
+/// A reply as a Ruby value; a top-level error reply raises
+/// `Redis::CommandError` (one nested in an array stays a String).
+fn redisReplyValue(reply: redis.Reply, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    if (reply == .err) return raiseNamed(env, allocator, "Redis::CommandError", reply.err, null);
+    return redisValue(reply, allocator);
+}
+
+fn redisValue(reply: redis.Reply, allocator: std.mem.Allocator) EvalError!Value {
+    return switch (reply) {
+        .status, .err => |s| .{ .string = s },
+        .integer => |i| .{ .integer = i },
+        .bulk => |b| if (b) |s| .{ .string = s } else .{ .nil = {} },
+        .array => |maybe| blk: {
+            const items = maybe orelse break :blk .{ .nil = {} };
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for (items) |item| list.append(allocator, try redisValue(item, allocator)) catch return error.OutOfMemory;
+            break :blk .{ .array = list };
+        },
+    };
+}
+
+/// Append `val` to a command's arguments in `to_s` form, flattening Arrays.
+fn appendRedisArg(parts: *std.ArrayList([]const u8), val: Value, allocator: std.mem.Allocator) EvalError!void {
+    switch (val) {
+        .array => |list| for (list.items) |item| try appendRedisArg(parts, item, allocator),
+        else => parts.append(allocator, try valueToS(val, allocator)) catch return error.OutOfMemory,
+    }
+}
+
+const RedisMethod = enum {
+    get,
+    set,
+    mget,
+    del,
+    exists,
+    @"exists?",
+    incr,
+    decr,
+    incrby,
+    decrby,
+    expire,
+    ttl,
+    keys,
+    lpush,
+    rpush,
+    lpop,
+    rpop,
+    llen,
+    lrange,
+    ping,
+    echo,
+    select,
+    dbsize,
+    flushdb,
+    call,
+    close,
+    quit,
+    @"disconnect!",
+    @"connected?",
+};
+
+fn evalRedisMethod(object: *value.Object, method: RedisMethod, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    // The command name and how many arguments it takes; `null` for "any".
+    const Shape = struct { name: []const u8, min: usize, max: ?usize };
+    const shape: Shape = switch (method) {
+        .get => .{ .name = "GET", .min = 1, .max = 1 },
+        .mget => .{ .name = "MGET", .min = 1, .max = null },
+        .del => .{ .name = "DEL", .min = 1, .max = null },
+        .exists, .@"exists?" => .{ .name = "EXISTS", .min = 1, .max = null },
+        .incr => .{ .name = "INCR", .min = 1, .max = 1 },
+        .decr => .{ .name = "DECR", .min = 1, .max = 1 },
+        .incrby => .{ .name = "INCRBY", .min = 2, .max = 2 },
+        .decrby => .{ .name = "DECRBY", .min = 2, .max = 2 },
+        .expire => .{ .name = "EXPIRE", .min = 2, .max = 2 },
+        .ttl => .{ .name = "TTL", .min = 1, .max = 1 },
+        .keys => .{ .name = "KEYS", .min = 0, .max = 1 },
+        .lpush => .{ .name = "LPUSH", .min = 2, .max = 2 },
+        .rpush => .{ .name = "RPUSH", .min = 2, .max = 2 },
+        .lpop => .{ .name = "LPOP", .min = 1, .max = 1 },
+        .rpop => .{ .name = "RPOP", .min = 1, .max = 1 },
+        .llen => .{ .name = "LLEN", .min = 1, .max = 1 },
+        .lrange => .{ .name = "LRANGE", .min = 3, .max = 3 },
+        .ping => .{ .name = "PING", .min = 0, .max = 1 },
+        .echo => .{ .name = "ECHO", .min = 1, .max = 1 },
+        .select => .{ .name = "SELECT", .min = 1, .max = 1 },
+        .dbsize => .{ .name = "DBSIZE", .min = 0, .max = 0 },
+        .flushdb => .{ .name = "FLUSHDB", .min = 0, .max = 0 },
+        .set => return try redisSet(object, args, env, allocator),
+        .call => {
+            // `call(:cmd, *args)` or `call([:cmd, *args])`: the raw reply.
+            try expectArity(args, 1, null);
+            var parts: std.ArrayList([]const u8) = .empty;
+            for (args) |arg| try appendRedisArg(&parts, arg, allocator);
+            return try redisCommand(object, parts.items, env, allocator);
+        },
+        .close, .quit, .@"disconnect!" => {
+            try expectArity(args, 0, 0);
+            try redisDisconnect(object, env, allocator);
+            return .{ .nil = {} };
+        },
+        .@"connected?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = socketHandle(object) != null };
+        },
+    };
+    try expectArity(args, shape.min, shape.max);
+    var parts: std.ArrayList([]const u8) = .empty;
+    parts.append(allocator, shape.name) catch return error.OutOfMemory;
+    for (args) |arg| try appendRedisArg(&parts, arg, allocator);
+    if (method == .keys and args.len == 0) parts.append(allocator, "*") catch return error.OutOfMemory;
+    const result = try redisCommand(object, parts.items, env, allocator);
+    switch (method) {
+        .@"exists?" => return .{ .boolean = result.integer > 0 },
+        .expire => return .{ .boolean = result.integer == 1 },
+        .select => try specialIvar(object, allocator, "db", .{ .integer = try expectInteger(args[0]) }),
+        else => {},
+    }
+    return result;
+}
+
+/// `set(key, value, ex:, px:, nx:, xx:)`: `"OK"`, or with `nx:`/`xx:`
+/// whether the key was set.
+fn redisSet(object: *value.Object, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    try expectArity(args, 2, 3);
+    var parts: std.ArrayList([]const u8) = .empty;
+    parts.append(allocator, "SET") catch return error.OutOfMemory;
+    parts.append(allocator, try valueToS(args[0], allocator)) catch return error.OutOfMemory;
+    parts.append(allocator, try valueToS(args[1], allocator)) catch return error.OutOfMemory;
+    var conditional = false;
+    if (args.len == 3) if (try jsonOptions(args[2])) |table| {
+        for ([_][]const u8{ "ex", "px" }) |option| if (try jsonOption(table, allocator, option)) |v| {
+            parts.append(allocator, if (option[0] == 'e') "EX" else "PX") catch return error.OutOfMemory;
+            parts.append(allocator, try valueToS(v, allocator)) catch return error.OutOfMemory;
+        };
+        for ([_][]const u8{ "nx", "xx" }) |option| if (try jsonOption(table, allocator, option)) |v| if (v.isTruthy()) {
+            parts.append(allocator, if (option[0] == 'n') "NX" else "XX") catch return error.OutOfMemory;
+            conditional = true;
+        };
+    };
+    const result = try redisCommand(object, parts.items, env, allocator);
+    if (conditional) return .{ .boolean = result != .nil };
+    return result;
+}
+
+//------------------------------------------------------------------------------
 // JSON
 //
 // The `JSON` module's `parse`, `generate`, and `pretty_generate`, its
@@ -6537,7 +7220,7 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 /// The standard libraries whose classes are builtin here, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal" };
+const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
 const source_extensions = [_][]const u8{ ".fola", ".rb" };
@@ -6788,6 +7471,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalProcessClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalJsonClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalPersistenceClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalDatabaseClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalFormatClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalNetClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
@@ -6817,6 +7501,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalCollectionObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalFileLikeObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalStoreObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalDatabaseObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSocketObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalUriObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalTimeObjectCall(obj, n, env, allocator, writer)) |result| return result;
@@ -8115,6 +8800,8 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "TCPSocket");
     } else if (networkSuperclassName(name)) |superclass| {
         c.superclass = try getBuiltinClass(root, allocator, superclass);
+    } else if (databaseSuperclassName(name)) |superclass| {
+        c.superclass = try getBuiltinClass(root, allocator, superclass);
     } else if (std.mem.eql(u8, name, "MinHeap") or std.mem.eql(u8, name, "MaxHeap")) {
         c.superclass = try getBuiltinClass(root, allocator, "Heap");
     } else if (std.mem.eql(u8, name, "DateTime")) {
@@ -8127,7 +8814,7 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI")) {
+    } else if (std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -8155,7 +8842,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "DateTime",      "Process",   "Signal",      "Enumerator",  "Heap",     "MinHeap",   "MaxHeap",
         "PriorityQueue", "SortedSet", "SortedMap",   "LRUCache",    "Trie",     "JSON",      "YAML",
         "CSV",           "INI",       "Regexp",      "MatchData",   "Marshal",  "DBM",       "SDBM",
-        "PStore",
+        "PStore",        "SQLite3",   "Redis",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;

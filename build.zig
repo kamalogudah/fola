@@ -428,6 +428,23 @@ pub fn build(b: *std.Build) void {
     const socket_tests = b.addTest(.{ .root_module = socket_test_mod });
     const run_socket_tests = b.addRunArtifact(socket_tests);
 
+    // `sqlite.zig` loads libsqlite3 with `dlopen`, which needs libc; its
+    // tests skip when the library isn't installed.
+    const sqlite_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/sqlite.zig"),
+        .target = target,
+        .link_libc = true,
+    });
+    const sqlite_tests = b.addTest(.{ .root_module = sqlite_test_mod });
+    const run_sqlite_tests = b.addRunArtifact(sqlite_tests);
+
+    const redis_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/redis.zig"),
+        .target = target,
+    });
+    const redis_tests = b.addTest(.{ .root_module = redis_test_mod });
+    const run_redis_tests = b.addRunArtifact(redis_tests);
+
     const uri_test_mod = b.createModule(.{
         .root_source_file = b.path("src/vm/uri.zig"),
         .target = target,
@@ -661,6 +678,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_file_tests.step);
     test_step.dependOn(&run_dir_tests.step);
     test_step.dependOn(&run_socket_tests.step);
+    test_step.dependOn(&run_sqlite_tests.step);
+    test_step.dependOn(&run_redis_tests.step);
     test_step.dependOn(&run_uri_tests.step);
     test_step.dependOn(&run_http_tests.step);
     test_step.dependOn(&run_time_tests.step);
