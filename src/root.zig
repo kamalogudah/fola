@@ -13,6 +13,9 @@ pub const type_syntax = @import("compiler/type_syntax.zig");
 /// Best-effort type inference for Fola AST expressions and local bindings.
 pub const type_inference = @import("compiler/type_inference.zig");
 
+/// Compile-time validation of annotated Fola AST nodes.
+pub const type_checker = @import("compiler/type_checker.zig");
+
 /// Prism-to-Fola AST translator.
 pub const translator = @import("compiler/translator.zig");
 

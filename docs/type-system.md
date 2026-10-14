@@ -8,9 +8,12 @@ inference and checking passes (#130 and #131).
 type expressions, and the Fola AST has optional annotation fields.
 `src/compiler/type_inference.zig` infers local bindings, expressions, selected
 built-in method calls, block parameters, and method return types from calls.
-Unknown calls yield `Any`. The CLI still sends whole programs directly to
-Prism, so the declaration forms below are not yet accepted as source programs.
-Compile-time type errors await the checking pass.
+Unknown calls yield `Any`. `src/compiler/type_checker.zig` checks annotated
+ASTs for assignment, method argument, default value, and return mismatches and
+reports source locations. `fola run` invokes the checker before evaluation.
+The CLI still sends whole programs directly to Prism, so the declaration forms
+below are not yet accepted as source programs; the annotation frontend must
+attach types to the AST before source-level type errors can be reported.
 
 ## Declaration syntax
 

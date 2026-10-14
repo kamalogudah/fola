@@ -7,6 +7,7 @@ const translator = fola.translator;
 const env_mod = fola.env;
 const eval_mod = fola.eval;
 const loader = fola.loader;
+const type_checker = fola.type_checker;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
@@ -107,6 +108,16 @@ pub fn main(init: std.process.Init) !void {
             try ast.print(fola_ast, stdout, 0);
             try stdout.flush();
             return;
+        }
+
+        var checker = type_checker.Checker.init(gpa);
+        defer checker.deinit();
+        if (!try checker.check(fola_ast)) {
+            for (checker.diagnostics.items) |diag| {
+                try stderr.print("{s}:{d}:{d}: type error: {s}\n", .{ file_path, diag.loc.line, diag.loc.column, diag.message });
+            }
+            try stderr.flush();
+            return error.TypeCheckFailed;
         }
 
         // Evaluate the translated AST.
