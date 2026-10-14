@@ -1191,6 +1191,37 @@ fn evalValue(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const u
     return try eval.eval(fola_ast, &environment, arena, &w);
 }
 
+test "e2e: case/in literal, bindings, wildcard, alternatives, and arrays" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { source: []const u8, expected: bool }{
+        .{ .source = "case [0, 1]\nin [a, b]\n  a + b == 1\nend", .expected = true },
+        .{ .source = "case 1\nin 1\n  true\nelse\n  false\nend", .expected = true },
+        .{ .source = "case 2\nin 1\n  true\nelse\n  false\nend", .expected = false },
+        .{ .source = "case 2\nin 1 | 2\n  true\nend", .expected = true },
+        .{ .source = "case [3, 4]\nin [_, x]\n  x == 4\nend", .expected = true },
+        .{ .source = "case [1, 2, 3]\nin [a, b]\n  false\nelse\n  true\nend", .expected = true },
+    };
+    for (cases) |case| {
+        const result = try evalValue(gpa, arena, case.source);
+        try std.testing.expect(result == .boolean);
+        try std.testing.expectEqual(case.expected, result.boolean);
+    }
+}
+
+test "e2e: case/in without a match raises NoMatchingPatternError" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [16]u8 = undefined;
+    var environment = try evalExpectError(gpa, arena_state.allocator(), "case 2\nin 1\n  true\nend", &buf, error.RaisedException);
+    defer environment.deinit();
+    try std.testing.expectEqualStrings("NoMatchingPatternError", environment.pending_exception.object.class.name);
+}
+
 test "e2e: array indexing and element assignment" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);

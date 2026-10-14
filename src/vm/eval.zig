@@ -123,6 +123,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .if_node => |n| evalIf(n, env, allocator, writer),
         .unless_node => |n| evalUnless(n, env, allocator, writer),
         .while_node => |n| evalWhile(n, env, allocator, writer),
+        .case_match_node => |n| evalCaseMatch(n, env, allocator, writer),
         .unary => |n| evalUnary(n, env, allocator, writer),
         .def => |n| evalDef(n, env, allocator),
         .class_def => |n| evalClassDef(n, env, allocator, writer),
@@ -263,6 +264,42 @@ fn evalIf(n: *ast.IfNode, env: *Environment, allocator: std.mem.Allocator, write
         return eval(else_branch, env, allocator, writer);
     }
     return .{ .nil = {} };
+}
+
+fn evalCaseMatch(n: *ast.CaseMatchNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const subject = try eval(n.expression, env, allocator, writer);
+    for (n.clauses) |clause| {
+        var bindings = Environment.init(allocator, env);
+        defer bindings.deinit();
+        if (try matchPattern(clause.pattern, subject, &bindings, env, allocator, writer)) {
+            var it = bindings.vars.iterator();
+            while (it.next()) |entry| env.set(entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
+            return eval(clause.body, env, allocator, writer);
+        }
+    }
+    if (n.else_branch) |other| return eval(other, env, allocator, writer);
+    return raiseNamed(env, allocator, "NoMatchingPatternError", "no matching pattern", null);
+}
+
+fn matchPattern(pattern: ast.Pattern, subject: Value, bindings: *Environment, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!bool {
+    return switch (pattern) {
+        .literal => |expr| subject.equals(try eval(expr, env, allocator, writer)),
+        .binding => |name| blk: {
+            bindings.set(name, subject) catch return error.OutOfMemory;
+            break :blk true;
+        },
+        .wildcard => true,
+        .array => |elements| blk: {
+            if (subject != .array or subject.array.items.len != elements.len) break :blk false;
+            for (elements, subject.array.items) |element, item| {
+                if (!try matchPattern(element, item, bindings, env, allocator, writer)) break :blk false;
+            }
+            break :blk true;
+        },
+        .alternative => |alt| try matchPattern(alt.left.*, subject, bindings, env, allocator, writer) or
+            try matchPattern(alt.right.*, subject, bindings, env, allocator, writer),
+        .unsupported => error.UnsupportedNode,
+    };
 }
 
 fn evalUnless(n: *ast.UnlessNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {

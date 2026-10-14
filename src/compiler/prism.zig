@@ -106,6 +106,11 @@ pub const PM_WHILE_NODE: pm_node_type_t = 150;
 pub const PM_UNTIL_NODE: pm_node_type_t = 148;
 pub const PM_FOR_NODE: pm_node_type_t = 56;
 pub const PM_CASE_NODE: pm_node_type_t = 25;
+pub const PM_CASE_MATCH_NODE: pm_node_type_t = 24;
+pub const PM_IN_NODE: pm_node_type_t = 72;
+pub const PM_ARRAY_PATTERN_NODE: pm_node_type_t = 7;
+pub const PM_ALTERNATION_PATTERN_NODE: pm_node_type_t = 3;
+pub const PM_LOCAL_VARIABLE_TARGET_NODE: pm_node_type_t = 98;
 pub const PM_WHEN_NODE: pm_node_type_t = 149;
 pub const PM_AND_NODE: pm_node_type_t = 4;
 pub const PM_OR_NODE: pm_node_type_t = 115;
@@ -542,6 +547,40 @@ pub const pm_case_node_t = extern struct {
     else_clause: ?*pm_else_node_t,
     case_keyword_loc: pm_location_t,
     end_keyword_loc: pm_location_t,
+};
+
+pub const pm_case_match_node_t = extern struct {
+    base: pm_node_t,
+    predicate: ?*pm_node_t,
+    conditions: pm_node_list_t,
+    else_clause: ?*pm_else_node_t,
+    case_keyword_loc: pm_location_t,
+    end_keyword_loc: pm_location_t,
+};
+
+pub const pm_in_node_t = extern struct {
+    base: pm_node_t,
+    pattern: *pm_node_t,
+    statements: ?*pm_statements_node_t,
+    in_loc: pm_location_t,
+    then_loc: pm_location_t,
+};
+
+pub const pm_array_pattern_node_t = extern struct {
+    base: pm_node_t,
+    constant: ?*pm_node_t,
+    requireds: pm_node_list_t,
+    rest: ?*pm_node_t,
+    posts: pm_node_list_t,
+    opening_loc: pm_location_t,
+    closing_loc: pm_location_t,
+};
+
+pub const pm_alternation_pattern_node_t = extern struct {
+    base: pm_node_t,
+    left: *pm_node_t,
+    right: *pm_node_t,
+    operator_loc: pm_location_t,
 };
 
 /// WhenNode — a single `when` clause within a CaseNode.

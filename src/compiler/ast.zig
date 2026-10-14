@@ -240,6 +240,7 @@ pub const Node = union(enum) {
     for_node: *ForNode,
     case_node: *CaseNode,
     when_node: *WhenNode,
+    case_match_node: *CaseMatchNode,
     and_node: *AndNode,
     or_node: *OrNode,
 
@@ -545,6 +546,29 @@ pub const WhenNode = struct {
     body: Node,
 };
 
+/// Patterns are kept separate from expressions so bindings cannot be
+/// evaluated as ordinary variable reads.
+pub const Pattern = union(enum) {
+    literal: Node,
+    binding: []const u8,
+    wildcard,
+    array: []Pattern,
+    alternative: struct { left: *Pattern, right: *Pattern },
+    unsupported,
+};
+
+pub const InClause = struct {
+    pattern: Pattern,
+    body: Node,
+};
+
+pub const CaseMatchNode = struct {
+    loc: Location,
+    expression: Node,
+    clauses: []InClause,
+    else_branch: ?Node,
+};
+
 /// A short-circuit `&&` / `and` expression.
 pub const AndNode = struct {
     loc: Location,
@@ -642,6 +666,7 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         ForNode => return .{ .for_node = ptr },
         CaseNode => return .{ .case_node = ptr },
         WhenNode => return .{ .when_node = ptr },
+        CaseMatchNode => return .{ .case_match_node = ptr },
         AndNode => return .{ .and_node = ptr },
         OrNode => return .{ .or_node = ptr },
         BeginNode => return .{ .begin = ptr },
@@ -1028,6 +1053,12 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
             try writer.print("When\n", .{});
             for (n.conditions) |c| try print(c, writer, indent + 1);
             try print(n.body, writer, indent + 1);
+        },
+        .case_match_node => |n| {
+            try writer.print("CaseMatch\n", .{});
+            try print(n.expression, writer, indent + 1);
+            for (n.clauses) |clause| try print(clause.body, writer, indent + 1);
+            if (n.else_branch) |e| try print(e, writer, indent + 1);
         },
         .and_node => |n| {
             try writer.print("And\n", .{});

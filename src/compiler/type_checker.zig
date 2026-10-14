@@ -250,6 +250,19 @@ pub const Checker = struct {
                 const fallback = if (n.else_branch) |other| try self.visit(other, scope, expected_return) else Flow{ .ty = try self.named("Nil") };
                 return if (result) |prior| self.merge(prior, fallback) else fallback;
             },
+            .case_match_node => |n| {
+                _ = try self.visit(n.expression, scope, expected_return);
+                var result: ?Flow = null;
+                for (n.clauses) |clause| {
+                    var inner = try cloneScope(scope);
+                    defer inner.deinit();
+                    try self.visitPattern(clause.pattern, &inner, expected_return);
+                    const branch = try self.visit(clause.body, &inner, expected_return);
+                    result = if (result) |prior| try self.merge(prior, branch) else branch;
+                }
+                const fallback = if (n.else_branch) |other| try self.visit(other, scope, expected_return) else Flow{ .ty = try self.named("Nil") };
+                return if (result) |prior| self.merge(prior, fallback) else fallback;
+            },
             .yield_node => |n| for (n.args) |arg| {
                 _ = try self.visit(arg, scope, expected_return);
             },
@@ -297,6 +310,19 @@ pub const Checker = struct {
             if (result.falls_through) result = next;
         }
         return result;
+    }
+
+    fn visitPattern(self: *Checker, pattern: ast.Pattern, scope: *Scope, ret: ?*Type) error{OutOfMemory}!void {
+        switch (pattern) {
+            .literal => |node| _ = try self.visit(node, scope, ret),
+            .binding => |name| try scope.put(name, .{ .ty = try self.named("Any") }),
+            .array => |elements| for (elements) |element| try self.visitPattern(element, scope, ret),
+            .alternative => |alt| {
+                try self.visitPattern(alt.left.*, scope, ret);
+                try self.visitPattern(alt.right.*, scope, ret);
+            },
+            .wildcard, .unsupported => {},
+        }
     }
 
     fn merge(self: *Checker, a: Flow, b: Flow) error{OutOfMemory}!Flow {
