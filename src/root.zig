@@ -1222,6 +1222,35 @@ test "e2e: case/in without a match raises NoMatchingPatternError" {
     try std.testing.expectEqualStrings("NoMatchingPatternError", environment.pending_exception.object.class.name);
 }
 
+test "e2e: advanced case/in patterns and guards" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { source: []const u8, expected: bool }{
+        .{ .source = "case {x: 1, y: 2}\nin {x:, y:}\n  x + y == 3\nend", .expected = true },
+        .{ .source = "case {x: 1}\nin {x:, y:}\n  false\nelse\n  true\nend", .expected = true },
+        .{ .source = "case [1, 2, 3, 4]\nin [a, *rest, z]\n  rest == [2, 3]\nend", .expected = true },
+        .{ .source = "case [1, 2, 3]\nin [a, b, *rest]\n  rest == [3]\nend", .expected = true },
+        .{ .source = "case [1, 2, 3, 4]\nin [*pre, 3, *post]\n  [pre, post] == [[1, 2], [4]]\nend", .expected = true },
+        .{ .source = "case [1, 2, 3, 4]\nin [*, 2, x, *] if x == 3\n  true\nelse\n  false\nend", .expected = true },
+        .{ .source = "case [1, 2, 3]\nin [*, 9, *]\n  false\nelse\n  true\nend", .expected = true },
+        // Like Ruby, a failed guard does not backtrack into the find pattern: x binds to 1.
+        .{ .source = "case [1, 2, 3]\nin [*, x, *] if x == 2\n  false\nin [*, 2, y] if y == 3\n  true\nend", .expected = true },
+        .{ .source = "case [1, 2]\nin [a, b, *rest]\n  rest == []\nend", .expected = true },
+        .{ .source = "case [1]\nin [a, b, *rest]\n  false\nelse\n  true\nend", .expected = true },
+        .{ .source = "case {x: 1, y: 2, z: 3}\nin {x: 1, y:}\n  y == 2\nend", .expected = true },
+        .{ .source = "case [1, 2]\nin {x:}\n  false\nelse\n  true\nend", .expected = true },
+        .{ .source = "case {outer: [1, {x: 2}]}\nin {outer: [a, {x:}]} if a < x\n  x == 2\nend", .expected = true },
+        .{ .source = "case [0, 2]\nin [a, b] if a > 0\n  false\nin [a, b] if b > 0\n  true\nend", .expected = true },
+    };
+    for (cases) |case| {
+        const result = try evalValue(gpa, arena, case.source);
+        try std.testing.expect(result == .boolean);
+        try std.testing.expectEqual(case.expected, result.boolean);
+    }
+}
+
 test "e2e: array indexing and element assignment" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);

@@ -272,6 +272,9 @@ fn evalCaseMatch(n: *ast.CaseMatchNode, env: *Environment, allocator: std.mem.Al
         var bindings = Environment.init(allocator, env);
         defer bindings.deinit();
         if (try matchPattern(clause.pattern, subject, &bindings, env, allocator, writer)) {
+            if (clause.guard) |guard| {
+                if (!(try eval(guard, &bindings, allocator, writer)).isTruthy()) continue;
+            }
             var it = bindings.vars.iterator();
             while (it.next()) |entry| env.set(entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
             return eval(clause.body, env, allocator, writer);
@@ -289,15 +292,60 @@ fn matchPattern(pattern: ast.Pattern, subject: Value, bindings: *Environment, en
             break :blk true;
         },
         .wildcard => true,
-        .array => |elements| blk: {
-            if (subject != .array or subject.array.items.len != elements.len) break :blk false;
-            for (elements, subject.array.items) |element, item| {
+        .array => |p| blk: {
+            if (subject != .array) break :blk false;
+            const items = subject.array.items;
+            const fixed = p.requireds.len + p.posts.len;
+            if (items.len < fixed or (!p.has_rest and items.len != fixed)) break :blk false;
+            for (p.requireds, items[0..p.requireds.len]) |element, item| {
                 if (!try matchPattern(element, item, bindings, env, allocator, writer)) break :blk false;
+            }
+            for (p.posts, items[items.len - p.posts.len ..]) |element, item| {
+                if (!try matchPattern(element, item, bindings, env, allocator, writer)) break :blk false;
+            }
+            if (p.rest) |name| bindings.set(name, .{ .array = array.copy(allocator, items[p.requireds.len .. items.len - p.posts.len]) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+            break :blk true;
+        },
+        .hash => |entries| blk: {
+            if (subject != .hash) break :blk false;
+            for (entries) |entry| {
+                const key = try eval(entry.key, env, allocator, writer);
+                const item = (hash.get(subject.hash, allocator, key) catch return error.OutOfMemory) orelse break :blk false;
+                if (!try matchPattern(entry.pattern, item, bindings, env, allocator, writer)) break :blk false;
             }
             break :blk true;
         },
-        .alternative => |alt| try matchPattern(alt.left.*, subject, bindings, env, allocator, writer) or
-            try matchPattern(alt.right.*, subject, bindings, env, allocator, writer),
+        .find => |p| blk: {
+            if (subject != .array or subject.array.items.len < p.requireds.len) break :blk false;
+            const items = subject.array.items;
+            for (0..items.len - p.requireds.len + 1) |start| {
+                var candidate = Environment.init(allocator, bindings);
+                defer candidate.deinit();
+                var matched = true;
+                for (p.requireds, items[start .. start + p.requireds.len]) |element, item| {
+                    if (!try matchPattern(element, item, &candidate, env, allocator, writer)) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if (!matched) continue;
+                if (p.left) |name| candidate.set(name, .{ .array = array.copy(allocator, items[0..start]) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+                if (p.right) |name| candidate.set(name, .{ .array = array.copy(allocator, items[start + p.requireds.len ..]) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+                var it = candidate.vars.iterator();
+                while (it.next()) |entry| bindings.set(entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
+                break :blk true;
+            }
+            break :blk false;
+        },
+        .alternative => |alt| blk: {
+            var candidate = Environment.init(allocator, bindings);
+            defer candidate.deinit();
+            if (!try matchPattern(alt.left.*, subject, &candidate, env, allocator, writer) and
+                !try matchPattern(alt.right.*, subject, &candidate, env, allocator, writer)) break :blk false;
+            var it = candidate.vars.iterator();
+            while (it.next()) |entry| bindings.set(entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
+            break :blk true;
+        },
         .unsupported => error.UnsupportedNode,
     };
 }

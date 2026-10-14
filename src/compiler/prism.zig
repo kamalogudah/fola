@@ -109,6 +109,11 @@ pub const PM_CASE_NODE: pm_node_type_t = 25;
 pub const PM_CASE_MATCH_NODE: pm_node_type_t = 24;
 pub const PM_IN_NODE: pm_node_type_t = 72;
 pub const PM_ARRAY_PATTERN_NODE: pm_node_type_t = 7;
+pub const PM_ASSOC_NODE: pm_node_type_t = 8;
+pub const PM_FIND_PATTERN_NODE: pm_node_type_t = 53;
+pub const PM_HASH_PATTERN_NODE: pm_node_type_t = 67;
+pub const PM_IMPLICIT_NODE: pm_node_type_t = 70;
+pub const PM_SPLAT_NODE: pm_node_type_t = 140;
 pub const PM_ALTERNATION_PATTERN_NODE: pm_node_type_t = 3;
 pub const PM_LOCAL_VARIABLE_TARGET_NODE: pm_node_type_t = 98;
 pub const PM_WHEN_NODE: pm_node_type_t = 149;
@@ -574,6 +579,36 @@ pub const pm_array_pattern_node_t = extern struct {
     posts: pm_node_list_t,
     opening_loc: pm_location_t,
     closing_loc: pm_location_t,
+};
+
+pub const pm_splat_node_t = extern struct {
+    base: pm_node_t,
+    operator_loc: pm_location_t,
+    expression: ?*pm_node_t,
+};
+
+pub const pm_find_pattern_node_t = extern struct {
+    base: pm_node_t,
+    constant: ?*pm_node_t,
+    left: *pm_splat_node_t,
+    requireds: pm_node_list_t,
+    right: *pm_splat_node_t,
+    opening_loc: pm_location_t,
+    closing_loc: pm_location_t,
+};
+
+pub const pm_hash_pattern_node_t = extern struct {
+    base: pm_node_t,
+    constant: ?*pm_node_t,
+    elements: pm_node_list_t,
+    rest: ?*pm_node_t,
+    opening_loc: pm_location_t,
+    closing_loc: pm_location_t,
+};
+
+pub const pm_implicit_node_t = extern struct {
+    base: pm_node_t,
+    value: *pm_node_t,
 };
 
 pub const pm_alternation_pattern_node_t = extern struct {

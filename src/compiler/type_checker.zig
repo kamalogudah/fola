@@ -257,6 +257,7 @@ pub const Checker = struct {
                     var inner = try cloneScope(scope);
                     defer inner.deinit();
                     try self.visitPattern(clause.pattern, &inner, expected_return);
+                    if (clause.guard) |guard| _ = try self.visit(guard, &inner, expected_return);
                     const branch = try self.visit(clause.body, &inner, expected_return);
                     result = if (result) |prior| try self.merge(prior, branch) else branch;
                 }
@@ -316,7 +317,20 @@ pub const Checker = struct {
         switch (pattern) {
             .literal => |node| _ = try self.visit(node, scope, ret),
             .binding => |name| try scope.put(name, .{ .ty = try self.named("Any") }),
-            .array => |elements| for (elements) |element| try self.visitPattern(element, scope, ret),
+            .array => |p| {
+                for (p.requireds) |element| try self.visitPattern(element, scope, ret);
+                for (p.posts) |element| try self.visitPattern(element, scope, ret);
+                if (p.rest) |name| try scope.put(name, .{ .ty = try self.named("Array") });
+            },
+            .hash => |entries| for (entries) |entry| {
+                _ = try self.visit(entry.key, scope, ret);
+                try self.visitPattern(entry.pattern, scope, ret);
+            },
+            .find => |p| {
+                for (p.requireds) |element| try self.visitPattern(element, scope, ret);
+                if (p.left) |name| try scope.put(name, .{ .ty = try self.named("Array") });
+                if (p.right) |name| try scope.put(name, .{ .ty = try self.named("Array") });
+            },
             .alternative => |alt| {
                 try self.visitPattern(alt.left.*, scope, ret);
                 try self.visitPattern(alt.right.*, scope, ret);

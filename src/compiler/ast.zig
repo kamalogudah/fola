@@ -552,13 +552,18 @@ pub const Pattern = union(enum) {
     literal: Node,
     binding: []const u8,
     wildcard,
-    array: []Pattern,
+    array: struct { requireds: []Pattern, has_rest: bool, rest: ?[]const u8, posts: []Pattern },
+    hash: []HashPatternEntry,
+    find: struct { requireds: []Pattern, left: ?[]const u8, right: ?[]const u8 },
     alternative: struct { left: *Pattern, right: *Pattern },
     unsupported,
 };
 
+pub const HashPatternEntry = struct { key: Node, pattern: Pattern };
+
 pub const InClause = struct {
     pattern: Pattern,
+    guard: ?Node,
     body: Node,
 };
 
