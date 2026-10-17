@@ -21,6 +21,94 @@ const env_mod = @import("env.zig");
 const Value = value.Value;
 const VM = vm_mod.VM;
 
+test "actors exchange messages and return a final result" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalker(arena.allocator(),
+        \\actor = Ractor.new do
+        \\  first = Ractor.receive
+        \\  Ractor.yield(first + 1)
+        \\  Ractor.receive * 2
+        \\end
+        \\actor.send(4)
+        \\first = actor.take
+        \\actor.send(6)
+        \\[first, actor.take, actor.alive?]
+    );
+    try testing.expectEqual(@as(i64, 5), result.value.array.items[0].integer);
+    try testing.expectEqual(@as(i64, 12), result.value.array.items[1].integer);
+    try testing.expect(!result.value.array.items[2].boolean);
+}
+
+test "actor messages copy nested mutable values in both directions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalker(arena.allocator(),
+        \\source = [[1], {name: 'before'}]
+        \\actor = Actor.new do
+        \\  message = Actor.receive
+        \\  message[0][0] = 7
+        \\  Actor.yield(message)
+        \\  message[1][:name] = 'inside'
+        \\  message[0][0]
+        \\end
+        \\actor.send(source)
+        \\copy = actor.take
+        \\value = actor.take
+        \\[source[0][0], source[1][:name], copy[0][0], copy[1][:name], value]
+    );
+    const items = result.value.array.items;
+    try testing.expectEqual(@as(i64, 1), items[0].integer);
+    try testing.expectEqualStrings("before", items[1].string);
+    try testing.expectEqual(@as(i64, 7), items[2].integer);
+    try testing.expectEqualStrings("before", items[3].string);
+    try testing.expectEqual(@as(i64, 7), items[4].integer);
+}
+
+test "actor block cannot capture its creator's local variable" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.UndefinedVariable, runTreeWalker(arena.allocator(),
+        \\secret = [1]
+        \\actor = Ractor.new { secret }
+        \\actor.take
+    ));
+}
+
+test "actor startup arguments are copied before its block runs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalker(arena.allocator(),
+        \\source = [3]
+        \\actor = Ractor.new(source) do |message|
+        \\  message[0] = 9
+        \\  message
+        \\end
+        \\received = actor.take
+        \\[source[0], received[0]]
+    );
+    try testing.expectEqual(@as(i64, 3), result.value.array.items[0].integer);
+    try testing.expectEqual(@as(i64, 9), result.value.array.items[1].integer);
+}
+
+test "actors reject unshareable message objects" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.RaisedException, runTreeWalker(arena.allocator(),
+        \\actor = Ractor.new { Ractor.receive }
+        \\actor.send(Object.new)
+    ));
+}
+
+test "actors cannot reach shared thread state" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.UndefinedConstant, runTreeWalker(arena.allocator(),
+        \\actor = Ractor.new { Thread.main }
+        \\actor.take
+    ));
+}
+
 test "Marshal source round trip preserves a symbol-keyed hash" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

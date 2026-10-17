@@ -99,9 +99,9 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .global_variable_read => |n| evalGlobalRead(n.name, env, allocator),
         .constant_read => |n| if (env.getConstant(n.name)) |v|
             v
-        else if (try specialConstant(env, allocator, n.name)) |v|
+        else if (if (env.insideActor()) null else try specialConstant(env, allocator, n.name)) |v|
             v
-        else if (isBuiltinClassName(n.name))
+        else if (isBuiltinClassName(n.name) and !(env.insideActor() and actorForbiddenClass(n.name)))
             .{ .class = try getBuiltinClass(env.root(), allocator, n.name) }
         else
             error.UndefinedConstant,
@@ -131,8 +131,8 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .case_match_node => |n| evalCaseMatch(n, env, allocator, writer),
         .unary => |n| evalUnary(n, env, allocator, writer),
         .def => |n| evalDef(n, env, allocator),
-        .class_def => |n| evalClassDef(n, env, allocator, writer),
-        .module_def => |n| evalModuleDef(n, env, allocator, writer),
+        .class_def => |n| if (env.insideActor()) actorError(env, allocator, "actors cannot define or reopen classes") else evalClassDef(n, env, allocator, writer),
+        .module_def => |n| if (env.insideActor()) actorError(env, allocator, "actors cannot define or reopen modules") else evalModuleDef(n, env, allocator, writer),
         .return_node => |n| evalReturn(n, env, allocator, writer),
         .yield_node => |n| evalYield(n, env, allocator, writer),
         .super_node => |n| evalSuper(n, env, allocator, writer),
@@ -477,7 +477,10 @@ fn evalIvarWrite(n: *ast.InstanceVariableWriteNode, env: *Environment, allocator
     const val = try eval(n.value, env, allocator, writer);
     const self_value = env.findSelf() orelse return error.UnsupportedNode;
     switch (self_value) {
-        .object => |o| o.ivars.put(allocator, n.name, val) catch return error.OutOfMemory,
+        .object => |o| {
+            if (actorOf(o) != null) return actorError(env, allocator, "actor handles cannot store instance variables");
+            o.ivars.put(allocator, n.name, val) catch return error.OutOfMemory;
+        },
         .class => |c| c.ivars.put(allocator, n.name, val) catch return error.OutOfMemory,
         else => return error.UnsupportedNode,
     }
@@ -7504,6 +7507,7 @@ fn loadedFeatures(env: *Environment, allocator: std.mem.Allocator) EvalError!*va
 /// Read one of the global variables the runtime defines. Any other global
 /// is unsupported until global assignment is.
 fn evalGlobalRead(name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    if (env.insideActor()) return actorError(env, allocator, "global variables are not available inside an actor");
     if (std.mem.eql(u8, name, "$LOAD_PATH") or std.mem.eql(u8, name, "$:") or std.mem.eql(u8, name, "$-I")) {
         return .{ .array = try loadPath(env, allocator) };
     }
@@ -7568,6 +7572,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalCollectionClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalThreadClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalActorClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSyncClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try regexpClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
@@ -7577,9 +7582,13 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
                 std.mem.eql(u8, n.method, "attr_writer") or
                 std.mem.eql(u8, n.method, "attr_accessor"))
             {
+                if (env.insideActor()) return actorError(env, allocator, "actors cannot change shared classes");
                 return evalAttrAccessor(class_obj, n, allocator);
             }
-            if (std.mem.eql(u8, n.method, "include")) return evalInclude(class_obj, n, env, allocator, writer);
+            if (std.mem.eql(u8, n.method, "include")) {
+                if (env.insideActor()) return actorError(env, allocator, "actors cannot change shared classes");
+                return evalInclude(class_obj, n, env, allocator, writer);
+            }
             if (std.mem.eql(u8, n.method, "new")) {
                 if (class_obj.is_module) return error.UnknownMethod;
                 return evalNew(class_obj, n, env, block, allocator, writer);
@@ -7593,6 +7602,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try matchDataCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalCollectionObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalThreadObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalActorObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalSyncObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalFileLikeObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalStoreObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
@@ -7668,7 +7678,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
 }
 
 //------------------------------------------------------------------------------
-// Thread and Mutex
+// Actors, Thread, and Mutex
 //
 // Builtin pseudo-classes over `thread.zig`, which runs each `Thread` on its
 // own OS thread under a global interpreter lock. `Thread` objects keep
@@ -7712,6 +7722,204 @@ fn mutexOf(object: *value.Object) ?*threads.Mutex {
 
 fn threadError(env: *Environment, allocator: std.mem.Allocator, message: []const u8) EvalError {
     return raiseNamed(env, allocator, "ThreadError", message, null);
+}
+
+/// An actor has two mailboxes: messages sent to it and values it yields to
+/// callers. Both are touched under the scheduler lock, which also wakes
+/// receivers when a message arrives or the actor finishes.
+const Actor = struct {
+    object: *value.Object,
+    thread: *threads.Thread,
+    scope: *Environment,
+    inbox: std.ArrayList(Value) = .empty,
+    outbox: std.ArrayList(Value) = .empty,
+    result_taken: bool = false,
+
+    fn deinit(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+        const self: *Actor = @ptrCast(@alignCast(ptr));
+        self.inbox.deinit(allocator);
+        self.outbox.deinit(allocator);
+        self.scope.deinit();
+        allocator.destroy(self.scope);
+        allocator.destroy(self);
+    }
+};
+
+const ActorReady = struct {
+    actor: *Actor,
+    outgoing: bool,
+    pub fn ready(self: ActorReady) bool {
+        return if (self.outgoing)
+            self.actor.outbox.items.len > 0 or self.actor.thread.finished
+        else
+            self.actor.inbox.items.len > 0 or self.actor.thread.finished;
+    }
+};
+
+fn actorOf(object: *value.Object) ?*Actor {
+    return @ptrCast(@alignCast(object.native_actor orelse return null));
+}
+
+fn actorError(env: *Environment, allocator: std.mem.Allocator, message: []const u8) EvalError {
+    return raiseNamed(env, allocator, "Ractor::IsolationError", message, null);
+}
+
+/// Copy the supported message graph. Repeated references become independent
+/// copies and cycles are rejected, so no mutable array, hash, or string can
+/// be reached by both sides of a message transfer.
+fn actorCopy(val: Value, env: *Environment, allocator: std.mem.Allocator, seen: *std.AutoHashMap(usize, void), depth: usize) EvalError!Value {
+    if (depth > 64) return actorError(env, allocator, "message is too deeply nested");
+    switch (val) {
+        .nil, .boolean, .integer, .float => return val,
+        .string => |s| return .{ .string = allocator.dupe(u8, s) catch return error.OutOfMemory },
+        .symbol => return val,
+        .big_integer => |big| {
+            const copy = allocator.create(value.BigInteger) catch return error.OutOfMemory;
+            copy.managed = std.math.big.int.Managed.init(allocator) catch return error.OutOfMemory;
+            copy.managed.copy(big.managed.toConst()) catch return error.OutOfMemory;
+            return .{ .big_integer = copy };
+        },
+        .array => |items| {
+            const address = @intFromPtr(items);
+            if (seen.contains(address)) return actorError(env, allocator, "cyclic messages cannot be sent");
+            seen.put(address, {}) catch return error.OutOfMemory;
+            defer _ = seen.remove(address);
+            const copy = array.create(allocator) catch return error.OutOfMemory;
+            for (items.items) |item| copy.append(allocator, try actorCopy(item, env, allocator, seen, depth + 1)) catch return error.OutOfMemory;
+            return .{ .array = copy };
+        },
+        .hash => |table| {
+            const address = @intFromPtr(table);
+            if (seen.contains(address)) return actorError(env, allocator, "cyclic messages cannot be sent");
+            seen.put(address, {}) catch return error.OutOfMemory;
+            defer _ = seen.remove(address);
+            const copy = hash.create(allocator) catch return error.OutOfMemory;
+            var iter = table.entries.iterator();
+            while (iter.next()) |entry| {
+                const key = allocator.dupe(u8, entry.key_ptr.*) catch return error.OutOfMemory;
+                copy.entries.put(allocator, key, try actorCopy(entry.value_ptr.*, env, allocator, seen, depth + 1)) catch return error.OutOfMemory;
+            }
+            return .{ .hash = copy };
+        },
+        .object => |object| if (actorOf(object) != null) return val,
+        else => {},
+    }
+    return actorError(env, allocator, "message contains an unshareable object");
+}
+
+fn copyActorMessage(val: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    var seen = std.AutoHashMap(usize, void).init(allocator);
+    defer seen.deinit();
+    return actorCopy(val, env, allocator, &seen, 0);
+}
+
+fn evalActorClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, class_obj, "Ractor") and !isBuiltinClass(env, class_obj, "Actor")) return null;
+    const scheduler = try schedulerOf(env, allocator);
+    if (std.mem.eql(u8, n.method, "new")) {
+        const b = block orelse return threadError(env, allocator, "must be called with a block");
+        const raw_args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(raw_args);
+        const args = allocator.alloc(Value, raw_args.len) catch return error.OutOfMemory;
+        errdefer allocator.free(args);
+        for (raw_args, 0..) |arg, i| args[i] = try copyActorMessage(arg, env, allocator);
+        const object = try specialObject(env.root(), allocator, class_obj.name);
+        const scope = Environment.create(allocator, env.root()) catch return error.OutOfMemory;
+        errdefer if (object.native_actor == null) {
+            scope.deinit();
+            allocator.destroy(scope);
+        };
+        scope.actor_boundary = true;
+        const actor = allocator.create(Actor) catch return error.OutOfMemory;
+        errdefer if (object.native_actor == null) allocator.destroy(actor);
+        const t = allocator.create(threads.Thread) catch return error.OutOfMemory;
+        errdefer allocator.destroy(t);
+        actor.* = .{ .object = object, .thread = t, .scope = scope };
+        var isolated = b.*;
+        isolated.env = scope;
+        t.* = .{ .scheduler = scheduler, .object = object, .block = isolated, .args = args, .writer = writer, .actor = actor };
+        object.native_actor = actor;
+        object.native_actor_deinit = Actor.deinit;
+        scheduler.spawn(t, runThread) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SpawnFailed => return threadError(env, allocator, "can't create Ractor: Resource temporarily unavailable"),
+        };
+        return .{ .object = object };
+    }
+    if (std.mem.eql(u8, n.method, "current")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        const t = try currentThread(env, allocator);
+        const actor: *Actor = @ptrCast(@alignCast(t.actor orelse return actorError(env, allocator, "current thread is not an actor")));
+        return .{ .object = actor.object };
+    }
+    if (std.mem.eql(u8, n.method, "receive") or std.mem.eql(u8, n.method, "yield")) {
+        const t = try currentThread(env, allocator);
+        const actor: *Actor = @ptrCast(@alignCast(t.actor orelse return actorError(env, allocator, "current thread is not an actor")));
+        if (std.mem.eql(u8, n.method, "yield")) {
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            try expectArity(args, 1, 1);
+            const message = try copyActorMessage(args[0], env, allocator);
+            _ = scheduler.lockState();
+            const appended = actor.outbox.append(allocator, message);
+            scheduler.unlockState();
+            try appended;
+            scheduler.notify();
+            return args[0];
+        }
+        if (n.args.len != 0) return error.ArgumentError;
+        if (scheduler.block(t, ActorReady{ .actor = actor, .outgoing = false }, null, .interruptible) == .killed) return error.ThreadKilled;
+        _ = scheduler.lockState();
+        const message = actor.inbox.orderedRemove(0);
+        scheduler.unlockState();
+        return message;
+    }
+    return null;
+}
+
+fn evalActorObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const actor = actorOf(object) orelse return null;
+    const scheduler = actor.thread.scheduler;
+    if (std.mem.eql(u8, n.method, "send") or std.mem.eql(u8, n.method, "<<")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 1, 1);
+        const message = try copyActorMessage(args[0], env, allocator);
+        _ = scheduler.lockState();
+        if (actor.thread.finished) {
+            scheduler.unlockState();
+            return actorError(env, allocator, "cannot send to a finished actor");
+        }
+        const appended = actor.inbox.append(allocator, message);
+        scheduler.unlockState();
+        try appended;
+        scheduler.notify();
+        return .{ .object = object };
+    }
+    if (std.mem.eql(u8, n.method, "take")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        const self = try currentThread(env, allocator);
+        if (self == actor.thread) return actorError(env, allocator, "actor cannot take from itself");
+        if (scheduler.block(self, ActorReady{ .actor = actor, .outgoing = true }, null, .interruptible) == .killed) return error.ThreadKilled;
+        _ = scheduler.lockState();
+        if (actor.outbox.items.len > 0) {
+            const message = actor.outbox.orderedRemove(0);
+            scheduler.unlockState();
+            return message;
+        }
+        if (actor.result_taken) {
+            scheduler.unlockState();
+            return actorError(env, allocator, "actor result was already taken");
+        }
+        actor.result_taken = true;
+        scheduler.unlockState();
+        return try copyActorMessage(try threadOutcome(env, actor.thread), env, allocator);
+    }
+    if (std.mem.eql(u8, n.method, "alive?")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return .{ .boolean = actor.thread.alive() };
+    }
+    return null;
 }
 
 /// A timeout in seconds (`join(limit)`, `sleep(duration)`); `nil` means
@@ -9486,7 +9694,7 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "Date");
     } else if (std.mem.eql(u8, name, "Date::Error")) {
         c.superclass = try getBuiltinClass(root, allocator, "ArgumentError");
-    } else if (std.mem.eql(u8, name, "JSON::JSONError") or std.mem.eql(u8, name, "ThreadError") or std.mem.eql(u8, name, "FiberError")) {
+    } else if (std.mem.eql(u8, name, "JSON::JSONError") or std.mem.eql(u8, name, "ThreadError") or std.mem.eql(u8, name, "FiberError") or std.mem.eql(u8, name, "Ractor::IsolationError")) {
         c.superclass = try getBuiltinClass(root, allocator, "StandardError");
     } else if (std.mem.eql(u8, name, "JSON::ParserError") or std.mem.eql(u8, name, "JSON::GeneratorError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
@@ -9521,8 +9729,16 @@ fn isBuiltinClassName(name: []const u8) bool {
         "PriorityQueue", "SortedSet",         "SortedMap",   "LRUCache",    "Trie",     "JSON",        "YAML",
         "CSV",           "INI",               "Regexp",      "MatchData",   "Marshal",  "DBM",         "SDBM",
         "PStore",        "SQLite3",           "Redis",       "Thread",      "Mutex",    "ThreadError", "Queue",
-        "SizedQueue",    "ConditionVariable", "Fiber",       "FiberError",
+        "SizedQueue",    "ConditionVariable", "Fiber",       "FiberError",  "Ractor",   "Actor",       "Ractor::IsolationError",
     };
+    for (names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
+fn actorForbiddenClass(name: []const u8) bool {
+    const names = [_][]const u8{ "Thread", "Mutex", "Queue", "SizedQueue", "ConditionVariable", "Fiber" };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
     }

@@ -96,6 +96,30 @@ zig test src/compiler/prism.zig -I vendor/prism/include -L zig-out/lib -lprism -
   --test-filter "end-to-end: parse and walk '1 + 2'"
 ```
 
+### Experimental actors
+
+The tree-walking runtime provides `Ractor` (also available as `Actor`). An
+actor starts with a block, receives messages through `Ractor.receive`, and
+sends results through `Ractor.yield` or its final block value:
+
+```ruby
+worker = Ractor.new do
+  value = Ractor.receive
+  Ractor.yield(value * 2)
+end
+worker.send(21)
+puts worker.take # 42
+```
+
+`Ractor.new` can pass copied arguments to the block. Messages and results copy
+strings, arrays, and hashes recursively; numbers, symbols, booleans, and `nil`
+also pass. Actor handles may be sent so actors can address each other. Other
+objects and cyclic collections raise `Ractor::IsolationError`. The actor block
+cannot access the creator's local variables, functions, constants, or mutable
+runtime globals. They cannot access `Thread` or synchronization classes or
+reopen shared classes. Actors currently run on the tree walker under its existing
+thread scheduler; the bytecode VM does not implement this API yet.
+
 ---
 
 ## Architecture

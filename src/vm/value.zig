@@ -76,6 +76,9 @@ pub const Object = struct {
     native_match_data_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
     /// A `Thread`'s `thread.Thread`, owned by the interpreter's scheduler.
     native_thread: ?*anyopaque = null,
+    /// An actor's mailbox and private scope, owned by this object.
+    native_actor: ?*anyopaque = null,
+    native_actor_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
     /// A `Mutex`'s `thread.Mutex`, owned by the interpreter's scheduler.
     native_mutex: ?*anyopaque = null,
     /// Queue and ConditionVariable storage, owned by this object.
@@ -102,6 +105,7 @@ pub const Object = struct {
             allocator.destroy(collection);
         }
         if (self.native_match_data) |data| self.native_match_data_deinit.?(data, allocator);
+        if (self.native_actor) |data| self.native_actor_deinit.?(data, allocator);
         if (self.native_sync) |data| self.native_sync_deinit.?(data, allocator);
         self.ivars.deinit(allocator);
     }

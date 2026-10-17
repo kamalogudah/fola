@@ -460,6 +460,8 @@ pub const Thread = struct {
     turn: c.pthread_cond_t = .{},
     next_waiter: ?*Thread = null,
     fiber: ?*Fiber = null,
+    /// Non-null while this thread executes an actor block.
+    actor: ?*anyopaque = null,
 
     /// The root scope's per-execution state, while another thread holds the
     /// GIL.

@@ -158,6 +158,9 @@ pub const Environment = struct {
     /// A block's scope, which assignments see through to the scopes it
     /// closes over (see `assign()`).
     is_block: bool = false,
+    /// Stops lexical lookup at an actor's private scope. The parent still
+    /// connects the scope to the interpreter's scheduler and builtins.
+    actor_boundary: bool = false,
     /// Set by `markEscaped()`: a closure that may outlive this scope's frame
     /// captured it, so `release()` leaves it alive.
     escaped: bool = false,
@@ -249,6 +252,7 @@ pub const Environment = struct {
     /// Look up `name`, walking up the parent chain if not found locally.
     pub fn get(self: *const Environment, name: []const u8) ?Value {
         if (self.vars.get(name)) |v| return v;
+        if (self.actor_boundary) return null;
         if (self.parent) |p| return p.get(name);
         return null;
     }
@@ -263,8 +267,15 @@ pub const Environment = struct {
     /// found locally.
     pub fn getFunction(self: *const Environment, name: []const u8) ?*value.UserFunction {
         if (self.functions.get(name)) |f| return f;
+        if (self.actor_boundary) return null;
         if (self.parent) |p| return p.getFunction(name);
         return null;
+    }
+
+    pub fn insideActor(self: *const Environment) bool {
+        if (self.actor_boundary) return true;
+        if (self.parent) |p| return p.insideActor();
+        return false;
     }
 
     /// Define/overwrite a constant binding in this scope only.
@@ -275,6 +286,7 @@ pub const Environment = struct {
     /// Look up a constant, walking up the parent chain if not found locally.
     pub fn getConstant(self: *const Environment, name: []const u8) ?Value {
         if (self.constants.get(name)) |v| return v;
+        if (self.actor_boundary) return null;
         if (self.parent) |p| return p.getConstant(name);
         return null;
     }
