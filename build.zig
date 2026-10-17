@@ -262,9 +262,9 @@ pub fn build(b: *std.Build) void {
     // Fast, focused regression run for the interpreter's concurrency APIs.
     const thread_tests = b.addTest(.{
         .root_module = mod,
-        .filters = &.{ "e2e: Thread", "e2e: thread", "e2e: Mutex", "e2e: mutex", "e2e: compound assignment" },
+        .filters = &.{ "e2e: Thread", "e2e: thread", "e2e: Mutex", "e2e: mutex", "e2e: compound assignment", "e2e: Queue", "e2e: ConditionVariable", "e2e: Fiber" },
     });
-    const test_thread_step = b.step("test-thread", "Run Thread and Mutex integration tests");
+    const test_thread_step = b.step("test-thread", "Run concurrency integration tests");
     test_thread_step.dependOn(&b.addRunArtifact(thread_tests).step);
 
     // Exposes the compiled `fola` executable's path to its own tests (as

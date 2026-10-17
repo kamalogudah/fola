@@ -7210,6 +7210,155 @@ test "e2e: Mutex lock, unlock, try_lock, and ownership" {
     , &buf));
 }
 
+test "e2e: Queue and SizedQueue preserve order and block producers and consumers" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n2\n:a\n:b\ntrue\n[1, 2]\n1\n2\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\q = Queue.new
+        \\p q.empty?
+        \\q.push(:a)
+        \\q.push(:b)
+        \\p q.size
+        \\p q.pop
+        \\p q.pop
+        \\p q.empty?
+        \\s = SizedQueue.new(1)
+        \\s.push(1)
+        \\producer = Thread.new { s.push(2) }
+        \\p [s.pop, s.pop]
+        \\producer.join
+        \\p s.max
+        \\consumer = Thread.new { q.pop }
+        \\q.push(2)
+        \\p consumer.value
+        \\
+    , &buf));
+}
+
+test "e2e: ConditionVariable wait, signal, and broadcast" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("2\ntrue\ntrue\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\m = Mutex.new
+        \\cv = ConditionVariable.new
+        \\ready = Queue.new
+        \\results = Queue.new
+        \\workers = 2.times.map do |i|
+        \\  Thread.new do
+        \\    m.lock
+        \\    ready.push(i)
+        \\    cv.wait(m)
+        \\    results.push(m.owned?)
+        \\    m.unlock
+        \\  end
+        \\end
+        \\2.times { ready.pop }
+        \\cv.broadcast
+        \\workers.each(&:join)
+        \\p results.size
+        \\p results.pop
+        \\p results.pop
+        \\
+    , &buf));
+}
+
+test "e2e: Fiber resume and yield pass values in both directions" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("false\n[3, 4]\n18\n42\nfalse\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\fiber = Fiber.new do |a, b|
+        \\  x = Fiber.yield(a, b)
+        \\  Fiber.yield(x * 2)
+        \\  42
+        \\end
+        \\p !fiber.alive?
+        \\p fiber.resume(3, 4)
+        \\p fiber.resume(9)
+        \\p fiber.resume
+        \\p fiber.alive?
+        \\
+    , &buf));
+}
+
+test "e2e: ConditionVariable signal wakes one waiter" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\m = Mutex.new
+        \\cv = ConditionVariable.new
+        \\worker = Thread.new do
+        \\  m.lock
+        \\  cv.wait(m)
+        \\  owned = m.owned?
+        \\  m.unlock
+        \\  owned
+        \\end
+        \\Thread.pass until worker.status == "sleep"
+        \\cv.signal
+        \\p worker.value
+        \\
+    , &buf));
+}
+
+test "e2e: Fiber errors and thread identity" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n1\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\f = Fiber.new { [Thread.current == Thread.main, Thread.list.size] }
+        \\p f.resume[0]
+        \\p Thread.list.size
+        \\
+    , &buf));
+    const cases = [_]struct { source: []const u8, message: []const u8 }{
+        .{ .source = "Fiber.yield\n", .message = "attempt to yield on a root fiber" },
+        .{ .source = "f = Fiber.new { 1 }\nf.resume\nf.resume\n", .message = "dead fiber called" },
+    };
+    for (cases) |case| {
+        var out: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena_state.allocator(), case.source, &out, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings("FiberError", exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
+    }
+}
+
+test "e2e: Queue nonblocking errors and suspended Fiber shutdown" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const cases = [_]struct { source: []const u8, class_name: []const u8, message: []const u8 }{
+        .{ .source = "Queue.new.pop(true)\n", .class_name = "ThreadError", .message = "queue empty" },
+        .{ .source = "q = SizedQueue.new(1)\nq.push(1)\nq.push(2, true)\n", .class_name = "ThreadError", .message = "queue full" },
+        .{ .source = "SizedQueue.new(0)\n", .class_name = "ArgumentError", .message = "queue size must be positive" },
+    };
+    for (cases) |case| {
+        var out: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena_state.allocator(), case.source, &out, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings(case.class_name, exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
+    }
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("1\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\Fiber.new { 1 }
+        \\f = Fiber.new { Fiber.yield(1); 2 }
+        \\p f.resume
+        \\
+    , &buf));
+}
+
 test "e2e: Thread and Mutex errors raise ThreadError, and join re-raises a thread's exception" {
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);

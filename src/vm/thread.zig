@@ -1,4 +1,4 @@
-//! OS threads for the tree-walking interpreter: `Thread`, `Mutex`, and
+//! OS threads for the tree-walking interpreter: `Thread`, `Mutex`, fibers, and
 //! the scheduling underneath them. `eval.zig` maps the Ruby methods onto
 //! these primitives.
 //!
@@ -78,6 +78,7 @@ pub const Scheduler = struct {
     /// straight away.
     shutting_down: bool = false,
     mutexes: std.ArrayList(*Mutex) = .empty,
+    fibers: std.ArrayList(*Fiber) = .empty,
 
     /// Start scheduling on the calling OS thread, which becomes the main
     /// thread (represented by `main_object`) and holds the GIL.
@@ -114,20 +115,22 @@ pub const Scheduler = struct {
             self.allocator.destroy(t);
         }
         for (self.mutexes.items) |m| self.allocator.destroy(m);
+        for (self.fibers.items) |fiber| self.allocator.destroy(fiber);
         self.threads.deinit(self.allocator);
         self.mutexes.deinit(self.allocator);
+        self.fibers.deinit(self.allocator);
         main.deinit(self.allocator);
         self.allocator.destroy(main);
         current_thread = null;
         self.allocator.destroy(self);
     }
 
-    fn lockState(self: *Scheduler) *Scheduler {
+    pub fn lockState(self: *Scheduler) *Scheduler {
         _ = c.pthread_mutex_lock(&self.lock);
         return self;
     }
 
-    fn unlockState(self: *Scheduler) void {
+    pub fn unlockState(self: *Scheduler) void {
         _ = c.pthread_mutex_unlock(&self.lock);
     }
 
@@ -337,6 +340,24 @@ pub const Scheduler = struct {
         _ = c.pthread_cond_broadcast(&self.changed);
     }
 
+    /// Wake threads whose queue or condition-variable predicate may have changed.
+    pub fn notify(self: *Scheduler) void {
+        _ = c.pthread_cond_broadcast(&self.changed);
+    }
+
+    /// Changes a fiber's handoff state under the same lock used by block().
+    pub fn fiberHandoff(self: *Scheduler, fiber: *Fiber, state: Fiber.State, value_in: Value) void {
+        _ = self.lockState();
+        fiber.state = state;
+        fiber.value = value_in;
+        self.unlockState();
+        self.notify();
+    }
+
+    pub fn fiberWait(self: *Scheduler, t: *Thread, fiber: *Fiber, wanted: Fiber.State) Wake {
+        return self.block(t, FiberReady{ .fiber = fiber, .wanted = wanted }, null, .interruptible);
+    }
+
     // What `block()` waits for; `ready()` runs under the scheduler's lock.
 
     const Finished = struct {
@@ -376,6 +397,25 @@ pub const Scheduler = struct {
             return true;
         }
     };
+
+    const FiberReady = struct {
+        fiber: *Fiber,
+        wanted: Fiber.State,
+        fn ready(self: FiberReady) bool {
+            return if (self.wanted == .running)
+                self.fiber.state == .running
+            else
+                self.fiber.state == .suspended or self.fiber.state == .dead;
+        }
+    };
+};
+
+pub const Fiber = struct {
+    pub const State = enum { created, running, suspended, dead };
+    owner: *Thread,
+    thread: *Thread,
+    state: State = .created,
+    value: Value = .{ .nil = {} },
 };
 
 /// A `Thread`, including the main one.
@@ -408,8 +448,8 @@ pub const Thread = struct {
     /// Waiting in `Scheduler.block()`, for `Thread#status`.
     blocked: bool = false,
     name: Value = .{ .nil = {} },
-    /// `Thread#[]` (fiber-local in Ruby, thread-local here since there are
-    /// no fibers yet) and `Thread#thread_variable_get`, keyed by name.
+    /// `Thread#[]` (fiber-local in Ruby) and `Thread#thread_variable_get`,
+    /// keyed by name.
     locals: std.StringArrayHashMapUnmanaged(Value) = .empty,
     variables: std.StringArrayHashMapUnmanaged(Value) = .empty,
     /// The mutexes the thread holds, released if it dies holding them.
@@ -419,6 +459,7 @@ pub const Thread = struct {
     /// for it after this one.
     turn: c.pthread_cond_t = .{},
     next_waiter: ?*Thread = null,
+    fiber: ?*Fiber = null,
 
     /// The root scope's per-execution state, while another thread holds the
     /// GIL.

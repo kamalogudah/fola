@@ -7568,6 +7568,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalCollectionClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalThreadClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalSyncClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try regexpClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
@@ -7592,6 +7593,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try matchDataCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalCollectionObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalThreadObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalSyncObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalFileLikeObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalStoreObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalDatabaseObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
@@ -7851,7 +7853,7 @@ fn evalThreadClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value
         const scheduler = try schedulerOf(env, allocator);
         const list = array.create(allocator) catch return error.OutOfMemory;
         for (scheduler.threads.items) |t| {
-            if (t.alive()) list.append(allocator, .{ .object = t.object }) catch return error.OutOfMemory;
+            if (t.alive() and t.fiber == null) list.append(allocator, .{ .object = t.object }) catch return error.OutOfMemory;
         }
         return .{ .array = list };
     }
@@ -8023,6 +8025,227 @@ fn mutexUnlock(scheduler: *threads.Scheduler, self: *threads.Thread, mutex: *thr
     const owner = scheduler.ownerOf(mutex) orelse return threadError(env, allocator, "Attempt to unlock a mutex which is not locked");
     if (owner != self) return threadError(env, allocator, "Attempt to unlock a mutex which is locked by another thread/fiber");
     scheduler.unlockMutex(self, mutex);
+}
+
+// Queue, ConditionVariable, and Fiber share the thread scheduler's wakeup
+// condition. Blocked predicates read under its lock; callers change state
+// while holding the interpreter lock.
+const SyncQueue = struct {
+    items: std.ArrayList(Value) = .empty,
+    capacity: ?usize = null,
+    fn deinit(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+        const self: *SyncQueue = @ptrCast(@alignCast(ptr));
+        self.items.deinit(allocator);
+        allocator.destroy(self);
+    }
+};
+
+const SyncCondition = struct {
+    waiters: usize = 0,
+    tokens: usize = 0,
+    fn deinit(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+        allocator.destroy(@as(*SyncCondition, @ptrCast(@alignCast(ptr))));
+    }
+};
+
+const QueueReady = struct {
+    queue: *SyncQueue,
+    space: bool,
+    pub fn ready(self: QueueReady) bool {
+        return if (self.space) self.queue.items.items.len < self.queue.capacity.? else self.queue.items.items.len > 0;
+    }
+};
+
+const ConditionReady = struct {
+    condition: *SyncCondition,
+    pub fn ready(self: ConditionReady) bool {
+        if (self.condition.tokens == 0) return false;
+        self.condition.tokens -= 1;
+        return true;
+    }
+};
+
+fn packedValues(args: []const Value, allocator: std.mem.Allocator) EvalError!Value {
+    if (args.len == 0) return .{ .nil = {} };
+    if (args.len == 1) return args[0];
+    const result = array.create(allocator) catch return error.OutOfMemory;
+    for (args) |arg| result.append(allocator, arg) catch return error.OutOfMemory;
+    return .{ .array = result };
+}
+
+fn runFiber(t: *threads.Thread) void {
+    const fiber = t.fiber.?;
+    const scheduler = t.scheduler;
+    if (scheduler.fiberWait(t, fiber, .running) == .killed) return;
+    runThread(t);
+    scheduler.fiberHandoff(fiber, .dead, t.result);
+}
+
+fn evalSyncClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const root = env.root();
+    const name = class_obj.name;
+    if (isBuiltinClass(env, class_obj, "Fiber")) {
+        if (std.mem.eql(u8, n.method, "yield")) {
+            const t = try currentThread(env, allocator);
+            const fiber = t.fiber orelse return raiseNamed(env, allocator, "FiberError", "attempt to yield on a root fiber", null);
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            const yielded = try packedValues(args, allocator);
+            t.scheduler.fiberHandoff(fiber, .suspended, yielded);
+            if (t.scheduler.fiberWait(t, fiber, .running) == .killed) return error.ThreadKilled;
+            return fiber.value;
+        }
+        if (!std.mem.eql(u8, n.method, "new")) return null;
+        if (n.args.len != 0) return error.ArgumentError;
+        const b = block orelse return raiseNamed(env, allocator, "ArgumentError", "tried to create Fiber object without a block", null);
+        const scheduler = try schedulerOf(env, allocator);
+        const object = try specialObject(root, allocator, "Fiber");
+        const t = allocator.create(threads.Thread) catch return error.OutOfMemory;
+        errdefer allocator.destroy(t);
+        const fiber = allocator.create(threads.Fiber) catch return error.OutOfMemory;
+        errdefer allocator.destroy(fiber);
+        const owner = try currentThread(env, allocator);
+        t.* = .{ .scheduler = scheduler, .object = owner.object, .block = b.*, .writer = writer, .fiber = fiber };
+        fiber.* = .{ .owner = owner, .thread = t };
+        try scheduler.fibers.append(allocator, fiber);
+        errdefer _ = scheduler.fibers.pop();
+        scheduler.spawn(t, runFiber) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SpawnFailed => return threadError(env, allocator, "can't create Fiber: Resource temporarily unavailable"),
+        };
+        @as(*Environment, @ptrCast(@alignCast(b.env))).markEscaped();
+        object.native_fiber = fiber;
+        return .{ .object = object };
+    }
+    if (!std.mem.eql(u8, n.method, "new")) return null;
+    const is_queue = isBuiltinClass(env, class_obj, "Queue");
+    const is_sized = isBuiltinClass(env, class_obj, "SizedQueue");
+    const is_condition = isBuiltinClass(env, class_obj, "ConditionVariable");
+    if (!is_queue and !is_sized and !is_condition) return null;
+    if (is_condition) {
+        if (n.args.len != 0) return error.ArgumentError;
+        const object = try specialObject(root, allocator, name);
+        const condition = allocator.create(SyncCondition) catch return error.OutOfMemory;
+        condition.* = .{};
+        object.native_sync = condition;
+        object.native_sync_deinit = SyncCondition.deinit;
+        return .{ .object = object };
+    }
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, if (is_sized) 1 else 0, if (is_sized) 1 else 0);
+    var capacity: ?usize = null;
+    if (is_sized) {
+        if (args[0] != .integer) return error.TypeMismatch;
+        if (args[0].integer <= 0) return raiseNamed(env, allocator, "ArgumentError", "queue size must be positive", null);
+        capacity = @intCast(args[0].integer);
+    }
+    const object = try specialObject(root, allocator, name);
+    const queue = allocator.create(SyncQueue) catch return error.OutOfMemory;
+    queue.* = .{ .capacity = capacity };
+    object.native_sync = queue;
+    object.native_sync_deinit = SyncQueue.deinit;
+    return .{ .object = object };
+}
+
+fn evalSyncObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (object.native_fiber) |ptr| {
+        if (!std.mem.eql(u8, n.method, "resume") and !std.mem.eql(u8, n.method, "alive?")) return null;
+        const fiber: *threads.Fiber = @ptrCast(@alignCast(ptr));
+        if (std.mem.eql(u8, n.method, "alive?")) {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = fiber.state != .dead };
+        }
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        const caller = try currentThread(env, allocator);
+        if (caller != fiber.owner) return raiseNamed(env, allocator, "FiberError", "fiber called across threads", null);
+        if (fiber.state == .running) return raiseNamed(env, allocator, "FiberError", "double resume", null);
+        if (fiber.state == .dead) return raiseNamed(env, allocator, "FiberError", "dead fiber called", null);
+        if (fiber.state == .created) fiber.thread.args = allocator.dupe(Value, args) catch return error.OutOfMemory;
+        const input = try packedValues(args, allocator);
+        const scheduler = fiber.thread.scheduler;
+        scheduler.fiberHandoff(fiber, .running, input);
+        if (scheduler.fiberWait(caller, fiber, .suspended) == .killed) return error.ThreadKilled;
+        if (fiber.state == .dead) return try threadOutcome(env, fiber.thread);
+        return fiber.value;
+    }
+    const ptr = object.native_sync orelse return null;
+    const scheduler = try schedulerOf(env, allocator);
+    const self = try currentThread(env, allocator);
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    if (isBuiltinClass(env, object.class, "ConditionVariable")) {
+        const condition: *SyncCondition = @ptrCast(@alignCast(ptr));
+        if (std.mem.eql(u8, n.method, "signal") or std.mem.eql(u8, n.method, "broadcast")) {
+            try expectArity(args, 0, 0);
+            _ = scheduler.lockState();
+            const available = condition.waiters -| condition.tokens;
+            condition.tokens += if (std.mem.eql(u8, n.method, "signal")) @min(available, 1) else available;
+            scheduler.unlockState();
+            scheduler.notify();
+            return .{ .object = object };
+        }
+        if (!std.mem.eql(u8, n.method, "wait")) return null;
+        try expectArity(args, 1, 2);
+        if (args[0] != .object) return error.TypeMismatch;
+        const mutex = mutexOf(args[0].object) orelse return error.TypeMismatch;
+        if (scheduler.ownerOf(mutex) != self) return threadError(env, allocator, "mutex not owned");
+        const seconds = if (args.len == 2) try secondsArg(env, allocator, args[1]) else null;
+        _ = scheduler.lockState();
+        condition.waiters += 1;
+        scheduler.unlockState();
+        scheduler.unlockMutex(self, mutex);
+        const wake = scheduler.block(self, ConditionReady{ .condition = condition }, if (seconds) |s| threads.deadlineAfter(s) else null, .interruptible);
+        _ = scheduler.lockState();
+        condition.waiters -= 1;
+        condition.tokens = @min(condition.tokens, condition.waiters);
+        scheduler.unlockState();
+        try mutexLock(scheduler, self, mutex, env, allocator);
+        if (wake == .killed) return error.ThreadKilled;
+        return .{ .object = object };
+    }
+    const queue: *SyncQueue = @ptrCast(@alignCast(ptr));
+    if (std.mem.eql(u8, n.method, "push") or std.mem.eql(u8, n.method, "enq")) {
+        try expectArity(args, 1, 2);
+        const nonblock = args.len == 2 and args[1] != .nil and !(args[1] == .boolean and !args[1].boolean);
+        if (queue.capacity != null) while (queue.items.items.len >= queue.capacity.?) {
+            if (nonblock) return threadError(env, allocator, "queue full");
+            if (scheduler.block(self, QueueReady{ .queue = queue, .space = true }, null, .interruptible) == .killed) return error.ThreadKilled;
+        };
+        _ = scheduler.lockState();
+        const append_result = queue.items.append(allocator, args[0]);
+        scheduler.unlockState();
+        try append_result;
+        scheduler.notify();
+        return .{ .object = object };
+    }
+    if (std.mem.eql(u8, n.method, "pop") or std.mem.eql(u8, n.method, "deq") or std.mem.eql(u8, n.method, "shift")) {
+        try expectArity(args, 0, 1);
+        const nonblock = args.len == 1 and args[0] != .nil and !(args[0] == .boolean and !args[0].boolean);
+        while (queue.items.items.len == 0) {
+            if (nonblock) return threadError(env, allocator, "queue empty");
+            if (scheduler.block(self, QueueReady{ .queue = queue, .space = false }, null, .interruptible) == .killed) return error.ThreadKilled;
+        }
+        _ = scheduler.lockState();
+        const item = queue.items.orderedRemove(0);
+        scheduler.unlockState();
+        scheduler.notify();
+        return item;
+    }
+    if (std.mem.eql(u8, n.method, "size") or std.mem.eql(u8, n.method, "length")) {
+        try expectArity(args, 0, 0);
+        return .{ .integer = @intCast(queue.items.items.len) };
+    }
+    if (std.mem.eql(u8, n.method, "empty?")) {
+        try expectArity(args, 0, 0);
+        return .{ .boolean = queue.items.items.len == 0 };
+    }
+    if (std.mem.eql(u8, n.method, "max") and queue.capacity != null) {
+        try expectArity(args, 0, 0);
+        return .{ .integer = @intCast(queue.capacity.?) };
+    }
+    return null;
 }
 
 //------------------------------------------------------------------------------
@@ -9257,11 +9480,13 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, superclass);
     } else if (std.mem.eql(u8, name, "MinHeap") or std.mem.eql(u8, name, "MaxHeap")) {
         c.superclass = try getBuiltinClass(root, allocator, "Heap");
+    } else if (std.mem.eql(u8, name, "SizedQueue")) {
+        c.superclass = try getBuiltinClass(root, allocator, "Queue");
     } else if (std.mem.eql(u8, name, "DateTime")) {
         c.superclass = try getBuiltinClass(root, allocator, "Date");
     } else if (std.mem.eql(u8, name, "Date::Error")) {
         c.superclass = try getBuiltinClass(root, allocator, "ArgumentError");
-    } else if (std.mem.eql(u8, name, "JSON::JSONError") or std.mem.eql(u8, name, "ThreadError")) {
+    } else if (std.mem.eql(u8, name, "JSON::JSONError") or std.mem.eql(u8, name, "ThreadError") or std.mem.eql(u8, name, "FiberError")) {
         c.superclass = try getBuiltinClass(root, allocator, "StandardError");
     } else if (std.mem.eql(u8, name, "JSON::ParserError") or std.mem.eql(u8, name, "JSON::GeneratorError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
@@ -9287,15 +9512,16 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
 /// real constant lookup finds nothing.
 fn isBuiltinClassName(name: []const u8) bool {
     const names: []const []const u8 = &.{
-        "Object",        "Numeric",   "Integer",     "Float",       "String",   "Symbol",      "Boolean",
-        "NilClass",      "Array",     "Hash",        "Class",       "Module",   "Proc",        "Builtin",
-        "Random",        "Complex",   "Rational",    "IO",          "File",     "Dir",         "FileTest",
-        "FileUtils",     "Pathname",  "Tempfile",    "BasicSocket", "IPSocket", "TCPSocket",   "TCPServer",
-        "UDPSocket",     "Socket",    "SocketError", "URI",         "Net",      "Time",        "Date",
-        "DateTime",      "Process",   "Signal",      "Enumerator",  "Heap",     "MinHeap",     "MaxHeap",
-        "PriorityQueue", "SortedSet", "SortedMap",   "LRUCache",    "Trie",     "JSON",        "YAML",
-        "CSV",           "INI",       "Regexp",      "MatchData",   "Marshal",  "DBM",         "SDBM",
-        "PStore",        "SQLite3",   "Redis",       "Thread",      "Mutex",    "ThreadError",
+        "Object",        "Numeric",           "Integer",     "Float",       "String",   "Symbol",      "Boolean",
+        "NilClass",      "Array",             "Hash",        "Class",       "Module",   "Proc",        "Builtin",
+        "Random",        "Complex",           "Rational",    "IO",          "File",     "Dir",         "FileTest",
+        "FileUtils",     "Pathname",          "Tempfile",    "BasicSocket", "IPSocket", "TCPSocket",   "TCPServer",
+        "UDPSocket",     "Socket",            "SocketError", "URI",         "Net",      "Time",        "Date",
+        "DateTime",      "Process",           "Signal",      "Enumerator",  "Heap",     "MinHeap",     "MaxHeap",
+        "PriorityQueue", "SortedSet",         "SortedMap",   "LRUCache",    "Trie",     "JSON",        "YAML",
+        "CSV",           "INI",               "Regexp",      "MatchData",   "Marshal",  "DBM",         "SDBM",
+        "PStore",        "SQLite3",           "Redis",       "Thread",      "Mutex",    "ThreadError", "Queue",
+        "SizedQueue",    "ConditionVariable", "Fiber",       "FiberError",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
