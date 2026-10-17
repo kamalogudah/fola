@@ -135,8 +135,9 @@ pub fn main(init: std.process.Init) !void {
         loader.install(&env);
 
         // The `EXIT` trap runs however the script ends, before an uncaught
-        // exception is reported (as in Ruby).
-        _ = eval_mod.eval(fola_ast, &env, gpa, stdout) catch |err| {
+        // exception is reported (as in Ruby). Killing the main thread
+        // (`Thread.main.kill`) ends the script normally, as in Ruby.
+        if (eval_mod.eval(fola_ast, &env, gpa, stdout)) |_| {} else |err| if (err != error.ThreadKilled) {
             eval_mod.runExitTrap(&env, gpa, stdout) catch {};
             try stdout.flush();
             switch (err) {
@@ -155,7 +156,7 @@ pub fn main(init: std.process.Init) !void {
             }
             try stderr.flush();
             return err;
-        };
+        }
         eval_mod.runExitTrap(&env, gpa, stdout) catch |err| {
             try stdout.flush();
             try stderr.print("{s}: {s}\n", .{ file_path, evalErrorMessage(err) });
@@ -188,6 +189,7 @@ fn evalErrorMessage(err: eval_mod.EvalError) []const u8 {
         error.Return => "unexpected return",
         error.RaisedException => "unhandled exception",
         error.Thrown => "uncaught throw",
+        error.ThreadKilled => "thread killed",
     };
 }
 

@@ -74,6 +74,10 @@ pub const Object = struct {
     native_collection: ?*Collection = null,
     native_match_data: ?*anyopaque = null,
     native_match_data_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
+    /// A `Thread`'s `thread.Thread`, owned by the interpreter's scheduler.
+    native_thread: ?*anyopaque = null,
+    /// A `Mutex`'s `thread.Mutex`, owned by the interpreter's scheduler.
+    native_mutex: ?*anyopaque = null,
     /// Set by `gc.GC`'s mark phase while an object is reachable from a
     /// root; cleared again by the sweep phase once it's used (see
     /// `gc.zig`). Always `false` outside of a collection in progress.

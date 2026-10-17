@@ -155,12 +155,53 @@ pub const Environment = struct {
     data_offset: ?usize = null,
     /// The `DATA` File, opened on first use.
     data_object: ?*value.Object = null,
+    /// A block's scope, which assignments see through to the scopes it
+    /// closes over (see `assign()`).
+    is_block: bool = false,
+    /// Set by `markEscaped()`: a closure that may outlive this scope's frame
+    /// captured it, so `release()` leaves it alive.
+    escaped: bool = false,
+    /// The interpreter's threads (`thread.zig`'s `Scheduler`), created on
+    /// the root scope by the first use of `Thread` or `Mutex`.
+    threads: ?*anyopaque = null,
+    /// Stops the interpreter's other threads; called by `deinit()` before
+    /// anything they might still be using is freed. Set with `threads`.
+    stop_threads: ?*const fn (root: *Environment) void = null,
 
     pub fn init(allocator: std.mem.Allocator, parent: ?*Environment) Environment {
         return .{ .allocator = allocator, .parent = parent, .vars = .empty, .functions = .empty };
     }
 
+    /// A heap-allocated scope for a call frame (a method call, block call,
+    /// or class body), released by `release()` when the frame ends — unless
+    /// a closure that outlives the frame (e.g. a `Thread`'s block) captured
+    /// it in the meantime; see `markEscaped()`.
+    pub fn create(allocator: std.mem.Allocator, parent: ?*Environment) error{OutOfMemory}!*Environment {
+        const scope = try allocator.create(Environment);
+        scope.* = .init(allocator, parent);
+        return scope;
+    }
+
+    /// End a frame made by `create()`: frees the scope, or leaves it to the
+    /// allocator if it has escaped.
+    pub fn release(self: *Environment) void {
+        if (self.escaped) return;
+        const allocator = self.allocator;
+        self.deinit();
+        allocator.destroy(self);
+    }
+
+    /// Keep this scope and every enclosing one alive past the end of their
+    /// frames, for a closure over them that may run after the frames end.
+    /// Only scopes made by `create()` (and the root) may escape: a scope on
+    /// the stack can't outlive its frame.
+    pub fn markEscaped(self: *Environment) void {
+        var current: ?*Environment = self;
+        while (current) |scope| : (current = scope.parent) scope.escaped = true;
+    }
+
     pub fn deinit(self: *Environment) void {
+        if (self.stop_threads) |stop| stop(self);
         var it = self.functions.valueIterator();
         while (it.next()) |f| self.allocator.destroy(f.*);
         self.functions.deinit(self.allocator);
@@ -186,6 +227,23 @@ pub const Environment = struct {
     /// Define/overwrite a binding in this scope only (does not touch parents).
     pub fn set(self: *Environment, name: []const u8, val: Value) !void {
         try self.vars.put(self.allocator, name, val);
+    }
+
+    /// Assign to the local `name` as `name = val` does: the variable of that
+    /// name already visible from this scope through enclosing blocks (up to
+    /// the method body or top level they're written in), else a new one in
+    /// this scope.
+    pub fn assign(self: *Environment, name: []const u8, val: Value) !void {
+        var scope = self;
+        while (true) {
+            if (scope.vars.getPtr(name)) |slot| {
+                slot.* = val;
+                return;
+            }
+            if (!scope.is_block) break;
+            scope = scope.parent orelse break;
+        }
+        try self.set(name, val);
     }
 
     /// Look up `name`, walking up the parent chain if not found locally.

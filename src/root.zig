@@ -7010,3 +7010,254 @@ test "e2e: Redis connection and command failures raise redis-rb's exception clas
         \\
     , &buf));
 }
+
+//------------------------------------------------------------------------------
+// Thread and Mutex
+//------------------------------------------------------------------------------
+
+test "e2e: compound assignment, &:symbol blocks, and assigning outer locals from blocks" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("12\n8\n[\"1\", \"2\"]\n[0, 2, 4]\n6\n1\n1\n99\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\c = 1
+        \\c += 3
+        \\c *= 3
+        \\p c
+        \\class Counter
+        \\  def initialize
+        \\    @n = 5
+        \\  end
+        \\  def bump
+        \\    @n += 3
+        \\  end
+        \\end
+        \\p Counter.new.bump
+        \\p [1, 2].map(&:to_s)
+        \\p 3.times.map { |i| i * 2 }
+        \\sum = 0
+        \\[1, 2, 3].each { |i| sum += i }
+        \\p sum
+        \\x = 1
+        \\[5].each { |x| x += 1 }
+        \\p x
+        \\def shadow
+        \\  x = 99
+        \\end
+        \\y = shadow
+        \\p x
+        \\p y
+        \\
+    , &buf));
+}
+
+test "e2e: threads increment a shared counter under a mutex" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\mutex = Mutex.new
+        \\count = 0
+        \\threads = 10.times.map do
+        \\  Thread.new do
+        \\    mutex.synchronize { count += 1 }
+        \\  end
+        \\end
+        \\threads.each(&:join)
+        \\puts count == 10
+        \\
+    , &buf));
+    // Enough threads and iterations that the scheduler hands the GIL on in
+    // the middle of their loops.
+    try std.testing.expectEqualStrings("20000\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\mutex = Mutex.new
+        \\count = 0
+        \\threads = 50.times.map do
+        \\  Thread.new do
+        \\    i = 0
+        \\    while i < 400
+        \\      mutex.synchronize { count += 1 }
+        \\      i += 1
+        \\    end
+        \\  end
+        \\end
+        \\threads.each(&:join)
+        \\p count
+        \\
+    , &buf));
+}
+
+test "e2e: Thread new, join, value, status, and kill" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\12
+        \\true
+        \\50
+        \\false
+        \\"sleep"
+        \\false
+        \\false
+        \\true
+        \\true
+        \\1
+        \\"worker"
+        \\
+    , try evalPrinted(gpa, arena_state.allocator(),
+        \\p Thread.new(3, 4) { |a, b| a * b }.value
+        \\t = Thread.new { 1 }
+        \\p t.join == t
+        \\def spawn_worker(n)
+        \\  Thread.new { return n * 10 }
+        \\end
+        \\p spawn_worker(5).value
+        \\p t.alive?
+        \\sleeper = Thread.new { sleep 10 }
+        \\Thread.pass while sleeper.status == "run"
+        \\p sleeper.status
+        \\sleeper.kill
+        \\sleeper.join
+        \\p sleeper.alive?
+        \\p sleeper.status
+        \\p Thread.current == Thread.main
+        \\p Thread.list.include?(Thread.main)
+        \\p Thread.list.size
+        \\named = Thread.new { 1 }
+        \\named.name = "worker"
+        \\p named.name
+        \\
+    , &buf));
+}
+
+test "e2e: Thread scheduling preempts busy threads, and sleep, wakeup, and join time out" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("true\nnil\n:woke\n0\n[1, 2, 3]\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\flag = false
+        \\spinner = Thread.new do
+        \\  n = 0
+        \\  n += 1 while !flag
+        \\  n > 0
+        \\end
+        \\Thread.new { flag = true }
+        \\p spinner.value
+        \\sleeper = Thread.new { sleep; :woke }
+        \\p sleeper.join(0.01)
+        \\Thread.pass until sleeper.status == "sleep"
+        \\sleeper.wakeup
+        \\p sleeper.value
+        \\p sleep(0.01)
+        \\order = []
+        \\m = Mutex.new
+        \\a = Thread.new { m.synchronize { sleep 0.02; order << 1 } }
+        \\Thread.pass until m.locked?
+        \\b = Thread.new { m.synchronize { order << 2 } }
+        \\order << 3 if b.join(0.001).nil?
+        \\[a, b].each(&:join)
+        \\p order.sort
+        \\
+    , &buf));
+}
+
+test "e2e: thread-local storage" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("[1, 2, [:x], true]\nnil\n:main\n[]\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\Thread.current[:x] = :main
+        \\t = Thread.new do
+        \\  Thread.current[:x] = 1
+        \\  Thread.current.thread_variable_set(:y, 2)
+        \\  [Thread.current[:x], Thread.current.thread_variable_get(:y), Thread.current.keys, Thread.current.key?(:x)]
+        \\end
+        \\p t.value
+        \\p Thread.current.thread_variable_get(:y)
+        \\p Thread.current["x"]
+        \\Thread.current[:x] = nil
+        \\p Thread.current.keys
+        \\
+    , &buf));
+}
+
+test "e2e: Mutex lock, unlock, try_lock, and ownership" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("false\ntrue\ntrue\nfalse\nfalse\nfalse\n:done\nfalse\ntrue\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\m = Mutex.new
+        \\p m.locked?
+        \\m.lock
+        \\p m.locked?
+        \\p m.owned?
+        \\p m.try_lock
+        \\p Thread.new { m.try_lock }.value
+        \\m.unlock
+        \\p m.locked?
+        \\p m.synchronize { :done }
+        \\# A thread that dies holding a mutex releases it.
+        \\Thread.new { m.lock }.join
+        \\p m.locked?
+        \\p Thread::Mutex == Mutex
+        \\
+    , &buf));
+}
+
+test "e2e: Thread and Mutex errors raise ThreadError, and join re-raises a thread's exception" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const cases = [_]struct { source: []const u8, class_name: []const u8, message: []const u8 }{
+        .{ .source = "m = Mutex.new\nm.lock\nm.lock\n", .class_name = "ThreadError", .message = "deadlock; recursive locking" },
+        .{ .source = "Mutex.new.unlock\n", .class_name = "ThreadError", .message = "Attempt to unlock a mutex which is not locked" },
+        .{ .source = "m = Mutex.new\nThread.new { m.lock; sleep }\nThread.pass until m.locked?\nm.unlock\n", .class_name = "ThreadError", .message = "Attempt to unlock a mutex which is locked by another thread/fiber" },
+        .{ .source = "Thread.current.join\n", .class_name = "ThreadError", .message = "Target thread must not be current thread" },
+        .{ .source = "Thread.new\n", .class_name = "ThreadError", .message = "must be called with a block" },
+        .{ .source = "t = Thread.new { raise \"boom\" }\nt.join\n", .class_name = "RuntimeError", .message = "boom" },
+        .{ .source = "m = Mutex.new\nm.synchronize { raise \"inside\" }\n", .class_name = "RuntimeError", .message = "inside" },
+    };
+    for (cases) |case| {
+        var buf: [16]u8 = undefined;
+        var environment = try evalExpectError(gpa, arena_state.allocator(), case.source, &buf, error.RaisedException);
+        defer environment.deinit();
+        const exc = environment.pending_exception.object;
+        try std.testing.expectEqualStrings(case.class_name, exc.class.name);
+        try std.testing.expectEqualStrings(case.message, exc.ivars.get("@message").?.string);
+    }
+    var buf: [32]u8 = undefined;
+    // `synchronize` releases the lock when its block raises.
+    try std.testing.expectEqualStrings("false\ntrue\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\m = Mutex.new
+        \\t = Thread.new { m.synchronize { raise "x" } }
+        \\Thread.pass while t.alive?
+        \\p m.locked?
+        \\p t.status.nil?
+        \\
+    , &buf));
+}
+
+test "e2e: threads still running when the program ends are stopped" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("bye\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\m = Mutex.new
+        \\m.lock
+        \\Thread.new { sleep }
+        \\Thread.new { m.lock }
+        \\Thread.new do
+        \\  spinning = true
+        \\  spinning = true while spinning
+        \\end
+        \\puts "bye"
+        \\
+    , &buf));
+}

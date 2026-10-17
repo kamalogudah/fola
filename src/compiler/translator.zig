@@ -149,6 +149,8 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_LOCAL_VARIABLE_WRITE_NODE => return translateLocalVariableWrite(ctx, node),
         prism.PM_INSTANCE_VARIABLE_READ_NODE => return translateInstanceVariableRead(ctx, node),
         prism.PM_INSTANCE_VARIABLE_WRITE_NODE => return translateInstanceVariableWrite(ctx, node),
+        prism.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => return translateLocalVariableOperatorWrite(ctx, node),
+        prism.PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE => return translateInstanceVariableOperatorWrite(ctx, node),
         prism.PM_CLASS_VARIABLE_READ_NODE => return translateClassVariableRead(ctx, node),
         prism.PM_GLOBAL_VARIABLE_READ_NODE => return translateGlobalVariableRead(ctx, node),
         prism.PM_CONSTANT_READ_NODE => return translateConstantRead(ctx, node),
@@ -408,6 +410,47 @@ fn translateLocalVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Nod
         .name = name,
         .value = translateNode(ctx, write_node.value),
     });
+}
+
+/// `x += v` (and `-=`, `*=`, ...) desugars to `x = x + v`, so the read and
+/// the write stay two separate steps, as in Ruby.
+fn translateLocalVariableOperatorWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(node.location);
+    const write_node = @as(*prism.pm_local_variable_operator_write_node_t, @ptrCast(@alignCast(node)));
+    const name = prism.slice(ctx.source, write_node.name_loc);
+    const read = ast.makeNode(ctx.arena, ast.LocalVariableReadNode{ .loc = locationFromPrism(write_node.name_loc), .name = name });
+    return ast.makeNode(ctx.arena, ast.LocalVariableWriteNode{
+        .loc = loc,
+        .name = name,
+        .value = translateCompoundValue(ctx, loc, read, write_node.binary_operator_loc, write_node.value),
+    });
+}
+
+/// `@x += v` desugars to `@x = @x + v`.
+fn translateInstanceVariableOperatorWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(node.location);
+    const write_node = @as(*prism.pm_instance_variable_operator_write_node_t, @ptrCast(@alignCast(node)));
+    const name = prism.slice(ctx.source, write_node.name_loc);
+    const read = ast.makeNode(ctx.arena, ast.InstanceVariableReadNode{ .loc = locationFromPrism(write_node.name_loc), .name = name });
+    return ast.makeNode(ctx.arena, ast.InstanceVariableWriteNode{
+        .loc = loc,
+        .name = name,
+        .value = translateCompoundValue(ctx, loc, read, write_node.binary_operator_loc, write_node.value),
+    });
+}
+
+/// The right-hand side of a compound assignment: `current op value`, where
+/// `operator_loc` spans the operator with its `=` (e.g. `+=`).
+fn translateCompoundValue(ctx: *Translator, loc: ast.Location, current: ast.Node, operator_loc: prism.pm_location_t, value_node: *prism.pm_node_t) ast.Node {
+    const operator_text = prism.slice(ctx.source, operator_loc);
+    const operator = operator_text[0 .. operator_text.len - 1];
+    const value = translateNode(ctx, value_node);
+    if (binOpFromText(operator)) |op| {
+        return ast.makeNode(ctx.arena, ast.BinaryNode{ .loc = loc, .op = op, .left = current, .right = value });
+    }
+    const args = ctx.arena.alloc(ast.Node, 1);
+    args[0] = value;
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = loc, .receiver = current, .method = operator, .args = args, .block = null });
 }
 
 fn translateInstanceVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
@@ -761,8 +804,39 @@ fn translateCallNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .receiver = if (call.receiver) |r| translateNode(ctx, r) else null,
         .method = message,
         .args = args,
-        .block = if (call.block) |b| translateNode(ctx, b) else null,
+        .block = if (call.block) |b| translateCallBlock(ctx, b) else null,
     });
+}
+
+/// The parameter a `&:name` block binds its argument to; not a valid Ruby
+/// identifier, so it can't shadow or be shadowed by a user variable.
+const symbol_block_param = "&receiver";
+
+/// A call's block: a literal block, or `&:name`, which becomes the block
+/// `{ |receiver| receiver.name }`.
+fn translateCallBlock(ctx: *Translator, node: *prism.pm_node_t) ?ast.Node {
+    if (node.type != prism.PM_BLOCK_ARGUMENT_NODE) return translateNode(ctx, node);
+    const loc = locationFromPrism(node.location);
+    const block_arg = @as(*prism.pm_block_argument_node_t, @ptrCast(@alignCast(node)));
+    const expression = block_arg.expression orelse {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: anonymous block argument", .{});
+        return null;
+    };
+    if (expression.type != prism.PM_SYMBOL_NODE) {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: block argument other than a Symbol", .{});
+        return null;
+    }
+    const symbol_node = @as(*prism.pm_symbol_node_t, @ptrCast(@alignCast(expression)));
+    const params = ctx.arena.alloc(ast.ParameterNode, 1);
+    params[0] = .{ .loc = loc, .name = symbol_block_param, .default_value = null, .kind = .positional };
+    const body = ast.makeNode(ctx.arena, ast.CallNode{
+        .loc = loc,
+        .receiver = ast.makeNode(ctx.arena, ast.LocalVariableReadNode{ .loc = loc, .name = symbol_block_param }),
+        .method = prism.stringValue(symbol_node.unescaped),
+        .args = &.{},
+        .block = null,
+    });
+    return ast.makeNode(ctx.arena, ast.BlockNode{ .loc = loc, .params = params, .body = body });
 }
 
 fn translateBlockNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {

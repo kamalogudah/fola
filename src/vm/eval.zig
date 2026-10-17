@@ -39,6 +39,7 @@ const dates = @import("date.zig");
 const collections = value.collections;
 const processes = @import("process.zig");
 const env_mod = @import("env.zig");
+const threads = @import("thread.zig");
 
 const Value = value.Value;
 const Environment = env_mod.Environment;
@@ -68,11 +69,15 @@ pub const EvalError = error{
     /// tag matches (see `evalCatch`); otherwise propagates like any other
     /// error. See `Environment.pending_throw_tag`/`pending_throw_value`.
     Thrown,
+    /// Unwinds a thread that `Thread#kill` (or `Thread.exit`) ended; caught
+    /// where the thread's block was called (see `runThread`).
+    ThreadKilled,
 };
 
 /// Evaluate `node` against `env`, using `allocator` for any heap allocation
 /// (e.g. string concatenation) and `writer` for builtin output (`puts`).
 pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (threads.current()) |t| try t.scheduler.checkpoint(t);
     return switch (node) {
         .program => |n| evalStatements(n.statements, env, allocator, writer),
         .statements => |n| evalStatements(n.statements, env, allocator, writer),
@@ -88,7 +93,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .local_variable_read => |n| env.get(n.name) orelse error.UndefinedVariable,
         .local_variable_write => |n| blk: {
             const val = try eval(n.value, env, allocator, writer);
-            env.set(n.name, val) catch return error.OutOfMemory;
+            env.assign(n.name, val) catch return error.OutOfMemory;
             break :blk val;
         },
         .global_variable_read => |n| evalGlobalRead(n.name, env, allocator),
@@ -429,12 +434,12 @@ fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allo
 
     // Evaluate the body in a transient scope that routes `def` to the class
     // and exposes `self` (the class object) for instance-variable access.
-    var class_env = Environment.init(allocator, env);
-    defer class_env.deinit();
+    const class_env = Environment.create(allocator, env) catch return error.OutOfMemory;
+    defer class_env.release();
     class_env.current_class = class_obj;
     class_env.current_self = .{ .class = class_obj };
 
-    _ = try eval(n.body, &class_env, allocator, writer);
+    _ = try eval(n.body, class_env, allocator, writer);
 
     env.setConstant(n.name, .{ .class = class_obj }) catch return error.OutOfMemory;
     return .{ .class = class_obj };
@@ -445,11 +450,11 @@ fn evalModuleDef(n: *ast.ModuleDefNode, env: *Environment, allocator: std.mem.Al
     module_obj.* = .{ .name = n.name, .is_module = true };
     env.classes.append(allocator, module_obj) catch return error.OutOfMemory;
 
-    var module_env = Environment.init(allocator, env);
-    defer module_env.deinit();
+    const module_env = Environment.create(allocator, env) catch return error.OutOfMemory;
+    defer module_env.release();
     module_env.current_class = module_obj;
     module_env.current_self = .{ .class = module_obj };
-    _ = try eval(n.body, &module_env, allocator, writer);
+    _ = try eval(n.body, module_env, allocator, writer);
 
     env.setConstant(n.name, .{ .class = module_obj }) catch return error.OutOfMemory;
     return .{ .class = module_obj };
@@ -604,6 +609,7 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
     // A method named `load` is common, so a user-defined one wins.
     if (std.mem.eql(u8, m, "load") and !definesMethod(env, m)) return try evalLoad(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "trap")) return try evalTrap(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "sleep") and !definesMethod(env, m)) return try evalSleep(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "exec")) {
         const args = try evalArguments(n.args, env, allocator, writer);
         defer allocator.free(args);
@@ -7561,6 +7567,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try evalNetClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSpecialNumericClass(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalCollectionClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalThreadClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try regexpClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
@@ -7584,6 +7591,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             if (try regexpObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (try matchDataCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalCollectionObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalThreadObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalFileLikeObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalStoreObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalDatabaseObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
@@ -7655,6 +7663,366 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             return error.UnknownMethod;
         },
     }
+}
+
+//------------------------------------------------------------------------------
+// Thread and Mutex
+//
+// Builtin pseudo-classes over `thread.zig`, which runs each `Thread` on its
+// own OS thread under a global interpreter lock. `Thread` objects keep
+// their `threads.Thread` in `Object.native_thread`, and `Mutex` objects
+// their `threads.Mutex` in `Object.native_mutex`. The scheduler starts on
+// first use, with the calling thread as the main thread.
+//------------------------------------------------------------------------------
+
+/// The interpreter's scheduler, started on first use.
+fn schedulerOf(env: *Environment, allocator: std.mem.Allocator) EvalError!*threads.Scheduler {
+    const root = env.root();
+    if (root.threads) |s| return @ptrCast(@alignCast(s));
+    const main_object = try specialObject(root, allocator, "Thread");
+    const scheduler = threads.Scheduler.create(allocator, root, main_object) catch return error.OutOfMemory;
+    main_object.native_thread = scheduler.main;
+    root.threads = scheduler;
+    root.stop_threads = stopThreads;
+    return scheduler;
+}
+
+fn stopThreads(root: *Environment) void {
+    const scheduler: *threads.Scheduler = @ptrCast(@alignCast(root.threads.?));
+    root.threads = null;
+    root.stop_threads = null;
+    scheduler.destroy();
+}
+
+/// The thread running this code.
+fn currentThread(env: *Environment, allocator: std.mem.Allocator) EvalError!*threads.Thread {
+    if (threads.current()) |t| return t;
+    return (try schedulerOf(env, allocator)).main;
+}
+
+fn threadOf(object: *value.Object) ?*threads.Thread {
+    return @ptrCast(@alignCast(object.native_thread orelse return null));
+}
+
+fn mutexOf(object: *value.Object) ?*threads.Mutex {
+    return @ptrCast(@alignCast(object.native_mutex orelse return null));
+}
+
+fn threadError(env: *Environment, allocator: std.mem.Allocator, message: []const u8) EvalError {
+    return raiseNamed(env, allocator, "ThreadError", message, null);
+}
+
+/// A timeout in seconds (`join(limit)`, `sleep(duration)`); `nil` means
+/// none.
+fn secondsArg(env: *Environment, allocator: std.mem.Allocator, val: Value) EvalError!?f64 {
+    const seconds: f64 = switch (val) {
+        .nil => return null,
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => return error.TypeMismatch,
+    };
+    if (seconds < 0 or std.math.isNan(seconds)) return raiseNamed(env, allocator, "ArgumentError", "time interval must not be negative", null);
+    return seconds;
+}
+
+/// The body of a spawned thread: its block, with a `return` slot of its
+/// own, so `return` in the block ends the thread with that value.
+fn runThread(t: *threads.Thread) void {
+    const allocator = t.scheduler.allocator;
+    const root = t.scheduler.root;
+    var returned: Value = .{ .nil = {} };
+    if (invokeClosureScoped(&t.block, t.args, &returned, allocator, t.writer)) |result| {
+        t.result = result;
+    } else |err| switch (err) {
+        error.ThreadKilled => t.killed = true,
+        error.Return => if (root.pending_return_target == &returned) {
+            root.pending_return_target = null;
+            t.result = returned;
+        } else {
+            t.failure = err;
+        },
+        error.RaisedException => {
+            t.failure = err;
+            t.exception = root.pending_exception;
+        },
+        else => t.failure = err,
+    }
+}
+
+/// After `target` finished: its value, or what it raised, re-raised.
+fn threadOutcome(env: *Environment, target: *threads.Thread) EvalError!Value {
+    if (target.failure) |err| {
+        if (err == error.RaisedException) env.root().pending_exception = target.exception;
+        return @errorCast(err);
+    }
+    return target.result;
+}
+
+/// `Thread#status`: `"run"`, `"sleep"`, `"aborting"`, `false` (finished
+/// normally or killed), or `nil` (ended by an exception).
+fn threadStatus(t: *threads.Thread) Value {
+    if (t.finished) return if (t.failure != null) .{ .nil = {} } else .{ .boolean = false };
+    if (t.kill_requested) return .{ .string = "aborting" };
+    return .{ .string = if (t.blocked) "sleep" else "run" };
+}
+
+/// A `Thread#[]` key: a Symbol or String, by name.
+fn threadKeyArg(val: Value) EvalError![]const u8 {
+    return switch (val) {
+        .symbol, .string => |s| s,
+        else => error.TypeMismatch,
+    };
+}
+
+fn threadKeys(map: *std.StringArrayHashMapUnmanaged(Value), allocator: std.mem.Allocator) EvalError!Value {
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    for (map.keys()) |key| list.append(allocator, .{ .symbol = key }) catch return error.OutOfMemory;
+    return .{ .array = list };
+}
+
+fn threadPut(map: *std.StringArrayHashMapUnmanaged(Value), allocator: std.mem.Allocator, key: []const u8, val: Value) EvalError!void {
+    // `nil` deletes, as in Ruby (`keys` leaves it out).
+    if (val == .nil) {
+        if (map.getIndex(key)) |index| {
+            const owned_key = map.keys()[index];
+            _ = map.orderedRemoveAt(index);
+            allocator.free(owned_key);
+        }
+        return;
+    }
+    const gop = map.getOrPut(allocator, key) catch return error.OutOfMemory;
+    if (!gop.found_existing) gop.key_ptr.* = allocator.dupe(u8, key) catch return error.OutOfMemory;
+    gop.value_ptr.* = val;
+}
+
+/// `Kernel#sleep(duration = nil)`: block the current thread (letting the
+/// others run) for `duration` seconds, or until `Thread#wakeup`/`run` when
+/// none is given; answers the whole seconds slept.
+fn evalSleep(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 0, 1);
+    const seconds = if (args.len == 1) try secondsArg(env, allocator, args[0]) else null;
+    const scheduler = try schedulerOf(env, allocator);
+    const t = try currentThread(env, allocator);
+    const start = threads.monotonicNow();
+    if (scheduler.sleep(t, if (seconds) |s| threads.deadlineAfter(s) else null) == .killed) return error.ThreadKilled;
+    return .{ .integer = @intFromFloat(@round(threads.secondsSince(start))) };
+}
+
+/// Dispatch a class method on `Thread` or `Mutex`; `null` for any other
+/// class or method.
+fn evalThreadClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const m = n.method;
+    if (isBuiltinClass(env, class_obj, "Mutex")) {
+        if (!std.mem.eql(u8, m, "new")) return null;
+        if (n.args.len != 0) return error.ArgumentError;
+        const scheduler = try schedulerOf(env, allocator);
+        const object = try specialObject(env.root(), allocator, "Mutex");
+        object.native_mutex = scheduler.newMutex() catch return error.OutOfMemory;
+        return .{ .object = object };
+    }
+    if (!isBuiltinClass(env, class_obj, "Thread")) return null;
+    if (std.mem.eql(u8, m, "Mutex")) return .{ .class = try getBuiltinClass(env.root(), allocator, "Mutex") };
+    if (std.mem.eql(u8, m, "new") or std.mem.eql(u8, m, "start") or std.mem.eql(u8, m, "fork")) {
+        // `Thread.new(*args) { |*args| ... }`.
+        const b = block orelse return threadError(env, allocator, "must be called with a block");
+        const args = try evalArguments(n.args, env, allocator, writer);
+        errdefer allocator.free(args);
+        const scheduler = try schedulerOf(env, allocator);
+        const object = try specialObject(env.root(), allocator, "Thread");
+        const t = allocator.create(threads.Thread) catch return error.OutOfMemory;
+        errdefer allocator.destroy(t);
+        t.* = .{ .scheduler = scheduler, .object = object, .block = b.*, .args = args, .writer = writer };
+        object.native_thread = t;
+        scheduler.spawn(t, runThread) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SpawnFailed => return threadError(env, allocator, "can't create Thread: Resource temporarily unavailable"),
+        };
+        // The new OS thread waits for the GIL while this one is running;
+        // mark its captured frames before either thread can release them.
+        @as(*Environment, @ptrCast(@alignCast(b.env))).markEscaped();
+        return .{ .object = object };
+    }
+    if (n.args.len != 0) return error.ArgumentError;
+    if (std.mem.eql(u8, m, "current")) return .{ .object = (try currentThread(env, allocator)).object };
+    if (std.mem.eql(u8, m, "main")) return .{ .object = (try schedulerOf(env, allocator)).main.object };
+    if (std.mem.eql(u8, m, "list")) {
+        const scheduler = try schedulerOf(env, allocator);
+        const list = array.create(allocator) catch return error.OutOfMemory;
+        for (scheduler.threads.items) |t| {
+            if (t.alive()) list.append(allocator, .{ .object = t.object }) catch return error.OutOfMemory;
+        }
+        return .{ .array = list };
+    }
+    if (std.mem.eql(u8, m, "pass")) {
+        const scheduler = try schedulerOf(env, allocator);
+        scheduler.pass(try currentThread(env, allocator));
+        return .{ .nil = {} };
+    }
+    if (std.mem.eql(u8, m, "exit")) {
+        // `Thread.exit` kills the current thread.
+        const t = try currentThread(env, allocator);
+        t.kill_requested = true;
+        t.dying = true;
+        return error.ThreadKilled;
+    }
+    return null;
+}
+
+const ThreadMethod = enum {
+    join,
+    value,
+    kill,
+    terminate,
+    exit,
+    @"alive?",
+    status,
+    @"stop?",
+    name,
+    @"name=",
+    @"[]",
+    @"[]=",
+    @"key?",
+    keys,
+    thread_variable_get,
+    thread_variable_set,
+    @"thread_variable?",
+    thread_variables,
+    wakeup,
+    run,
+    inspect,
+    to_s,
+};
+
+const MutexMethod = enum { lock, unlock, try_lock, @"locked?", @"owned?", synchronize };
+
+/// Dispatch a method call on a `Thread` or `Mutex`; `null` when `object`
+/// isn't one or `n.method` isn't one of its methods.
+fn evalThreadObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (mutexOf(object)) |mutex| {
+        const method = std.meta.stringToEnum(MutexMethod, n.method) orelse return null;
+        if (n.args.len != 0) return error.ArgumentError;
+        return try mutexCall(object, mutex, method, block, env, allocator, writer);
+    }
+    const target = threadOf(object) orelse return null;
+    const method = std.meta.stringToEnum(ThreadMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const scheduler = target.scheduler;
+    const self = try currentThread(env, allocator);
+    switch (method) {
+        .join, .value => {
+            try expectArity(args, 0, if (method == .join) 1 else 0);
+            if (target == self) return threadError(env, allocator, "Target thread must not be current thread");
+            if (target == scheduler.main) return threadError(env, allocator, "Target thread must not be main thread");
+            const limit = if (args.len == 1) try secondsArg(env, allocator, args[0]) else null;
+            switch (scheduler.join(self, target, if (limit) |s| threads.deadlineAfter(s) else null)) {
+                .ready => {},
+                .timed_out => return .{ .nil = {} },
+                .killed => return error.ThreadKilled,
+            }
+            const result = try threadOutcome(env, target);
+            return if (method == .value) result else .{ .object = object };
+        },
+        .kill, .terminate, .exit => {
+            try expectArity(args, 0, 0);
+            if (target == self) {
+                target.kill_requested = true;
+                target.dying = true;
+                return error.ThreadKilled;
+            }
+            scheduler.kill(target);
+            return .{ .object = object };
+        },
+        .@"alive?" => return .{ .boolean = target.alive() },
+        .status => return threadStatus(target),
+        .@"stop?" => return .{ .boolean = target.finished or target.blocked },
+        .name => return target.name,
+        .@"name=" => {
+            try expectArity(args, 1, 1);
+            if (args[0] != .nil and args[0] != .string) return error.TypeMismatch;
+            target.name = args[0];
+            return args[0];
+        },
+        .@"[]", .thread_variable_get => {
+            try expectArity(args, 1, 1);
+            const map = if (method == .@"[]") &target.locals else &target.variables;
+            return map.get(try threadKeyArg(args[0])) orelse .{ .nil = {} };
+        },
+        .@"[]=", .thread_variable_set => {
+            try expectArity(args, 2, 2);
+            const map = if (method == .@"[]=") &target.locals else &target.variables;
+            try threadPut(map, allocator, try threadKeyArg(args[0]), args[1]);
+            return args[1];
+        },
+        .@"key?", .@"thread_variable?" => {
+            try expectArity(args, 1, 1);
+            const map = if (method == .@"key?") &target.locals else &target.variables;
+            return .{ .boolean = map.contains(try threadKeyArg(args[0])) };
+        },
+        .keys => return try threadKeys(&target.locals, allocator),
+        .thread_variables => return try threadKeys(&target.variables, allocator),
+        .wakeup, .run => {
+            if (target.finished) return threadError(env, allocator, "killed thread");
+            scheduler.wakeup(target);
+            if (method == .run) scheduler.pass(self);
+            return .{ .object = object };
+        },
+        .inspect, .to_s => {
+            const status = threadStatus(target);
+            const label = switch (status) {
+                .string => |s| s,
+                else => "dead",
+            };
+            const text = if (target.name == .string)
+                std.fmt.allocPrint(allocator, "#<Thread:0x{x}@{s} {s}>", .{ @intFromPtr(target), target.name.string, label })
+            else
+                std.fmt.allocPrint(allocator, "#<Thread:0x{x} {s}>", .{ @intFromPtr(target), label });
+            return .{ .string = text catch return error.OutOfMemory };
+        },
+    }
+}
+
+fn mutexCall(object: *value.Object, mutex: *threads.Mutex, method: MutexMethod, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const scheduler = try schedulerOf(env, allocator);
+    const self = try currentThread(env, allocator);
+    switch (method) {
+        .lock => {
+            try mutexLock(scheduler, self, mutex, env, allocator);
+            return .{ .object = object };
+        },
+        .unlock => {
+            try mutexUnlock(scheduler, self, mutex, env, allocator);
+            return .{ .object = object };
+        },
+        .try_lock => return .{ .boolean = scheduler.ownerOf(mutex) != self and scheduler.tryLockMutex(self, mutex) },
+        .@"locked?" => return .{ .boolean = scheduler.ownerOf(mutex) != null },
+        .@"owned?" => return .{ .boolean = scheduler.ownerOf(mutex) == self },
+        .synchronize => {
+            // `mutex.synchronize { ... }`: the block's value, with the lock
+            // released however the block ends.
+            const b = block orelse return threadError(env, allocator, "must be called with a block");
+            try mutexLock(scheduler, self, mutex, env, allocator);
+            const result = invokeClosureValues(b, &.{}, allocator, writer) catch |err| {
+                if (scheduler.ownerOf(mutex) == self) scheduler.unlockMutex(self, mutex);
+                return err;
+            };
+            if (scheduler.ownerOf(mutex) == self) scheduler.unlockMutex(self, mutex);
+            return result;
+        },
+    }
+}
+
+fn mutexLock(scheduler: *threads.Scheduler, self: *threads.Thread, mutex: *threads.Mutex, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if (scheduler.ownerOf(mutex) == self) return threadError(env, allocator, "deadlock; recursive locking");
+    scheduler.lockMutex(self, mutex) catch |err| return err;
+}
+
+fn mutexUnlock(scheduler: *threads.Scheduler, self: *threads.Thread, mutex: *threads.Mutex, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const owner = scheduler.ownerOf(mutex) orelse return threadError(env, allocator, "Attempt to unlock a mutex which is not locked");
+    if (owner != self) return threadError(env, allocator, "Attempt to unlock a mutex which is locked by another thread/fiber");
+    scheduler.unlockMutex(self, mutex);
 }
 
 //------------------------------------------------------------------------------
@@ -8893,7 +9261,7 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "Date");
     } else if (std.mem.eql(u8, name, "Date::Error")) {
         c.superclass = try getBuiltinClass(root, allocator, "ArgumentError");
-    } else if (std.mem.eql(u8, name, "JSON::JSONError")) {
+    } else if (std.mem.eql(u8, name, "JSON::JSONError") or std.mem.eql(u8, name, "ThreadError")) {
         c.superclass = try getBuiltinClass(root, allocator, "StandardError");
     } else if (std.mem.eql(u8, name, "JSON::ParserError") or std.mem.eql(u8, name, "JSON::GeneratorError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
@@ -8919,15 +9287,15 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
 /// real constant lookup finds nothing.
 fn isBuiltinClassName(name: []const u8) bool {
     const names: []const []const u8 = &.{
-        "Object",        "Numeric",   "Integer",     "Float",       "String",   "Symbol",    "Boolean",
-        "NilClass",      "Array",     "Hash",        "Class",       "Module",   "Proc",      "Builtin",
-        "Random",        "Complex",   "Rational",    "IO",          "File",     "Dir",       "FileTest",
-        "FileUtils",     "Pathname",  "Tempfile",    "BasicSocket", "IPSocket", "TCPSocket", "TCPServer",
-        "UDPSocket",     "Socket",    "SocketError", "URI",         "Net",      "Time",      "Date",
-        "DateTime",      "Process",   "Signal",      "Enumerator",  "Heap",     "MinHeap",   "MaxHeap",
-        "PriorityQueue", "SortedSet", "SortedMap",   "LRUCache",    "Trie",     "JSON",      "YAML",
-        "CSV",           "INI",       "Regexp",      "MatchData",   "Marshal",  "DBM",       "SDBM",
-        "PStore",        "SQLite3",   "Redis",
+        "Object",        "Numeric",   "Integer",     "Float",       "String",   "Symbol",      "Boolean",
+        "NilClass",      "Array",     "Hash",        "Class",       "Module",   "Proc",        "Builtin",
+        "Random",        "Complex",   "Rational",    "IO",          "File",     "Dir",         "FileTest",
+        "FileUtils",     "Pathname",  "Tempfile",    "BasicSocket", "IPSocket", "TCPSocket",   "TCPServer",
+        "UDPSocket",     "Socket",    "SocketError", "URI",         "Net",      "Time",        "Date",
+        "DateTime",      "Process",   "Signal",      "Enumerator",  "Heap",     "MinHeap",     "MaxHeap",
+        "PriorityQueue", "SortedSet", "SortedMap",   "LRUCache",    "Trie",     "JSON",        "YAML",
+        "CSV",           "INI",       "Regexp",      "MatchData",   "Marshal",  "DBM",         "SDBM",
+        "PStore",        "SQLite3",   "Redis",       "Thread",      "Mutex",    "ThreadError",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -10897,7 +11265,14 @@ fn evalIntegerCall(receiver: Value, n: *ast.CallNode, block: ?*value.Closure, en
         },
         .times => {
             if (n.args.len != 0) return error.ArgumentError;
-            const b = block orelse return error.NoBlockGiven;
+            const b = block orelse {
+                // Without a block, `n.times` enumerates `0...n`; there is no
+                // general Enumerator, so hand back the Array it would yield.
+                const list = array.create(allocator) catch return error.OutOfMemory;
+                var i: i64 = 0;
+                while (i < v) : (i += 1) list.append(allocator, .{ .integer = i }) catch return error.OutOfMemory;
+                return .{ .array = list };
+            };
             var i: i64 = 0;
             while (i < v) : (i += 1) _ = try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer);
             return .{ .integer = v };
@@ -11366,8 +11741,8 @@ fn evalArguments(arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Al
 fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?*value.Closure, self_value: ?Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     if (args.len > func.params.len) return error.ArgumentError;
 
-    var call_env = Environment.init(allocator, env.root());
-    defer call_env.deinit();
+    const call_env = Environment.create(allocator, env.root()) catch return error.OutOfMemory;
+    defer call_env.release();
 
     var return_value: Value = .{ .nil = {} };
     call_env.return_slot = &return_value;
@@ -11380,14 +11755,14 @@ fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?
         if (i < args.len) {
             call_env.set(param.name, args[i]) catch return error.OutOfMemory;
         } else if (param.default_value) |default| {
-            const val = try eval(default, &call_env, allocator, writer);
+            const val = try eval(default, call_env, allocator, writer);
             call_env.set(param.name, val) catch return error.OutOfMemory;
         } else {
             return error.ArgumentError;
         }
     }
 
-    if (eval(func.body, &call_env, allocator, writer)) |v| {
+    if (eval(func.body, call_env, allocator, writer)) |v| {
         return v;
     } else |err| {
         if (err == error.Return) {
@@ -11418,22 +11793,30 @@ fn invokeClosure(closure: *value.Closure, arg_nodes: []ast.Node, env: *Environme
 /// lexical environment, making it a true closure over the locals visible
 /// where the block literal was written.
 fn invokeClosureValues(closure: *value.Closure, args: []const Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    return invokeClosureScoped(closure, args, null, allocator, writer);
+}
+
+/// `invokeClosureValues`, with `return_slot` (if any) receiving a `return`
+/// from the block instead of the enclosing method's.
+fn invokeClosureScoped(closure: *value.Closure, args: []const Value, return_slot: ?*Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const captured_env: *Environment = @ptrCast(@alignCast(closure.env));
-    var block_env = Environment.init(allocator, captured_env);
-    defer block_env.deinit();
+    const block_env = Environment.create(allocator, captured_env) catch return error.OutOfMemory;
+    defer block_env.release();
+    block_env.is_block = true;
+    block_env.return_slot = return_slot;
 
     for (closure.params, 0..) |param, i| {
         if (i < args.len) {
             block_env.set(param.name, args[i]) catch return error.OutOfMemory;
         } else if (param.default_value) |default| {
-            const val = try eval(default, &block_env, allocator, writer);
+            const val = try eval(default, block_env, allocator, writer);
             block_env.set(param.name, val) catch return error.OutOfMemory;
         } else {
             block_env.set(param.name, .{ .nil = {} }) catch return error.OutOfMemory;
         }
     }
 
-    return eval(closure.body, &block_env, allocator, writer);
+    return eval(closure.body, block_env, allocator, writer);
 }
 
 fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) !void {

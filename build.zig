@@ -259,6 +259,14 @@ pub fn build(b: *std.Build) void {
     // A run step that will run the test executable.
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
+    // Fast, focused regression run for the interpreter's concurrency APIs.
+    const thread_tests = b.addTest(.{
+        .root_module = mod,
+        .filters = &.{ "e2e: Thread", "e2e: thread", "e2e: Mutex", "e2e: mutex", "e2e: compound assignment" },
+    });
+    const test_thread_step = b.step("test-thread", "Run Thread and Mutex integration tests");
+    test_thread_step.dependOn(&b.addRunArtifact(thread_tests).step);
+
     // Exposes the compiled `fola` executable's path to its own tests (as
     // `@import("build_options").fola_exe_path`) so they can spawn it as a
     // subprocess — e.g. to check `Kernel#exit`/`abort`'s real process exit

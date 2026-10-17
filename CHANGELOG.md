@@ -327,8 +327,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `select`, `dbsize`, `flushdb`, and a raw `call`
   - `Redis::CannotConnectError`, `Redis::ConnectionError`,
     `Redis::CommandError`, and `Redis::ProtocolError`, nested as in redis-rb
+- `Thread` and `Mutex`, running each thread on its own OS thread under a
+  global interpreter lock (see `docs/concurrency.md` and `src/vm/thread.zig`)
+  - `Thread.new`/`start`/`fork(*args) { ... }`, `Thread.current`,
+    `Thread.main`, `Thread.list`, `Thread.pass`, `Thread.exit`, and
+    `Thread::Mutex`
+  - `Thread#join(limit = nil)`, `value` (both re-raise the thread's
+    exception), `kill`/`terminate`/`exit`, `alive?`, `status`, `stop?`,
+    `wakeup`, `run`, `name`/`name=`, and `inspect`
+  - Thread-local storage: `Thread#[]`, `[]=`, `key?`, `keys`, and
+    `thread_variable_get`/`thread_variable_set`/`thread_variable?`/
+    `thread_variables`
+  - `Mutex#lock`, `unlock`, `try_lock`, `locked?`, `owned?`, and
+    `synchronize`, raising `ThreadError` for recursive locking and bad
+    unlocks; a thread that dies holding a mutex releases it
+  - Scheduling: a busy thread hands the GIL on after a fixed quantum of
+    evaluated nodes, and `join`, `sleep`, and a contended `Mutex#lock` run
+    without it; threads still running when the program ends are killed
+- `Kernel#sleep(duration = nil)`
+- Compound assignment to locals and instance variables (`x += 1`,
+  `@n *= 2`, ...)
+- `&:name` block arguments (`threads.each(&:join)`)
+- `Integer#times` without a block returns the Array `[0, ..., n - 1]`
 
 ### Changed
+- Assigning to a local inside a block updates the variable of that name in
+  the scopes the block closes over, as in Ruby, rather than creating a
+  block-local one
+- Block, method, and class-body scopes are heap-allocated, so a thread's
+  block can outlive the frame it was created in
 - `Array#==` and `Hash#==` compare contents (element by element, and
   key/value pairs in any order) rather than identity, as in Ruby, and so
   do `include?`, `index`, and the other methods built on `==`
