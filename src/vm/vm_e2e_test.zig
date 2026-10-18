@@ -21,6 +21,80 @@ const env_mod = @import("env.zig");
 const Value = value.Value;
 const VM = vm_mod.VM;
 
+test "caller and caller_locations expose source call sites" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalker(arena.allocator(),
+        \\def inner
+        \\  [caller, caller(1, 1), caller_locations(0, 1)[0].lineno, caller_locations(0, 1)[0].label]
+        \\end
+        \\def outer
+        \\  inner
+        \\end
+        \\outer
+    );
+    const parts = result.value.array.items;
+    try testing.expectEqualStrings("(eval):5:in `inner'", parts[0].array.items[0].string);
+    try testing.expectEqualStrings("(eval):7:in `outer'", parts[0].array.items[1].string);
+    try testing.expectEqualStrings("(eval):7:in `outer'", parts[1].array.items[0].string);
+    try testing.expectEqual(@as(i64, 5), parts[2].integer);
+    try testing.expectEqualStrings("inner", parts[3].string);
+}
+
+test "raised exception retains file and line backtrace after unwinding" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tree = ast.Ast.init(arena.allocator());
+    defer tree.deinit();
+    const source: [:0]const u8 = "def crash\n raise 'boom'\nend\ncrash\n";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(arena.allocator(), &tree, source);
+    defer trans.deinit();
+    const node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    var out: std.Io.Writer.Allocating = .init(arena.allocator());
+    defer out.deinit();
+    var env = env_mod.Environment.init(arena.allocator(), null);
+    defer env.deinit();
+    env.script_path = "sample.rb";
+    try testing.expectError(error.RaisedException, eval_mod.eval(node, &env, arena.allocator(), &out.writer));
+    const trace = env.pending_exception.object.ivars.get("@backtrace").?.array.items;
+    try testing.expectEqualStrings("sample.rb:2:in `raise'", trace[0].string);
+    try testing.expectEqualStrings("sample.rb:4:in `crash'", trace[1].string);
+}
+
+test "debugger and binding.irb invoke the installed breakpoint hook" {
+    const Hook = struct {
+        var hits: usize = 0;
+        fn pause(binding: *value.BindingObject, writer: *std.Io.Writer) void {
+            _ = binding;
+            _ = writer;
+            hits += 1;
+        }
+    };
+    Hook.hits = 0;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tree = ast.Ast.init(arena.allocator());
+    defer tree.deinit();
+    const source: [:0]const u8 = "x = 4\ndebugger\nbinding.irb\nx\n";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(arena.allocator(), &tree, source);
+    defer trans.deinit();
+    const node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    var out: std.Io.Writer.Allocating = .init(arena.allocator());
+    defer out.deinit();
+    var env = env_mod.Environment.init(arena.allocator(), null);
+    defer env.deinit();
+    env.debugger_hook = Hook.pause;
+    const result = try eval_mod.eval(node, &env, arena.allocator(), &out.writer);
+    try testing.expectEqual(@as(i64, 4), result.integer);
+    try testing.expectEqual(@as(usize, 2), Hook.hits);
+}
+
 test "begin rescue ensure matches exception class and binds exception" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

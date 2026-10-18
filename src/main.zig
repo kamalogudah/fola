@@ -131,6 +131,8 @@ pub fn main(init: std.process.Init) !void {
         env.argv = args[file_index + 1 ..];
         env.lib_paths = lib_paths.items;
         env.script_path = file_path;
+        env.active_path = file_path;
+        env.debugger_hook = eval_mod.debuggerRepl;
         env.data_offset = loader.dataOffsetOf(source, root);
         loader.install(&env);
 
@@ -150,11 +152,19 @@ pub fn main(init: std.process.Init) !void {
                         else => "unhandled exception",
                     };
                     try stderr.print("{s}: {s}\n", .{ file_path, message });
+                    if (env.pending_exception == .object) {
+                        if (env.pending_exception.object.ivars.get("@backtrace")) |trace| {
+                            if (trace == .array) for (trace.array.items) |entry| {
+                                if (entry == .string) try stderr.print("\tfrom {s}\n", .{entry.string});
+                            };
+                        }
+                    }
                 },
                 error.Thrown => try stderr.print("{s}: uncaught throw\n", .{file_path}),
                 else => try stderr.print("{s}: {s}\n", .{ file_path, evalErrorMessage(err) }),
             }
             try stderr.flush();
+            if (err == error.RaisedException) std.process.exit(1);
             return err;
         }
         eval_mod.runExitTrap(&env, gpa, stdout) catch |err| {

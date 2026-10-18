@@ -2243,24 +2243,18 @@ test "e2e: symbol literals, equality, and hash keys" {
 // Kernel module (issue #101): p/pp, sprintf/format, raise/fail, exit/abort,
 // rand/srand, warn, catch/throw. Available in any scope without explicit
 // import, matching `puts`/`print`'s existing bare-call dispatch in
-// `evalCall`. `loop`, `open`, `sleep`, `eval`, and `caller` are tracked
+// `evalCall`. `loop`, `open`, `sleep`, and `eval` are tracked
 // separately (issue #198) — they need infrastructure this evaluator doesn't
 // have yet, split across follow-up tickets by shared dependency:
 //   A. `loop`, plus a `break`/`next` control-flow protocol (also needed by
 //      `while`, which has no way to exit early today).
 //   B. `open` (file I/O) and `sleep` (thread sleep) — no shared infra with
 //      each other beyond needing `std.fs`/`std.Thread` wrappers.
-//   C. `caller` — needs a real call-frame stack (`Environment` currently
-//      tracks only one `current_function`/`current_args`, overwritten per
-//      call, not a stack).
+// `caller` and `caller_locations` now use the evaluator's source call frames.
 // `binding` (and `Binding#local_variables`/`#receiver`) shipped in a later
 // session — see the "Class introspection & meta-objects" test block below.
-// `Binding#eval` and `Kernel#eval` remain deferred together: both need the
-// evaluator to re-run the Prism parse/translate/eval pipeline against a
-// *live* `Environment` (the existing test-only `evalPrinted` helper always
-// builds a fresh, parentless one instead) — once that infra exists,
-// `Kernel#eval(code)` and `binding.eval(code)` are the same mechanism
-// against different starting environments.
+// `Binding#eval` now parses and runs code in its captured scope. General
+// `Kernel#eval` still needs a live-scope path rather than a Binding snapshot.
 // `exit`/`abort` call `std.process.exit` directly, so they're covered by a
 // subprocess test in `main.zig` instead of the in-process tests below.
 //------------------------------------------------------------------------------
@@ -3209,6 +3203,20 @@ test "e2e: binding captures locals and self at the point it's called" {
         "true\ntrue\ntrue\nfalse\ntrue\n",
         try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
     );
+}
+
+test "e2e: binding eval reads captured locals" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("42\n", try evalPrinted(gpa, runtime_arena.allocator(),
+        \\def sample
+        \\  x = 40
+        \\  binding.eval("x + 2")
+        \\end
+        \\puts sample
+    , &buf));
 }
 
 //------------------------------------------------------------------------------

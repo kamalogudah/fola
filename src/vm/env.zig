@@ -31,6 +31,15 @@ pub const ParseResult = union(enum) {
 /// embedder, since the evaluator sits below the parser in the build graph.
 pub const SourceParser = *const fn (allocator: std.mem.Allocator, path: []const u8, source: []const u8) error{OutOfMemory}!ParseResult;
 
+/// A live source call. The evaluator links these on the host stack and removes
+/// them as calls return; only copied location data may escape into Ruby values.
+pub const CallFrame = struct {
+    previous: ?*const CallFrame,
+    path: []const u8,
+    line: u32,
+    label: []const u8,
+};
+
 pub const Environment = struct {
     allocator: std.mem.Allocator,
     parent: ?*Environment,
@@ -148,6 +157,11 @@ pub const Environment = struct {
     loaded_features: ?*value.Array = null,
     /// The main script's path (`$0`). Set by the embedder on the root scope.
     script_path: ?[]const u8 = null,
+    /// Current source path while evaluating a loaded file or the main script.
+    active_path: ?[]const u8 = null,
+    call_frame: ?*const CallFrame = null,
+    /// An embedder may pause execution at `binding.irb` or `debugger`.
+    debugger_hook: ?*const fn (binding: *value.BindingObject, writer: *std.Io.Writer) void = null,
     /// Byte offset of the text after the main script's `__END__` line, which
     /// `DATA` reads from. Set by the embedder; `null` leaves `DATA` undefined.
     data_offset: ?usize = null,
@@ -186,7 +200,12 @@ pub const Environment = struct {
     /// End a frame made by `create()`: frees the scope, or leaves it to the
     /// allocator if it has escaped.
     pub fn release(self: *Environment) void {
-        if (self.escaped) return;
+        if (self.escaped) {
+            // An escaped lexical scope may outlive the call sites that were
+            // active when it was captured.
+            self.call_frame = null;
+            return;
+        }
         const allocator = self.allocator;
         self.deinit();
         allocator.destroy(self);

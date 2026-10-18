@@ -88,6 +88,16 @@ zig build run -- parse hello.fola
 # => Integer(42)
 ```
 
+### Debug a running script
+
+Run a script with `zig build run -- run hello.fola`. Add `debugger` or
+`binding.irb` at a point where execution should pause. The `(fola)` prompt
+evaluates one expression at a time in a snapshot of the current locals;
+`continue` or `exit` resumes the script. `binding.eval("expression")` can
+evaluate a string without opening the prompt. `caller` returns readable call
+sites, and `caller_locations` returns objects with `path`, `lineno`, `label`,
+and `to_s` methods. Uncaught exceptions print those call sites to stderr.
+
 Or run the first parse test directly (it lives in `src/compiler/prism.zig`,
 reusing the `libprism.a` produced by `zig build`):
 

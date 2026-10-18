@@ -617,6 +617,15 @@ fn evalSuper(n: *ast.SuperNode, env: *Environment, allocator: std.mem.Allocator,
 }
 
 fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const previous = env.call_frame;
+    const frame = @import("env.zig").CallFrame{
+        .previous = previous,
+        .path = env.active_path orelse env.root().active_path orelse env.root().script_path orelse "(eval)",
+        .line = n.loc.line,
+        .label = n.method,
+    };
+    env.call_frame = &frame;
+    defer env.call_frame = previous;
     // Explicit receiver (e.g. `Point.new`, `p.distance(q)`).
     if (n.receiver) |receiver_node| {
         // The builtin `Math` module (e.g. `Math.sqrt(...)`) is dispatched
@@ -625,7 +634,14 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
         if (receiver_node == .constant_read and std.mem.eql(u8, receiver_node.constant_read.name, "Math")) {
             return evalMathModuleCall(n, env, allocator, writer);
         }
-        const receiver = try eval(receiver_node, env, allocator, writer);
+        // The outer method has not started while its receiver is evaluated.
+        // A nested `caller_locations` must see the enclosing call, not this
+        // still-pending send (e.g. `caller_locations[0].lineno`).
+        const receiver = blk: {
+            env.call_frame = previous;
+            defer env.call_frame = &frame;
+            break :blk try eval(receiver_node, env, allocator, writer);
+        };
         return evalReceiverCall(receiver, n, env, allocator, writer);
     }
 
@@ -644,8 +660,6 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
         return .{ .nil = {} };
     }
 
-    if (try evalKernelBuiltin(n, env, allocator, writer)) |result| return result;
-
     // A user-defined top-level function registered with `def name ... end`.
     if (env.getFunction(n.method)) |func| {
         var closure: value.Closure = undefined;
@@ -655,6 +669,14 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
             block = &closure;
         }
         return invokeFunction(func, n.args, block, null, env, allocator, writer);
+    }
+
+    if (try evalKernelBuiltin(n, env, allocator, writer)) |result| return result;
+
+    // Prism parses a bare name in a separately parsed `Binding#eval` line as
+    // a call. Resolve captured locals when no method matched.
+    if (n.args.len == 0 and n.block == null) {
+        if (env.vars.get(n.method)) |local| return local;
     }
 
     // Implicit receiver inside a method body: dispatch on `self`.
@@ -685,6 +707,14 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
     if (std.mem.eql(u8, m, "catch")) return try evalCatch(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "throw")) return try evalThrow(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "binding")) return try evalKernelBinding(env, allocator);
+    if (std.mem.eql(u8, m, "caller")) return try evalCaller(n, env, allocator, writer, false);
+    if (std.mem.eql(u8, m, "caller_locations")) return try evalCaller(n, env, allocator, writer, true);
+    if (std.mem.eql(u8, m, "debugger") or std.mem.eql(u8, m, "breakpoint")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        const captured = try evalKernelBinding(env, allocator);
+        if (env.root().debugger_hook) |hook| hook(captured.binding, writer);
+        return captured;
+    }
     if (std.mem.eql(u8, m, "require")) return try evalRequire(n, env, allocator, writer);
     // A method named `load` is common, so a user-defined one wins.
     if (std.mem.eql(u8, m, "load") and !definesMethod(env, m)) return try evalLoad(n, env, allocator, writer);
@@ -709,6 +739,52 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
         return try pathnameFromArgs(args, env, allocator);
     }
     return null;
+}
+
+fn formatFrame(allocator: std.mem.Allocator, frame: *const env_mod.CallFrame) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "{s}:{d}:in `{s}'", .{ frame.path, frame.line, frame.label });
+}
+
+/// Both backtrace APIs share the same live call sites. The first frame is the
+/// builtin itself, so the default offset of zero starts at its caller.
+fn evalCaller(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, locations: bool) EvalError!Value {
+    if (n.args.len > 2) return error.ArgumentError;
+    var skip: usize = 0;
+    var limit: usize = std.math.maxInt(usize);
+    if (n.args.len >= 1) {
+        const v = try eval(n.args[0], env, allocator, writer);
+        if (v != .integer or v.integer < 0) return error.ArgumentError;
+        skip = @intCast(v.integer);
+    }
+    if (n.args.len == 2) {
+        const v = try eval(n.args[1], env, allocator, writer);
+        if (v != .integer or v.integer < 0) return error.ArgumentError;
+        limit = @intCast(v.integer);
+    }
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    var frame = if (env.call_frame) |current| current.previous else null;
+    while (frame) |site| : (frame = site.previous) {
+        if (skip > 0) {
+            skip -= 1;
+            continue;
+        }
+        if (list.items.len >= limit) break;
+        const formatted = formatFrame(allocator, site) catch return error.OutOfMemory;
+        if (!locations) {
+            list.append(allocator, .{ .string = formatted }) catch return error.OutOfMemory;
+            continue;
+        }
+        const cls = try getBuiltinClass(env.root(), allocator, "Thread::Backtrace::Location");
+        const obj = allocator.create(value.Object) catch return error.OutOfMemory;
+        obj.* = .{ .class = cls, .ivars = .empty };
+        env.root().objects.append(allocator, obj) catch return error.OutOfMemory;
+        obj.ivars.put(allocator, "@path", .{ .string = site.path }) catch return error.OutOfMemory;
+        obj.ivars.put(allocator, "@lineno", .{ .integer = site.line }) catch return error.OutOfMemory;
+        obj.ivars.put(allocator, "@label", .{ .string = site.label }) catch return error.OutOfMemory;
+        obj.ivars.put(allocator, "@to_s", .{ .string = formatted }) catch return error.OutOfMemory;
+        list.append(allocator, .{ .object = obj }) catch return error.OutOfMemory;
+    }
+    return .{ .array = list };
 }
 
 /// `Kernel#p`/`Kernel#pp`: like `puts`, but each argument is written in
@@ -809,7 +885,11 @@ fn buildException(env: *Environment, allocator: std.mem.Allocator, class_obj: ?*
     root.objects.append(allocator, obj) catch return error.OutOfMemory;
     obj.ivars.put(allocator, "@message", .{ .string = message }) catch return error.OutOfMemory;
     const trace = array.create(allocator) catch return error.OutOfMemory;
-    trace.append(allocator, .{ .string = root.script_path orelse "(eval)" }) catch return error.OutOfMemory;
+    var frame = env.call_frame;
+    while (frame) |site| : (frame = site.previous) {
+        trace.append(allocator, .{ .string = formatFrame(allocator, site) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+    }
+    if (trace.items.len == 0) trace.append(allocator, .{ .string = root.active_path orelse root.script_path orelse "(eval)" }) catch return error.OutOfMemory;
     obj.ivars.put(allocator, "@backtrace", .{ .array = trace }) catch return error.OutOfMemory;
     return .{ .object = obj };
 }
@@ -7559,6 +7639,10 @@ fn loadSourceFile(env: *Environment, allocator: std.mem.Allocator, writer: *std.
         return error.OutOfMemory;
     };
 
+    const saved_path = root.active_path;
+    root.active_path = path;
+    defer root.active_path = saved_path;
+
     const saved_vars = root.vars;
     root.vars = .empty;
     defer {
@@ -7755,7 +7839,7 @@ fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, alloca
             }
             return err;
         },
-        .binding => |b| return evalBindingCall(b, n, allocator) catch |err| {
+        .binding => |b| return evalBindingCall(b, n, env, allocator, writer) catch |err| {
             if (err == error.UnknownMethod) {
                 if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
             }
@@ -9618,6 +9702,11 @@ fn isObjectMethodName(name: []const u8) bool {
 /// `error.UnknownMethod`.
 fn evalObjectBuiltin(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const m = n.method;
+    if (receiver == .object and std.mem.eql(u8, receiver.object.class.name, "Thread::Backtrace::Location")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        const key: ?[]const u8 = if (std.mem.eql(u8, m, "path") or std.mem.eql(u8, m, "absolute_path")) "@path" else if (std.mem.eql(u8, m, "lineno")) "@lineno" else if (std.mem.eql(u8, m, "label") or std.mem.eql(u8, m, "base_label")) "@label" else if (std.mem.eql(u8, m, "to_s")) "@to_s" else null;
+        if (key) |k| return receiver.object.ivars.get(k);
+    }
     if (receiver == .object and classInherits(receiver.object.class, try getBuiltinClass(env.root(), allocator, "Exception"))) {
         if (std.mem.eql(u8, m, "message") or std.mem.eql(u8, m, "to_s")) {
             if (n.args.len != 0) return error.ArgumentError;
@@ -9722,10 +9811,14 @@ fn evalMethodObjectCall(m: *value.MethodObject, n: *ast.CallNode, block: ?*value
 /// (mutations to locals after the snapshot aren't reflected back).
 fn evalKernelBinding(env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
     const snapshot = allocator.create(Environment) catch return error.OutOfMemory;
-    snapshot.* = Environment.init(allocator, null);
+    snapshot.* = Environment.init(allocator, env.root());
     var it = env.vars.iterator();
     while (it.next()) |entry| snapshot.set(entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
     snapshot.current_self = env.findSelf();
+    snapshot.source_parser = env.root().source_parser;
+    snapshot.script_path = env.root().script_path;
+    snapshot.active_path = env.root().active_path;
+    snapshot.debugger_hook = env.root().debugger_hook;
 
     const b = allocator.create(value.BindingObject) catch return error.OutOfMemory;
     b.* = .{ .env = @ptrCast(snapshot) };
@@ -9740,7 +9833,7 @@ fn evalKernelBinding(env: *Environment, allocator: std.mem.Allocator) EvalError!
 /// `receiver` (`self` at the point `binding` was called). Returns
 /// `error.UnknownMethod` for anything else, falling back to
 /// `evalObjectBuiltin`.
-fn evalBindingCall(b: *value.BindingObject, n: *ast.CallNode, allocator: std.mem.Allocator) EvalError!Value {
+fn evalBindingCall(b: *value.BindingObject, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const captured: *Environment = @ptrCast(@alignCast(b.env));
     if (std.mem.eql(u8, n.method, "local_variables")) {
         const list = array.create(allocator) catch return error.OutOfMemory;
@@ -9749,7 +9842,59 @@ fn evalBindingCall(b: *value.BindingObject, n: *ast.CallNode, allocator: std.mem
         return .{ .array = list };
     }
     if (std.mem.eql(u8, n.method, "receiver")) return captured.findSelf() orelse .{ .nil = {} };
+    if (std.mem.eql(u8, n.method, "eval")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const source = try eval(n.args[0], env, allocator, writer);
+        if (source != .string) return error.TypeMismatch;
+        return evalBindingSource(b, source.string, allocator, writer);
+    }
+    if (std.mem.eql(u8, n.method, "irb")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        if (captured.debugger_hook) |hook| hook(b, writer);
+        return .{ .binding = b };
+    }
     return error.UnknownMethod;
+}
+
+/// Evaluate a line in a captured scope; embedders can use this to build a
+/// debugger UI without importing the parser into the evaluator's module.
+pub fn evalBindingSource(b: *value.BindingObject, source: []const u8, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const captured: *Environment = @ptrCast(@alignCast(b.env));
+    const parser = captured.root().source_parser orelse return error.UnsupportedNode;
+    const parsed = switch (parser(allocator, "(irb)", source) catch return error.OutOfMemory) {
+        .parsed => |unit| unit,
+        .syntax_error => |message| return raiseNamed(captured, allocator, "SyntaxError", message, null),
+    };
+    captured.parsed_sources.append(allocator, parsed) catch {
+        parsed.release(parsed.context);
+        return error.OutOfMemory;
+    };
+    const old_path = captured.active_path;
+    captured.active_path = "(irb)";
+    defer captured.active_path = old_path;
+    return eval(parsed.root, captured, allocator, writer);
+}
+
+/// The command-line debugger's small line-oriented REPL. A hook remains
+/// optional so tests and embedders can supply their own debugger UI.
+pub fn debuggerRepl(b: *value.BindingObject, writer: *std.Io.Writer) void {
+    const captured: *Environment = @ptrCast(@alignCast(b.env));
+    var input_buffer: [4096]u8 = undefined;
+    var reader = std.Io.File.stdin().readerStreaming(fileIo(captured), &input_buffer);
+    while (true) {
+        writer.writeAll("(fola) ") catch return;
+        writer.flush() catch return;
+        const line = reader.interface.takeDelimiter('\n') catch return orelse return;
+        const command = std.mem.trim(u8, line, " \r\t");
+        if (std.mem.eql(u8, command, "continue") or std.mem.eql(u8, command, "exit")) return;
+        if (command.len == 0) continue;
+        const result = evalBindingSource(b, command, captured.allocator, writer) catch |err| {
+            writer.print("{s}\n", .{@errorName(err)}) catch return;
+            continue;
+        };
+        writeValue(writer, result, captured.allocator) catch return;
+        writer.writeAll("\n") catch return;
+    }
 }
 
 /// `Object#class`: the receiver's real class for `.object`; a lazily-created,
@@ -12324,6 +12469,7 @@ fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?
 
     const call_env = Environment.create(allocator, env.root()) catch return error.OutOfMemory;
     defer call_env.release();
+    call_env.call_frame = env.call_frame;
 
     var return_value: Value = .{ .nil = {} };
     call_env.return_slot = &return_value;
@@ -12383,6 +12529,7 @@ fn invokeClosureScoped(closure: *value.Closure, args: []const Value, return_slot
     const captured_env: *Environment = @ptrCast(@alignCast(closure.env));
     const block_env = Environment.create(allocator, captured_env) catch return error.OutOfMemory;
     defer block_env.release();
+    block_env.call_frame = captured_env.call_frame;
     block_env.is_block = true;
     block_env.return_slot = return_slot;
 
