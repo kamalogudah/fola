@@ -639,6 +639,12 @@ pub fn build(b: *std.Build) void {
     vm_test_mod.addIncludePath(b.path("vendor/prism/include"));
     const vm_tests = b.addTest(.{ .root_module = vm_test_mod });
     const run_vm_tests = b.addRunArtifact(vm_tests);
+    const exception_tests = b.addTest(.{
+        .root_module = vm_test_mod,
+        .filters = &.{ "begin rescue ensure", "retry reruns", "unmatched exception propagates", "exception globals and inheritance", "ensure runs on return" },
+    });
+    const exception_step = b.step("test-exceptions", "Run exception handling tests");
+    exception_step.dependOn(&b.addRunArtifact(exception_tests).step);
 
     // `bench_e2e.zig` (VM-vs-tree-walker benchmarks) shares `vm_test_mod`'s
     // reasoning for being rooted outside `src/vm/`, but gets its own module

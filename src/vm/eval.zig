@@ -61,9 +61,9 @@ pub const EvalError = error{
     /// enclosing method call (`callFunction`) and never observed by
     /// `eval`'s callers. See `Environment.return_slot`.
     Return,
-    /// Raised by `raise`/`fail`. `begin`/`rescue` isn't wired into this
-    /// evaluator yet, so this always propagates out to `eval`'s caller; see
-    /// `Environment.pending_exception` for the raised value.
+    Retry,
+    /// Raised by `raise`/`fail`, caught by a matching `begin`/`rescue` or
+    /// propagated to the host with `Environment.pending_exception` set.
     RaisedException,
     /// Raised by `throw`. Caught by the innermost enclosing `catch` whose
     /// tag matches (see `evalCatch`); otherwise propagates like any other
@@ -136,9 +136,86 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .return_node => |n| evalReturn(n, env, allocator, writer),
         .yield_node => |n| evalYield(n, env, allocator, writer),
         .super_node => |n| evalSuper(n, env, allocator, writer),
+        .begin => |n| evalBegin(n, env, allocator, writer),
+        .retry => if (env.root().rescue_depth > 0) error.Retry else error.UnsupportedNode,
 
         else => error.UnsupportedNode,
     };
+}
+
+fn rescueMatches(clause: ast.RescueNode, exception: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!bool {
+    if (exception != .object) return false;
+    if (clause.exceptions.len == 0) {
+        const standard = try getBuiltinClass(env.root(), allocator, "StandardError");
+        return classInherits(exception.object.class, standard);
+    }
+    for (clause.exceptions) |node| {
+        const candidate = try eval(node, env, allocator, writer);
+        if (candidate != .class) return error.TypeMismatch;
+        if (classInherits(exception.object.class, candidate.class)) return true;
+    }
+    return false;
+}
+
+fn classInherits(actual: *value.Class, expected: *value.Class) bool {
+    var current: ?*value.Class = actual;
+    while (current) |class_obj| : (current = class_obj.superclass) {
+        if (class_obj == expected) return true;
+    }
+    return false;
+}
+
+fn evalBegin(n: *ast.BeginNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const root = env.root();
+    const prior_exception = root.current_exception;
+    var outcome: EvalError!Value = undefined;
+    retry_loop: while (true) {
+        outcome = eval(n.body, env, allocator, writer);
+        if (outcome) |body_value| {
+            outcome = if (n.else_branch) |branch| eval(branch, env, allocator, writer) else body_value;
+        } else |body_error| {
+            if (body_error == error.RaisedException) {
+                const exception = root.pending_exception;
+                for (n.rescues) |clause| {
+                    const matches = rescueMatches(clause, exception, env, allocator, writer) catch |err| {
+                        outcome = err;
+                        break;
+                    };
+                    if (!matches) continue;
+                    root.current_exception = exception;
+                    if (clause.variable) |binding| {
+                        env.set(binding.name, exception) catch {
+                            outcome = error.OutOfMemory;
+                            break;
+                        };
+                    }
+                    root.rescue_depth += 1;
+                    outcome = eval(clause.body, env, allocator, writer);
+                    root.rescue_depth -= 1;
+                    if (outcome) |_| {
+                        root.current_exception = prior_exception;
+                    } else |rescue_error| {
+                        if (rescue_error == error.Retry) {
+                            root.current_exception = prior_exception;
+                            continue :retry_loop;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        break;
+    }
+    if (n.ensure_branch) |ensure_branch| {
+        _ = eval(ensure_branch.body, env, allocator, writer) catch |err| {
+            if (err != error.RaisedException) root.current_exception = prior_exception;
+            return err;
+        };
+    }
+    if (outcome) |_| root.current_exception = prior_exception else |err| {
+        if (err != error.RaisedException) root.current_exception = prior_exception;
+    }
+    return outcome;
 }
 
 fn evalStatements(statements: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -680,18 +757,24 @@ fn evalSprintf(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
 /// (message defaults to the class name); a `Class` plus a `String` allocates
 /// an instance with that message; an already-built exception object is
 /// raised as-is — records it on the root scope, and unwinds via
-/// `error.RaisedException`. `begin`/`rescue` isn't wired into this evaluator
-/// yet, so every raise is currently uncaught (see `EvalError.RaisedException`).
+/// `error.RaisedException` for the nearest matching rescue clause.
 fn evalRaise(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     if (n.args.len > 2) return error.ArgumentError;
+    if (n.args.len == 0 and env.root().current_exception != .nil) {
+        env.root().pending_exception = env.root().current_exception;
+        return error.RaisedException;
+    }
     const exc: Value = switch (n.args.len) {
         0 => try buildException(env, allocator, null, "unhandled exception"),
         1 => blk: {
             const arg = try eval(n.args[0], env, allocator, writer);
             break :blk switch (arg) {
                 .string => |s| try buildException(env, allocator, null, s),
-                .class => |c| try buildException(env, allocator, c, c.name),
-                .object => arg,
+                .class => |c| blk2: {
+                    if (!classInherits(c, try getBuiltinClass(env.root(), allocator, "Exception"))) return error.TypeMismatch;
+                    break :blk2 try buildException(env, allocator, c, c.name);
+                },
+                .object => |o| if (classInherits(o.class, try getBuiltinClass(env.root(), allocator, "Exception"))) arg else return error.TypeMismatch,
                 else => return error.TypeMismatch,
             };
         },
@@ -702,6 +785,7 @@ fn evalRaise(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, 
                 .class => |c| c,
                 else => return error.TypeMismatch,
             };
+            if (!classInherits(class_obj, try getBuiltinClass(env.root(), allocator, "Exception"))) return error.TypeMismatch;
             const msg = switch (msg_arg) {
                 .string => |s| s,
                 else => return error.TypeMismatch,
@@ -711,6 +795,7 @@ fn evalRaise(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, 
         else => unreachable,
     };
     env.root().pending_exception = exc;
+    env.root().current_exception = exc;
     return error.RaisedException;
 }
 
@@ -718,17 +803,14 @@ fn evalRaise(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, 
 /// shared `RuntimeError` when `null`) with its `@message` ivar set.
 fn buildException(env: *Environment, allocator: std.mem.Allocator, class_obj: ?*value.Class, message: []const u8) EvalError!Value {
     const root = env.root();
-    const cls = class_obj orelse (root.runtime_error_class orelse blk: {
-        const c = allocator.create(value.Class) catch return error.OutOfMemory;
-        c.* = .{ .name = "RuntimeError" };
-        root.classes.append(allocator, c) catch return error.OutOfMemory;
-        root.runtime_error_class = c;
-        break :blk c;
-    });
+    const cls = class_obj orelse try getBuiltinClass(root, allocator, "RuntimeError");
     const obj = allocator.create(value.Object) catch return error.OutOfMemory;
     obj.* = .{ .class = cls, .ivars = .empty };
     root.objects.append(allocator, obj) catch return error.OutOfMemory;
     obj.ivars.put(allocator, "@message", .{ .string = message }) catch return error.OutOfMemory;
+    const trace = array.create(allocator) catch return error.OutOfMemory;
+    trace.append(allocator, .{ .string = root.script_path orelse "(eval)" }) catch return error.OutOfMemory;
+    obj.ivars.put(allocator, "@backtrace", .{ .array = trace }) catch return error.OutOfMemory;
     return .{ .object = obj };
 }
 
@@ -1338,6 +1420,7 @@ fn raiseNamed(env: *Environment, allocator: std.mem.Allocator, class_name: []con
     else
         message;
     env.root().pending_exception = buildException(env, allocator, cls, text) catch |err| return err;
+    env.root().current_exception = env.root().pending_exception;
     return error.RaisedException;
 }
 
@@ -7508,6 +7591,14 @@ fn loadedFeatures(env: *Environment, allocator: std.mem.Allocator) EvalError!*va
 /// is unsupported until global assignment is.
 fn evalGlobalRead(name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
     if (env.insideActor()) return actorError(env, allocator, "global variables are not available inside an actor");
+    if (std.mem.eql(u8, name, "$!")) return env.root().current_exception;
+    if (std.mem.eql(u8, name, "$@")) {
+        const current = env.root().current_exception;
+        return if (current == .object)
+            current.object.ivars.get("@backtrace") orelse Value{ .nil = {} }
+        else
+            .{ .nil = {} };
+    }
     if (std.mem.eql(u8, name, "$LOAD_PATH") or std.mem.eql(u8, name, "$:") or std.mem.eql(u8, name, "$-I")) {
         return .{ .array = try loadPath(env, allocator) };
     }
@@ -9384,6 +9475,10 @@ fn evalEnumerableCall(receiver: Value, n: *ast.CallNode, block: ?*value.Closure,
 /// of them.
 fn evalClassIntrospection(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const m = n.method;
+    if (std.mem.eql(u8, m, "name")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return .{ .string = class_obj.name };
+    }
     if (std.mem.eql(u8, m, "allocate")) {
         return .{ .object = try allocateInstance(class_obj, env, allocator) };
     }
@@ -9523,6 +9618,16 @@ fn isObjectMethodName(name: []const u8) bool {
 /// `error.UnknownMethod`.
 fn evalObjectBuiltin(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const m = n.method;
+    if (receiver == .object and classInherits(receiver.object.class, try getBuiltinClass(env.root(), allocator, "Exception"))) {
+        if (std.mem.eql(u8, m, "message") or std.mem.eql(u8, m, "to_s")) {
+            if (n.args.len != 0) return error.ArgumentError;
+            return receiver.object.ivars.get("@message") orelse Value{ .string = receiver.object.class.name };
+        }
+        if (std.mem.eql(u8, m, "backtrace")) {
+            if (n.args.len != 0) return error.ArgumentError;
+            return receiver.object.ivars.get("@backtrace") orelse Value{ .nil = {} };
+        }
+    }
     if (std.mem.eql(u8, m, "send") or std.mem.eql(u8, m, "__send__") or std.mem.eql(u8, m, "public_send")) {
         return try evalSend(receiver, n, env, allocator, writer);
     }
@@ -9692,6 +9797,26 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
         c.superclass = try getBuiltinClass(root, allocator, "Queue");
     } else if (std.mem.eql(u8, name, "DateTime")) {
         c.superclass = try getBuiltinClass(root, allocator, "Date");
+    } else if (std.mem.eql(u8, name, "StandardError") or std.mem.eql(u8, name, "ScriptError") or std.mem.eql(u8, name, "SystemExit") or std.mem.eql(u8, name, "NoMemoryError") or std.mem.eql(u8, name, "SignalException") or std.mem.eql(u8, name, "SecurityError") or std.mem.eql(u8, name, "SystemStackError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "Exception");
+    } else if (std.mem.eql(u8, name, "RuntimeError") or std.mem.eql(u8, name, "ArgumentError") or std.mem.eql(u8, name, "TypeError") or std.mem.eql(u8, name, "NameError") or std.mem.eql(u8, name, "IndexError") or std.mem.eql(u8, name, "IOError") or std.mem.eql(u8, name, "RangeError") or std.mem.eql(u8, name, "RegexpError") or std.mem.eql(u8, name, "ZeroDivisionError") or std.mem.eql(u8, name, "LocalJumpError") or std.mem.eql(u8, name, "SystemCallError") or std.mem.eql(u8, name, "ThreadError") or std.mem.eql(u8, name, "EncodingError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "StandardError");
+    } else if (std.mem.eql(u8, name, "EOFError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "IOError");
+    } else if (std.mem.eql(u8, name, "FrozenError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "RuntimeError");
+    } else if (std.mem.eql(u8, name, "FloatDomainError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "RangeError");
+    } else if (std.mem.eql(u8, name, "UncaughtThrowError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "ArgumentError");
+    } else if (std.mem.eql(u8, name, "Interrupt")) {
+        c.superclass = try getBuiltinClass(root, allocator, "SignalException");
+    } else if (std.mem.eql(u8, name, "NoMethodError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "NameError");
+    } else if (std.mem.eql(u8, name, "KeyError") or std.mem.eql(u8, name, "StopIteration")) {
+        c.superclass = try getBuiltinClass(root, allocator, "IndexError");
+    } else if (std.mem.eql(u8, name, "SyntaxError") or std.mem.eql(u8, name, "NotImplementedError") or std.mem.eql(u8, name, "LoadError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "ScriptError");
     } else if (std.mem.eql(u8, name, "Date::Error")) {
         c.superclass = try getBuiltinClass(root, allocator, "ArgumentError");
     } else if (std.mem.eql(u8, name, "JSON::JSONError") or std.mem.eql(u8, name, "ThreadError") or std.mem.eql(u8, name, "FiberError") or std.mem.eql(u8, name, "Ractor::IsolationError")) {
@@ -9720,16 +9845,21 @@ fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []con
 /// real constant lookup finds nothing.
 fn isBuiltinClassName(name: []const u8) bool {
     const names: []const []const u8 = &.{
-        "Object",        "Numeric",           "Integer",     "Float",       "String",   "Symbol",      "Boolean",
-        "NilClass",      "Array",             "Hash",        "Class",       "Module",   "Proc",        "Builtin",
-        "Random",        "Complex",           "Rational",    "IO",          "File",     "Dir",         "FileTest",
-        "FileUtils",     "Pathname",          "Tempfile",    "BasicSocket", "IPSocket", "TCPSocket",   "TCPServer",
-        "UDPSocket",     "Socket",            "SocketError", "URI",         "Net",      "Time",        "Date",
-        "DateTime",      "Process",           "Signal",      "Enumerator",  "Heap",     "MinHeap",     "MaxHeap",
-        "PriorityQueue", "SortedSet",         "SortedMap",   "LRUCache",    "Trie",     "JSON",        "YAML",
-        "CSV",           "INI",               "Regexp",      "MatchData",   "Marshal",  "DBM",         "SDBM",
-        "PStore",        "SQLite3",           "Redis",       "Thread",      "Mutex",    "ThreadError", "Queue",
-        "SizedQueue",    "ConditionVariable", "Fiber",       "FiberError",  "Ractor",   "Actor",       "Ractor::IsolationError",
+        "Object",           "Numeric",            "Integer",         "Float",         "String",           "Symbol",              "Boolean",
+        "NilClass",         "Array",              "Hash",            "Class",         "Module",           "Proc",                "Builtin",
+        "Random",           "Complex",            "Rational",        "IO",            "File",             "Dir",                 "FileTest",
+        "FileUtils",        "Pathname",           "Tempfile",        "BasicSocket",   "IPSocket",         "TCPSocket",           "TCPServer",
+        "UDPSocket",        "Socket",             "SocketError",     "URI",           "Net",              "Time",                "Date",
+        "DateTime",         "Process",            "Signal",          "Enumerator",    "Heap",             "MinHeap",             "MaxHeap",
+        "PriorityQueue",    "SortedSet",          "SortedMap",       "LRUCache",      "Trie",             "JSON",                "YAML",
+        "CSV",              "INI",                "Regexp",          "MatchData",     "Marshal",          "DBM",                 "SDBM",
+        "PStore",           "SQLite3",            "Redis",           "Thread",        "Mutex",            "ThreadError",         "Queue",
+        "SizedQueue",       "ConditionVariable",  "Fiber",           "FiberError",    "Ractor",           "Actor",               "Ractor::IsolationError",
+        "Exception",        "StandardError",      "RuntimeError",    "ArgumentError", "TypeError",        "NameError",           "NoMethodError",
+        "IndexError",       "KeyError",           "IOError",         "RangeError",    "RegexpError",      "ZeroDivisionError",   "LocalJumpError",
+        "LoadError",        "EOFError",           "SystemCallError", "ScriptError",   "SyntaxError",      "NotImplementedError", "SystemExit",
+        "NoMemoryError",    "SignalException",    "StopIteration",   "SecurityError", "SystemStackError", "EncodingError",       "FrozenError",
+        "FloatDomainError", "UncaughtThrowError", "Interrupt",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -12071,6 +12201,15 @@ fn findMethodByKind(class_obj: *value.Class, name: []const u8, kind: ast.MethodK
 /// the new object. The return value of `initialize` is discarded — `new`
 /// always yields the instance, matching Ruby.
 fn evalNew(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, block: ?*value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (classInherits(class_obj, try getBuiltinClass(env.root(), allocator, "Exception"))) {
+        if (n.args.len > 1) return error.ArgumentError;
+        const message: []const u8 = if (n.args.len == 1) blk: {
+            const arg = try eval(n.args[0], env, allocator, writer);
+            if (arg != .string) return error.TypeMismatch;
+            break :blk arg.string;
+        } else class_obj.name;
+        return buildException(env, allocator, class_obj, message);
+    }
     const obj = try allocateInstance(class_obj, env, allocator);
     if (findMethod(class_obj, "initialize")) |init| {
         _ = try invokeFunction(init, n.args, block, .{ .object = obj }, env, allocator, writer);

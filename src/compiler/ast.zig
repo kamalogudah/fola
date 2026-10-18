@@ -248,6 +248,7 @@ pub const Node = union(enum) {
     begin: *BeginNode,
     rescue: *RescueNode,
     ensure: *EnsureNode,
+    retry: *RetryNode,
 
     // --- Assignment ---
     assignment: *AssignmentNode,
@@ -611,6 +612,8 @@ pub const EnsureNode = struct {
     body: Node,
 };
 
+pub const RetryNode = struct { loc: Location };
+
 /// A generic assignment (target = value). Supports destructuring.
 pub const AssignmentNode = struct {
     loc: Location,
@@ -677,6 +680,7 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         BeginNode => return .{ .begin = ptr },
         RescueNode => return .{ .rescue = ptr },
         EnsureNode => return .{ .ensure = ptr },
+        RetryNode => return .{ .retry = ptr },
         AssignmentNode => return .{ .assignment = ptr },
         NoOpNode => return .{ .no_op = ptr },
         else => @compileError("Unsupported AST node type: " ++ @typeName(T)),
@@ -1087,6 +1091,7 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
             try writer.print("Ensure\n", .{});
             try print(n.body, writer, indent + 1);
         },
+        .retry => try writer.print("Retry\n", .{}),
         .assignment => |n| {
             try writer.print("Assign\n", .{});
             try print(n.target, writer, indent + 1);

@@ -21,6 +21,90 @@ const env_mod = @import("env.zig");
 const Value = value.Value;
 const VM = vm_mod.VM;
 
+test "begin rescue ensure matches exception class and binds exception" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalker(arena.allocator(),
+        \\begin
+        \\  raise ArgumentError, "test"
+        \\rescue ArgumentError => e
+        \\  puts e.class.name == "ArgumentError"
+        \\ensure
+        \\  puts true
+        \\end
+    );
+    try testing.expectEqualStrings("true\ntrue\n", result.output);
+}
+
+test "retry reruns protected body and ensure runs once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalker(arena.allocator(),
+        \\attempts = 0
+        \\begin
+        \\  attempts += 1
+        \\  raise ArgumentError, "again" if attempts == 1
+        \\  attempts
+        \\rescue ArgumentError => e
+        \\  retry
+        \\ensure
+        \\  puts "done"
+        \\end
+    );
+    try testing.expectEqual(@as(i64, 2), result.value.integer);
+    try testing.expectEqualStrings("done\n", result.output);
+}
+
+test "unmatched exception propagates after ensure" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tree = ast.Ast.init(arena.allocator());
+    defer tree.deinit();
+    const source: [:0]const u8 = "begin\n raise ArgumentError, 'x'\nrescue TypeError\n false\nensure\n puts true\nend\n";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(arena.allocator(), &tree, source);
+    defer trans.deinit();
+    const node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    var out: std.Io.Writer.Allocating = .init(arena.allocator());
+    defer out.deinit();
+    var env = env_mod.Environment.init(arena.allocator(), null);
+    defer env.deinit();
+    try testing.expectError(error.RaisedException, eval_mod.eval(node, &env, arena.allocator(), &out.writer));
+    try testing.expectEqualStrings("true\n", out.written());
+}
+
+test "exception globals and inheritance are visible in rescue" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalker(arena.allocator(),
+        \\begin
+        \\  raise ArgumentError, "bad input"
+        \\rescue StandardError => e
+        \\  [$! == e, $@ == e.backtrace, e.message == "bad input", e.class.superclass.name == "StandardError"]
+        \\end
+    );
+    for (result.value.array.items) |item| try testing.expect(item.boolean);
+}
+
+test "ensure runs on return from a method" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalker(arena.allocator(),
+        \\def answer
+        \\  begin
+        \\    return 42
+        \\  ensure
+        \\    puts "finished"
+        \\  end
+        \\end
+        \\answer
+    );
+    try testing.expectEqual(@as(i64, 42), result.value.integer);
+    try testing.expectEqualStrings("finished\n", result.output);
+}
+
 test "actors exchange messages and return a final result" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

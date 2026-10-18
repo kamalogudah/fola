@@ -184,6 +184,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_BEGIN_NODE => return translateBeginNode(ctx, node),
         prism.PM_RESCUE_NODE => return translateRescueNode(ctx, node),
         prism.PM_ENSURE_NODE => return translateEnsureNode(ctx, node),
+        prism.PM_RETRY_NODE => return ast.makeNode(ctx.arena, ast.RetryNode{ .loc = locationFromPrism(node.location) }),
 
         // Fallback for anything we haven't handled yet.
         else => {
@@ -1129,27 +1130,47 @@ fn translateOrNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 fn translateBeginNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
     const begin_node = @as(*prism.pm_begin_node_t, @ptrCast(@alignCast(node)));
+    var rescues: std.ArrayList(ast.RescueNode) = .empty;
+    defer rescues.deinit(ctx.allocator);
+    var current = begin_node.rescue_clause;
+    while (current) |clause| {
+        const translated = translateRescueNode(ctx, &clause.base);
+        rescues.append(ctx.allocator, translated.rescue.*) catch unreachable;
+        current = clause.subsequent;
+    }
+    const else_branch: ?ast.Node = if (begin_node.else_clause) |clause|
+        translateOptionalStatements(ctx, clause.statements, locationFromPrism(clause.base.location))
+    else
+        null;
+    const ensure_branch: ?ast.EnsureNode = if (begin_node.ensure_clause) |clause|
+        translateEnsureNode(ctx, &clause.base).ensure.*
+    else
+        null;
     return ast.makeNode(ctx.arena, ast.BeginNode{
         .loc = loc,
         .body = translateOptionalStatements(ctx, begin_node.statements, loc),
-        // Simplified: the rescue/else/ensure clauses are not yet threaded
-        // through into the Fola AST beyond their own direct translation.
-        .rescues = &.{},
-        .else_branch = null,
-        .ensure_branch = null,
+        .rescues = ctx.arena.allocator.dupe(ast.RescueNode, rescues.items) catch unreachable,
+        .else_branch = else_branch,
+        .ensure_branch = ensure_branch,
     });
 }
 
 fn translateRescueNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(node.location);
     const rescue_node = @as(*prism.pm_rescue_node_t, @ptrCast(@alignCast(node)));
+    const exceptions = ctx.arena.alloc(ast.Node, rescue_node.exceptions.size);
+    for (exceptions, 0..) |*exception, i| exception.* = translateNode(ctx, rescue_node.exceptions.nodes.?[i]);
+    const variable: ?ast.LocalVariableReadNode = if (rescue_node.reference) |reference| blk: {
+        if (reference.type != prism.PM_LOCAL_VARIABLE_TARGET_NODE) {
+            ctx.reportError(.UnsupportedNode, locationFromPrism(reference.location), "unsupported rescue binding", .{});
+            break :blk null;
+        }
+        break :blk .{ .loc = locationFromPrism(reference.location), .name = prism.slice(ctx.source, reference.location) };
+    } else null;
     return ast.makeNode(ctx.arena, ast.RescueNode{
         .loc = loc,
-        // Simplified: the list of rescued exception classes and the
-        // exception-binding variable (`rescue Foo => e`) are not yet
-        // translated.
-        .exceptions = &.{},
-        .variable = null,
+        .exceptions = exceptions,
+        .variable = variable,
         .body = translateOptionalStatements(ctx, rescue_node.statements, loc),
     });
 }
@@ -2783,10 +2804,8 @@ test "translate rescue node directly" {
 
     try std.testing.expect(std.meta.activeTag(fola_node) == .rescue);
     try std.testing.expectEqual(@as(i64, 2), fola_node.rescue.body.integer_literal.value);
-    // Simplified: exception classes and the `=> e` binding variable are not
-    // yet translated.
     try std.testing.expectEqual(@as(usize, 0), fola_node.rescue.exceptions.len);
-    try std.testing.expect(fola_node.rescue.variable == null);
+    try std.testing.expectEqualStrings("e", fola_node.rescue.variable.?.name);
     try std.testing.expect(!translator.hasErrors());
 }
 

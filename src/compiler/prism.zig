@@ -125,6 +125,7 @@ pub const PM_OR_NODE: pm_node_type_t = 115;
 pub const PM_BEGIN_NODE: pm_node_type_t = 11;
 pub const PM_RESCUE_NODE: pm_node_type_t = 130;
 pub const PM_ENSURE_NODE: pm_node_type_t = 50;
+pub const PM_RETRY_NODE: pm_node_type_t = 132;
 pub const PM_ASSIGNMENT_NODE: pm_node_type_t = 5; // Actually PM_ARGUMENTS_NODE? No, there's no generic assignment node.
 pub const PM_ELSE_NODE: pm_node_type_t = 47;
 pub const PM_PARAMETERS_NODE: pm_node_type_t = 116;

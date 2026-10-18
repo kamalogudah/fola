@@ -73,25 +73,23 @@ pub const Environment = struct {
     /// yielded to the block) rather than stopping at the first one.
     pending_return_target: ?*Value = null,
     /// The exception object built by `raise`/`fail`, set on the root scope
-    /// right before returning `error.RaisedException`. Since `begin`/`rescue`
-    /// isn't wired into this evaluator yet (see `eval.zig`'s `evalRaise`),
-    /// every raise is currently uncaught: this is read back by the caller
-    /// (e.g. `main.zig`) once the error has propagated all the way out.
+    /// right before returning `error.RaisedException`. The host can inspect
+    /// this after an exception propagates beyond all rescue clauses.
     pending_exception: Value = .{ .nil = {} },
+    /// Exception visible as `$!` while a rescue or ensure is running.
+    current_exception: Value = .{ .nil = {} },
+    /// Nesting depth of rescue bodies; `retry` is valid only there.
+    rescue_depth: usize = 0,
     /// Set by `throw` right before returning `error.Thrown`: the tag it was
     /// thrown with and the value to deliver. Read (and cleared) by the
     /// innermost enclosing `catch` whose tag matches; a non-matching `catch`
     /// leaves these untouched and re-propagates the error for an outer one.
     pending_throw_tag: ?Value = null,
     pending_throw_value: Value = .{ .nil = {} },
-    /// Lazily-created `RuntimeError` class backing a bare `raise "message"`
-    /// or a no-argument `raise`. Owned by the root scope's `classes` list
-    /// like any other runtime class, so it's freed by `deinit()`.
-    runtime_error_class: ?*value.Class = null,
     /// Lazily-created pseudo-classes backing `Object#class` for receivers
     /// with no real `*Class` of their own (e.g. `5.class` -> a cached
     /// "Integer" class), keyed by `Value.typeName()`. Owned by the root
-    /// scope like `runtime_error_class`; freed by `deinit()`.
+    /// scope; freed by `deinit()`.
     builtin_classes: std.StringHashMapUnmanaged(*value.Class) = .empty,
     /// Set of `Object#freeze`d values, keyed by their heap pointer
     /// (`*Array`/`*Hash`/`*Object`/`*Class`, cast to `usize`). Only

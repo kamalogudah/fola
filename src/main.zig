@@ -187,6 +187,7 @@ fn evalErrorMessage(err: eval_mod.EvalError) []const u8 {
         error.OutOfMemory => "out of memory",
         error.WriteFailed => "write failed",
         error.Return => "unexpected return",
+        error.Retry => "retry outside rescue",
         error.RaisedException => "unhandled exception",
         error.Thrown => "uncaught throw",
         error.ThreadKilled => "thread killed",
