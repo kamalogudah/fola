@@ -63,8 +63,13 @@ pub fn build(b: *std.Build) void {
     const folagem = b.addExecutable(.{ .name = "folagem", .root_module = folagem_module });
     b.installArtifact(folagem);
     const folagem_tests = b.addTest(.{ .root_module = folagem_module });
-    const test_folagem = b.step("test-folagem", "Run package format and local installation tests");
+    const test_folagem = b.step("test-folagem", "Run package format, resolution, and lockfile unit tests");
     test_folagem.dependOn(&b.addRunArtifact(folagem_tests).step);
+    const registry_tests = b.addSystemCommand(&.{"python3"});
+    registry_tests.addFileArg(b.path("tests/folagem_resolution.py"));
+    registry_tests.addArtifactArg(folagem);
+    const test_registry = b.step("test-folagem-registry", "Run dependency and HTTP registry integration tests (Python 3)");
+    test_registry.dependOn(&registry_tests.step);
     // It's also possible to define more custom flags to toggle optional features
     // of this build script using `b.option()`. All defined flags (including
     // target and optimize options) will be listed when running `zig build --help`

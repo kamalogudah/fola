@@ -49,3 +49,8 @@ jobs:
 
       - name: Test interactive REPL
         run: python3 tests/repl_terminal.py zig-out/bin/fola
+
+      - name: Test package manager CLI and registry
+        run: |
+          python3 tests/folagem_cli.py zig-out/bin/folagem zig-out/bin/fola
+          zig build test-folagem-registry

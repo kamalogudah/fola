@@ -112,10 +112,13 @@ check terminal prompts, arrow-key recall, and history across sessions.
 
 `zig build` also installs `zig-out/bin/folagem`. Run `folagem init hello` to
 create a package scaffold, then edit its JSON `fola.gemspec` and run
-`folagem install` inside the package to install exact local dependencies.
+`folagem install` inside the package to resolve dependencies and write `fola.lock`.
 `folagem install <name>` installs a specific package and its dependencies.
+Use `folagem update` to refresh locked versions, and `folagem search <query>` or
+`folagem publish` with a configured `FOLAGEM_REGISTRY`. Version constraints such
+as `~> 1.0` and `>= 2.0` work with local stores and registries.
 See the [package format and CLI guide](docs/folagem-format.md) for metadata,
-local package stores, loading installed libraries, and current limitations.
+registry configuration, loading installed libraries, and current limitations.
 
 ### Your first parse
 

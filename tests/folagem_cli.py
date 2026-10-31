@@ -9,7 +9,7 @@ import tempfile
 
 def main():
     folagem, fola = (str(Path(arg).resolve()) for arg in sys.argv[1:])
-    environment = {k: v for k, v in os.environ.items() if k != "FOLAGEM_PATH"}
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("FOLAGEM_")}
     with tempfile.TemporaryDirectory(prefix="folagem-") as temp:
         root = Path(temp)
 
