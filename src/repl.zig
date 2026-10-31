@@ -7,6 +7,8 @@ const ast = fola.ast;
 const translator = fola.translator;
 const eval = fola.eval;
 const Environment = fola.env.Environment;
+const support = @import("repl_support.zig");
+const editing = @import("repl_readline.zig");
 
 extern "c" fn readline(prompt: [*:0]const u8) ?[*:0]u8;
 extern "c" fn add_history(line: [*:0]const u8) void;
@@ -32,6 +34,9 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, stdout: *std.Io
     fola.loader.install(&env);
 
     const interactive = isatty(0) != 0;
+    const term = init.environ_map.get("TERM") orelse "dumb";
+    if (interactive) editing.install(&env, isatty(1) != 0 and !std.mem.eql(u8, term, "dumb") and init.environ_map.get("NO_COLOR") == null);
+    defer if (interactive) editing.uninstall();
     const history_path = if (init.environ_map.get("FOLA_HISTFILE")) |path|
         try allocator.dupeZ(u8, path)
     else if (init.environ_map.get("HOME")) |home|
@@ -106,6 +111,14 @@ fn evaluateFinal(allocator: std.mem.Allocator, tree: *ast.Ast, env: *Environment
 }
 
 fn evaluateSource(allocator: std.mem.Allocator, tree: *ast.Ast, env: *Environment, source: []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer, final: bool) !Status {
+    const trimmed = std.mem.trim(u8, source, " \t\r\n");
+    if (std.mem.eql(u8, trimmed, "help") or std.mem.startsWith(u8, trimmed, "help ")) {
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        try support.help(stdout, env, std.mem.trim(u8, trimmed[4..], " \t"), scratch.allocator());
+        return .complete;
+    }
+    const expression = if (std.mem.startsWith(u8, trimmed, "inspect ")) trimmed[8..] else source;
     // Prism parses each submission independently. Seed its local table with
     // existing bindings so a later `x` remains a local read, not a call.
     var parse_source: std.ArrayList(u8) = .empty;
@@ -117,7 +130,7 @@ fn evaluateSource(allocator: std.mem.Allocator, tree: *ast.Ast, env: *Environmen
         try parse_source.appendSlice(allocator, " = nil\n");
         previous_locals += 1;
     }
-    try parse_source.appendSlice(allocator, source);
+    try parse_source.appendSlice(allocator, expression);
     const owned_source = try parse_source.toOwnedSlice(allocator);
     // AST locations and literal slices can refer to source after parsing.
     const arena = prism.pm_arena_new();
@@ -151,7 +164,7 @@ fn evaluateSource(allocator: std.mem.Allocator, tree: *ast.Ast, env: *Environmen
             return .complete;
         };
         try stdout.writeAll("=> ");
-        try eval.writeInspectValue(stdout, result, allocator);
+        try support.pretty(stdout, result, allocator);
         try stdout.writeAll("\n");
     }
     return .complete;

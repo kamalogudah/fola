@@ -88,6 +88,19 @@ available for the session. Incomplete expressions show a `...>` continuation pro
 Use Readline's arrow keys and editing shortcuts to recall and edit input, and
 Ctrl-D on an empty line to leave (or evaluate `exit`).
 
+Tab completes session variables, constants, top-level methods and commands.
+After a bound variable or constant, use `receiver.` and Tab to discover its
+methods, without executing the receiver. Input uses syntax colors on ANSI
+terminals; set `NO_COLOR=1` to disable them. Wrapped lines and non-ASCII input
+use Readline's plain display to preserve cursor positioning.
+
+Results use quoted, escaped strings and indented collections when they exceed
+76 columns; deeply nested or cyclic values stop at eight levels with `...`.
+Use `inspect expression` to display a value (including an object's fields),
+`help` for shell commands, or `help String`, `help Array`, `help Hash` and
+`help variable` to list methods. `load "file.fola"` evaluates a file each time
+and makes its top-level methods and constants available in the session.
+
 History is saved after each nonblank input line to `~/.fola_history`, retaining
 up to 1,000 lines. Set `FOLA_HISTFILE` to choose another path. Multiline input is
 stored as individual lines. Piped input also works, without prompts or history.

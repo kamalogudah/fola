@@ -458,3 +458,22 @@ fn testOne(context: void, smith: *std.testing.Smith) !void {
         },
     };
 }
+
+test "REPL CLI: help inspection and file loading share the session" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "loaded.fola", .data = "class Loaded; end\ndef loaded_method; 42; end\n" });
+    const source = try std.fmt.allocPrint(allocator, "help\nhelp String\nhelp UnknownTopic\nload \".zig-cache/tmp/{s}/loaded.fola\"\nloaded_method\ninspect [41, \"hello\\nworld\"]\nload \"/nonexistent/fola-repl-test.fola\"\n7\n", .{tmp.sub_path});
+    defer allocator.free(source);
+    const result = try runRepl(allocator, source);
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try std.testing.expectEqual(@as(u8, 0), try exitCode(result.term));
+    for ([_][]const u8{ "REPL commands:", "String methods:", "upcase", "No help for 'UnknownTopic'", "=> true\n", "=> 42\n", "=> [41, \"hello\\nworld\"]\n" }) |expected| {
+        try std.testing.expect(std.mem.indexOf(u8, result.stdout, expected) != null);
+    }
+    try std.testing.expect(std.mem.endsWith(u8, result.stdout, "=> 7\n"));
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "LoadError") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, result.stdout, 27) == null);
+}

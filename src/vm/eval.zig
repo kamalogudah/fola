@@ -10212,7 +10212,7 @@ fn instanceMethodNames(class_obj: *value.Class, allocator: std.mem.Allocator) Ev
 
 /// `Object#methods`: the receiver's callable method names (native + user +
 /// universal), as an array of symbols.
-fn evalMethodsList(receiver: Value, allocator: std.mem.Allocator) EvalError!Value {
+pub fn evalMethodsList(receiver: Value, allocator: std.mem.Allocator) EvalError!Value {
     if (receiver == .object) {
         return .{ .array = try instanceMethodNames(receiver.object.class, allocator) };
     }
