@@ -12594,7 +12594,7 @@ fn writeArrayValue(writer: *std.Io.Writer, items: []const Value, allocator: std.
     try writer.writeAll("]");
 }
 
-fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
+pub fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
     var status_buf: [64]u8 = undefined;
     switch (val) {
         .string => |v| try writer.print("\"{s}\"", .{v}),

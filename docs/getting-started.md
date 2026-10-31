@@ -16,6 +16,7 @@ checkout. The whole flow takes well under 10 minutes on a typical connection
 |------|---------|------------------|
 | [Zig](https://ziglang.org/download/) | `0.16.0` or later | Host language and build system |
 | `git` | any recent | Cloning; managing the Prism submodule |
+| GNU Readline | system version | Interactive line editing and persistent REPL history |
 | [Ruby](https://www.ruby-lang.org/) | any recent | Runs once to generate Prism's template-based C sources |
 | C compiler toolchain | — | **Not required separately.** Zig bundles clang and compiles Prism's C99 sources itself (`zig cc`). A system gcc/clang is only useful if you want to inspect or debug the C code outside the Zig build. |
 
@@ -41,6 +42,11 @@ enforced by `build.zig.zon` (`minimum_zig_version`) and CI builds with exactly
 
 **git** — usually preinstalled on macOS/Linux. On Windows, use
 [Git for Windows](https://git-scm.com/download/win).
+
+**Readline** — install `libreadline-dev` on Debian/Ubuntu. On macOS, run
+`brew install readline` and set
+`export PKG_CONFIG_PATH="$(brew --prefix readline)/lib/pkgconfig"` before building.
+The interactive shell currently targets POSIX terminals (Linux and macOS).
 
 **Ruby** — usually preinstalled on macOS and most Linux distributions. Any
 version works: the template generator only uses stdlib (`erb`/`yaml`). Verify

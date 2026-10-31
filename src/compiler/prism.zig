@@ -822,6 +822,9 @@ pub extern fn pm_parser_new(
 /// Does not free the arena or the AST.
 pub extern fn pm_parser_free(parser: *pm_parser_t) void;
 
+/// Whether appending input could complete an otherwise invalid parse.
+pub extern fn pm_parser_continuable(parser: *const pm_parser_t) bool;
+
 /// Parse the source and return the root node. This is the function the C API
 /// historically called `pm_parser_parse()`; upstream it is simply `pm_parse()`.
 /// Prism always returns a `pm_program_node_t` root, even on syntax errors —
@@ -973,6 +976,7 @@ pub const ParseReport = struct {
     root: *pm_node_t,
     errors: []Diagnostic,
     warnings: []Diagnostic,
+    continuable: bool = false,
 
     /// True when the parse produced no errors.
     pub fn success(self: ParseReport) bool {
@@ -1010,7 +1014,7 @@ pub fn parseChecked(
 
     const warns = try warnings(allocator, parser);
 
-    return .{ .root = root, .errors = errs, .warnings = warns };
+    return .{ .root = root, .errors = errs, .warnings = warns, .continuable = pm_parser_continuable(parser) };
 }
 
 const DiagnosticKind = enum { err, warn };

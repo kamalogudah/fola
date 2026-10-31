@@ -8,6 +8,7 @@ const env_mod = fola.env;
 const eval_mod = fola.eval;
 const loader = fola.loader;
 const type_checker = fola.type_checker;
+const repl = @import("repl.zig");
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
@@ -27,18 +28,8 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
 
     if (args.len < 2) {
-        try stderr.print(
-            "Usage: fola <command> [args...]\n" ++
-                "Commands:\n" ++
-                "  run [-I dir]... <file>\n" ++
-                "                   Parse and run a Fola source file, with each\n" ++
-                "                   -I dir (then $FOLALIB) on $LOAD_PATH\n" ++
-                "  parse <file>     Parse a Fola source file and print the AST\n" ++
-                "  --version        Show version information\n",
-            .{},
-        );
-        try stderr.flush();
-        return error.InvalidUsage;
+        try repl.run(init, gpa, stdout, stderr);
+        return;
     }
 
     const command = args[1];
@@ -209,6 +200,43 @@ fn evalErrorMessage(err: eval_mod.EvalError) []const u8 {
 //------------------------------------------------------------------------------
 
 const build_options = @import("build_options");
+
+test {
+    _ = @import("repl.zig");
+}
+
+fn runRepl(gpa: std.mem.Allocator, source: []const u8) !std.process.RunResult {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input", .data = source });
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/input", .{tmp.sub_path});
+    defer gpa.free(path);
+    return std.process.run(gpa, std.testing.io, .{
+        .argv = &.{ "sh", "-c", "exec \"$1\" < \"$2\"", "repl-test", build_options.fola_exe_path, path },
+    });
+}
+
+test "REPL CLI: no arguments evaluates piped input and final line without newline" {
+    const gpa = std.testing.allocator;
+    const result = try runRepl(gpa, "x = 6\n\nx * 7");
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqual(@as(u8, 0), try exitCode(result.term));
+    try std.testing.expectEqualStrings("=> 6\n=> 42\n", result.stdout);
+    try std.testing.expectEqualStrings("", result.stderr);
+}
+
+test "REPL CLI: multiline input, error recovery and incomplete EOF" {
+    const gpa = std.testing.allocator;
+    const result = try runRepl(gpa, "def twice(x)\n x * 2\nend\ntwice(21)\n1 + * 2\nraise \"oops\"\n9\n[1,\n");
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqual(@as(u8, 0), try exitCode(result.term));
+    try std.testing.expect(std.mem.indexOf(u8, result.stdout, "=> 42\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, result.stdout, "=> 9\n"));
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "oops") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "(repl)") != null);
+}
 
 /// Writes `source` to a temp `.fola` file, runs it via `fola run <file>`
 /// through the actual compiled executable (`build_options.fola_exe_path`),

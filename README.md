@@ -56,6 +56,7 @@ platform-specific notes and troubleshooting, see
 
 - [Zig](https://ziglang.org/download/) `0.16.0` or later
 - `git` (for submodule management)
+- GNU Readline development library (`libreadline-dev` on Debian/Ubuntu, `readline` with Homebrew)
 - [Ruby](https://www.ruby-lang.org/) — any recent version; used once to generate Prism's template-based C sources
 - No separate C toolchain needed — Zig's bundled clang compiles Prism's C sources
 
@@ -78,6 +79,21 @@ zig build test
 # 5. Say hello
 zig build run -- --version    # => Fola compiler (using Prism 1.9.0)
 ```
+
+### Interactive shell
+
+Run `zig build run` or `zig-out/bin/fola` without arguments to start the REPL.
+Expressions print their result with `=>`; variables and method definitions remain
+available for the session. Incomplete expressions show a `...>` continuation prompt.
+Use Readline's arrow keys and editing shortcuts to recall and edit input, and
+Ctrl-D on an empty line to leave (or evaluate `exit`).
+
+History is saved after each nonblank input line to `~/.fola_history`, retaining
+up to 1,000 lines. Set `FOLA_HISTFILE` to choose another path. Multiline input is
+stored as individual lines. Piped input also works, without prompts or history.
+Run the focused tests with `zig build test-repl`.
+After `zig build`, run `python3 tests/repl_terminal.py zig-out/bin/fola` to
+check terminal prompts, arrow-key recall, and history across sessions.
 
 ### Your first parse
 

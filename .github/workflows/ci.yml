@@ -24,6 +24,16 @@ jobs:
         with:
           version: 0.16.0
 
+      - name: Install Readline (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libreadline-dev
+
+      - name: Install Readline (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install readline
+          echo "PKG_CONFIG_PATH=$(brew --prefix readline)/lib/pkgconfig" >> "$GITHUB_ENV"
+
       - name: Generate Prism template sources
         # Several prism sources (node.c, diagnostic.c, serialize.c, tokens.c,
         # json.c, prettyprint.c, ast.h, ...) are ERB-template generated and are
@@ -36,3 +46,6 @@ jobs:
 
       - name: Test
         run: zig build test
+
+      - name: Test interactive REPL
+        run: python3 tests/repl_terminal.py zig-out/bin/fola
