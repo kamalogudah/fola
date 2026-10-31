@@ -55,6 +55,16 @@ pub fn build(b: *std.Build) void {
     // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
+    const folagem_module = b.createModule(.{
+        .root_source_file = b.path("src/folagem.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const folagem = b.addExecutable(.{ .name = "folagem", .root_module = folagem_module });
+    b.installArtifact(folagem);
+    const folagem_tests = b.addTest(.{ .root_module = folagem_module });
+    const test_folagem = b.step("test-folagem", "Run package format and local installation tests");
+    test_folagem.dependOn(&b.addRunArtifact(folagem_tests).step);
     // It's also possible to define more custom flags to toggle optional features
     // of this build script using `b.option()`. All defined flags (including
     // target and optimize options) will be listed when running `zig build --help`
@@ -707,6 +717,7 @@ pub fn build(b: *std.Build) void {
     // times and since the run steps do not depend on one another, this will
     // make them run in parallel.
     const test_step = b.step("test", "Run tests");
+    test_step.dependOn(&b.addRunArtifact(folagem_tests).step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_prism_tests.step);

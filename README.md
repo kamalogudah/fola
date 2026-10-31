@@ -108,6 +108,15 @@ Run the focused tests with `zig build test-repl`.
 After `zig build`, run `python3 tests/repl_terminal.py zig-out/bin/fola` to
 check terminal prompts, arrow-key recall, and history across sessions.
 
+### Packages (Folagems)
+
+`zig build` also installs `zig-out/bin/folagem`. Run `folagem init hello` to
+create a package scaffold, then edit its JSON `fola.gemspec` and run
+`folagem install` inside the package to install exact local dependencies.
+`folagem install <name>` installs a specific package and its dependencies.
+See the [package format and CLI guide](docs/folagem-format.md) for metadata,
+local package stores, loading installed libraries, and current limitations.
+
 ### Your first parse
 
 ```bash
