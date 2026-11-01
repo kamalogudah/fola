@@ -7,6 +7,13 @@ pub const prism = @import("compiler/prism.zig");
 /// Fola Abstract Syntax Tree definitions.
 pub const ast = @import("ast");
 
+/// RDoc/YARD comments associated with AST definitions.
+pub const doc_parser = @import("compiler/doc_parser.zig");
+
+test {
+    _ = doc_parser;
+}
+
 /// Parser for the type expressions used by optional annotations.
 pub const type_syntax = @import("compiler/type_syntax.zig");
 

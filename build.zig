@@ -721,7 +721,20 @@ pub fn build(b: *std.Build) void {
     // A top level step for running all tests. dependOn can be called multiple
     // times and since the run steps do not depend on one another, this will
     // make them run in parallel.
+    const doc_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/compiler/doc_parser.zig"),
+        .target = target,
+        .link_libc = true,
+        .imports = &.{.{ .name = "ast", .module = ast_mod }},
+    });
+    doc_test_mod.linkLibrary(prism_lib);
+    doc_test_mod.addIncludePath(b.path("vendor/prism/include"));
+    const doc_tests = b.addTest(.{ .root_module = doc_test_mod });
+    const run_doc_tests = b.addRunArtifact(doc_tests);
+    const doc_test_step = b.step("test-doc", "Run documentation extraction tests");
+    doc_test_step.dependOn(&run_doc_tests.step);
     const test_step = b.step("test", "Run tests");
+    test_step.dependOn(&run_doc_tests.step);
     test_step.dependOn(&b.addRunArtifact(folagem_tests).step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
