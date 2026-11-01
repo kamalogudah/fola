@@ -275,6 +275,14 @@ pub fn build(b: *std.Build) void {
     // A run step that will run the test executable.
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
+    const spec_tests = b.addTest(.{ .root_module = mod, .filters = &.{"FolaSpec"} });
+    const test_spec = b.step("test-spec", "Run FolaSpec DSL structure and execution tests");
+    test_spec.dependOn(&b.addRunArtifact(spec_tests).step);
+    const spec_cli_tests = b.addSystemCommand(&.{"python3"});
+    spec_cli_tests.addFileArg(b.path("tests/folaspec_cli.py"));
+    spec_cli_tests.addArtifactArg(exe);
+    test_spec.dependOn(&spec_cli_tests.step);
+
     // Fast, focused regression run for the interpreter's concurrency APIs.
     const thread_tests = b.addTest(.{
         .root_module = mod,
@@ -747,6 +755,7 @@ pub fn build(b: *std.Build) void {
     doc_test_step.dependOn(&run_doc_cli_tests.step);
     doc_test_step.dependOn(&run_doc_tests.step);
     const test_step = b.step("test", "Run tests");
+    test_step.dependOn(&spec_cli_tests.step);
     test_step.dependOn(&run_doc_tests.step);
     test_step.dependOn(&run_generator_tests.step);
     test_step.dependOn(&b.addRunArtifact(folagem_tests).step);

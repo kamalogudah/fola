@@ -41,6 +41,7 @@ pub const CallFrame = struct {
 };
 
 pub const Environment = struct {
+    spec_state: ?*@import("spec.zig").State = null,
     allocator: std.mem.Allocator,
     parent: ?*Environment,
     vars: std.StringHashMapUnmanaged(Value) = .empty,
@@ -222,6 +223,7 @@ pub const Environment = struct {
 
     pub fn deinit(self: *Environment) void {
         if (self.stop_threads) |stop| stop(self);
+        if (self.spec_state) |spec| spec.deinit(self.allocator);
         var it = self.functions.valueIterator();
         while (it.next()) |f| self.allocator.destroy(f.*);
         self.functions.deinit(self.allocator);

@@ -626,6 +626,13 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
     };
     env.call_frame = &frame;
     defer env.call_frame = previous;
+    if (n.receiver) |r| {
+        if (r == .constant_read and std.mem.eql(u8, r.constant_read.name, "FolaSpec")) {
+            if (!std.mem.eql(u8, n.method, "run") or n.args.len != 0 or n.block != null) return error.ArgumentError;
+            const result = try @import("spec.zig").run(env, allocator, writer, false);
+            return .{ .boolean = result.failures == 0 };
+        }
+    }
     // Explicit receiver (e.g. `Point.new`, `p.distance(q)`).
     if (n.receiver) |receiver_node| {
         // The builtin `Math` module (e.g. `Math.sqrt(...)`) is dispatched
@@ -670,6 +677,8 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
         }
         return invokeFunction(func, n.args, block, null, env, allocator, writer);
     }
+
+    if (try @import("spec.zig").call(n, env, allocator, writer)) |result| return result;
 
     if (try evalKernelBuiltin(n, env, allocator, writer)) |result| return result;
 
@@ -1493,7 +1502,7 @@ fn isBuiltinClass(env: *Environment, class_obj: *value.Class, name: []const u8) 
 
 /// Raise an instance of the builtin exception class `class_name`, with
 /// `message` suffixed by ` - detail` when given (Ruby's `Errno` style).
-fn raiseNamed(env: *Environment, allocator: std.mem.Allocator, class_name: []const u8, message: []const u8, detail: ?[]const u8) EvalError {
+pub fn raiseNamed(env: *Environment, allocator: std.mem.Allocator, class_name: []const u8, message: []const u8, detail: ?[]const u8) EvalError {
     const cls = getBuiltinClass(env.root(), allocator, class_name) catch |err| return err;
     const text = if (detail) |d|
         std.fmt.allocPrint(allocator, "{s} - {s}", .{ message, d }) catch return error.OutOfMemory
@@ -7477,7 +7486,7 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 /// The standard libraries whose classes are builtin here, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-const builtin_features = [_][]const u8{ "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis" };
+const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
 const source_extensions = [_][]const u8{ ".fola", ".rb" };
@@ -7499,6 +7508,7 @@ fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
         const bare = if (std.mem.eql(u8, file.extname(feature), ".rb")) feature[0 .. feature.len - 3] else feature;
         for (builtin_features) |builtin_feature| {
             if (!std.mem.eql(u8, bare, builtin_feature)) continue;
+            if (std.mem.eql(u8, bare, "folaspec")) _ = try @import("spec.zig").state(env, allocator);
             const recorded = std.fmt.allocPrint(allocator, "{s}.rb", .{bare}) catch return error.OutOfMemory;
             if (featureLoaded(features, recorded)) return .{ .boolean = false };
             features.append(allocator, .{ .string = recorded }) catch return error.OutOfMemory;
@@ -7713,13 +7723,15 @@ fn dataObject(env: *Environment, allocator: std.mem.Allocator) EvalError!?*value
 /// method defined on the object's class (or its ancestors, in a later
 /// milestone). Blocks attached to the call are passed through to the method
 /// body, where they're available to `yield`.
-fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     var closure: value.Closure = undefined;
     var block: ?*value.Closure = null;
     if (n.block) |block_node| {
         closure = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
         block = &closure;
     }
+
+    if (try @import("spec.zig").receiverCall(receiver, n, env, allocator, writer)) |result| return result;
 
     if (try evalEnumerableCall(receiver, n, block, env, allocator, writer)) |result| return result;
 
@@ -9912,7 +9924,7 @@ fn evalClassOf(receiver: Value, env: *Environment, allocator: std.mem.Allocator)
 /// `"Object"` itself chains its `superclass` to the (also lazily-created)
 /// Object pseudo-class, so `5.class.superclass`/`String.ancestors`/
 /// `is_a?(Object)` are meaningful instead of stopping immediately.
-fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!*value.Class {
+pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!*value.Class {
     if (root.builtin_classes.get(name)) |c| return c;
     const c = allocator.create(value.Class) catch return error.OutOfMemory;
     c.* = .{ .name = name };
@@ -12457,7 +12469,7 @@ fn invokeFunction(func: *value.UserFunction, arg_nodes: []ast.Node, block: ?*val
     return invokeFunctionValues(func, args, block, self_value, env, allocator, writer);
 }
 
-fn evalArguments(arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]Value {
+pub fn evalArguments(arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]Value {
     const args = allocator.alloc(Value, arg_nodes.len) catch return error.OutOfMemory;
     errdefer allocator.free(args);
     for (arg_nodes, 0..) |arg, i| args[i] = try eval(arg, env, allocator, writer);
@@ -12519,7 +12531,7 @@ fn invokeClosure(closure: *value.Closure, arg_nodes: []ast.Node, env: *Environme
 /// the block body in a fresh scope parented on the block's *captured*
 /// lexical environment, making it a true closure over the locals visible
 /// where the block literal was written.
-fn invokeClosureValues(closure: *value.Closure, args: []const Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+pub fn invokeClosureValues(closure: *value.Closure, args: []const Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     return invokeClosureScoped(closure, args, null, allocator, writer);
 }
 

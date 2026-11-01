@@ -12,6 +12,7 @@ pub const doc_parser = @import("compiler/doc_parser.zig");
 pub const doc_generator = @import("compiler/doc_generator.zig");
 
 test {
+    _ = @import("spec_test.zig");
     _ = doc_parser;
     _ = doc_generator;
 }
@@ -7427,3 +7428,6 @@ test "e2e: threads still running when the program ends are stopped" {
         \\
     , &buf));
 }
+
+/// FolaSpec DSL registration and runner.
+pub const spec = @import("vm/spec.zig");

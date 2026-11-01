@@ -91,6 +91,14 @@ Open `doc/index.html` for browsable documentation with symbol links and search.
 See [documentation extraction and generation](docs/documentation-extraction.md)
 for supported annotations, references, and generator APIs.
 
+### FolaSpec tests
+
+Use `fola spec` to run `spec/**/*_spec.fola`, or pass selected files and
+folders. FolaSpec supports nested `describe`/`context` groups, `it`, per-example
+`before`/`after` hooks, lazy `let` helpers, and `subject`.
+See [the FolaSpec guide](docs/folaspec.md) for examples and execution rules.
+Run its focused regression tests with `zig build test-spec`.
+
 ### Interactive shell
 
 Run `zig build run` or `zig-out/bin/fola` without arguments to start the REPL.
