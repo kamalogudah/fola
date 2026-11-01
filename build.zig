@@ -172,6 +172,7 @@ pub fn build(b: *std.Build) void {
 
     // Link the shared Prism static library; the include path is needed here
     // too so that `@cImport(@cInclude("prism.h"))` resolves in this module.
+    mod.linkSystemLibrary("ffi", .{});
     mod.linkLibrary(prism_lib);
     mod.addIncludePath(b.path("vendor/prism/include"));
 
@@ -409,6 +410,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "value", .module = value_mod },
         },
     });
+    eval_test_mod.linkSystemLibrary("ffi", .{});
     const eval_tests = b.addTest(.{ .root_module = eval_test_mod });
     const run_eval_tests = b.addRunArtifact(eval_tests);
 
@@ -666,10 +668,20 @@ pub fn build(b: *std.Build) void {
             .{ .name = "constant_pool", .module = constant_pool_mod },
         },
     });
+    vm_test_mod.linkSystemLibrary("ffi", .{});
     vm_test_mod.linkLibrary(prism_lib);
     vm_test_mod.addIncludePath(b.path("vendor/prism/include"));
+    const ffi_fixture_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    ffi_fixture_mod.addCSourceFile(.{ .file = b.path("tests/ffi_fixture.c"), .flags = &.{"-std=c99"} });
+    const ffi_fixture = b.addLibrary(.{ .name = "fola_ffi_fixture", .linkage = .dynamic, .root_module = ffi_fixture_mod });
+    const ffi_options = b.addOptions();
+    ffi_options.addOptionPath("path", ffi_fixture.getEmittedBin());
+    vm_test_mod.addOptions("ffi_fixture", ffi_options);
     const vm_tests = b.addTest(.{ .root_module = vm_test_mod });
     const run_vm_tests = b.addRunArtifact(vm_tests);
+    const ffi_tests = b.addTest(.{ .root_module = vm_test_mod, .filters = &.{"FFI"} });
+    const ffi_step = b.step("test-ffi", "Run C FFI loading, calls, and struct tests");
+    ffi_step.dependOn(&b.addRunArtifact(ffi_tests).step);
     const exception_tests = b.addTest(.{
         .root_module = vm_test_mod,
         .filters = &.{ "begin rescue ensure", "retry reruns", "unmatched exception propagates", "exception globals and inheritance", "ensure runs on return" },
@@ -698,6 +710,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "constant_pool", .module = constant_pool_mod },
         },
     });
+    bench_test_mod.linkSystemLibrary("ffi", .{});
     bench_test_mod.linkLibrary(prism_lib);
     bench_test_mod.addIncludePath(b.path("vendor/prism/include"));
     const bench_tests = b.addTest(.{ .root_module = bench_test_mod });

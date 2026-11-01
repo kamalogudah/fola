@@ -26,13 +26,13 @@ jobs:
 
       - name: Install Readline (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libreadline-dev
+        run: sudo apt-get update && sudo apt-get install -y libreadline-dev libffi-dev
 
       - name: Install Readline (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install readline
-          echo "PKG_CONFIG_PATH=$(brew --prefix readline)/lib/pkgconfig" >> "$GITHUB_ENV"
+          brew install readline libffi
+          echo "PKG_CONFIG_PATH=$(brew --prefix readline)/lib/pkgconfig:$(brew --prefix libffi)/lib/pkgconfig" >> "$GITHUB_ENV"
 
       - name: Generate Prism template sources
         # Several prism sources (node.c, diagnostic.c, serialize.c, tokens.c,

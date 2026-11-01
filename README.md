@@ -57,6 +57,7 @@ platform-specific notes and troubleshooting, see
 - [Zig](https://ziglang.org/download/) `0.16.0` or later
 - `git` (for submodule management)
 - GNU Readline development library (`libreadline-dev` on Debian/Ubuntu, `readline` with Homebrew)
+- libffi development library (`libffi-dev` on Debian/Ubuntu, `libffi` with Homebrew)
 - [Ruby](https://www.ruby-lang.org/) — any recent version; used once to generate Prism's template-based C sources
 - No separate C toolchain needed — Zig's bundled clang compiles Prism's C sources
 
@@ -258,8 +259,11 @@ See [Getting Started](#getting-started) above for the short list, or
 [docs/getting-started.md](docs/getting-started.md) for platform-specific
 install instructions. In brief: Zig `0.16.0+`, `git`, and any recent Ruby —
 Zig's bundled clang compiles Prism, so no separate C toolchain is required.
+Readline and libffi development headers and libraries must also be installed.
 
 ---
+
+See [C FFI](docs/ffi.md) for loading shared libraries and binding C functions.
 
 ## Vendored Dependencies
 

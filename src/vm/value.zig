@@ -19,6 +19,8 @@ pub const BigInteger = struct {
 
 pub const Class = struct {
     name: []const u8,
+    native_ffi: ?*anyopaque = null,
+    native_ffi_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
     is_module: bool = false,
     superclass: ?*Class = null,
     included_modules: std.ArrayListUnmanaged(*Class) = .empty,
@@ -44,6 +46,7 @@ pub const Class = struct {
     /// Free the accessor support allocations, then the method table,
     /// including every `*UserFunction` it owns.
     pub fn deinit(self: *Class, allocator: std.mem.Allocator) void {
+        if (self.native_ffi) |data| self.native_ffi_deinit.?(data, allocator);
         self.included_modules.deinit(allocator);
         for (self.accessor_keys.items) |key| allocator.free(key);
         self.accessor_keys.deinit(allocator);
@@ -68,6 +71,8 @@ pub const Class = struct {
 
 pub const Object = struct {
     class: *Class,
+    native_ffi: ?*anyopaque = null,
+    native_ffi_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
     ivars: std.StringHashMapUnmanaged(Value) = .empty,
     native_range: ?Range = null,
     native_lazy: ?*Lazy = null,
@@ -96,6 +101,7 @@ pub const Object = struct {
     singleton_class: ?*Class = null,
 
     pub fn deinit(self: *Object, allocator: std.mem.Allocator) void {
+        if (self.native_ffi) |data| self.native_ffi_deinit.?(data, allocator);
         if (self.native_lazy) |lazy| {
             if (lazy.zip_sources.len > 0) allocator.free(lazy.zip_sources);
             allocator.destroy(lazy);

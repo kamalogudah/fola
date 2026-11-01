@@ -43,9 +43,9 @@ enforced by `build.zig.zon` (`minimum_zig_version`) and CI builds with exactly
 **git** — usually preinstalled on macOS/Linux. On Windows, use
 [Git for Windows](https://git-scm.com/download/win).
 
-**Readline** — install `libreadline-dev` on Debian/Ubuntu. On macOS, run
-`brew install readline` and set
-`export PKG_CONFIG_PATH="$(brew --prefix readline)/lib/pkgconfig"` before building.
+**Readline and libffi** — install `libreadline-dev libffi-dev` on Debian/Ubuntu. On macOS, run
+`brew install readline libffi` and set
+`export PKG_CONFIG_PATH="$(brew --prefix readline)/lib/pkgconfig:$(brew --prefix libffi)/lib/pkgconfig"` before building.
 The interactive shell currently targets POSIX terminals (Linux and macOS).
 
 **Ruby** — usually preinstalled on macOS and most Linux distributions. Any

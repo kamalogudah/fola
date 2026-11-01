@@ -528,3 +528,107 @@ test "e2e VM: a function using local variables in its body matches the tree-walk
     ;
     try expectSameResult(testing.allocator, source);
 }
+
+test "FFI loads libc and calls getpid through the interpreter" {
+    const source =
+        \\require 'ffi'
+        \\module LibC
+        \\  extend FFI::Library
+        \\  ffi_lib FFI::LIBC
+        \\  attach_function :getpid, [], :int
+        \\end
+        \\LibC.getpid == Process.pid
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const walked = try runTreeWalker(arena.allocator(), source);
+    try testing.expect(walked.value.boolean);
+}
+
+test "FFI converts signed int string pointer and void with aliases and fallback loading" {
+    const source =
+        \\require 'ffi'
+        \\module C
+        \\  extend FFI::Library
+        \\  ffi_lib ['fola-library-that-does-not-exist.so', 'c']
+        \\  attach_function :absolute, :abs, [:int], :int
+        \\  attach_function :find, :strchr, [:string, :int], :string
+        \\  attach_function :strdup, [:string], :pointer
+        \\  attach_function :strcmp, [:pointer, :string], :int
+        \\  attach_function :free, [:pointer], :void
+        \\end
+        \\p = C.strdup('shared')
+        \\[C.absolute(-42), C.find('hello', 108), C.find('hello', 120), C.strcmp(p, 'shared'), p.address > 0, C.free(p), C.free(nil)] == [42, 'llo', nil, 0, true, nil, nil]
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const walked = try runTreeWalker(arena.allocator(), source);
+    try testing.expect(walked.value.boolean);
+}
+
+test "FFI struct maps aligned fields and shares memory with C" {
+    const source =
+        \\require 'ffi'
+        \\module C
+        \\  extend FFI::Library
+        \\  ffi_lib
+    ++ " '" ++ @import("ffi_fixture").path ++ "'\n" ++
+        \\  attach_function :fola_record_clear, [:pointer], :void
+        \\  attach_function :fola_negative, [], :int
+        \\  attach_function :fola_six, [:int, :int, :int, :int, :int, :int], :int
+        \\end
+        \\class Record < FFI::Struct
+        \\  layout :number, :int, :text, :string, :data, :pointer
+        \\end
+        \\r = Record.new
+        \\r[:number] = -17
+        \\r[:text] = 'hello'
+        \\before = [r[:number], r[:text], r[:data], Record.offset_of(:number), Record.offset_of(:text) >= 4]
+        \\C.fola_record_clear(r.to_ptr)
+        \\[before, r[:number], r[:text], C.fola_negative, C.fola_six(1, 2, 3, 4, 5, 6)] == [[-17, 'hello', nil, 0, true], 0, nil, -123, 21]
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const walked = try runTreeWalker(arena.allocator(), source);
+    try testing.expect(walked.value.boolean);
+}
+
+test "FFI reports missing libraries symbols and invalid signatures" {
+    const source =
+        \\require 'ffi'
+        \\module C
+        \\  extend FFI::Library
+        \\  ffi_lib 'c'
+        \\  attach_function :abs, [:int], :int
+        \\end
+        \\missing_library = false
+        \\begin
+        \\  C.ffi_lib 'fola-library-that-does-not-exist.so'
+        \\rescue LoadError
+        \\  missing_library = true
+        \\end
+        \\missing_symbol = false
+        \\begin
+        \\  C.attach_function :fola_missing_symbol, [], :int
+        \\rescue FFI::NotFoundError
+        \\  missing_symbol = true
+        \\end
+        \\bad_signature = false
+        \\begin
+        \\  C.attach_function :abs, [:void], :int
+        \\rescue ArgumentError
+        \\  bad_signature = true
+        \\end
+        \\bad_type = false
+        \\begin
+        \\  C.abs('wrong')
+        \\rescue TypeError
+        \\  bad_type = true
+        \\end
+        \\[missing_library, missing_symbol, bad_signature, bad_type, C.abs(-2)] == [true, true, true, true, 2]
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const walked = try runTreeWalker(arena.allocator(), source);
+    try testing.expect(walked.value.boolean);
+}
