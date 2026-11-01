@@ -7547,40 +7547,95 @@ fn loadFeatureFile(env: *Environment, allocator: std.mem.Allocator, writer: *std
     const root = env.root();
     const name = std.mem.span(library.descriptor.name.?);
     if (root.getConstant(name) != null or root.builtin_classes.contains(name) or isBuiltinClassName(name)) return raiseNamed(env, allocator, "LoadError", "native extension module already exists", null);
-    // Reserve before publishing a constant; keep the descriptor's backing library alive.
+    const count = library.descriptor.class_count + 1;
+    for (0..library.descriptor.class_count) |i| {
+        const class_name = std.mem.span(library.descriptor.classes.?[i].name.?);
+        if (root.getConstant(class_name) != null or root.builtin_classes.contains(class_name) or isBuiltinClassName(class_name)) return raiseNamed(env, allocator, "LoadError", "native extension class already exists", null);
+    }
+    // Allocate and reserve everything before publishing any constant.
+    const classes = root.allocator.alloc(*value.Class, count) catch return error.OutOfMemory;
+    defer root.allocator.free(classes);
+    var created: usize = 0;
+    errdefer for (classes[0..created]) |class| root.allocator.destroy(class);
+    for (classes, 0..) |*class, i| {
+        class.* = root.allocator.create(value.Class) catch return error.OutOfMemory;
+        created += 1;
+        class.*.* = .{ .name = if (i == 0) name else std.mem.span(library.descriptor.classes.?[i - 1].name.?), .is_module = i == 0, .superclass = if (i == 0) null else try getBuiltinClass(root, allocator, "Object") };
+    }
     root.native_extensions.ensureUnusedCapacity(root.allocator, 1) catch return error.OutOfMemory;
-    root.classes.ensureUnusedCapacity(root.allocator, 1) catch return error.OutOfMemory;
-    root.constants.ensureUnusedCapacity(root.allocator, 1) catch return error.OutOfMemory;
-    const module = root.allocator.create(value.Class) catch return error.OutOfMemory;
-    module.* = .{ .name = name, .is_module = true };
-    root.classes.appendAssumeCapacity(module);
-    root.constants.putAssumeCapacity(name, .{ .class = module });
+    root.classes.ensureUnusedCapacity(root.allocator, count) catch return error.OutOfMemory;
+    root.constants.ensureUnusedCapacity(root.allocator, @intCast(count)) catch return error.OutOfMemory;
+    for (classes) |class| {
+        root.classes.appendAssumeCapacity(class);
+        root.constants.putAssumeCapacity(class.name, .{ .class = class });
+    }
     root.native_extensions.appendAssumeCapacity(library);
     registered = true;
 }
 
-fn evalExtensionCall(class: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
-    for (env.root().native_extensions.items) |library| {
-        const descriptor = library.descriptor;
-        if (!std.mem.eql(u8, class.name, std.mem.span(descriptor.name.?))) continue;
-        for (0..descriptor.method_count) |i| {
-            const method = descriptor.methods.?[i];
-            if (!std.mem.eql(u8, n.method, std.mem.span(method.name.?))) continue;
-            const args = try evalArguments(n.args, env, allocator, writer);
-            defer allocator.free(args);
-            if (args.len != method.arity) return raiseNamed(env, allocator, "ArgumentError", "wrong number of native extension arguments", null);
-            const native_args = allocator.alloc(i64, args.len) catch return error.OutOfMemory;
-            defer allocator.free(native_args);
-            for (args, native_args) |arg, *out| {
-                if (arg != .integer) return raiseNamed(env, allocator, "TypeError", "native extension v1 expects Integer arguments", null);
-                out.* = arg.integer;
+fn evalExtensionCall(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const class = switch (receiver) {
+        .class => |c| c,
+        .object => |o| o.class,
+        else => return null,
+    };
+    var ancestor: ?*value.Class = class;
+    while (ancestor) |current| : (ancestor = if (receiver == .object) current.superclass else null) {
+        for (env.root().native_extensions.items) |library| {
+            const descriptor = library.descriptor;
+            var methods: ?[*]const extension.abi.Method = null;
+            var count: usize = 0;
+            if (std.mem.eql(u8, current.name, std.mem.span(descriptor.name.?))) {
+                methods = descriptor.methods;
+                count = descriptor.method_count;
+            } else for (0..descriptor.class_count) |i| {
+                const cls = descriptor.classes.?[i];
+                if (std.mem.eql(u8, current.name, std.mem.span(cls.name.?))) {
+                    methods = cls.methods;
+                    count = cls.method_count;
+                    break;
+                }
             }
-            var result: i64 = 0;
-            if (method.call.?(native_args.ptr, args.len, &result) != 0) return raiseNamed(env, allocator, "RuntimeError", "native extension call failed", null);
-            return Value{ .integer = result };
+            for (0..count) |i| {
+                const method = methods.?[i];
+                if ((method.instance == 1) != (receiver == .object) or !std.mem.eql(u8, n.method, std.mem.span(method.name.?))) continue;
+                const args = try evalArguments(n.args, env, allocator, writer);
+                defer allocator.free(args);
+                if (args.len != method.arity) return raiseNamed(env, allocator, "ArgumentError", "wrong number of native extension arguments", null);
+                const marshalling = @import("extension_value.zig");
+                var arena = std.heap.ArenaAllocator.init(allocator);
+                defer arena.deinit();
+                var call = marshalling.Call{ .scratch = arena.allocator(), .runtime = allocator };
+                const context = call.context();
+                const native_self = call.encode(receiver, 0) catch |err| return extensionValueError(err, env, allocator);
+                const native_args = arena.allocator().alloc(extension.abi.Value, args.len) catch return error.OutOfMemory;
+                for (args, native_args) |arg, *out| out.* = call.encode(arg, 0) catch |err| return extensionValueError(err, env, allocator);
+                var result: extension.abi.Value = .{};
+                const status = method.call.?(&context, native_self, native_args.ptr, args.len, &result);
+                if (call.failure) |err| return extensionValueError(err, env, allocator);
+                if (call.exception) |exception| {
+                    const exception_class = try getBuiltinClass(env.root(), allocator, "Exception");
+                    const cls_value = env.getConstant(exception.name);
+                    const cls = if (cls_value) |v| (if (v == .class) v.class else null) else null;
+                    const exception_name = allocator.dupe(u8, exception.name) catch return error.OutOfMemory;
+                    const resolved = cls orelse if (isBuiltinClassName(exception_name)) try getBuiltinClass(env.root(), allocator, exception_name) else return raiseNamed(env, allocator, "TypeError", "unknown native exception class", null);
+                    if (!classInherits(resolved, exception_class)) return raiseNamed(env, allocator, "TypeError", "native exception must inherit Exception", null);
+                    const message = allocator.dupe(u8, exception.message) catch return error.OutOfMemory;
+                    env.root().pending_exception = try buildException(env, allocator, resolved, message);
+                    env.root().current_exception = env.root().pending_exception;
+                    return error.RaisedException;
+                }
+                if (status != 0) return raiseNamed(env, allocator, "RuntimeError", "native extension call failed", null);
+                return call.decode(result, 0) catch |err| return extensionValueError(err, env, allocator);
+            }
         }
     }
     return null;
+}
+
+fn extensionValueError(err: @import("extension_value.zig").Error, env: *Environment, allocator: std.mem.Allocator) EvalError {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return raiseNamed(env, allocator, "TypeError", "invalid or unsupported native extension value", null);
 }
 
 /// `Kernel#load(path, wrap = false)`: run the file at `path` every time it's
@@ -7788,7 +7843,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
 
     switch (receiver) {
         .class => |class_obj| {
-            if (try evalExtensionCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try evalExtensionCall(receiver, n, env, allocator, writer)) |result| return result;
             if (evalFfiClassCall(class_obj, n, env, allocator, writer) catch |err| return ffiCallError(err, env, allocator)) |result| return result;
             if (isBuiltinClass(env, class_obj, "Enumerator") and std.mem.eql(u8, n.method, "Lazy")) {
                 return .{ .class = try getBuiltinClass(env.root(), allocator, "Enumerator::Lazy") };
@@ -7860,6 +7915,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             if (findMethod(obj.class, n.method)) |func| {
                 return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
             }
+            if (try evalExtensionCall(receiver, n, env, allocator, writer)) |result| return result;
             if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
             return error.UnknownMethod;
         },
@@ -12426,6 +12482,10 @@ fn evalNew(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, block: 
     const obj = try allocateInstance(class_obj, env, allocator);
     if (findMethod(class_obj, "initialize")) |init| {
         _ = try invokeFunction(init, n.args, block, .{ .object = obj }, env, allocator, writer);
+    } else {
+        var native_init = n.*;
+        native_init.method = "initialize";
+        _ = try evalExtensionCall(.{ .object = obj }, &native_init, env, allocator, writer);
     }
     return .{ .object = obj };
 }

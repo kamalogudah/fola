@@ -17,18 +17,17 @@ pub const Library = struct {
         const init = handle.lookup(abi.Init, "fola_ext_init") orelse return error.MissingInit;
         const descriptor = init(abi.abi_version) orelse return error.InitializationFailed;
         if (descriptor.version != abi.abi_version) return error.AbiMismatch;
-        const name = std.mem.span(descriptor.name orelse return error.InvalidDescriptor);
-        if (name.len == 0 or !std.ascii.isUpper(name[0])) return error.InvalidDescriptor;
-        for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return error.InvalidDescriptor;
-        if (descriptor.method_count > 4096) return error.InvalidDescriptor;
-        if (descriptor.method_count != 0 and descriptor.methods == null) return error.InvalidDescriptor;
-        for (0..descriptor.method_count) |i| {
-            const method = descriptor.methods.?[i];
-            const method_name = std.mem.span(method.name orelse return error.InvalidDescriptor);
-            if (method_name.len == 0 or method.call == null or method.arity > 1024) return error.InvalidDescriptor;
-            for (descriptor.methods.?[0..i]) |previous| {
-                if (std.mem.eql(u8, method_name, std.mem.span(previous.name.?))) return error.InvalidDescriptor;
+        try validateName(descriptor.name);
+        try validateMethods(descriptor.methods, descriptor.method_count, false);
+        if (descriptor.class_count > 4096 or (descriptor.class_count != 0 and descriptor.classes == null)) return error.InvalidDescriptor;
+        for (0..descriptor.class_count) |i| {
+            const class = descriptor.classes.?[i];
+            try validateName(class.name);
+            if (std.mem.eql(u8, std.mem.span(class.name.?), std.mem.span(descriptor.name.?))) return error.InvalidDescriptor;
+            for (descriptor.classes.?[0..i]) |previous| {
+                if (std.mem.eql(u8, std.mem.span(class.name.?), std.mem.span(previous.name.?))) return error.InvalidDescriptor;
             }
+            try validateMethods(class.methods, class.method_count, true);
         }
         return .{ .handle = handle, .descriptor = descriptor };
     }
@@ -37,3 +36,20 @@ pub const Library = struct {
         self.handle.close();
     }
 };
+
+fn validateName(name_ptr: ?[*:0]const u8) Error!void {
+    const name = std.mem.span(name_ptr orelse return error.InvalidDescriptor);
+    if (name.len == 0 or !std.ascii.isUpper(name[0])) return error.InvalidDescriptor;
+    for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return error.InvalidDescriptor;
+}
+fn validateMethods(methods: ?[*]const abi.Method, count: usize, instances: bool) Error!void {
+    if (count > 4096 or (count != 0 and methods == null)) return error.InvalidDescriptor;
+    for (0..count) |i| {
+        const method = methods.?[i];
+        const name = std.mem.span(method.name orelse return error.InvalidDescriptor);
+        if (name.len == 0 or method.call == null or method.arity > 1024 or method.instance > 1 or (!instances and method.instance != 0)) return error.InvalidDescriptor;
+        for (methods.?[0..i]) |previous| {
+            if (method.instance == previous.instance and std.mem.eql(u8, name, std.mem.span(previous.name.?))) return error.InvalidDescriptor;
+        }
+    }
+}
