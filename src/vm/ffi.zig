@@ -86,6 +86,9 @@ pub const Library = struct {
         } else std.DynLib.open(name) catch return error.LibraryNotFound;
         errdefer lib.close();
         try self.handles.append(allocator, lib);
+        // C code may now hold heap pointers (callback data, buffers) that
+        // the collector can't see.
+        @import("gc_heap.zig").blockCollection();
     }
     pub fn attach(self: *Library, allocator: std.mem.Allocator, name: []const u8, symbol: []const u8, args: []const Type, result: Type) Error!void {
         if (std.mem.indexOfScalar(u8, symbol, 0) != null) return error.InvalidName;

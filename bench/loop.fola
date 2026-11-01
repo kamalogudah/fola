@@ -1,0 +1,8 @@
+# Tight while loop: local variable reads/writes and integer arithmetic.
+i = 0
+sum = 0
+while i < 3000000
+  sum = sum + i * 2
+  i = i + 1
+end
+puts sum

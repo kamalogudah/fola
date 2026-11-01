@@ -258,7 +258,54 @@ fn evalHashLiteral(n: *ast.HashLiteralNode, env: *Environment, allocator: std.me
 fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const left = try eval(n.left, env, allocator, writer);
     const right = try eval(n.right, env, allocator, writer);
+    if (left == .integer and right == .integer) {
+        if (integerBinary(n.op, left.integer, right.integer)) |result| return result;
+    } else if (left == .float and right == .float) {
+        if (floatBinary(n.op, left.float, right.float)) |result| return result;
+    }
+    return evalBinaryValues(n, left, right, env, allocator, writer);
+}
 
+/// `a op b` for two Integers, or `null` where the general path is needed
+/// (overflow into a big integer, division, powers, shifts).
+inline fn integerBinary(op: ast.BinOp, a: i64, b: i64) ?Value {
+    switch (op) {
+        .add => {
+            const result, const overflow = @addWithOverflow(a, b);
+            return if (overflow == 0) .{ .integer = result } else null;
+        },
+        .sub => {
+            const result, const overflow = @subWithOverflow(a, b);
+            return if (overflow == 0) .{ .integer = result } else null;
+        },
+        .mul => {
+            const result, const overflow = @mulWithOverflow(a, b);
+            return if (overflow == 0) .{ .integer = result } else null;
+        },
+        .eq => return .{ .boolean = a == b },
+        .neq => return .{ .boolean = a != b },
+        .lt => return .{ .boolean = a < b },
+        .gt => return .{ .boolean = a > b },
+        .leq => return .{ .boolean = a <= b },
+        .geq => return .{ .boolean = a >= b },
+        .bitwise_and => return .{ .integer = a & b },
+        .bitwise_or => return .{ .integer = a | b },
+        .bitwise_xor => return .{ .integer = a ^ b },
+        else => return null,
+    }
+}
+
+/// `a op b` for two Floats, or `null` where the general path is needed.
+inline fn floatBinary(op: ast.BinOp, a: f64, b: f64) ?Value {
+    return switch (op) {
+        .add => .{ .float = a + b },
+        .sub => .{ .float = a - b },
+        .mul => .{ .float = a * b },
+        else => null,
+    };
+}
+
+noinline fn evalBinaryValues(n: *ast.BinaryNode, left: Value, right: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     if (left == .object and isBuiltinClass(env, left.object.class, "Pathname")) {
         if (try evalPathnameBinary(n.op, left.object, right, env, allocator)) |result| return result;
     }
@@ -789,7 +836,7 @@ fn evalCaller(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator,
         const cls = try getBuiltinClass(env.root(), allocator, "Thread::Backtrace::Location");
         const obj = allocator.create(value.Object) catch return error.OutOfMemory;
         obj.* = .{ .class = cls, .ivars = .empty };
-        env.root().objects.append(allocator, obj) catch return error.OutOfMemory;
+        env.root().registerObject(obj) catch return error.OutOfMemory;
         obj.ivars.put(allocator, "@path", .{ .string = site.path }) catch return error.OutOfMemory;
         obj.ivars.put(allocator, "@lineno", .{ .integer = site.line }) catch return error.OutOfMemory;
         obj.ivars.put(allocator, "@label", .{ .string = site.label }) catch return error.OutOfMemory;
@@ -894,7 +941,7 @@ fn buildException(env: *Environment, allocator: std.mem.Allocator, class_obj: ?*
     const cls = class_obj orelse try getBuiltinClass(root, allocator, "RuntimeError");
     const obj = allocator.create(value.Object) catch return error.OutOfMemory;
     obj.* = .{ .class = cls, .ivars = .empty };
-    root.objects.append(allocator, obj) catch return error.OutOfMemory;
+    root.registerObject(obj) catch return error.OutOfMemory;
     obj.ivars.put(allocator, "@message", .{ .string = message }) catch return error.OutOfMemory;
     const trace = array.create(allocator) catch return error.OutOfMemory;
     var frame = env.call_frame;
@@ -1160,7 +1207,7 @@ fn specialObject(root: *Environment, allocator: std.mem.Allocator, class_name: [
     const class_obj = try getBuiltinClass(root, allocator, class_name);
     const object = allocator.create(value.Object) catch return error.OutOfMemory;
     object.* = .{ .class = class_obj };
-    root.objects.append(allocator, object) catch return error.OutOfMemory;
+    root.registerObject(object) catch return error.OutOfMemory;
     return object;
 }
 
@@ -7841,6 +7888,24 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
 
     if (try evalEnumerableCall(receiver, n, block, env, allocator, writer)) |result| return result;
 
+    // Fast path for user-defined classes: none of the builtin handlers below
+    // apply to them, so dispatch straight to the user's method (or `new`)
+    // instead of testing every builtin type first.
+    switch (receiver) {
+        .object => |obj| if (obj.singleton_class == null and !hasNativePayload(obj) and isPlainUserClass(env, obj.class)) {
+            if (findMethod(obj.class, n.method)) |func| {
+                return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
+            }
+        },
+        .class => |class_obj| if (!class_obj.is_module and isPlainUserClass(env, class_obj)) {
+            if (findSingletonMethod(class_obj, n.method)) |func| {
+                return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
+            }
+            if (std.mem.eql(u8, n.method, "new")) return evalNew(class_obj, n, env, block, allocator, writer);
+        },
+        else => {},
+    }
+
     switch (receiver) {
         .class => |class_obj| {
             if (try evalExtensionCall(receiver, n, env, allocator, writer)) |result| return result;
@@ -7992,6 +8057,8 @@ fn schedulerOf(env: *Environment, allocator: std.mem.Allocator) EvalError!*threa
     const scheduler = threads.Scheduler.create(allocator, root, main_object) catch return error.OutOfMemory;
     main_object.native_thread = scheduler.main;
     root.threads = scheduler;
+    // Other threads' stacks hold heap pointers the collector doesn't scan.
+    @import("gc_heap.zig").blockCollection();
     root.stop_threads = stopThreads;
     return scheduler;
 }
@@ -9740,6 +9807,30 @@ fn collectAncestors(class_obj: *value.Class, list: *value.Array, allocator: std.
 
 /// Look up `name` using single-inheritance method resolution order: the
 /// receiver's class first, followed by each superclass up to the root.
+/// Whether `class_obj` and everything it inherits or includes was defined by
+/// the program, apart from the implicit `Object` superclass: no builtin
+/// ancestor, FFI binding, or native extension can give its instances special
+/// behavior, so `evalReceiverCall` may skip the builtin handlers for them.
+fn isPlainUserClass(env: *Environment, class_obj: *value.Class) bool {
+    if (env.root().native_extensions.items.len != 0) return false;
+    var current: ?*value.Class = class_obj;
+    while (current) |cls| : (current = cls.superclass) {
+        if (cls.native_ffi != null) return false;
+        if (cls.is_builtin) {
+            if (cls.superclass == null and std.mem.eql(u8, cls.name, "Object")) return true;
+            return false;
+        }
+        for (cls.included_modules.items) |module| if (module.is_builtin or module.native_ffi != null) return false;
+    }
+    return true;
+}
+
+fn hasNativePayload(obj: *value.Object) bool {
+    return obj.native_ffi != null or obj.native_range != null or obj.native_lazy != null or
+        obj.native_collection != null or obj.native_match_data != null or obj.native_thread != null or
+        obj.native_actor != null or obj.native_mutex != null or obj.native_sync != null or obj.native_fiber != null;
+}
+
 fn findMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
     if (class_obj.methods.get(name)) |func| return func;
     var i = class_obj.included_modules.items.len;
@@ -10037,7 +10128,7 @@ fn evalClassOf(receiver: Value, env: *Environment, allocator: std.mem.Allocator)
 pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!*value.Class {
     if (root.builtin_classes.get(name)) |c| return c;
     const c = allocator.create(value.Class) catch return error.OutOfMemory;
-    c.* = .{ .name = name };
+    c.* = .{ .name = name, .is_builtin = true };
     // `Integer`/`Float` sit under the abstract `Numeric` class, matching
     // Ruby's numeric tower, rather than chaining straight to `Object`.
     if (std.mem.eql(u8, name, "FFI::NotFoundError")) {
@@ -10248,7 +10339,7 @@ fn evalDup(receiver: Value, env: *Environment, allocator: std.mem.Allocator, pre
             new_obj.* = .{ .class = o.class, .ivars = .empty };
             var it = o.ivars.iterator();
             while (it.next()) |entry| new_obj.ivars.put(allocator, entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
-            root.objects.append(allocator, new_obj) catch return error.OutOfMemory;
+            root.registerObject(new_obj) catch return error.OutOfMemory;
             break :blk .{ .object = new_obj };
         },
         else => receiver,
@@ -12496,7 +12587,7 @@ fn evalNew(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, block: 
 fn allocateInstance(class_obj: *value.Class, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
     const obj = allocator.create(value.Object) catch return error.OutOfMemory;
     obj.* = .{ .class = class_obj, .ivars = .empty };
-    env.root().objects.append(allocator, obj) catch return error.OutOfMemory;
+    env.root().registerObject(obj) catch return error.OutOfMemory;
     return obj;
 }
 
@@ -12580,6 +12671,14 @@ fn installAccessorSetter(class_node: *value.Class, name: []const u8, allocator: 
 /// non-local return from a yielded block) unwinds here and becomes the
 /// call's result instead of propagating further.
 fn invokeFunction(func: *value.UserFunction, arg_nodes: []ast.Node, block: ?*value.Closure, self_value: ?Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    // Most calls pass a few arguments: evaluate them into a stack buffer
+    // instead of allocating. `args` only has to outlive this call either way.
+    var buffer: [8]Value = undefined;
+    if (arg_nodes.len <= buffer.len) {
+        const args = buffer[0..arg_nodes.len];
+        for (arg_nodes, 0..) |arg, i| args[i] = try eval(arg, env, allocator, writer);
+        return invokeFunctionValues(func, args, block, self_value, env, allocator, writer);
+    }
     const args = try evalArguments(arg_nodes, env, allocator, writer);
     defer allocator.free(args);
     return invokeFunctionValues(func, args, block, self_value, env, allocator, writer);
@@ -12634,6 +12733,12 @@ fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?
 /// Invoke a block/closure: evaluate `arg_nodes` against the caller's `env`
 /// and delegate to `invokeClosureValues`.
 fn invokeClosure(closure: *value.Closure, arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    var buffer: [8]Value = undefined;
+    if (arg_nodes.len <= buffer.len) {
+        const args = buffer[0..arg_nodes.len];
+        for (arg_nodes, 0..) |arg, i| args[i] = try eval(arg, env, allocator, writer);
+        return invokeClosureValues(closure, args, allocator, writer);
+    }
     const args = try evalArguments(arg_nodes, env, allocator, writer);
     defer allocator.free(args);
     return invokeClosureValues(closure, args, allocator, writer);
@@ -14620,7 +14725,7 @@ fn evalFfiClassCall(cls: *value.Class, n: *ast.CallNode, env: *Environment, allo
             if (n.args.len != 0) return error.ArgumentError;
             const object = allocator.create(value.Object) catch return error.OutOfMemory;
             object.* = .{ .class = cls };
-            env.root().objects.append(allocator, object) catch return error.OutOfMemory;
+            env.root().registerObject(object) catch return error.OutOfMemory;
             try ffiAllocateMemory(object, state.byteSize(), allocator);
             return .{ .object = object };
         }

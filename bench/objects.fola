@@ -1,0 +1,24 @@
+# Object allocation, instance variables, and method dispatch.
+class Point
+  def initialize(x, y)
+    @x = x
+    @y = y
+  end
+  def x
+    @x
+  end
+  def y
+    @y
+  end
+  def add(o)
+    Point.new(@x + o.x, @y + o.y)
+  end
+end
+p = Point.new(0, 0)
+one = Point.new(1, 2)
+i = 0
+while i < 300000
+  p = p.add(one)
+  i = i + 1
+end
+puts p.x + p.y

@@ -452,6 +452,7 @@ fola/
 │   └── folacli/                 # CLI framework
 │
 ├── test/                        # Test suites
+├── bench/                       # Fola-vs-Ruby benchmarks (bench/run.sh)
 ├── docs/                        # Documentation
 │   ├── getting-started.md       # Dev environment setup guide
 │   ├── architecture.md          # Compiler pipeline overview

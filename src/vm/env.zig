@@ -40,11 +40,133 @@ pub const CallFrame = struct {
     label: []const u8,
 };
 
+/// A scope's local variables, in definition order.
+///
+/// Most scopes (method calls and blocks) hold a handful of locals, so they're
+/// kept in a flat list and found by a linear scan: for a few short names that
+/// is cheaper than hashing the name on every read and write. The first
+/// `inline_capacity` locals live inside the struct, so binding a call's
+/// parameters doesn't allocate. A scope that grows past `index_threshold`
+/// locals (e.g. a long top-level script) also gets a hash index.
+pub const Locals = struct {
+    const inline_capacity = 4;
+    const index_threshold = 16;
+
+    pub const Entry = struct {
+        key_ptr: *[]const u8,
+        value_ptr: *Value,
+    };
+
+    const Slot = struct {
+        name: []const u8,
+        value: Value,
+    };
+
+    inline_slots: [inline_capacity]Slot = undefined,
+    heap_slots: std.ArrayList(Slot) = .empty,
+    len: u32 = 0,
+    index: std.StringHashMapUnmanaged(u32) = .empty,
+
+    pub const empty: Locals = .{};
+
+    fn slots(self: anytype) switch (@TypeOf(self)) {
+        *Locals => []Slot,
+        *const Locals => []const Slot,
+        else => unreachable,
+    } {
+        return if (self.len <= inline_capacity) self.inline_slots[0..self.len] else self.heap_slots.items;
+    }
+
+    fn find(self: *const Locals, name: []const u8) ?u32 {
+        if (self.len > index_threshold) return self.index.get(name);
+        for (self.slots(), 0..) |slot, i| {
+            if (slot.name.len == name.len and (slot.name.ptr == name.ptr or std.mem.eql(u8, slot.name, name))) return @intCast(i);
+        }
+        return null;
+    }
+
+    pub fn get(self: *const Locals, name: []const u8) ?Value {
+        const i = self.find(name) orelse return null;
+        return self.slots()[i].value;
+    }
+
+    /// The slot for `name`, valid until the next `put` of a new name.
+    pub fn getPtr(self: *Locals, name: []const u8) ?*Value {
+        const i = self.find(name) orelse return null;
+        return &self.slots()[i].value;
+    }
+
+    pub fn contains(self: *const Locals, name: []const u8) bool {
+        return self.find(name) != null;
+    }
+
+    pub fn count(self: *const Locals) usize {
+        return self.len;
+    }
+
+    pub fn put(self: *Locals, allocator: std.mem.Allocator, name: []const u8, val: Value) !void {
+        if (self.getPtr(name)) |slot| {
+            slot.* = val;
+            return;
+        }
+        if (self.len < inline_capacity) {
+            self.inline_slots[self.len] = .{ .name = name, .value = val };
+        } else {
+            if (self.len == inline_capacity) {
+                try self.heap_slots.ensureTotalCapacity(allocator, inline_capacity * 2);
+                self.heap_slots.appendSliceAssumeCapacity(&self.inline_slots);
+            }
+            try self.heap_slots.append(allocator, .{ .name = name, .value = val });
+        }
+        self.len += 1;
+        if (self.len == index_threshold + 1) {
+            for (self.heap_slots.items, 0..) |slot, i| try self.index.put(allocator, slot.name, @intCast(i));
+        } else if (self.len > index_threshold + 1) {
+            try self.index.put(allocator, name, self.len - 1);
+        }
+    }
+
+    pub fn deinit(self: *Locals, allocator: std.mem.Allocator) void {
+        self.heap_slots.deinit(allocator);
+        self.index.deinit(allocator);
+        self.* = .empty;
+    }
+
+    pub const Iterator = struct {
+        slots: []Slot,
+        i: usize = 0,
+
+        pub fn next(it: *Iterator) ?Entry {
+            if (it.i >= it.slots.len) return null;
+            const slot = &it.slots[it.i];
+            it.i += 1;
+            return .{ .key_ptr = &slot.name, .value_ptr = &slot.value };
+        }
+    };
+
+    pub const KeyIterator = struct {
+        inner: Iterator,
+
+        pub fn next(it: *KeyIterator) ?*[]const u8 {
+            return if (it.inner.next()) |entry| entry.key_ptr else null;
+        }
+    };
+
+    /// Visits locals in definition order. Adding a local invalidates it.
+    pub fn iterator(self: *Locals) Iterator {
+        return .{ .slots = self.slots() };
+    }
+
+    pub fn keyIterator(self: *Locals) KeyIterator {
+        return .{ .inner = self.iterator() };
+    }
+};
+
 pub const Environment = struct {
     spec_state: ?*@import("spec.zig").State = null,
     allocator: std.mem.Allocator,
     parent: ?*Environment,
-    vars: std.StringHashMapUnmanaged(Value) = .empty,
+    vars: Locals = .empty,
     functions: std.StringHashMapUnmanaged(*value.UserFunction) = .empty,
     /// Top-level constant bindings (e.g. `Point` → the class object created
     /// by `class Point`), resolved by walking up the parent chain.
@@ -58,9 +180,15 @@ pub const Environment = struct {
     /// Owned runtime class objects. Freed (with their method tables) when
     /// this scope's `deinit()` runs.
     classes: std.ArrayList(*value.Class) = .empty,
-    /// Owned runtime object instances. Freed (with their ivars) when this
-    /// scope's `deinit()` runs.
+    /// Owned runtime object instances (on the root scope; see
+    /// `registerObject`). Freed (with their ivars) when this scope's
+    /// `deinit()` runs.
     objects: std.ArrayList(*value.Object) = .empty,
+    /// Where `objects` lives, if not `allocator`. An embedder running the
+    /// evaluator on a collecting heap (`gc_heap.zig`) keeps the registry
+    /// outside it, so the registry doesn't keep every object alive, and
+    /// calls `pruneObjects` after each collection.
+    objects_allocator: ?std.mem.Allocator = null,
     random_default: ?*value.Object = null,
     /// Set on a method call's scope to the slot that should receive the
     /// value of a `return` statement executed anywhere within that call
@@ -240,7 +368,7 @@ pub const Environment = struct {
             o.deinit(self.allocator);
             self.allocator.destroy(o);
         }
-        self.objects.deinit(self.allocator);
+        self.objects.deinit(self.objects_allocator orelse self.allocator);
         for (self.native_extensions.items) |*extension| extension.close();
         self.native_extensions.deinit(self.allocator);
         self.builtin_classes.deinit(self.allocator);
@@ -248,6 +376,24 @@ pub const Environment = struct {
         self.traps.deinit(self.allocator);
         for (self.parsed_sources.items) |parsed| parsed.release(parsed.context);
         self.parsed_sources.deinit(self.allocator);
+    }
+
+    /// Record `obj` in the root scope's registry, which frees it in
+    /// `deinit()` unless a collection has already.
+    pub fn registerObject(self: *Environment, obj: *value.Object) error{OutOfMemory}!void {
+        const root_scope = self.root();
+        try root_scope.objects.append(root_scope.objects_allocator orelse root_scope.allocator, obj);
+    }
+
+    /// Drop the registered objects `isLive` reports freed by a collection.
+    pub fn pruneObjects(self: *Environment, context: *anyopaque, isLive: *const fn (context: *anyopaque, ptr: *const anyopaque) bool) void {
+        var kept: usize = 0;
+        for (self.objects.items) |obj| {
+            if (!isLive(context, obj)) continue;
+            self.objects.items[kept] = obj;
+            kept += 1;
+        }
+        self.objects.shrinkRetainingCapacity(kept);
     }
 
     /// Define/overwrite a binding in this scope only (does not touch parents).
@@ -431,4 +577,31 @@ test "get: shadowing — nearer scope wins over an outer binding" {
 
     try std.testing.expectEqual(@as(i64, 1), parent.get("x").?.integer);
     try std.testing.expectEqual(@as(i64, 2), child.get("x").?.integer);
+}
+
+test "Locals: inline, heap and indexed storage keep every binding" {
+    const allocator = std.testing.allocator;
+    var locals: Locals = .empty;
+    defer locals.deinit(allocator);
+    var names: [40][8]u8 = undefined;
+    for (0..40) |i| {
+        const name = try std.fmt.bufPrint(&names[i], "v{d}", .{i});
+        try locals.put(allocator, name, .{ .integer = @intCast(i) });
+        for (0..i + 1) |j| {
+            var buf: [8]u8 = undefined;
+            const lookup = try std.fmt.bufPrint(&buf, "v{d}", .{j});
+            try std.testing.expectEqual(@as(i64, @intCast(j)), locals.get(lookup).?.integer);
+        }
+    }
+    try locals.put(allocator, "v3", .{ .integer = 99 });
+    try std.testing.expectEqual(@as(usize, 40), locals.count());
+    try std.testing.expectEqual(@as(i64, 99), locals.get("v3").?.integer);
+    try std.testing.expect(locals.get("missing") == null);
+    var it = locals.keyIterator();
+    var seen: usize = 0;
+    while (it.next()) |name| : (seen += 1) {
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "v{d}", .{seen}), name.*);
+    }
+    try std.testing.expectEqual(@as(usize, 40), seen);
 }

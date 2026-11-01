@@ -14,6 +14,8 @@ pub const Library = struct {
         if (std.mem.indexOfScalar(u8, path, 0) != null) return error.LibraryNotFound;
         var handle = std.DynLib.open(path) catch return error.LibraryNotFound;
         errdefer handle.close();
+        // Native code may hold heap pointers the collector can't see.
+        @import("gc_heap.zig").blockCollection();
         const init = handle.lookup(abi.Init, "fola_ext_init") orelse return error.MissingInit;
         const descriptor = init(abi.abi_version) orelse return error.InitializationFailed;
         if (descriptor.version != abi.abi_version) return error.AbiMismatch;

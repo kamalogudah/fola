@@ -85,6 +85,9 @@ pub const process = @import("vm/process.zig");
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
 
+/// Conservative mark-and-sweep heap the `run` command evaluates on.
+pub const gc_heap = @import("vm/gc_heap.zig");
+
 /// Bytecode instruction set for the Fola VM.
 pub const instructions = @import("instructions");
 
@@ -1149,11 +1152,49 @@ fn evalPrinted(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const
     const fola_ast = translator.translate(&trans, root);
     try std.testing.expect(!trans.hasErrors());
 
+    if (gcStressInterval()) |interval| return evalPrintedOnGcHeap(fola_ast, interval, buf);
+
     var environment = env.Environment.init(arena, null);
     defer environment.deinit();
     loader.install(&environment);
     var w: std.Io.Writer = .fixed(buf);
     _ = try eval.eval(fola_ast, &environment, arena, &w);
+    return w.buffered();
+}
+
+/// `FOLA_GC_STRESS=N` runs the `evalPrinted` tests on a collecting heap that
+/// collects every `N` allocations, as `fola run` would with the same setting,
+/// to catch values the collector fails to see.
+fn gcStressInterval() ?usize {
+    const setting = std.c.getenv("FOLA_GC_STRESS") orelse return null;
+    const interval = std.fmt.parseInt(usize, std.mem.span(setting), 10) catch return null;
+    return if (interval == 0) null else interval;
+}
+
+fn evalPrintedOnGcHeap(fola_ast: ast.Node, interval: usize, buf: []u8) ![]const u8 {
+    // Threads or FFI in an earlier test block collection process-wide.
+    gc_heap.unblockCollectionForTesting();
+    const heap = try gc_heap.Heap.create(std.testing.allocator, @frameAddress());
+    defer heap.destroy();
+    heap.stress_interval = interval;
+    const runtime = heap.allocator();
+
+    var environment = env.Environment.init(runtime, null);
+    defer environment.deinit();
+    environment.objects_allocator = std.testing.allocator;
+    heap.after_sweep = .{ .context = &environment, .func = struct {
+        fn prune(context: *anyopaque, h: *gc_heap.Heap) void {
+            const e: *env.Environment = @ptrCast(@alignCast(context));
+            e.pruneObjects(h, struct {
+                fn isLive(heap_context: *anyopaque, ptr: *const anyopaque) bool {
+                    return @as(*gc_heap.Heap, @ptrCast(@alignCast(heap_context))).isAllocated(ptr);
+                }
+            }.isLive);
+        }
+    }.prune };
+    loader.install(&environment);
+    var w: std.Io.Writer = .fixed(buf);
+    _ = try eval.eval(fola_ast, &environment, runtime, &w);
     return w.buffered();
 }
 

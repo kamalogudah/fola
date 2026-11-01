@@ -22,6 +22,10 @@ pub const Class = struct {
     native_ffi: ?*anyopaque = null,
     native_ffi_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
     is_module: bool = false,
+    /// Set on classes made by the evaluator's `getBuiltinClass` (`Object`,
+    /// `Time`, `Thread`, ...), whose instances may get native behavior
+    /// before user methods are looked up.
+    is_builtin: bool = false,
     superclass: ?*Class = null,
     included_modules: std.ArrayListUnmanaged(*Class) = .empty,
     methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,

@@ -19,6 +19,7 @@ pub fn run(init: std.process.Init, a: std.mem.Allocator, args: []const []const u
         }
         if (std.mem.eql(u8, arg, "--coverage")) {
             env.spec_state.?.coverage = true;
+            fola.spec.coverage_enabled = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--no-color")) {

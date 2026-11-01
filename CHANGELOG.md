@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Conservative mark-and-sweep heap for `fola run` (`src/vm/gc_heap.zig`):
+  unreachable strings, arrays, hashes and objects are now reclaimed instead
+  of accumulating until exit (3M `Point.new` calls: 9 GB peak to 14 MB).
+  Collection stays off once threads, fibers, actors, FFI or native extensions
+  are in use. `FOLA_GC=0`, `FOLA_GC_STATS=1` and `FOLA_GC_STRESS=N` control
+  it; see `docs/memory-strategy.md`.
+- `bench/`: Fola-vs-Ruby benchmark scripts and `bench/run.sh`, which checks
+  each script's output against Ruby before timing it.
 - BinaryNode, UnaryNode, IndexNode, RangeNode expression node types
 - BinOp and UnOp enums for binary/unary operators
 - ElsifBranch helper struct for if/elsif chains
@@ -351,6 +359,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Integer#times` without a block returns the Array `[0, ..., n - 1]`
 
 ### Changed
+- Faster tree-walking evaluator: calls on instances and classes defined by
+  the program dispatch straight to the user's method instead of testing every
+  builtin type first; Integer and Float arithmetic and comparisons have an
+  inline fast path; scope locals are stored in a small ordered list; calls
+  with up to 8 arguments don't allocate; and the coverage hook is free when
+  coverage is off. `objects` runs about 3.4x faster, `fib` about 1.4x.
+- `fola run` no longer allocates runtime values from the process arena,
+  where freed memory was never reused.
 - Assigning to a local inside a block updates the variable of that name in
   the scopes the block closes over, as in Ruby, rather than creating a
   block-local one

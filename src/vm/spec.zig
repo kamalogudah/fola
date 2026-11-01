@@ -187,7 +187,7 @@ fn helper(s: *State, ex: *Example, name: []const u8, env: *Environment, a: std.m
 fn object(env: *Environment, a: std.mem.Allocator, name: []const u8) Error!*value.Object {
     const obj = try a.create(value.Object);
     obj.* = .{ .class = try evaluator.getBuiltinClass(env.root(), a, name) };
-    try env.root().objects.append(a, obj);
+    try env.registerObject(obj);
     return obj;
 }
 fn sameTarget(x: Value, y: Value) bool {
@@ -406,7 +406,7 @@ fn runGroup(s: *State, g: *Group, env: *Environment, a: std.mem.Allocator, w: *s
         .example => |it| {
             const obj = try a.create(value.Object);
             obj.* = .{ .class = try evaluator.getBuiltinClass(env.root(), a, "FolaSpec::Example") };
-            try env.root().objects.append(a, obj);
+            try env.registerObject(obj);
             var ex: Example = .{ .group = g, .receiver = .{ .object = obj } };
             defer ex.memo.deinit(a);
             defer ex.evaluating.deinit(a);
@@ -484,7 +484,17 @@ fn walkCoverage(item: anytype, path: []const u8, s: *State) Error!void {
         else => {},
     }
 }
-pub fn recordHit(node: ast.Node, env: *Environment) void {
+/// Set by `fola spec --coverage` alongside `State.coverage`. `recordHit` runs
+/// before every node is evaluated, so it checks this flag first rather than
+/// walking to the root scope on every node when coverage is off.
+pub var coverage_enabled: bool = false;
+
+pub inline fn recordHit(node: ast.Node, env: *Environment) void {
+    if (!coverage_enabled) return;
+    recordHitSlow(node, env);
+}
+
+fn recordHitSlow(node: ast.Node, env: *Environment) void {
     const s = env.root().spec_state orelse return;
     if (!s.coverage) return;
     const key = switch (node) {

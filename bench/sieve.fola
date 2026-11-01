@@ -1,0 +1,25 @@
+# Sieve of Eratosthenes: array indexing and nested loops.
+# NOTE: builds the array with << because Fola lacks Array.new(n, value).
+n = 300000
+flags = []
+k = 0
+while k <= n
+  flags << true
+  k = k + 1
+end
+flags[0] = false
+flags[1] = false
+i = 2
+while i * i <= n
+  if flags[i]
+    j = i * i
+    while j <= n
+      flags[j] = false
+      j = j + i
+    end
+  end
+  i = i + 1
+end
+count = 0
+flags.each { |f| count = count + 1 if f }
+puts count

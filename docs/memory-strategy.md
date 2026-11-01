@@ -174,6 +174,52 @@ are freed at test completion.
 
 ---
 
+## Runtime values: the collecting heap
+
+Everything above is about the compiler, whose data has a known lifetime.
+Runtime values don't: a string, array or object lives for as long as the
+program can still reach it. `fola run` therefore evaluates on
+`src/vm/gc_heap.zig`, a conservative mark-and-sweep heap behind an ordinary
+`std.mem.Allocator`.
+
+- The evaluator allocates and frees as with any allocator; values it never
+  frees explicitly (the old string after `s = s + "x"`, an object nothing
+  references any more) are reclaimed by collection.
+- Collection marks every block that an aligned word on the native stack (or
+  in a callee-saved register, or in a marked block) points into, interior
+  pointers included, then frees the rest. A word that merely looks like a
+  pointer keeps its block alive: that costs memory, never correctness.
+- A collection runs once the heap reaches 8 MiB, or twice what the previous
+  collection left, whichever is larger.
+- The root scope's object registry lives outside the heap, so it doesn't keep
+  objects alive; it drops what each collection frees.
+- Collection is turned off for the rest of the run once a script starts a
+  `Thread`, `Fiber` or actor, or loads an FFI library or native extension,
+  because other thread stacks and C code may then hold pointers the collector
+  can't scan. Such scripts keep running on the heap without collection.
+- Global or threadlocal Zig state must not hold the only reference to heap
+  memory (the collector scans neither), or must be registered with
+  `Heap.addRoot`.
+
+Environment variables (read by `fola run`):
+
+| Variable | Effect |
+|---|---|
+| `FOLA_GC=0` | Use the system allocator instead; nothing is reclaimed until exit |
+| `FOLA_GC_STATS=1` | Print collections, bytes freed, peak heap size and pause time on exit |
+| `FOLA_GC_STRESS=N` | Collect every `N` allocations, to expose values the collector misses |
+
+`FOLA_GC_STRESS` also makes the `evalPrinted` end-to-end tests in
+`src/root.zig` run on a collecting heap:
+
+```bash
+FOLA_GC_STRESS=20 zig build test
+```
+
+The REPL and `fola spec` still use their own allocators.
+
+---
+
 ## Related documentation
 
 - [Architecture overview](architecture.md) — how the two arenas fit into

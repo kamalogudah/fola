@@ -126,9 +126,28 @@ pub fn main(init: std.process.Init) !void {
             return error.TypeCheckFailed;
         }
 
-        // Evaluate the translated AST.
-        var env = env_mod.Environment.init(gpa, null);
+        // Evaluate the translated AST on a collecting heap, so values the
+        // script stops using are reclaimed. `FOLA_GC=0` uses the system
+        // allocator instead (nothing is reclaimed until exit),
+        // `FOLA_GC_STATS=1` reports collections on exit, and
+        // `FOLA_GC_STRESS=N` collects every N allocations (for shaking out
+        // GC bugs).
+        const use_gc = fola.gc_heap.supported and !std.mem.eql(u8, init.environ_map.get("FOLA_GC") orelse "1", "0");
+        const heap: ?*fola.gc_heap.Heap = if (use_gc) try fola.gc_heap.Heap.create(std.heap.smp_allocator, @frameAddress()) else null;
+        defer if (heap) |h| h.destroy();
+        if (heap) |h| {
+            if (init.environ_map.get("FOLA_GC_STRESS")) |setting| h.stress_interval = std.fmt.parseInt(usize, setting, 10) catch 0;
+        }
+        defer if (heap) |h| if (init.environ_map.get("FOLA_GC_STATS") != null) reportGcStats(h, stderr);
+        const rt = if (heap) |h| h.allocator() else std.heap.smp_allocator;
+        var env = env_mod.Environment.init(rt, null);
         defer env.deinit();
+        if (heap) |h| {
+            // The object registry must not keep objects alive: it lives
+            // outside the heap, and drops what each collection frees.
+            env.objects_allocator = std.heap.smp_allocator;
+            h.after_sweep = .{ .context = &env, .func = pruneObjectRegistry };
+        }
         env.io = io;
         env.home_dir = init.environ_map.get("HOME");
         env.tmp_dir = init.environ_map.get("TMPDIR");
@@ -145,8 +164,8 @@ pub fn main(init: std.process.Init) !void {
         // The `EXIT` trap runs however the script ends, before an uncaught
         // exception is reported (as in Ruby). Killing the main thread
         // (`Thread.main.kill`) ends the script normally, as in Ruby.
-        if (eval_mod.eval(fola_ast, &env, gpa, stdout)) |_| {} else |err| if (err != error.ThreadKilled) {
-            eval_mod.runExitTrap(&env, gpa, stdout) catch {};
+        if (eval_mod.eval(fola_ast, &env, rt, stdout)) |_| {} else |err| if (err != error.ThreadKilled) {
+            eval_mod.runExitTrap(&env, rt, stdout) catch {};
             try stdout.flush();
             switch (err) {
                 error.RaisedException => {
@@ -173,7 +192,7 @@ pub fn main(init: std.process.Init) !void {
             if (err == error.RaisedException) std.process.exit(1);
             return err;
         }
-        eval_mod.runExitTrap(&env, gpa, stdout) catch |err| {
+        eval_mod.runExitTrap(&env, rt, stdout) catch |err| {
             try stdout.flush();
             try stderr.print("{s}: {s}\n", .{ file_path, evalErrorMessage(err) });
             try stderr.flush();
@@ -186,6 +205,30 @@ pub fn main(init: std.process.Init) !void {
     try stderr.print("Unknown command: {s}\n", .{command});
     try stderr.flush();
     return error.InvalidUsage;
+}
+
+fn pruneObjectRegistry(context: *anyopaque, heap: *fola.gc_heap.Heap) void {
+    const env: *env_mod.Environment = @ptrCast(@alignCast(context));
+    env.pruneObjects(heap, struct {
+        fn isLive(heap_context: *anyopaque, ptr: *const anyopaque) bool {
+            const h: *fola.gc_heap.Heap = @ptrCast(@alignCast(heap_context));
+            return h.isAllocated(ptr);
+        }
+    }.isLive);
+}
+
+fn reportGcStats(heap: *fola.gc_heap.Heap, stderr: *std.Io.Writer) void {
+    const stats = heap.stats;
+    const mib = 1024.0 * 1024.0;
+    stderr.print("gc: {d} collections, {d:.1} MiB freed, {d:.1} MiB live after the last, {d:.1} MiB peak, {d:.1} ms paused{s}\n", .{
+        stats.collections,
+        @as(f64, @floatFromInt(stats.bytes_freed)) / mib,
+        @as(f64, @floatFromInt(stats.bytes_live)) / mib,
+        @as(f64, @floatFromInt(stats.peak_bytes)) / mib,
+        @as(f64, @floatFromInt(stats.pause_ns)) / 1e6,
+        if (fola.gc_heap.collectionBlocked()) " (blocked by threads, FFI or extensions)" else "",
+    }) catch {};
+    stderr.flush() catch {};
 }
 
 fn evalErrorMessage(err: eval_mod.EvalError) []const u8 {
