@@ -9,9 +9,11 @@ pub const ast = @import("ast");
 
 /// RDoc/YARD comments associated with AST definitions.
 pub const doc_parser = @import("compiler/doc_parser.zig");
+pub const doc_generator = @import("compiler/doc_generator.zig");
 
 test {
     _ = doc_parser;
+    _ = doc_generator;
 }
 
 /// Parser for the type expressions used by optional annotations.

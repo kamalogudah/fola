@@ -80,6 +80,17 @@ zig build test
 zig build run -- --version    # => Fola compiler (using Prism 1.9.0)
 ```
 
+### Generate API documentation
+
+```bash
+zig-out/bin/fola doc --title "My API" -o doc lib/*.fola
+zig-out/bin/fola doc --format markdown -o doc-markdown lib/*.fola
+```
+
+Open `doc/index.html` for browsable documentation with symbol links and search.
+See [documentation extraction and generation](docs/documentation-extraction.md)
+for supported annotations, references, and generator APIs.
+
 ### Interactive shell
 
 Run `zig build run` or `zig-out/bin/fola` without arguments to start the REPL.

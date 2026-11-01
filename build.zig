@@ -731,10 +731,24 @@ pub fn build(b: *std.Build) void {
     doc_test_mod.addIncludePath(b.path("vendor/prism/include"));
     const doc_tests = b.addTest(.{ .root_module = doc_test_mod });
     const run_doc_tests = b.addRunArtifact(doc_tests);
-    const doc_test_step = b.step("test-doc", "Run documentation extraction tests");
+    const generator_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/compiler/doc_generator.zig"),
+        .target = target,
+        .link_libc = true,
+        .imports = &.{.{ .name = "ast", .module = ast_mod }},
+    });
+    generator_test_mod.linkLibrary(prism_lib);
+    generator_test_mod.addIncludePath(b.path("vendor/prism/include"));
+    const run_generator_tests = b.addRunArtifact(b.addTest(.{ .root_module = generator_test_mod }));
+    const doc_cli_tests = b.addTest(.{ .root_module = exe_tests.root_module, .filters = &.{"doc CLI"} });
+    const run_doc_cli_tests = b.addRunArtifact(doc_cli_tests);
+    const doc_test_step = b.step("test-doc", "Run documentation extraction, generator and CLI tests");
+    doc_test_step.dependOn(&run_generator_tests.step);
+    doc_test_step.dependOn(&run_doc_cli_tests.step);
     doc_test_step.dependOn(&run_doc_tests.step);
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_doc_tests.step);
+    test_step.dependOn(&run_generator_tests.step);
     test_step.dependOn(&b.addRunArtifact(folagem_tests).step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);

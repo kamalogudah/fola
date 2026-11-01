@@ -34,6 +34,11 @@ pub fn main(init: std.process.Init) !void {
 
     const command = args[1];
 
+    if (std.mem.eql(u8, command, "doc")) {
+        try @import("doc_cli.zig").run(gpa, io, args[2..], stdout, stderr);
+        return;
+    }
+
     if (std.mem.eql(u8, command, "--version")) {
         try stdout.print("Fola compiler (using Prism {s})\n", .{prism.version()});
         try stdout.flush();
@@ -476,4 +481,78 @@ test "REPL CLI: help inspection and file loading share the session" {
     try std.testing.expect(std.mem.endsWith(u8, result.stdout, "=> 7\n"));
     try std.testing.expect(std.mem.indexOf(u8, result.stderr, "LoadError") != null);
     try std.testing.expect(std.mem.indexOfScalar(u8, result.stdout, 27) == null);
+}
+
+test "doc CLI: generates linked HTML and Markdown from multiple files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.fola", .data = "# See {Other}.\nclass Example\n # Fetch\n # @param [Other] key lookup\n def fetch(key = 2); end\nend\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.fola", .data = "# Another class\nclass Other; end\n" });
+    const base = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(base);
+    const first = try std.fs.path.join(a, &.{ base, "a.fola" });
+    defer a.free(first);
+    const second = try std.fs.path.join(a, &.{ base, "b.fola" });
+    defer a.free(second);
+    for ([_][]const u8{ "html", "markdown" }) |format| {
+        const output = try std.fs.path.join(a, &.{ base, format });
+        defer a.free(output);
+        const result = try std.process.run(a, io, .{ .argv = &.{ build_options.fola_exe_path, "doc", "--format", format, "-o", output, "--title", "Example API", first, second } });
+        defer a.free(result.stdout);
+        defer a.free(result.stderr);
+        try std.testing.expectEqual(@as(u8, 0), try exitCode(result.term));
+        try std.testing.expectEqualStrings("", result.stderr);
+        try std.testing.expect(std.mem.indexOf(u8, result.stdout, "3 definitions") != null);
+        const html = std.mem.eql(u8, format, "html");
+        const page_path = try std.fs.path.join(a, &.{ format, if (html) "index.html" else "index.md" });
+        defer a.free(page_path);
+        const page = try tmp.dir.readFileAlloc(io, page_path, a, .limited(100_000));
+        defer a.free(page);
+        try std.testing.expect(std.mem.indexOf(u8, page, "Example API") != null);
+        try std.testing.expect(std.mem.indexOf(u8, page, if (html) "<a href=\"#symbol-2\">Other</a>" else "[Other](#symbol-2)") != null);
+        const index_path = try std.fs.path.join(a, &.{ format, "search-index.json" });
+        defer a.free(index_path);
+        const index = try tmp.dir.readFileAlloc(io, index_path, a, .limited(100_000));
+        defer a.free(index);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, index, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 3), parsed.value.array.items.len);
+    }
+}
+
+test "doc CLI: help, usage errors, missing files and invalid source" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const cases = [_][]const []const u8{
+        &.{}, &.{"--format"}, &.{ "--format", "pdf", "anything.fola" }, &.{"--unknown"}, &.{"/nonexistent/fola-doc.fola"},
+    };
+    for (cases) |args| {
+        const argv = try std.mem.concat(a, []const u8, &.{ &.{ build_options.fola_exe_path, "doc" }, args });
+        defer a.free(argv);
+        const result = try std.process.run(a, io, .{ .argv = argv });
+        defer a.free(result.stdout);
+        defer a.free(result.stderr);
+        try std.testing.expect(try exitCode(result.term) != 0);
+        try std.testing.expect(result.stderr.len != 0);
+    }
+    const help = try std.process.run(a, io, .{ .argv = &.{ build_options.fola_exe_path, "doc", "--help" } });
+    defer a.free(help.stdout);
+    defer a.free(help.stderr);
+    try std.testing.expectEqual(@as(u8, 0), try exitCode(help.term));
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "Usage: fola doc") != null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.fola", .data = "class Broken\n def (\n" });
+    const input = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/bad.fola", .{tmp.sub_path});
+    defer a.free(input);
+    const output = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/output", .{tmp.sub_path});
+    defer a.free(output);
+    const result = try std.process.run(a, io, .{ .argv = &.{ build_options.fola_exe_path, "doc", "-o", output, input } });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try std.testing.expect(try exitCode(result.term) != 0);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "bad.fola") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(io, "output", .{}));
 }
