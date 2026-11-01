@@ -632,3 +632,171 @@ test "FFI reports missing libraries symbols and invalid signatures" {
     const walked = try runTreeWalker(arena.allocator(), source);
     try testing.expect(walked.value.boolean);
 }
+
+test "FFI callbacks capture locals survive calls and reenter native functions" {
+    const source =
+        \\require 'ffi'
+        \\module C
+        \\  extend FFI::Library
+        \\  ffi_lib
+    ++ " '" ++ @import("ffi_fixture").path ++ "'\n" ++
+        \\  attach_function :fola_apply, [:pointer, :int], :int
+        \\  attach_function :fola_save_callback, [:pointer], :void
+        \\  attach_function :fola_call_saved, [:int], :int
+        \\  attach_function :fola_negative, [], :int
+        \\  attach_function :fola_apply_string, [:pointer, :string], :string
+        \\end
+        \\def make_callback
+        \\  offset = 7
+        \\  FFI::Function.new(:int, [:int]) { |value| value + offset + C.fola_negative }
+        \\end
+        \\callback = make_callback
+        \\C.fola_save_callback(callback.to_ptr)
+        \\text = FFI::Function.new(:string, [:string]) { |value| value + '!' }
+        \\[C.fola_apply(callback, 10), C.fola_call_saved(20), C.fola_apply_string(text, 'hello')] == [-106, -96, 'hello!']
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const walked = try runTreeWalker(arena.allocator(), source);
+    try testing.expect(walked.value.boolean);
+}
+
+test "FFI memory pointers and arrays share mutations with C" {
+    const source =
+        \\require 'ffi'
+        \\module C
+        \\  extend FFI::Library
+        \\  ffi_lib
+    ++ " '" ++ @import("ffi_fixture").path ++ "'\n" ++
+        \\  attach_function :increment, :fola_increment, [:pointer, :int], :int
+        \\  attach_function :increment_array, :fola_increment, [:int_array, :int], :int
+        \\  attach_function :fola_string_count, [:string_array], :int
+        \\end
+        \\buffer = FFI::MemoryPointer.new(:int, 3)
+        \\buffer.write_array_of_int([1, -2, 3])
+        \\sum = C.increment(buffer.to_ptr, 3)
+        \\values = [4, 5]
+        \\array_sum = C.increment_array(values, 2)
+        \\text = FFI::MemoryPointer.new(:char, 16)
+        \\text.write_string('shared')
+        \\[sum, buffer.read_array_of_int(3), buffer.read_int, buffer.size, array_sum, values, C.fola_string_count(['a', 'b']), C.fola_string_count([]), C.fola_string_count(nil), text.read_string] == [5, [2, -1, 4], 2, 12, 11, [5, 6], 2, 0, 0, 'shared']
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const walked = try runTreeWalker(arena.allocator(), source);
+    try testing.expect(walked.value.boolean);
+}
+
+test "FFI callback errors return through C and memory bounds are checked" {
+    const source =
+        \\require 'ffi'
+        \\module C
+        \\  extend FFI::Library
+        \\  ffi_lib
+    ++ " '" ++ @import("ffi_fixture").path ++ "'\n" ++
+        \\  attach_function :fola_apply, [:pointer, :int], :int
+        \\end
+        \\callback = FFI::Function.new(:int, [:int]) { |value| raise 'callback failed' }
+        \\raised = false
+        \\begin
+        \\  C.fola_apply(callback, 1)
+        \\rescue RuntimeError
+        \\  raised = true
+        \\end
+        \\bounds = false
+        \\buffer = FFI::MemoryPointer.new(:int)
+        \\begin
+        \\  buffer.read_array_of_int(2)
+        \\rescue ArgumentError
+        \\  bounds = true
+        \\end
+        \\valid = FFI::Function.new(:int, [:int]) { |value| value - 1 }
+        \\[raised, bounds, C.fola_apply(valid, 0)] == [true, true, -1]
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const walked = try runTreeWalker(arena.allocator(), source);
+    try testing.expect(walked.value.boolean);
+}
+
+test "FFI void callbacks receive struct pointers and C observes field writes" {
+    const source =
+        \\require 'ffi'
+        \\module C
+        \\  extend FFI::Library
+        \\  ffi_lib
+    ++ " '" ++ @import("ffi_fixture").path ++ "'\n" ++
+        \\  attach_function :fola_apply_void, [:pointer, :pointer], :void
+        \\  attach_function :fola_record_clear, [:pointer], :void
+        \\end
+        \\class Record < FFI::Struct
+        \\  layout :number, :int, :text, :string, :data, :pointer
+        \\end
+        \\record = Record.new
+        \\record[:number] = 12
+        \\record[:text] = 'owned'
+        \\record[:data] = FFI::MemoryPointer.new(:int)
+        \\callback = FFI::Function.new(:void, [:pointer]) { |pointer| C.fola_record_clear(pointer) }
+        \\C.fola_apply_void(callback, record)
+        \\[record[:number], record[:text], record[:data]] == [0, nil, nil]
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const walked = try runTreeWalker(arena.allocator(), source);
+    try testing.expect(walked.value.boolean);
+}
+
+test "FFI rejects invalid arrays callbacks and buffer sizes before calling C" {
+    const source =
+        \\require 'ffi'
+        \\module C
+        \\  extend FFI::Library
+        \\  ffi_lib
+    ++ " '" ++ @import("ffi_fixture").path ++ "'\n" ++
+        \\  attach_function :fola_increment, [:int_array, :int], :int
+        \\  attach_function :fola_apply, [:pointer, :int], :int
+        \\end
+        \\errors = 0
+        \\begin
+        \\  C.fola_increment([1, 'wrong'], 2)
+        \\rescue TypeError
+        \\  errors += 1
+        \\end
+        \\begin
+        \\  FFI::Function.new(:int, [:void]) { 1 }
+        \\rescue ArgumentError
+        \\  errors += 1
+        \\end
+        \\begin
+        \\  FFI::MemoryPointer.new(:int, -1)
+        \\rescue ArgumentError
+        \\  errors += 1
+        \\end
+        \\begin
+        \\  FFI::MemoryPointer.new(:int, 0).read_int
+        \\rescue ArgumentError
+        \\  errors += 1
+        \\end
+        \\begin
+        \\  FFI::MemoryPointer.new(:char, 2).write_string('too long')
+        \\rescue ArgumentError
+        \\  errors += 1
+        \\end
+        \\begin
+        \\  C.attach_function :fola_increment, [], :int_array
+        \\rescue ArgumentError
+        \\  errors += 1
+        \\end
+        \\bad = FFI::Function.new(:int, [:int]) { |value| 'wrong' }
+        \\begin
+        \\  C.fola_apply(bad, 1)
+        \\rescue TypeError
+        \\  errors += 1
+        \\end
+        \\errors == 7
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const walked = try runTreeWalker(arena.allocator(), source);
+    try testing.expect(walked.value.boolean);
+}

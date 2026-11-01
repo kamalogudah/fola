@@ -10,25 +10,27 @@ pub const Type = enum {
     int,
     string,
     pointer,
+    int_array,
+    string_array,
     void,
     pub fn abi(self: Type) *c.ffi_type {
         return switch (self) {
             .int => &c.ffi_type_sint32,
-            .string, .pointer => &c.ffi_type_pointer,
+            .string, .pointer, .int_array, .string_array => &c.ffi_type_pointer,
             .void => &c.ffi_type_void,
         };
     }
     pub fn size(self: Type) usize {
         return switch (self) {
             .int => @sizeOf(c_int),
-            .string, .pointer => @sizeOf(usize),
+            .string, .pointer, .int_array, .string_array => @sizeOf(usize),
             .void => 0,
         };
     }
     pub fn alignment(self: Type) usize {
         return switch (self) {
             .int => @alignOf(c_int),
-            .string, .pointer => @alignOf(usize),
+            .string, .pointer, .int_array, .string_array => @alignOf(usize),
             .void => 1,
         };
     }
@@ -87,6 +89,7 @@ pub const Library = struct {
     }
     pub fn attach(self: *Library, allocator: std.mem.Allocator, name: []const u8, symbol: []const u8, args: []const Type, result: Type) Error!void {
         if (std.mem.indexOfScalar(u8, symbol, 0) != null) return error.InvalidName;
+        if (result == .int_array or result == .string_array) return error.InvalidSignature;
         for (args) |arg| if (arg == .void) return error.InvalidSignature;
         const z = try allocator.dupeZ(u8, symbol);
         defer allocator.free(z);
@@ -112,7 +115,7 @@ pub const Library = struct {
         entry.value_ptr.* = f;
     }
     pub fn addField(self: *Library, allocator: std.mem.Allocator, name: []const u8, kind: Type) Error!void {
-        if (kind == .void) return error.InvalidSignature;
+        if (kind == .void or kind == .int_array or kind == .string_array) return error.InvalidSignature;
         for (self.fields.items) |field| if (std.mem.eql(u8, field.name, name)) return error.InvalidSignature;
         const key = try allocator.dupe(u8, name);
         errdefer allocator.free(key);

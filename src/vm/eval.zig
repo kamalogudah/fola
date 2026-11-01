@@ -14312,6 +14312,7 @@ fn ffiCallError(err: EvalError, env: *Environment, allocator: std.mem.Allocator)
 }
 const FfiMemory = struct {
     words: []usize,
+    size: usize,
     strings: std.heap.ArenaAllocator,
     fn destroy(raw: *anyopaque, allocator: std.mem.Allocator) void {
         const self: *FfiMemory = @ptrCast(@alignCast(raw));
@@ -14350,6 +14351,10 @@ fn ffiFailure(err: ffi.Error, env: *Environment, allocator: std.mem.Allocator) E
 fn ffiPointer(v: Value, env: *Environment) EvalError!?*anyopaque {
     if (v == .nil) return null;
     if (v != .object) return error.TypeMismatch;
+    if (isBuiltinClass(env, v.object.class, "FFI::Function")) {
+        const callback: *FfiCallback = @ptrCast(@alignCast(v.object.native_ffi orelse return error.TypeMismatch));
+        return callback.code;
+    }
     if (v.object.native_ffi) |raw| {
         const mem: *FfiMemory = @ptrCast(@alignCast(raw));
         return mem.words.ptr;
@@ -14368,11 +14373,25 @@ fn ffiSlot(kind: ffi.Type, v: Value, env: *Environment, allocator: std.mem.Alloc
             if (std.mem.indexOfScalar(u8, text, 0) != null) return error.ArgumentError;
             break :blk @ptrCast(allocator.dupeZ(u8, text) catch return error.OutOfMemory);
         } },
+        .int_array, .string_array => .{ .pointer = if (v == .nil) null else blk: {
+            if (v != .array) return error.TypeMismatch;
+            const items = v.array.items;
+            if (kind == .int_array) {
+                const data = allocator.alloc(c_int, @max(1, items.len)) catch return error.OutOfMemory;
+                for (items, 0..) |item, i| data[i] = (try ffiSlot(.int, item, env, allocator)).integer;
+                break :blk @ptrCast(data.ptr);
+            }
+            const data = allocator.alloc(?*anyopaque, items.len + 1) catch return error.OutOfMemory;
+            for (items, 0..) |item, i| data[i] = (try ffiSlot(.string, item, env, allocator)).pointer;
+            data[items.len] = null;
+            break :blk @ptrCast(data.ptr);
+        } },
         .void => return error.ArgumentError,
     };
 }
 fn ffiValue(kind: ffi.Type, slot: ffi.Slot, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
     return switch (kind) {
+        .int_array, .string_array => return error.ArgumentError,
         .void => .{ .nil = {} },
         .int => .{ .integer = slot.integer },
         .string => if (slot.pointer) |p| .{ .string = allocator.dupe(u8, std.mem.span(@as([*:0]const u8, @ptrCast(p)))) catch return error.OutOfMemory } else .{ .nil = {} },
@@ -14396,7 +14415,7 @@ fn ffiStructState(cls: *value.Class, env: *Environment) ?*ffi.Library {
 fn evalFfiClassCall(cls: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const m = n.method;
     if (isBuiltinClass(env, cls, "FFI")) {
-        const names = .{ .{ "Library", "FFI::Library" }, .{ "Struct", "FFI::Struct" }, .{ "Pointer", "FFI::Pointer" }, .{ "NotFoundError", "FFI::NotFoundError" } };
+        const names = .{ .{ "Library", "FFI::Library" }, .{ "Struct", "FFI::Struct" }, .{ "Pointer", "FFI::Pointer" }, .{ "MemoryPointer", "FFI::MemoryPointer" }, .{ "Function", "FFI::Function" }, .{ "NotFoundError", "FFI::NotFoundError" } };
         inline for (names) |pair| if (std.mem.eql(u8, m, pair[0])) {
             if (n.args.len != 0) return error.ArgumentError;
             const child = try getBuiltinClass(env.root(), allocator, pair[1]);
@@ -14413,6 +14432,52 @@ fn evalFfiClassCall(cls: *value.Class, n: *ast.CallNode, env: *Environment, allo
         if (env.insideActor()) return actorError(env, allocator, "actors cannot change shared classes");
         _ = try ffiState(cls, allocator);
         return .{ .class = cls };
+    }
+    if (isBuiltinClass(env, cls, "FFI::Function") and std.mem.eql(u8, m, "new")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, if (n.block != null) 2 else 3, if (n.block != null) 2 else 3);
+        if (args[1] != .array) return error.TypeMismatch;
+        const body: value.Closure = if (n.block) |node| .{ .params = node.block.params, .body = node.block.body, .env = env } else if (args[2] == .closure) args[2].closure.* else return error.TypeMismatch;
+        const result = try ffiType(args[0]);
+        if (result == .int_array or result == .string_array) return error.ArgumentError;
+        const cb = allocator.create(FfiCallback) catch return error.OutOfMemory;
+        errdefer allocator.destroy(cb);
+        const types = allocator.alloc([*c]ffi.c.ffi_type, args[1].array.items.len) catch return error.OutOfMemory;
+        errdefer allocator.free(types);
+        const kinds = allocator.alloc(ffi.Type, types.len) catch return error.OutOfMemory;
+        errdefer allocator.free(kinds);
+        for (args[1].array.items, types, kinds) |arg, *abi, *kind| {
+            kind.* = try ffiType(arg);
+            if (kind.* == .void or kind.* == .int_array or kind.* == .string_array) return error.ArgumentError;
+            abi.* = kind.abi();
+        }
+        var code: ?*anyopaque = null;
+        const raw = ffi.c.ffi_closure_alloc(@sizeOf(ffi.c.ffi_closure), &code) orelse return error.OutOfMemory;
+        errdefer ffi.c.ffi_closure_free(raw);
+        cb.* = .{ .cif = undefined, .closure = @ptrCast(@alignCast(raw)), .code = code.?, .types = types, .kinds = kinds, .result = result, .body = body, .strings = std.heap.ArenaAllocator.init(allocator) };
+        if (ffi.c.ffi_prep_cif(&cb.cif, ffi.c.FFI_DEFAULT_ABI, std.math.cast(c_uint, types.len) orelse return error.ArgumentError, result.abi(), types.ptr) != ffi.c.FFI_OK) return error.ArgumentError;
+        if (ffi.c.ffi_prep_closure_loc(cb.closure, &cb.cif, FfiCallback.dispatch, cb, cb.code) != ffi.c.FFI_OK) return error.ArgumentError;
+        const object = try specialObject(env.root(), allocator, "FFI::Function");
+        @as(*Environment, @ptrCast(@alignCast(body.env))).markEscaped();
+        object.native_ffi = cb;
+        object.native_ffi_deinit = FfiCallback.destroy;
+        return .{ .object = object };
+    }
+    if (isBuiltinClass(env, cls, "FFI::MemoryPointer") and std.mem.eql(u8, m, "new")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 1, 2);
+        const width = if (args[0] == .symbol and (std.mem.eql(u8, args[0].symbol, "char") or std.mem.eql(u8, args[0].symbol, "uchar"))) 1 else blk: {
+            const kind = try ffiType(args[0]);
+            if (kind == .void or kind == .int_array or kind == .string_array) return error.ArgumentError;
+            break :blk kind.size();
+        };
+        const count = if (args.len == 2) std.math.cast(usize, try expectInteger(args[1])) orelse return error.ArgumentError else 1;
+        const size = std.math.mul(usize, width, count) catch return error.ArgumentError;
+        const object = try specialObject(env.root(), allocator, "FFI::MemoryPointer");
+        try ffiAllocateMemory(object, size, allocator);
+        return .{ .object = object };
     }
     const struct_base = env.root().builtin_classes.get("FFI::Struct");
     const is_struct = if (struct_base) |base| classInherits(cls, base) else false;
@@ -14447,13 +14512,7 @@ fn evalFfiClassCall(cls: *value.Class, n: *ast.CallNode, env: *Environment, allo
             const object = allocator.create(value.Object) catch return error.OutOfMemory;
             object.* = .{ .class = cls };
             env.root().objects.append(allocator, object) catch return error.OutOfMemory;
-            const memory = allocator.create(FfiMemory) catch return error.OutOfMemory;
-            errdefer allocator.destroy(memory);
-            const words = allocator.alloc(usize, @max(1, std.math.divCeil(usize, state.byteSize(), @sizeOf(usize)) catch unreachable)) catch return error.OutOfMemory;
-            @memset(words, 0);
-            memory.* = .{ .words = words, .strings = std.heap.ArenaAllocator.init(allocator) };
-            object.native_ffi = memory;
-            object.native_ffi_deinit = FfiMemory.destroy;
+            try ffiAllocateMemory(object, state.byteSize(), allocator);
             return .{ .object = object };
         }
         return null;
@@ -14503,9 +14562,32 @@ fn evalFfiClassCall(cls: *value.Class, n: *ast.CallNode, env: *Environment, allo
     const slots = temporary.allocator().alloc(ffi.Slot, args.len) catch return error.OutOfMemory;
     const pointers = temporary.allocator().alloc(?*anyopaque, args.len) catch return error.OutOfMemory;
     for (args, function.args, slots) |v, kind, *slot| slot.* = try ffiSlot(kind, v, env, temporary.allocator());
-    return try ffiValue(function.result, function.call(slots, pointers), env, allocator);
+    var context = FfiCallContext{ .env = env, .allocator = allocator, .writer = writer };
+    const previous = ffi_active_call;
+    ffi_active_call = &context;
+    defer ffi_active_call = previous;
+    const result = function.call(slots, pointers);
+    if (context.failure) |err| return err;
+    // Integer arrays are in/out buffers. String arrays are copied input vectors.
+    for (args, function.args, slots) |arg, kind, slot| {
+        if (kind == .int_array and arg == .array) {
+            const data: [*]c_int = @ptrCast(@alignCast(slot.pointer.?));
+            for (arg.array.items, 0..) |*item, i| item.* = .{ .integer = data[i] };
+        }
+    }
+    return try ffiValue(function.result, result, env, allocator);
 }
 fn evalFfiObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (isBuiltinClass(env, object.class, "FFI::Function")) {
+        if (std.mem.eql(u8, n.method, "to_ptr")) {
+            if (n.args.len != 0) return error.ArgumentError;
+            const pointer = try ffiValue(.pointer, .{ .pointer = try ffiPointer(.{ .object = object }, env) }, env, allocator);
+            pointer.object.ivars.put(allocator, "@owner", .{ .object = object }) catch return error.OutOfMemory;
+            return pointer;
+        }
+        return null;
+    }
+    if (isBuiltinClass(env, object.class, "FFI::MemoryPointer")) return evalFfiMemoryCall(object, n, env, allocator, writer);
     if (isBuiltinClass(env, object.class, "FFI::Pointer")) {
         if (std.mem.eql(u8, n.method, "address") or std.mem.eql(u8, n.method, "to_i")) {
             if (n.args.len != 0) return error.ArgumentError;
@@ -14542,16 +14624,147 @@ fn evalFfiObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment,
             switch (field.kind) {
                 .int => @as(*c_int, @ptrCast(@alignCast(ptr))).* = slot.integer,
                 .string, .pointer => @as(*?*anyopaque, @ptrCast(@alignCast(ptr))).* = slot.pointer,
-                .void => unreachable,
+                .void, .int_array, .string_array => unreachable,
             }
             return args[1];
         }
         const slot: ffi.Slot = switch (field.kind) {
             .int => .{ .integer = @as(*c_int, @ptrCast(@alignCast(ptr))).* },
             .string, .pointer => .{ .pointer = @as(*?*anyopaque, @ptrCast(@alignCast(ptr))).* },
-            .void => unreachable,
+            .void, .int_array, .string_array => unreachable,
         };
         return try ffiValue(field.kind, slot, env, allocator);
     };
     return error.ArgumentError;
 }
+
+fn ffiAllocateMemory(object: *value.Object, size: usize, allocator: std.mem.Allocator) EvalError!void {
+    const memory = allocator.create(FfiMemory) catch return error.OutOfMemory;
+    errdefer allocator.destroy(memory);
+    const words = allocator.alloc(usize, @max(1, std.math.divCeil(usize, size, @sizeOf(usize)) catch return error.ArgumentError)) catch return error.OutOfMemory;
+    @memset(words, 0);
+    memory.* = .{ .words = words, .size = size, .strings = std.heap.ArenaAllocator.init(allocator) };
+    object.native_ffi = memory;
+    object.native_ffi_deinit = FfiMemory.destroy;
+}
+
+fn evalFfiMemoryCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const memory: *FfiMemory = @ptrCast(@alignCast(object.native_ffi orelse return error.TypeMismatch));
+    const bytes = std.mem.sliceAsBytes(memory.words)[0..memory.size];
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const m = n.method;
+    if (std.mem.eql(u8, m, "size")) {
+        try expectArity(args, 0, 0);
+        return .{ .integer = @intCast(memory.size) };
+    }
+    if (std.mem.eql(u8, m, "to_ptr")) {
+        try expectArity(args, 0, 0);
+        const pointer = try ffiValue(.pointer, .{ .pointer = memory.words.ptr }, env, allocator);
+        pointer.object.ivars.put(allocator, "@owner", .{ .object = object }) catch return error.OutOfMemory;
+        return pointer;
+    }
+    if (std.mem.eql(u8, m, "read_int") or std.mem.eql(u8, m, "write_int")) {
+        const write = std.mem.eql(u8, m, "write_int");
+        try expectArity(args, if (write) 1 else 0, if (write) 1 else 0);
+        if (bytes.len < @sizeOf(c_int)) return error.ArgumentError;
+        const ptr: *c_int = @ptrCast(@alignCast(bytes.ptr));
+        if (write) ptr.* = (try ffiSlot(.int, args[0], env, allocator)).integer;
+        return if (write) .{ .object = object } else .{ .integer = ptr.* };
+    }
+    if (std.mem.eql(u8, m, "write_array_of_int")) {
+        try expectArity(args, 1, 1);
+        if (args[0] != .array) return error.TypeMismatch;
+        const items = args[0].array.items;
+        if (items.len > bytes.len / @sizeOf(c_int)) return error.ArgumentError;
+        // Validate every element before mutating the shared buffer.
+        for (items) |item| _ = try ffiSlot(.int, item, env, allocator);
+        const ptr: [*]c_int = @ptrCast(@alignCast(bytes.ptr));
+        for (items, 0..) |item, i| ptr[i] = (try ffiSlot(.int, item, env, allocator)).integer;
+        return .{ .object = object };
+    }
+    if (std.mem.eql(u8, m, "read_array_of_int")) {
+        try expectArity(args, 1, 1);
+        const count = std.math.cast(usize, try expectInteger(args[0])) orelse return error.ArgumentError;
+        if (count > bytes.len / @sizeOf(c_int)) return error.ArgumentError;
+        const list = allocator.create(std.ArrayList(Value)) catch return error.OutOfMemory;
+        list.* = .empty;
+        const ptr: [*]c_int = @ptrCast(@alignCast(bytes.ptr));
+        for (0..count) |i| list.append(allocator, .{ .integer = ptr[i] }) catch return error.OutOfMemory;
+        return .{ .array = list };
+    }
+    if (std.mem.eql(u8, m, "write_string")) {
+        try expectArity(args, 1, 1);
+        const text = try stringArg(args[0]);
+        if (text.len >= bytes.len) return error.ArgumentError;
+        @memcpy(bytes[0..text.len], text);
+        bytes[text.len] = 0;
+        return .{ .object = object };
+    }
+    if (std.mem.eql(u8, m, "read_string")) {
+        try expectArity(args, 0, 1);
+        const count = if (args.len == 1) std.math.cast(usize, try expectInteger(args[0])) orelse return error.ArgumentError else std.mem.indexOfScalar(u8, bytes, 0) orelse bytes.len;
+        if (count > bytes.len) return error.ArgumentError;
+        return .{ .string = allocator.dupe(u8, bytes[0..count]) catch return error.OutOfMemory };
+    }
+    return null;
+}
+
+const FfiCallContext = struct {
+    env: *Environment,
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    failure: ?EvalError = null,
+};
+threadlocal var ffi_active_call: ?*FfiCallContext = null;
+
+const FfiCallback = struct {
+    cif: ffi.c.ffi_cif,
+    closure: *ffi.c.ffi_closure,
+    code: *anyopaque,
+    types: [][*c]ffi.c.ffi_type,
+    kinds: []ffi.Type,
+    result: ffi.Type,
+    body: value.Closure,
+    strings: std.heap.ArenaAllocator,
+
+    fn destroy(raw: *anyopaque, allocator: std.mem.Allocator) void {
+        const self: *FfiCallback = @ptrCast(@alignCast(raw));
+        ffi.c.ffi_closure_free(self.closure);
+        allocator.free(self.types);
+        allocator.free(self.kinds);
+        self.strings.deinit();
+        allocator.destroy(self);
+    }
+    fn dispatch(_: [*c]ffi.c.ffi_cif, result: ?*anyopaque, arguments: [*c]?*anyopaque, data: ?*anyopaque) callconv(.c) void {
+        const self: *FfiCallback = @ptrCast(@alignCast(data.?));
+        // A callback cannot unwind through C. Return zero and report the first
+        // error at the enclosing FFI call boundary.
+        if (self.result == .int) {
+            @as(*ffi.c.ffi_arg, @ptrCast(@alignCast(result.?))).* = 0;
+        } else if (self.result != .void) {
+            @as(*?*anyopaque, @ptrCast(@alignCast(result.?))).* = null;
+        }
+        const context = ffi_active_call orelse return;
+        if (context.failure != null) return;
+        self.invoke(context, result, arguments) catch |err| {
+            context.failure = err;
+        };
+    }
+    fn invoke(self: *FfiCallback, context: *FfiCallContext, result: ?*anyopaque, arguments: [*c]?*anyopaque) EvalError!void {
+        const args = context.allocator.alloc(Value, self.kinds.len) catch return error.OutOfMemory;
+        defer context.allocator.free(args);
+        for (self.kinds, args, 0..) |kind, *arg, i| {
+            const slot: ffi.Slot = if (kind == .int) .{ .integer = @as(*c_int, @ptrCast(@alignCast(arguments[i].?))).* } else .{ .pointer = @as(*?*anyopaque, @ptrCast(@alignCast(arguments[i].?))).* };
+            arg.* = try ffiValue(kind, slot, context.env, context.allocator);
+        }
+        const returned = try invokeClosureValues(&self.body, args, context.allocator, context.writer);
+        if (self.result == .void) return;
+        const slot = try ffiSlot(self.result, returned, context.env, self.strings.allocator());
+        if (self.result == .int) {
+            @as(*ffi.c.ffi_sarg, @ptrCast(@alignCast(result.?))).* = slot.integer;
+        } else {
+            @as(*?*anyopaque, @ptrCast(@alignCast(result.?))).* = slot.pointer;
+        }
+    }
+};

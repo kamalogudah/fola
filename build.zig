@@ -680,7 +680,7 @@ pub fn build(b: *std.Build) void {
     const vm_tests = b.addTest(.{ .root_module = vm_test_mod });
     const run_vm_tests = b.addRunArtifact(vm_tests);
     const ffi_tests = b.addTest(.{ .root_module = vm_test_mod, .filters = &.{"FFI"} });
-    const ffi_step = b.step("test-ffi", "Run C FFI loading, calls, and struct tests");
+    const ffi_step = b.step("test-ffi", "Run C FFI calls, structs, callbacks, and memory tests");
     ffi_step.dependOn(&b.addRunArtifact(ffi_tests).step);
     const exception_tests = b.addTest(.{
         .root_module = vm_test_mod,
