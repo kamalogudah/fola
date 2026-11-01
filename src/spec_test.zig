@@ -158,3 +158,139 @@ test "FolaSpec invalid declaration recursive helpers and recovery" {
         \\end
     , 3, 2, "validation\n  FAIL recursive\n    RaisedException\n  FAIL cannot register during execution\n    RaisedException\n  PASS continues\n3 examples, 2 failures\n");
 }
+
+test "FolaSpec matchers compare values collections booleans and numeric bounds" {
+    try check(
+        \\describe "matchers" do
+        \\  it "values" do
+        \\    expect([1, [2]]).to eq([1, [2]])
+        \\    expect(nil).to be_nil
+        \\    expect(true).to be_true
+        \\    expect(false).to be_false
+        \\    expect(1).not_to be_true
+        \\    expect(nil).not_to be_false
+        \\    expect(0).not_to be_nil
+        \\    expect(1).to_not eq(2)
+        \\  end
+        \\  it "numeric bounds" do
+        \\    expect(10.5).to be_within(0.5).of(10)
+        \\    expect(9.5).to be_within(0.5).of(10)
+        \\    expect(10).to be_within(0).of(10)
+        \\    expect(11).not_to be_within(0.5).of(10)
+        \\  end
+        \\  it "collections" do
+        \\    expect([2, 1, 2]).to match_array([2, 2, 1])
+        \\    expect([1, 1, 2]).not_to match_array([1, 2, 2])
+        \\    expect([]).to match_array([])
+        \\    expect([1]).not_to match_array([1, 2])
+        \\    expect([1, 2, 3]).to include(1, 3)
+        \\    expect("hello world").to include("hello", "world")
+        \\    expect({a: 1, b: 2}).to include(:a)
+        \\    expect({a: 1, b: 2}).to include({a: 1})
+        \\    expect({a: 1}).not_to include({a: 2})
+        \\    expect([1, 2]).not_to include(3)
+        \\  end
+        \\end
+    , 3, 0, "matchers\n  PASS values\n  PASS numeric bounds\n  PASS collections\n3 examples, 0 failures\n");
+}
+
+test "FolaSpec raise_error checks class inheritance message and negation" {
+    try check(
+        \\class CustomError < StandardError
+        \\end
+        \\describe "exceptions" do
+        \\  it "raised" do
+        \\    expect { raise "boom" }.to raise_error
+        \\    expect { raise CustomError, "custom" }.to raise_error(StandardError, "custom")
+        \\    expect { raise "boom" }.to raise_error(RuntimeError)
+        \\    expect { raise "boom" }.to raise_error(StandardError, "boom")
+        \\    expect { raise "boom" }.to raise_error("boom")
+        \\    expect { raise "boom" }.not_to raise_error(ArgumentError)
+        \\    expect { raise "boom" }.not_to raise_error("other")
+        \\    expect { 1 + 1 }.not_to raise_error
+        \\    expect(2).to eq(2)
+        \\  end
+        \\  it("missing exception") { expect { 1 }.to raise_error }
+        \\  it("unexpected exception") { expect { raise "boom" }.not_to raise_error }
+        \\  it("continues") { expect(nil).to be_nil }
+        \\end
+    , 4, 2, "exceptions\n  PASS raised\n  FAIL missing exception\n    RaisedException\n  FAIL unexpected exception\n    RaisedException\n  PASS continues\n4 examples, 2 failures\n");
+}
+
+test "FolaSpec mocks are verified after teardown and stubs never leak" {
+    try check(
+        \\class Service
+        \\  def answer
+        \\    7
+        \\  end
+        \\  def via_self
+        \\    answer
+        \\  end
+        \\end
+        \\service = Service.new
+        \\describe "mocks" do
+        \\  it "stubs" do
+        \\    allow(service).to receive(:answer).and_return(42)
+        \\    expect(service.answer).to eq(42)
+        \\    expect(service.via_self).to eq(42)
+        \\    expect(Service.new.answer).to eq(7)
+        \\    first = [1]
+        \\    second = [1]
+        \\    allow(first).to receive(:length).and_return(8)
+        \\    expect(first.length).to eq(8)
+        \\    expect(second.length).to eq(1)
+        \\    calls = 0
+        \\    service.answer(calls += 1)
+        \\    expect(calls).to eq(1)
+        \\    allow(service).to(receive(:answer)).and_return(43)
+        \\    expect(service.answer).to eq(43)
+        \\    expect(service.answer(20.times { allow(service).to receive(:unused) })).to eq(43)
+        \\  end
+        \\  it("restored") { expect(service.answer).to eq(7) }
+        \\  it "expected call" do
+        \\    expect(service).to receive(:answer).and_return(9)
+        \\    expect(service.answer).to eq(9)
+        \\  end
+        \\  it("missing call") { expect(service).to receive(:answer) }
+        \\  context "teardown" do
+        \\    after { service.answer }
+        \\    it("verifies after cleanup") { expect(service).to receive(:answer) }
+        \\  end
+        \\  it "failure cleanup" do
+        \\    allow(service).to receive(:answer).and_return(nil)
+        \\    raise "failure"
+        \\  end
+        \\  it("restored after failure") { expect(service.answer).to eq(7) }
+        \\end
+    , 7, 2, "mocks\n  PASS stubs\n  PASS restored\n  PASS expected call\n  FAIL missing call\n    RaisedException\nteardown\n  PASS verifies after cleanup\n  FAIL failure cleanup\n    RaisedException\n  PASS restored after failure\n7 examples, 2 failures\n");
+}
+
+test "FolaSpec matcher failures and invalid matcher arguments fail examples" {
+    try check(
+        \\describe "invalid" do
+        \\  it("strict true") { expect(1).to be_true }
+        \\  it("strict false") { expect(nil).to be_false }
+        \\  it("duplicate counts") { expect([1, 1]).to match_array([1, 2]) }
+        \\  it("negative tolerance") { expect(1).to be_within(-1).of(1) }
+        \\  it("missing target") { expect(1).to be_within(1) }
+        \\  it("not a block") { expect(1).to raise_error }
+        \\  it("continues") { expect(false).to be_false }
+        \\end
+    , 7, 6, "invalid\n  FAIL strict true\n    RaisedException\n  FAIL strict false\n    RaisedException\n  FAIL duplicate counts\n    RaisedException\n  FAIL negative tolerance\n    ArgumentError\n  FAIL missing target\n    ArgumentError\n  FAIL not a block\n    ArgumentError\n  PASS continues\n7 examples, 6 failures\n");
+}
+
+test "FolaSpec include matcher preserves ordinary module inclusion" {
+    try check(
+        \\describe "module inclusion" do
+        \\  module Feature
+        \\    def answer
+        \\      42
+        \\    end
+        \\  end
+        \\  class WithFeature
+        \\    include Feature
+        \\  end
+        \\  it("uses included method") { expect(WithFeature.new.answer).to eq(42) }
+        \\end
+    , 1, 0, "module inclusion\n  PASS uses included method\n1 examples, 0 failures\n");
+}

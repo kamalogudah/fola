@@ -77,6 +77,7 @@ pub const EvalError = error{
 /// Evaluate `node` against `env`, using `allocator` for any heap allocation
 /// (e.g. string concatenation) and `writer` for builtin output (`puts`).
 pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    @import("spec.zig").recordHit(node, env);
     if (threads.current()) |t| try t.scheduler.checkpoint(t);
     return switch (node) {
         .program => |n| evalStatements(n.statements, env, allocator, writer),
@@ -7659,6 +7660,7 @@ fn loadSourceFile(env: *Environment, allocator: std.mem.Allocator, writer: *std.
         root.vars.deinit(root.allocator);
         root.vars = saved_vars;
     }
+    try @import("spec.zig").registerSource(parsed.root, path, env);
     _ = try eval(parsed.root, root, allocator, writer);
 }
 

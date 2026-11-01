@@ -13,9 +13,13 @@ pub fn run(init: std.process.Init, a: std.mem.Allocator, args: []const []const u
     var color = init.environ_map.get("NO_COLOR") == null;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: fola spec [--no-color] [FILE|DIRECTORY ...]\nDefaults to spec/**/*_spec.fola.\n");
+            try out.writeAll("Usage: fola spec [--no-color] [--coverage] [FILE|DIRECTORY ...]\nDefaults to spec/**/*_spec.fola.\n");
             try out.flush();
             return;
+        }
+        if (std.mem.eql(u8, arg, "--coverage")) {
+            env.spec_state.?.coverage = true;
+            continue;
         }
         if (std.mem.eql(u8, arg, "--no-color")) {
             color = false;
@@ -55,6 +59,7 @@ pub fn run(init: std.process.Init, a: std.mem.Allocator, args: []const []const u
         defer scope.release();
         scope.active_path = path;
         env.active_path = path;
+        try fola.spec.registerSource(parsed.root, path, &env);
         _ = fola.eval.eval(parsed.root, scope, a, out) catch |err| {
             try errout.print("{s}: {s}\n", .{ path, @errorName(err) });
             try errout.flush();
@@ -62,6 +67,7 @@ pub fn run(init: std.process.Init, a: std.mem.Allocator, args: []const []const u
         };
     }
     const result = try fola.spec.run(&env, a, out, color);
+    try fola.spec.reportCoverage(&env, out);
     try out.flush();
     if (result.failures != 0) std.process.exit(1);
 }

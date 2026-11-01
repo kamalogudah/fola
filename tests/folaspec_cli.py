@@ -80,4 +80,50 @@ puts FolaSpec.run
     result = run(root, "--help")
     assert result.returncode == 0
     assert "Usage: fola spec" in result.stdout
+    (root / "covered.fola").write_text("""class Covered
+  def value(flag)
+    if flag
+      42
+    else
+      99
+    end
+  end
+  def unused
+    123
+  end
+end
+""")
+    (root / "spec" / "coverage_spec.fola").write_text('''
+require "covered"
+describe "coverage" do
+  it "tracks source methods" do
+    expect(Covered.new.value(true)).to eq(42)
+    expect { raise "boom" }.to raise_error(RuntimeError, "boom")
+  end
+end
+''')
+    result = run(root, "--coverage", "spec/coverage_spec.fola")
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "1 examples, 0 failures" in result.stdout
+    assert "Coverage:" in result.stdout
+    lines = {}
+    for line in result.stdout.splitlines():
+        if "covered.fola:" in line:
+            path, number, hits = line.strip().rsplit(":", 2)
+            lines[int(number)] = int(hits)
+    assert list(lines) == sorted(lines), lines
+    assert lines[4] > 0, (lines, result.stdout)
+    assert lines[6] == 0, (lines, result.stdout)
+    assert lines[10] == 0, (lines, result.stdout)
+    result = run(root, "spec/coverage_spec.fola")
+    assert result.returncode == 0, result.stderr
+    assert "Coverage" not in result.stdout
+    result = run(root, "--coverage", "failure.fola")
+    assert result.returncode == 1
+    assert "Coverage:" in result.stdout
+    (root / "empty").mkdir()
+    result = run(root / "empty", "--coverage")
+    assert result.returncode == 0, result.stderr
+    assert "0 examples, 0 failures" in result.stdout
+    assert "Coverage: 0/0 lines (100.0%)" in result.stdout
 print("FolaSpec CLI tests passed")

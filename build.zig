@@ -276,7 +276,7 @@ pub fn build(b: *std.Build) void {
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
     const spec_tests = b.addTest(.{ .root_module = mod, .filters = &.{"FolaSpec"} });
-    const test_spec = b.step("test-spec", "Run FolaSpec DSL structure and execution tests");
+    const test_spec = b.step("test-spec", "Run FolaSpec DSL, matcher, mocking, coverage and CLI tests");
     test_spec.dependOn(&b.addRunArtifact(spec_tests).step);
     const spec_cli_tests = b.addSystemCommand(&.{"python3"});
     spec_cli_tests.addFileArg(b.path("tests/folaspec_cli.py"));
