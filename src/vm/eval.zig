@@ -31,6 +31,7 @@ const uris = @import("uri.zig");
 const json = @import("json.zig");
 const marshal = @import("marshal.zig");
 const ffi = @import("ffi.zig");
+const extension = @import("extension.zig");
 const sqlite = @import("sqlite.zig");
 const redis = @import("redis.zig");
 const formats = @import("formats.zig");
@@ -7491,11 +7492,11 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
-const source_extensions = [_][]const u8{ ".fola", ".rb" };
+const source_extensions = [_][]const u8{ ".fola", ".rb", extension.suffix };
 
 /// `Kernel#require(feature)`: load `feature` once. It's looked up in each
 /// `$LOAD_PATH` directory (or, for an absolute, `./`, `../`, or `~` path,
-/// directly) as given with an extension, else with `.fola` then `.rb`
+/// directly) as given with an extension, else with `.fola`, `.rb`, then the native suffix
 /// appended; failing that, a builtin library is just recorded. Returns
 /// `true` when it loads, `false` when `$LOADED_FEATURES` already holds it,
 /// and raises `LoadError` when nothing matches.
@@ -7523,7 +7524,7 @@ fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
     // Recorded before the file runs, so a circular `require` of it is a
     // no-op; dropped again if loading fails, so it can be retried.
     features.append(allocator, .{ .string = real }) catch return error.OutOfMemory;
-    loadSourceFile(env, allocator, writer, path) catch |err| {
+    loadFeatureFile(env, allocator, writer, path, real) catch |err| {
         for (features.items, 0..) |item, i| {
             if (item == .string and item.string.ptr == real.ptr) {
                 _ = features.orderedRemove(i);
@@ -7533,6 +7534,53 @@ fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
         return err;
     };
     return .{ .boolean = true };
+}
+
+fn loadFeatureFile(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, path: []const u8, real: []const u8) EvalError!void {
+    if (!std.mem.eql(u8, file.extname(path), extension.suffix)) return loadSourceFile(env, allocator, writer, path);
+    var library = extension.Library.open(real) catch |err| {
+        const message = std.fmt.allocPrint(allocator, "native extension {s}: {s}", .{ path, @errorName(err) }) catch return error.OutOfMemory;
+        return raiseNamed(env, allocator, "LoadError", message, null);
+    };
+    var registered = false;
+    defer if (!registered) library.close();
+    const root = env.root();
+    const name = std.mem.span(library.descriptor.name.?);
+    if (root.getConstant(name) != null or root.builtin_classes.contains(name) or isBuiltinClassName(name)) return raiseNamed(env, allocator, "LoadError", "native extension module already exists", null);
+    // Reserve before publishing a constant; keep the descriptor's backing library alive.
+    root.native_extensions.ensureUnusedCapacity(root.allocator, 1) catch return error.OutOfMemory;
+    root.classes.ensureUnusedCapacity(root.allocator, 1) catch return error.OutOfMemory;
+    root.constants.ensureUnusedCapacity(root.allocator, 1) catch return error.OutOfMemory;
+    const module = root.allocator.create(value.Class) catch return error.OutOfMemory;
+    module.* = .{ .name = name, .is_module = true };
+    root.classes.appendAssumeCapacity(module);
+    root.constants.putAssumeCapacity(name, .{ .class = module });
+    root.native_extensions.appendAssumeCapacity(library);
+    registered = true;
+}
+
+fn evalExtensionCall(class: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    for (env.root().native_extensions.items) |library| {
+        const descriptor = library.descriptor;
+        if (!std.mem.eql(u8, class.name, std.mem.span(descriptor.name.?))) continue;
+        for (0..descriptor.method_count) |i| {
+            const method = descriptor.methods.?[i];
+            if (!std.mem.eql(u8, n.method, std.mem.span(method.name.?))) continue;
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            if (args.len != method.arity) return raiseNamed(env, allocator, "ArgumentError", "wrong number of native extension arguments", null);
+            const native_args = allocator.alloc(i64, args.len) catch return error.OutOfMemory;
+            defer allocator.free(native_args);
+            for (args, native_args) |arg, *out| {
+                if (arg != .integer) return raiseNamed(env, allocator, "TypeError", "native extension v1 expects Integer arguments", null);
+                out.* = arg.integer;
+            }
+            var result: i64 = 0;
+            if (method.call.?(native_args.ptr, args.len, &result) != 0) return raiseNamed(env, allocator, "RuntimeError", "native extension call failed", null);
+            return Value{ .integer = result };
+        }
+    }
+    return null;
 }
 
 /// `Kernel#load(path, wrap = false)`: run the file at `path` every time it's
@@ -7740,6 +7788,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
 
     switch (receiver) {
         .class => |class_obj| {
+            if (try evalExtensionCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (evalFfiClassCall(class_obj, n, env, allocator, writer) catch |err| return ffiCallError(err, env, allocator)) |result| return result;
             if (isBuiltinClass(env, class_obj, "Enumerator") and std.mem.eql(u8, n.method, "Lazy")) {
                 return .{ .class = try getBuiltinClass(env.root(), allocator, "Enumerator::Lazy") };

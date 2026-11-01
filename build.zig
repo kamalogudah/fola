@@ -226,6 +226,8 @@ pub fn build(b: *std.Build) void {
     // step). By default the install prefix is `zig-out/` but can be overridden
     // by passing `--prefix` or `-p`.
     b.installArtifact(exe);
+    b.installFile("include/fola_ext.h", "include/fola_ext.h");
+    b.getInstallStep().dependOn(&b.addInstallFileWithDir(b.path("src/vm/fola_ext.zig"), .bin, "fola_ext.zig").step);
 
     // This builds the "fola" module as a static library, so that consumers
     // who prefer native linkage over importing the Zig module can link the
@@ -677,6 +679,28 @@ pub fn build(b: *std.Build) void {
     const ffi_options = b.addOptions();
     ffi_options.addOptionPath("path", ffi_fixture.getEmittedBin());
     vm_test_mod.addOptions("ffi_fixture", ffi_options);
+    const native_fixture_mod = b.createModule(.{
+        .root_source_file = b.path("examples/native_math.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "fola_ext", .module = b.createModule(.{ .root_source_file = b.path("src/vm/fola_ext.zig"), .target = target }) }},
+    });
+    const native_fixture = b.addLibrary(.{ .name = "native_math", .linkage = .dynamic, .root_module = native_fixture_mod });
+    const native_options = b.addOptions();
+    native_options.addOptionPath("path", native_fixture.getEmittedBin());
+    vm_test_mod.addOptions("native_fixture", native_options);
+    const native_tests = b.addTest(.{ .root_module = vm_test_mod, .filters = &.{"native extension"} });
+    const native_step = b.step("test-extension", "Run native extension loading and registration tests");
+    native_step.dependOn(&b.addRunArtifact(native_tests).step);
+    const native_cli_tests = b.addSystemCommand(&.{"python3"});
+    native_cli_tests.addFileArg(b.path("tests/native_extensions.py"));
+    native_cli_tests.addArtifactArg(exe);
+    native_cli_tests.addArg(b.graph.zig_exe);
+    native_cli_tests.addFileArg(b.path("src/vm/fola_ext.zig"));
+    native_cli_tests.addFileArg(b.path("examples/native_math.zig"));
+    native_cli_tests.addFileArg(b.path("include/fola_ext.h"));
+    native_step.dependOn(&native_cli_tests.step);
     const vm_tests = b.addTest(.{ .root_module = vm_test_mod });
     const run_vm_tests = b.addRunArtifact(vm_tests);
     const ffi_tests = b.addTest(.{ .root_module = vm_test_mod, .filters = &.{"FFI"} });
@@ -768,6 +792,7 @@ pub fn build(b: *std.Build) void {
     doc_test_step.dependOn(&run_doc_cli_tests.step);
     doc_test_step.dependOn(&run_doc_tests.step);
     const test_step = b.step("test", "Run tests");
+    test_step.dependOn(&native_cli_tests.step);
     test_step.dependOn(&spec_cli_tests.step);
     test_step.dependOn(&run_doc_tests.step);
     test_step.dependOn(&run_generator_tests.step);

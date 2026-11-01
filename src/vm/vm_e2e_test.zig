@@ -800,3 +800,34 @@ test "FFI rejects invalid arrays callbacks and buffer sizes before calling C" {
     const walked = try runTreeWalker(arena.allocator(), source);
     try testing.expect(walked.value.boolean);
 }
+
+test "native extension loads Zig shared library once and calls registered methods" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalker(arena.allocator(), "first = require './" ++ @import("native_fixture").path ++ "'\n" ++
+        "second = require './" ++ @import("native_fixture").path ++ "'\n" ++
+        "[first, second, NativeMath.add(19, 23)]");
+    try testing.expect(result.value.array.items[0].boolean);
+    try testing.expect(!result.value.array.items[1].boolean);
+    try testing.expectEqual(@as(i64, 42), result.value.array.items[2].integer);
+}
+
+test "native extension rejects invalid arguments and propagates native errors" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalker(arena.allocator(), "require './" ++ @import("native_fixture").path ++ "'\n" ++
+        \\errors = 0
+        \\begin
+        \\  NativeMath.add('bad', 2)
+        \\rescue TypeError
+        \\  errors += 1
+        \\end
+        \\begin
+        \\  NativeMath.add(2147483647 * 2147483647 * 2, 2147483647 * 2147483647 * 2)
+        \\rescue RuntimeError
+        \\  errors += 1
+        \\end
+        \\errors
+    );
+    try testing.expectEqual(@as(i64, 2), result.value.integer);
+}

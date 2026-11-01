@@ -146,6 +146,8 @@ pub const Environment = struct {
     /// Parses the files `require`/`load` read. Set by the embedder on the
     /// root scope; `null` makes loading a source file raise `LoadError`.
     source_parser: ?SourceParser = null,
+    /// Root-owned handles keep registered descriptors and callbacks valid.
+    native_extensions: std.ArrayList(@import("extension.zig").Library) = .empty,
     /// The files `require`/`load` have parsed, released by `deinit()`.
     parsed_sources: std.ArrayList(ParsedSource) = .empty,
     /// The directories `$LOAD_PATH` starts with (e.g. from `-I` and
@@ -239,6 +241,8 @@ pub const Environment = struct {
             self.allocator.destroy(o);
         }
         self.objects.deinit(self.allocator);
+        for (self.native_extensions.items) |*extension| extension.close();
+        self.native_extensions.deinit(self.allocator);
         self.builtin_classes.deinit(self.allocator);
         self.frozen.deinit(self.allocator);
         self.traps.deinit(self.allocator);

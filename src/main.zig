@@ -34,6 +34,11 @@ pub fn main(init: std.process.Init) !void {
 
     const command = args[1];
 
+    if (std.mem.eql(u8, command, "extension")) {
+        try @import("extension_cli.zig").run(init, gpa, args[2..], stdout, stderr);
+        return;
+    }
+
     if (std.mem.eql(u8, command, "spec")) {
         try @import("spec_cli.zig").run(init, gpa, args[2..], stdout, stderr);
         return;

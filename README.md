@@ -482,3 +482,9 @@ MIT License — see LICENSE file for details.
 ---
 
 *Fola — a Ruby-like language implemented in Zig, leveraging Prism for parsing.*
+
+### Native extensions
+
+Compile a Zig shared library with `fola extension build SOURCE.zig -o LIBRARY.so`,
+then load it using `require './LIBRARY.so'`. See [the native extension guide](docs/native_extensions.md)
+and [the Zig example](examples/native_math.zig) for ABI v1 registration and calls.
