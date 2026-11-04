@@ -33,9 +33,51 @@ const env_mod = @import("env.zig");
 const Value = value.Value;
 const Environment = env_mod.Environment;
 
-const c = std.c;
+const builtin = @import("builtin");
 
-extern "c" fn clock_gettime(clk_id: c.clockid_t, tp: *c.timespec) c_int;
+/// Whether `Thread.new` can start OS threads. WASI modules run on a single
+/// thread: there the GIL primitives are no-ops and spawning fails.
+pub const supported = !builtin.single_threaded and builtin.os.tag != .wasi;
+
+const c = if (supported) std.c else SingleThreaded;
+
+extern "c" fn clock_gettime(clk_id: std.c.clockid_t, tp: *std.c.timespec) c_int;
+
+/// The pthread surface the scheduler uses, for a host with one thread.
+/// Nothing can contend for a lock or signal a condition, so waiting with
+/// no deadline means nothing will ever wake the thread.
+const SingleThreaded = struct {
+    const timespec = std.c.timespec;
+    const E = std.c.E;
+    const pthread_mutex_t = struct {};
+    const pthread_cond_t = struct {};
+    fn pthread_mutex_lock(_: *pthread_mutex_t) E {
+        return .SUCCESS;
+    }
+    fn pthread_mutex_unlock(_: *pthread_mutex_t) E {
+        return .SUCCESS;
+    }
+    fn pthread_cond_signal(_: *pthread_cond_t) E {
+        return .SUCCESS;
+    }
+    fn pthread_cond_broadcast(_: *pthread_cond_t) E {
+        return .SUCCESS;
+    }
+    fn pthread_cond_wait(_: *pthread_cond_t, _: *pthread_mutex_t) E {
+        @panic("deadlock: waiting on a condition no other thread can signal");
+    }
+    /// Sleep until `deadline` (a `CLOCK_REALTIME` time).
+    fn pthread_cond_timedwait(_: *pthread_cond_t, _: *pthread_mutex_t, deadline: *const timespec) E {
+        var now: timespec = undefined;
+        _ = clock_gettime(.REALTIME, &now);
+        const left_ns = @as(i64, deadline.sec - now.sec) * std.time.ns_per_s + (deadline.nsec - now.nsec);
+        if (left_ns > 0) {
+            const wait: timespec = .{ .sec = @intCast(@divTrunc(left_ns, std.time.ns_per_s)), .nsec = @intCast(@rem(left_ns, std.time.ns_per_s)) };
+            _ = std.c.nanosleep(&wait, null);
+        }
+        return .TIMEDOUT;
+    }
+};
 
 /// Checkpoints a thread runs, while another thread waits for the GIL,
 /// before handing the GIL on.
@@ -240,6 +282,7 @@ pub const Scheduler = struct {
             _ = self.threads.pop();
             self.unlockState();
         }
+        if (!supported) return error.SpawnFailed;
         t.os_thread = std.Thread.spawn(.{ .stack_size = stack_size }, entry, .{ t, run }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.SpawnFailed,

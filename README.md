@@ -140,6 +140,22 @@ as `~> 1.0` and `>= 2.0` work with local stores and registries.
 See the [package format and CLI guide](docs/folagem-format.md) for metadata,
 registry configuration, loading installed libraries, and current limitations.
 
+### Compile to WebAssembly
+
+`zig build` also installs `zig-out/bin/fola-wasi.wasm`, the interpreter built
+for `wasm32-wasi`. `fola build` compiles a script into a standalone module
+that runs on wasmtime, wasmer, Node's `node:wasi`, or any other WASI host:
+
+```bash
+zig-out/bin/fola build --target wasm32-wasi -o app.wasm app.fola
+wasmtime --dir . app.wasm
+```
+
+`require 'wasi'` adds `WASI::File`, `WASI.environ`, `WASI.preopens` and the
+rest of the WASI interface. See [WebAssembly (WASI) target](docs/webassembly.md)
+for how modules are built, how paths map onto preopened directories, and what
+WASI can't do.
+
 ### Your first parse
 
 ```bash
@@ -320,8 +336,12 @@ After completing the [Getting Started](#getting-started) steps (clone,
 submodules, template generation):
 
 ```bash
-# Build the fola executable (also libprism.a and libfola.a)
+# Build the fola executable (also libprism.a, libfola.a and fola-wasi.wasm;
+# pass -Dwasm=false to skip the WebAssembly runtime)
 zig build
+
+# Just the WebAssembly runtime, zig-out/bin/fola-wasi.wasm
+zig build wasm
 
 # Run the executable
 zig build run

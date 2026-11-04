@@ -7,6 +7,7 @@
 //! working directory, like `file.zig`'s.
 
 const std = @import("std");
+const wasi = @import("wasi.zig");
 const file = @import("file.zig");
 
 const Io = std.Io;
@@ -285,7 +286,8 @@ pub const Entry = struct {
 /// excluding `.` and `..`. Entries whose kind the filesystem doesn't report
 /// are `stat`ed (without following symlinks).
 pub fn list(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]const Entry {
-    var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true });
+    const at = wasi.resolve(path);
+    var dir = try at.dir.openDir(io, at.path, .{ .iterate = true });
     defer dir.close(io);
     var out: std.ArrayList(Entry) = .empty;
     var it = dir.iterate();
@@ -316,7 +318,8 @@ pub fn entries(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]const 
 }
 
 pub fn isEmpty(io: Io, path: []const u8) !bool {
-    var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true });
+    const at = wasi.resolve(path);
+    var dir = try at.dir.openDir(io, at.path, .{ .iterate = true });
     defer dir.close(io);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
@@ -332,22 +335,26 @@ pub fn isEmpty(io: Io, path: []const u8) !bool {
 /// Create a single directory; `mode` defaults to `0o777` (less the umask).
 pub fn makeDir(io: Io, path: []const u8, mode: ?u32) !void {
     const permissions: Io.File.Permissions = if (mode) |m| .fromMode(@intCast(m)) else .default_dir;
-    return Dir.cwd().createDir(io, path, permissions);
+    const at = wasi.resolve(path);
+    return at.dir.createDir(io, at.path, permissions);
 }
 
 /// Create `path` and any missing parents; an existing directory is fine.
 pub fn makePath(io: Io, path: []const u8) !void {
-    return Dir.cwd().createDirPath(io, path);
+    const at = wasi.resolve(path);
+    return at.dir.createDirPath(io, at.path);
 }
 
 pub fn removeDir(io: Io, path: []const u8) !void {
-    return Dir.cwd().deleteDir(io, path);
+    const at = wasi.resolve(path);
+    return at.dir.deleteDir(io, at.path);
 }
 
 /// Remove `path` whether it's a file, a symlink, or a directory tree. A
 /// missing `path` is not an error.
 pub fn removeTree(io: Io, path: []const u8) !void {
-    return Dir.cwd().deleteTree(io, path);
+    const at = wasi.resolve(path);
+    return at.dir.deleteTree(io, at.path);
 }
 
 /// Like `removeTree`, but a missing `path` is `error.FileNotFound`
@@ -380,8 +387,9 @@ pub fn symlink(io: Io, target: []const u8, link_path: []const u8, force: bool) !
 }
 
 pub fn copyFile(io: Io, source: []const u8, dest: []const u8) !void {
-    const cwd = Dir.cwd();
-    return cwd.copyFile(source, cwd, dest, io, .{});
+    const from = wasi.resolve(source);
+    const to = wasi.resolve(dest);
+    return from.dir.copyFile(from.path, to.dir, to.path, io, .{});
 }
 
 /// Copy `source` to `dest`, recursing into directories (`FileUtils.cp_r`).
@@ -401,14 +409,16 @@ pub fn copyTree(io: Io, allocator: std.mem.Allocator, source: []const u8, dest: 
 /// Create `path` if it's missing, otherwise set its access and modification
 /// times to now (`FileUtils.touch`).
 pub fn touch(io: Io, path: []const u8) !void {
-    const handle = try Dir.cwd().createFile(io, path, .{ .truncate = false });
+    const at = wasi.resolve(path);
+    const handle = try at.dir.createFile(io, at.path, .{ .truncate = false });
     defer handle.close(io);
     try handle.setTimestampsNow(io);
 }
 
 /// Change the process's working directory (`Dir.chdir`).
 pub fn changeDir(io: Io, path: []const u8) !void {
-    var dir = try Dir.cwd().openDir(io, path, .{});
+    const at = wasi.resolve(path);
+    var dir = try at.dir.openDir(io, at.path, .{});
     defer dir.close(io);
     try std.process.setCurrentDir(io, dir);
 }
@@ -455,7 +465,8 @@ pub fn createTempFile(io: Io, allocator: std.mem.Allocator, dir: []const u8, pre
     var attempts: usize = 0;
     while (true) : (attempts += 1) {
         const path = try file.join(allocator, &.{ dir, try tempName(io, allocator, prefix, suffix) });
-        const handle = Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
+        const at = wasi.resolve(path);
+        const handle = at.dir.createFile(io, at.path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
             error.PathAlreadyExists => if (attempts < 16) continue else return err,
             else => return err,
         };

@@ -3,32 +3,45 @@
 //! decoding a wait status. POSIX only, through libc. Spawning or `exec`ing
 //! a program goes through `std.process` in `eval.zig` instead, since it
 //! needs the host `std.Io`.
+//!
+//! WASI has no processes or signals: there, the ids read as those of a
+//! lone root process and everything else fails with `error.Unsupported`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const c = std.c;
 
+/// Whether the host has POSIX processes and signals (not WASI).
+pub const supported = builtin.os.tag != .wasi;
+
 pub fn pid() i64 {
+    if (!supported) return 1;
     return c.getpid();
 }
 
 pub fn ppid() i64 {
+    if (!supported) return 0;
     return c.getppid();
 }
 
 pub fn uid() i64 {
+    if (!supported) return 0;
     return c.getuid();
 }
 
 pub fn euid() i64 {
+    if (!supported) return 0;
     return c.geteuid();
 }
 
 pub fn gid() i64 {
+    if (!supported) return 0;
     return c.getgid();
 }
 
 pub fn egid() i64 {
+    if (!supported) return 0;
     return c.getegid();
 }
 
@@ -47,6 +60,8 @@ pub const Error = error{
     FileNotFound,
     /// `EACCES`: not allowed into a directory.
     AccessDenied,
+    /// `ENOSYS`: the host has no such call (WASI).
+    Unsupported,
     Unexpected,
 };
 
@@ -65,6 +80,7 @@ fn errorFor(e: c.E) Error {
 
 /// `fork(2)`: the child's pid in the parent, and 0 in the child.
 pub fn fork() Error!i64 {
+    if (!supported) return error.Unsupported;
     const rc = c.fork();
     if (rc < 0) return errorFor(c.errno(rc));
     return rc;
@@ -122,6 +138,7 @@ pub const Status = struct {
 /// `waitpid(2)` for `target` (-1 for any child); `null` when `flags` has
 /// `wnohang` and no child has finished.
 pub fn wait(target: i64, flags: i64) Error!?Status {
+    if (!supported) return error.Unsupported;
     var raw: c_int = 0;
     while (true) {
         const rc = c.waitpid(@intCast(target), &raw, @intCast(flags));
@@ -137,12 +154,14 @@ pub fn wait(target: i64, flags: i64) Error!?Status {
 
 /// `kill(2)`; signal 0 only checks that `target` exists.
 pub fn kill(target: i64, sig: u8) Error!void {
+    if (!supported) return error.Unsupported;
     const rc = c.kill(@intCast(target), @enumFromInt(sig));
     if (rc < 0) return errorFor(c.errno(rc));
 }
 
 /// `chdir(2)`, for `Process.exec`'s `chdir:` option.
 pub fn chdir(path: []const u8) Error!void {
+    if (!supported) return error.Unsupported;
     var buf: [std.fs.max_path_bytes:0]u8 = undefined;
     if (path.len >= buf.len) return error.InvalidArgument;
     @memcpy(buf[0..path.len], path);
@@ -163,7 +182,7 @@ pub const Disposition = enum {
 
 /// Signals that arrived under `.handle` and haven't been taken yet, one bit
 /// per signal number.
-var pending: std.atomic.Value(u64) = .init(0);
+var pending: std.atomic.Value(if (supported) u64 else u32) = .init(0);
 
 fn markPending(sig: c.SIG) callconv(.c) void {
     const n: u6 = @intCast(@intFromEnum(sig) & 63);
@@ -172,6 +191,7 @@ fn markPending(sig: c.SIG) callconv(.c) void {
 
 /// Set how signal `sig` is handled.
 pub fn setDisposition(sig: u8, disposition: Disposition) Error!void {
+    if (!supported) return error.Unsupported;
     if (sig == 0 or sig >= 64) return error.InvalidArgument;
     var action: c.Sigaction = .{
         .handler = .{ .handler = switch (disposition) {
@@ -192,6 +212,7 @@ pub fn setDisposition(sig: u8, disposition: Disposition) Error!void {
 /// The signals that have arrived since the last call, lowest first, as a
 /// bit set, clearing them.
 pub fn takePending() u64 {
+    if (!supported) return 0;
     if (pending.load(.monotonic) == 0) return 0;
     return pending.swap(0, .seq_cst);
 }
@@ -203,6 +224,7 @@ fn clearPending(sig: u8) void {
 /// Signals Ruby won't let a script trap, since the interpreter can't
 /// recover from them.
 pub fn isReserved(sig: u8) bool {
+    if (!supported) return false;
     inline for (.{ "SEGV", "BUS", "ILL", "FPE", "VTALRM" }) |name| {
         if (@hasField(c.SIG, name) and sig == @intFromEnum(@field(c.SIG, name))) return true;
     }
@@ -211,7 +233,7 @@ pub fn isReserved(sig: u8) bool {
 
 /// Every signal name without `SIG`, with its number, lowest first; `EXIT`
 /// (0) is not included.
-pub const signals = blk: {
+pub const signals = if (!supported) [0]struct { name: []const u8, number: u8 }{} else blk: {
     const fields = @typeInfo(c.SIG).@"enum".fields;
     var list: [fields.len]struct { name: []const u8, number: u8 } = undefined;
     for (fields, 0..) |field, i| list[i] = .{ .name = field.name, .number = field.value };
@@ -223,6 +245,7 @@ pub const signals = blk: {
 pub fn signalNumber(name: []const u8) ?u8 {
     const bare = if (std.mem.startsWith(u8, name, "SIG")) name[3..] else name;
     if (std.mem.eql(u8, bare, "EXIT")) return 0;
+    if (!supported) return null;
     inline for (@typeInfo(c.SIG).@"enum".fields) |field| {
         if (std.mem.eql(u8, bare, field.name)) return @intCast(field.value);
     }
@@ -231,6 +254,7 @@ pub fn signalNumber(name: []const u8) ?u8 {
 
 /// The name of signal `sig` without its `SIG` prefix.
 pub fn signalName(sig: u8) ?[]const u8 {
+    if (!supported) return null;
     inline for (@typeInfo(c.SIG).@"enum".fields) |field| {
         if (field.value == sig) return field.name;
     }

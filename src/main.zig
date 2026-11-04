@@ -44,6 +44,14 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, command, "build")) {
+        @import("build_cli.zig").run(init, gpa, args[2..], stdout, stderr) catch |err| switch (err) {
+            error.InvalidUsage, error.CompilationFailed => std.process.exit(1),
+            else => return err,
+        };
+        return;
+    }
+
     if (std.mem.eql(u8, command, "doc")) {
         try @import("doc_cli.zig").run(gpa, io, args[2..], stdout, stderr);
         return;
@@ -186,7 +194,7 @@ pub fn main(init: std.process.Init) !void {
                     }
                 },
                 error.Thrown => try stderr.print("{s}: uncaught throw\n", .{file_path}),
-                else => try stderr.print("{s}: {s}\n", .{ file_path, evalErrorMessage(err) }),
+                else => try stderr.print("{s}: {s}\n", .{ file_path, eval_mod.errorMessage(err) }),
             }
             try stderr.flush();
             if (err == error.RaisedException) std.process.exit(1);
@@ -194,7 +202,7 @@ pub fn main(init: std.process.Init) !void {
         }
         eval_mod.runExitTrap(&env, rt, stdout) catch |err| {
             try stdout.flush();
-            try stderr.print("{s}: {s}\n", .{ file_path, evalErrorMessage(err) });
+            try stderr.print("{s}: {s}\n", .{ file_path, eval_mod.errorMessage(err) });
             try stderr.flush();
             return err;
         };
@@ -231,28 +239,6 @@ fn reportGcStats(heap: *fola.gc_heap.Heap, stderr: *std.Io.Writer) void {
     stderr.flush() catch {};
 }
 
-fn evalErrorMessage(err: eval_mod.EvalError) []const u8 {
-    return switch (err) {
-        error.TypeMismatch => "type mismatch",
-        error.DivisionByZero => "division by zero",
-        error.UndefinedVariable => "undefined local variable",
-        error.UndefinedConstant => "undefined constant",
-        error.UnknownMethod => "undefined method",
-        error.ArgumentError => "wrong number of arguments",
-        error.IndexError => "index out of bounds",
-        error.KeyError => "key not found",
-        error.NoBlockGiven => "no block given (yield)",
-        error.UnsupportedNode => "unsupported syntax",
-        error.OutOfMemory => "out of memory",
-        error.WriteFailed => "write failed",
-        error.Return => "unexpected return",
-        error.Retry => "retry outside rescue",
-        error.RaisedException => "unhandled exception",
-        error.Thrown => "uncaught throw",
-        error.ThreadKilled => "thread killed",
-    };
-}
-
 //------------------------------------------------------------------------------
 // Tests
 //------------------------------------------------------------------------------
@@ -261,6 +247,7 @@ const build_options = @import("build_options");
 
 test {
     _ = @import("repl.zig");
+    _ = @import("build_cli.zig");
 }
 
 fn runRepl(gpa: std.mem.Allocator, source: []const u8) !std.process.RunResult {

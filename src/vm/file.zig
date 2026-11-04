@@ -10,6 +10,7 @@
 //! working directory.
 
 const std = @import("std");
+const wasi = @import("wasi.zig");
 
 const Io = std.Io;
 const Dir = std.Io.Dir;
@@ -303,24 +304,28 @@ pub fn epochSeconds(ts: Io.Timestamp) i64 {
 }
 
 pub fn stat(io: Io, path: []const u8) !Stat {
-    return Dir.cwd().statFile(io, path, .{});
+    const at = wasi.resolve(path);
+    return at.dir.statFile(io, at.path, .{});
 }
 
 /// Like `stat`, but reports on a symlink itself rather than its target.
 pub fn lstat(io: Io, path: []const u8) !Stat {
-    return Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    const at = wasi.resolve(path);
+    return at.dir.statFile(io, at.path, .{ .follow_symlinks = false });
 }
 
 /// The kind of file at `path`, or `null` when nothing is there.
 pub fn kindOf(io: Io, path: []const u8, follow_symlinks: bool) ?Kind {
-    const s = Dir.cwd().statFile(io, path, .{ .follow_symlinks = follow_symlinks }) catch return null;
+    const at = wasi.resolve(path);
+    const s = at.dir.statFile(io, at.path, .{ .follow_symlinks = follow_symlinks }) catch return null;
     return s.kind;
 }
 
 pub const Access = enum { read, write, execute };
 
 pub fn accessible(io: Io, path: []const u8, mode: Access) bool {
-    Dir.cwd().access(io, path, switch (mode) {
+    const at = wasi.resolve(path);
+    at.dir.access(io, at.path, switch (mode) {
         .read => .{ .read = true },
         .write => .{ .write = true },
         .execute => .{ .execute = true },
@@ -359,13 +364,15 @@ pub fn modeBits(s: Stat) u32 {
 }
 
 pub fn readFile(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    return Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
+    const at = wasi.resolve(path);
+    return at.dir.readFileAlloc(io, at.path, allocator, .unlimited);
 }
 
 /// Write (or, with `append`, add to the end of) `path`, creating it if
 /// needed. Returns the number of bytes written.
 pub fn writeFile(io: Io, path: []const u8, data: []const u8, append: bool) !usize {
-    const file = try Dir.cwd().createFile(io, path, .{ .truncate = !append });
+    const at = wasi.resolve(path);
+    const file = try at.dir.createFile(io, at.path, .{ .truncate = !append });
     defer file.close(io);
     const offset = if (append) try file.length(io) else 0;
     try file.writePositionalAll(io, data, offset);
@@ -373,22 +380,26 @@ pub fn writeFile(io: Io, path: []const u8, data: []const u8, append: bool) !usiz
 }
 
 pub fn rename(io: Io, old_path: []const u8, new_path: []const u8) !void {
-    const cwd = Dir.cwd();
-    return cwd.rename(old_path, cwd, new_path, io);
+    const from = wasi.resolve(old_path);
+    const to = wasi.resolve(new_path);
+    return from.dir.rename(from.path, to.dir, to.path, io);
 }
 
 pub fn delete(io: Io, path: []const u8) !void {
-    return Dir.cwd().deleteFile(io, path);
+    const at = wasi.resolve(path);
+    return at.dir.deleteFile(io, at.path);
 }
 
 pub fn truncate(io: Io, path: []const u8, length: u64) !void {
-    const file = try Dir.cwd().openFile(io, path, .{ .mode = .write_only });
+    const at = wasi.resolve(path);
+    const file = try at.dir.openFile(io, at.path, .{ .mode = .write_only });
     defer file.close(io);
     try file.setLength(io, length);
 }
 
 pub fn chmod(io: Io, path: []const u8, mode: u32) !void {
-    return Dir.cwd().setFilePermissions(io, path, .fromMode(@intCast(mode)), .{});
+    const at = wasi.resolve(path);
+    return at.dir.setFilePermissions(io, at.path, .fromMode(@intCast(mode)), .{});
 }
 
 /// `null` leaves the owner (or group) unchanged, like Ruby's `nil`/`-1`.
@@ -396,41 +407,52 @@ pub fn chmod(io: Io, path: []const u8, mode: u32) !void {
 /// doesn't compile in Zig 0.16: its declared error set is narrower than the
 /// one its vtable call returns.
 pub fn chown(io: Io, path: []const u8, owner: ?u32, group: ?u32) !void {
-    const file = try Dir.cwd().openFile(io, path, .{});
+    const at = wasi.resolve(path);
+    const file = try at.dir.openFile(io, at.path, .{});
     defer file.close(io);
     try file.setOwner(io, owner, group);
 }
 
 pub fn symlink(io: Io, target: []const u8, link_path: []const u8) !void {
-    return Dir.cwd().symLink(io, target, link_path, .{});
+    const at = wasi.resolve(link_path);
+    return at.dir.symLink(io, target, at.path, .{});
 }
 
 pub fn link(io: Io, old_path: []const u8, new_path: []const u8) !void {
-    const cwd = Dir.cwd();
-    return cwd.hardLink(old_path, cwd, new_path, io, .{});
+    const from = wasi.resolve(old_path);
+    const to = wasi.resolve(new_path);
+    return from.dir.hardLink(from.path, to.dir, to.path, io, .{});
 }
 
 pub fn readLink(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     var buffer: [Dir.max_path_bytes]u8 = undefined;
-    const n = try Dir.cwd().readLink(io, path, &buffer);
+    const at = wasi.resolve(path);
+    const n = try at.dir.readLink(io, at.path, &buffer);
     return allocator.dupe(u8, buffer[0..n]);
 }
 
 pub fn realPath(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    return Dir.cwd().realPathFileAlloc(io, path, allocator);
+    if (wasi.is_wasi) {
+        // No `realpath` in WASI: check the path exists, then normalize it.
+        _ = try stat(io, path);
+        return wasi.absolutePath(allocator, path);
+    }
+    const at = wasi.resolve(path);
+    return at.dir.realPathFileAlloc(io, at.path, allocator);
 }
 
 pub fn currentPath(io: Io, allocator: std.mem.Allocator) ![]u8 {
+    if (wasi.is_wasi) return allocator.dupe(u8, wasi.currentPath());
     return std.process.currentPathAlloc(io, allocator);
 }
 
 /// Open `path` according to `mode`, creating/truncating as it specifies.
 pub fn open(io: Io, path: []const u8, mode: OpenMode) !Io.File {
-    const cwd = Dir.cwd();
+    const at = wasi.resolve(path);
     if (mode.create) {
-        return cwd.createFile(io, path, .{ .read = mode.read, .truncate = mode.truncate });
+        return at.dir.createFile(io, at.path, .{ .read = mode.read, .truncate = mode.truncate });
     }
-    return cwd.openFile(io, path, .{ .mode = if (mode.write) .read_write else .read_only, .allow_directory = false });
+    return at.dir.openFile(io, at.path, .{ .mode = if (mode.write) .read_write else .read_only, .allow_directory = false });
 }
 
 /// Rebuild an `Io.File` from the raw handle a runtime `File` object stores.

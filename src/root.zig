@@ -13,6 +13,8 @@ pub const doc_generator = @import("compiler/doc_generator.zig");
 
 test {
     _ = @import("spec_test.zig");
+    _ = wasi;
+    _ = wasm;
     _ = doc_parser;
     _ = doc_generator;
 }
@@ -81,6 +83,12 @@ pub const date = @import("vm/date.zig");
 
 /// Process ids, fork, wait, kill, and wait statuses backing Process.
 pub const process = @import("vm/process.zig");
+
+/// WASI system calls backing the `WASI` builtin module.
+pub const wasi = @import("vm/wasi.zig");
+
+/// WebAssembly binary reading/writing and `fola build`'s WASI bundler.
+pub const wasm = @import("compiler/wasm.zig");
 
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");

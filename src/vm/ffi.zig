@@ -2,9 +2,11 @@
 //! @cImport; each Library owns its handles and stable, prepared signatures.
 const std = @import("std");
 const builtin = @import("builtin");
-pub const c = @cImport({
+/// Whether the host can load C libraries (not WASI).
+pub const supported = builtin.os.tag != .wasi;
+pub const c = if (supported) @cImport({
     @cInclude("ffi.h");
-});
+}) else @import("ffi_none.zig");
 pub const Error = error{ OutOfMemory, LibraryNotFound, MissingSymbol, InvalidSignature, InvalidName };
 pub const Type = enum {
     int,
@@ -71,7 +73,7 @@ pub const Library = struct {
             entry.value_ptr.*.deinit(allocator);
         }
         self.functions.deinit(allocator);
-        for (self.handles.items) |*lib| lib.close();
+        if (supported) for (self.handles.items) |*lib| lib.close();
         self.handles.deinit(allocator);
         for (self.fields.items) |field| allocator.free(field.name);
         self.fields.deinit(allocator);
@@ -79,6 +81,7 @@ pub const Library = struct {
     }
     pub fn open(self: *Library, allocator: std.mem.Allocator, name: []const u8) Error!void {
         if (std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidName;
+        if (!supported) return error.LibraryNotFound;
         var lib = if (std.mem.eql(u8, name, "c")) blk: {
             const names: []const []const u8 = if (builtin.os.tag.isDarwin()) &.{"/usr/lib/libSystem.B.dylib"} else &.{ "libc.so.6", "libc.so" };
             for (names) |candidate| break :blk std.DynLib.open(candidate) catch continue;
@@ -94,6 +97,7 @@ pub const Library = struct {
         if (std.mem.indexOfScalar(u8, symbol, 0) != null) return error.InvalidName;
         if (result == .int_array or result == .string_array) return error.InvalidSignature;
         for (args) |arg| if (arg == .void) return error.InvalidSignature;
+        if (!supported) return error.MissingSymbol;
         const z = try allocator.dupeZ(u8, symbol);
         defer allocator.free(z);
         const address = for (self.handles.items) |*lib| {

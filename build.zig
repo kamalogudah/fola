@@ -836,6 +836,21 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_disassembler_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
 
+    // The WebAssembly runtime `fola build --target wasm32-wasi` bundles
+    // scripts into, installed next to `fola` (where it looks for it).
+    const wasm_runtime = addWasmRuntime(b, optimize);
+    if (b.option(bool, "wasm", "Build and install the WASI runtime fola-wasi.wasm (default: true)") orelse true) {
+        b.getInstallStep().dependOn(&b.addInstallArtifact(wasm_runtime, .{}).step);
+    }
+    const wasi_tests = b.addSystemCommand(&.{"python3"});
+    wasi_tests.addFileArg(b.path("tests/wasi_runtime.py"));
+    wasi_tests.addArtifactArg(exe);
+    wasi_tests.addArtifactArg(wasm_runtime);
+    wasi_tests.has_side_effects = true;
+    const test_wasi = b.step("test-wasi", "Compile Fola programs to WebAssembly and run them on a WASI host (wasmtime or Node)");
+    test_wasi.dependOn(&wasi_tests.step);
+    test_step.dependOn(&wasi_tests.step);
+
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
     // The Zig build system is entirely implemented in userland, which means
@@ -847,4 +862,61 @@ pub fn build(b: *std.Build) void {
     //
     // Lastly, the Zig build system is relatively simple and self-contained,
     // and reading its source code will allow you to master it.
+}
+
+/// The WebAssembly runtime: the interpreter built for `wasm32-wasi`
+/// (`zig build wasm` -> `zig-out/bin/fola-wasi.wasm`). The `fola build`
+/// command bundles a script into a copy of it.
+fn addWasmRuntime(b: *std.Build, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
+    const wasm_optimize: std.builtin.OptimizeMode = if (optimize == .Debug) .ReleaseSmall else optimize;
+
+    const prism_mod = b.createModule(.{ .target = target, .optimize = wasm_optimize, .link_libc = true });
+    prism_mod.addCSourceFiles(.{ .files = prism_sources, .flags = prism_cflags });
+    prism_mod.addIncludePath(b.path("vendor/prism/include"));
+    const prism_lib = b.addLibrary(.{ .linkage = .static, .name = "prism-wasm", .root_module = prism_mod });
+
+    const ast_mod = b.createModule(.{ .root_source_file = b.path("src/compiler/ast.zig"), .target = target });
+    const value_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/value.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "ast", .module = ast_mod }},
+    });
+    const instructions_mod = b.createModule(.{ .root_source_file = b.path("src/vm/instructions.zig"), .target = target });
+    const constant_pool_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/constant_pool.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "value", .module = value_mod }},
+    });
+    const fola_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = wasm_optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
+            .{ .name = "instructions", .module = instructions_mod },
+            .{ .name = "constant_pool", .module = constant_pool_mod },
+        },
+    });
+    fola_mod.linkLibrary(prism_lib);
+    fola_mod.addIncludePath(b.path("vendor/prism/include"));
+
+    const runtime = b.addExecutable(.{
+        .name = "fola-wasi",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wasm_main.zig"),
+            .target = target,
+            .optimize = wasm_optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "fola", .module = fola_mod }},
+        }),
+    });
+    // `fola build` finds the payload hooks by their export names.
+    runtime.root_module.export_symbol_names = &.{ "fola_payload_size", "fola_payload_copy" };
+    const install = b.addInstallArtifact(runtime, .{});
+    const wasm_step = b.step("wasm", "Build the WebAssembly (WASI) runtime, zig-out/bin/fola-wasi.wasm");
+    wasm_step.dependOn(&install.step);
+    return runtime;
 }

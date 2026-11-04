@@ -85,6 +85,7 @@ pub fn api() LoadError!*const Api {
 }
 
 fn load() LoadError!Api {
+    if (builtin.os.tag == .wasi) return error.LibraryNotFound;
     var lib = for (library_names) |name| {
         break std.DynLib.openZ(name) catch continue;
     } else return error.LibraryNotFound;

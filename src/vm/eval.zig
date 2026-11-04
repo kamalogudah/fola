@@ -42,6 +42,7 @@ const collections = value.collections;
 const processes = @import("process.zig");
 const env_mod = @import("env.zig");
 const threads = @import("thread.zig");
+const wasi = @import("wasi.zig");
 
 const Value = value.Value;
 const Environment = env_mod.Environment;
@@ -3310,7 +3311,7 @@ fn evalSocketModuleCall(method: SocketClassMethod, n: *ast.CallNode, block: ?*va
         },
         .gethostname => {
             try expectArity(args, 0, 0);
-            var buffer: [std.posix.HOST_NAME_MAX]u8 = undefined;
+            var buffer: [sockets.host_name_max]u8 = undefined;
             const name = sockets.hostname(&buffer) catch |err| return socketIoError(env, allocator, err);
             return .{ .string = allocator.dupe(u8, name) catch return error.OutOfMemory };
         },
@@ -5928,6 +5929,7 @@ fn processError(env: *Environment, allocator: std.mem.Allocator, err: processes.
         error.InvalidArgument => .{ "Errno::EINVAL", "Invalid argument" },
         error.FileNotFound => .{ "Errno::ENOENT", "No such file or directory" },
         error.AccessDenied => .{ "Errno::EACCES", "Permission denied" },
+        error.Unsupported => .{ "NotImplementedError", "Function not implemented on this platform" },
         error.Unexpected => .{ "SystemCallError", "unknown error" },
     };
     return raiseNamed(env, allocator, class_name, message, detail);
@@ -6030,6 +6032,7 @@ fn processSpawn(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io
     // The child writes straight to the shared stdout, so what's buffered
     // here must come out first.
     writer.flush() catch {};
+    if (!processes.supported) return processError(env, allocator, error.Unsupported, "spawn");
     const cwd: std.process.Child.Cwd = if (command.cwd) |path| .{ .path = path } else .inherit;
     const child = std.process.spawn(fileIo(env), .{ .argv = command.argv, .environ_map = &map, .cwd = cwd }) catch |err| return fileError(env, allocator, err, command.argv[0]);
     return .{ .integer = child.id.? };
@@ -6090,6 +6093,96 @@ fn processClockGettime(env: *Environment, allocator: std.mem.Allocator, args: []
     };
     if (std.mem.startsWith(u8, unit, "float_")) return .{ .float = @as(f64, @floatFromInt(nanos)) / @as(f64, @floatFromInt(per)) };
     return .{ .integer = @intCast(@divFloor(nanos, per)) };
+}
+
+/// The message a script runner prints for an evaluation error that
+/// escaped the script (not a Fola exception, which carries its own).
+pub fn errorMessage(err: EvalError) []const u8 {
+    return switch (err) {
+        error.TypeMismatch => "type mismatch",
+        error.DivisionByZero => "division by zero",
+        error.UndefinedVariable => "undefined local variable",
+        error.UndefinedConstant => "undefined constant",
+        error.UnknownMethod => "undefined method",
+        error.ArgumentError => "wrong number of arguments",
+        error.IndexError => "index out of bounds",
+        error.KeyError => "key not found",
+        error.NoBlockGiven => "no block given (yield)",
+        error.UnsupportedNode => "unsupported syntax",
+        error.OutOfMemory => "out of memory",
+        error.WriteFailed => "write failed",
+        error.Return => "unexpected return",
+        error.Retry => "retry outside rescue",
+        error.RaisedException => "unhandled exception",
+        error.Thrown => "uncaught throw",
+        error.ThreadKilled => "thread killed",
+    };
+}
+
+const WasiMethod = enum { File, Dir, @"wasm?", args, environ, getenv, preopens, clock_time, random_bytes, exit };
+
+/// `WASI.<method>` (`require 'wasi'`): the WASI system interface. `File`
+/// and `Dir` are the ordinary classes, whose I/O already maps onto WASI's
+/// `path_open`/`fd_read`/`fd_write` calls in a WASI build; the rest expose
+/// the arguments, environment, preopened directories, clocks and random
+/// source the host runtime grants. Off WASI the same calls answer from the
+/// host OS, so a script runs unchanged under `fola run`.
+fn evalWasiClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, class_obj, "WASI")) return null;
+    const method = std.meta.stringToEnum(WasiMethod, n.method) orelse return null;
+    if (method == .exit) return try evalExitOrAbort(n, env, allocator, writer, false);
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .exit => unreachable,
+        .File, .Dir => {
+            try expectArity(args, 0, 0);
+            return .{ .class = try getBuiltinClass(env.root(), allocator, @tagName(method)) };
+        },
+        .@"wasm?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = wasi.is_wasi };
+        },
+        .args => {
+            try expectArity(args, 0, 0);
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for (env.root().argv) |arg| list.append(allocator, .{ .string = arg }) catch return error.OutOfMemory;
+            return .{ .array = list };
+        },
+        .environ => {
+            try expectArity(args, 0, 0);
+            return .{ .hash = hash.copy(allocator, try envTable(env, allocator)) catch |err| return mapHashError(err) };
+        },
+        .getenv => {
+            try expectArity(args, 1, 1);
+            const name = try stringArg(args[0]);
+            return (hash.get(try envTable(env, allocator), allocator, .{ .string = name }) catch |err| return mapHashError(err)) orelse .nil;
+        },
+        .preopens => {
+            try expectArity(args, 0, 0);
+            const dirs_list = wasi.preopens(allocator) catch return error.OutOfMemory;
+            defer allocator.free(dirs_list);
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for (dirs_list) |p| list.append(allocator, .{ .string = p.path }) catch return error.OutOfMemory;
+            return .{ .array = list };
+        },
+        .clock_time => {
+            try expectArity(args, 0, 1);
+            const clock: wasi.Clock = if (args.len == 0) .realtime else switch (args[0]) {
+                .symbol, .string => |name| std.meta.stringToEnum(wasi.Clock, name) orelse return raiseNamed(env, allocator, "ArgumentError", "unknown clock (expected :realtime, :monotonic or :process_cputime)", null),
+                else => return error.TypeMismatch,
+            };
+            const ns = wasi.clockTime(clock) catch return raiseNamed(env, allocator, "SystemCallError", "clock_time_get failed", null);
+            return .{ .integer = std.math.cast(i64, ns) orelse std.math.maxInt(i64) };
+        },
+        .random_bytes => {
+            try expectArity(args, 1, 1);
+            const count = std.math.cast(usize, try expectInteger(args[0])) orelse return raiseNamed(env, allocator, "ArgumentError", "negative byte count", null);
+            const bytes = allocator.alloc(u8, count) catch return error.OutOfMemory;
+            wasi.randomBytes(bytes) catch return raiseNamed(env, allocator, "SystemCallError", "random_get failed", null);
+            return .{ .string = bytes };
+        },
+    }
 }
 
 const ProcessClassMethod = enum {
@@ -7536,7 +7629,7 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 /// The standard libraries whose classes are builtin here, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi" };
+const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
 const source_extensions = [_][]const u8{ ".fola", ".rb", extension.suffix };
@@ -7924,6 +8017,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             if (try evalDateClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSignalClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalProcessClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalWasiClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalJsonClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalPersistenceClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalDatabaseClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
@@ -8206,7 +8300,7 @@ fn evalActorClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.
         object.native_actor_deinit = Actor.deinit;
         scheduler.spawn(t, runThread) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.SpawnFailed => return threadError(env, allocator, "can't create Ractor: Resource temporarily unavailable"),
+            error.SpawnFailed => return threadError(env, allocator, if (threads.supported) "can't create Ractor: Resource temporarily unavailable" else "can't create Ractor: threads are not supported on this platform"),
         };
         return .{ .object = object };
     }
@@ -8411,7 +8505,7 @@ fn evalThreadClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value
         object.native_thread = t;
         scheduler.spawn(t, runThread) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.SpawnFailed => return threadError(env, allocator, "can't create Thread: Resource temporarily unavailable"),
+            error.SpawnFailed => return threadError(env, allocator, if (threads.supported) "can't create Thread: Resource temporarily unavailable" else "can't create Thread: threads are not supported on this platform"),
         };
         // The new OS thread waits for the GIL while this one is running;
         // mark its captured frames before either thread can release them.
@@ -8683,7 +8777,7 @@ fn evalSyncClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.C
         errdefer _ = scheduler.fibers.pop();
         scheduler.spawn(t, runFiber) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.SpawnFailed => return threadError(env, allocator, "can't create Fiber: Resource temporarily unavailable"),
+            error.SpawnFailed => return threadError(env, allocator, if (threads.supported) "can't create Fiber: Resource temporarily unavailable" else "can't create Fiber: threads are not supported on this platform"),
         };
         @as(*Environment, @ptrCast(@alignCast(b.env))).markEscaped();
         object.native_fiber = fiber;
@@ -10185,7 +10279,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI")) {
+    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -10219,7 +10313,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "IndexError",       "KeyError",           "IOError",         "RangeError",    "RegexpError",      "ZeroDivisionError",   "LocalJumpError",
         "LoadError",        "EOFError",           "SystemCallError", "ScriptError",   "SyntaxError",      "NotImplementedError", "SystemExit",
         "NoMemoryError",    "SignalException",    "StopIteration",   "SecurityError", "SystemStackError", "EncodingError",       "FrozenError",
-        "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",
+        "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",              "WASI",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -12085,7 +12179,7 @@ fn intToStringBase(allocator: std.mem.Allocator, v: i64, base: u8) ![]u8 {
     }
     while (rest > 0) {
         i -= 1;
-        buf[i] = digits[rest % base];
+        buf[i] = digits[@intCast(rest % base)];
         rest /= base;
     }
     if (v < 0) {

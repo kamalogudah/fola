@@ -14,6 +14,7 @@
 //! `loadZone` does I/O; everything else is pure and unit-tested here.
 
 const std = @import("std");
+const wasi = @import("wasi.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -476,7 +477,8 @@ pub fn loadZone(allocator: Allocator, io: std.Io, tz: ?[]const u8) Zone {
 }
 
 fn loadTzif(allocator: Allocator, io: std.Io, path: []const u8) ?Zone {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(1 << 20)) catch return null;
+    const at = wasi.resolve(path);
+    const bytes = at.dir.readFileAlloc(io, at.path, allocator, .limited(1 << 20)) catch return null;
     return parseTzif(allocator, bytes);
 }
 

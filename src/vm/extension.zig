@@ -12,6 +12,7 @@ pub const Library = struct {
 
     pub fn open(path: []const u8) Error!Library {
         if (std.mem.indexOfScalar(u8, path, 0) != null) return error.LibraryNotFound;
+        if (@import("builtin").os.tag == .wasi) return error.LibraryNotFound;
         var handle = std.DynLib.open(path) catch return error.LibraryNotFound;
         errdefer handle.close();
         // Native code may hold heap pointers the collector can't see.
@@ -35,6 +36,7 @@ pub const Library = struct {
     }
 
     pub fn close(self: *Library) void {
+        if (@import("builtin").os.tag == .wasi) return;
         self.handle.close();
     }
 };

@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- WebAssembly target: `fola build --target wasm32-wasi -o app.wasm app.fola`
+  compiles a program into a standalone WASI preview 1 module (run it with
+  `wasmtime --dir . app.wasm`, or `node tests/wasi_host.mjs`). `zig build`
+  installs the runtime it builds on, `zig-out/bin/fola-wasi.wasm` (the
+  interpreter compiled for `wasm32-wasi`; `zig build wasm` builds just that,
+  `-Dwasm=false` skips it). `src/compiler/wasm.zig` reads and writes the
+  WebAssembly binary format: it embeds the script as a passive data segment,
+  emits new bytecode for the runtime's payload hooks (`memory.init`/
+  `data.drop`), and records a `fola.bundle` custom section. The bare runtime
+  also runs `fola-wasi.wasm script.fola` and `fola-wasi.wasm -e CODE`.
+- `require 'wasi'`: the `WASI` module, with `WASI::File`/`WASI::Dir`,
+  `WASI.args`, `WASI.environ`, `WASI.getenv`, `WASI.preopens`,
+  `WASI.clock_time`, `WASI.random_bytes`, `WASI.exit` and `WASI.wasm?`
+  (`src/vm/wasi.zig`). It works under `fola run` too, answering from the
+  host OS.
+- WASI path mapping: in a WASI build, `File`, `Dir`, `FileUtils`, `require`
+  and time-zone lookups resolve paths against the host's preopened
+  directories (longest prefix, as wasi-libc does), and `File.realpath`/
+  `Dir.pwd` have WASI fallbacks.
+- `zig build test-wasi` (part of `zig build test`): `tests/wasi_runtime.py`
+  runs compiled modules on wasmtime, or on Node when wasmtime is missing.
+  See `docs/webassembly.md`.
+
 - Conservative mark-and-sweep heap for `fola run` (`src/vm/gc_heap.zig`):
   unreachable strings, arrays, hashes and objects are now reclaimed instead
   of accumulating until exit (3M `Point.new` calls: 9 GB peak to 14 MB).
@@ -359,6 +382,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Integer#times` without a block returns the Array `[0, ..., n - 1]`
 
 ### Changed
+- In a WASI build, threads, fibers, ractors, `fork`/`spawn`/`kill`/`wait`,
+  signals, FFI, native extensions and SQLite raise Ruby exceptions
+  (`ThreadError`, `NotImplementedError`, `LoadError`, ...) instead of failing
+  to compile. Process errors gain an `Unsupported` case (Ruby's
+  `NotImplementedError`).
 - Faster tree-walking evaluator: calls on instances and classes defined by
   the program dispatch straight to the user's method instead of testing every
   builtin type first; Integer and Float arithmetic and comparisons have an

@@ -12,6 +12,10 @@ const std = @import("std");
 
 const Io = std.Io;
 const net = std.Io.net;
+const is_wasi = @import("builtin").os.tag == .wasi;
+
+/// The longest host name `hostname` returns.
+pub const host_name_max = if (is_wasi) 255 else std.posix.HOST_NAME_MAX;
 
 pub const IpAddress = net.IpAddress;
 pub const Handle = net.Socket.Handle;
@@ -224,6 +228,7 @@ pub fn receive(io: Io, handle: Handle, buffer: []u8) net.Socket.ReceiveError!Dat
 
 /// The local address a socket is bound to (`getsockname`).
 pub fn localAddress(handle: Handle) error{Unexpected}!IpAddress {
+    if (is_wasi) return error.Unexpected;
     var storage: std.posix.sockaddr.storage = undefined;
     var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
     const rc = std.posix.system.getsockname(handle, @ptrCast(&storage), &len);
@@ -246,7 +251,12 @@ fn fromSockaddr(storage: *const std.posix.sockaddr.storage) error{Unexpected}!Ip
 }
 
 /// `Socket.gethostname`.
-pub fn hostname(buffer: *[std.posix.HOST_NAME_MAX]u8) error{Unexpected}![]const u8 {
+pub fn hostname(buffer: *[host_name_max]u8) error{Unexpected}![]const u8 {
+    // WASI has no host name; report the conventional local one.
+    if (is_wasi) {
+        @memcpy(buffer[0..9], "localhost");
+        return buffer[0..9];
+    }
     return std.posix.gethostname(buffer) catch error.Unexpected;
 }
 

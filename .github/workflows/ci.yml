@@ -41,6 +41,11 @@ jobs:
         working-directory: vendor/prism
         run: ruby templates/template.rb
 
+      - name: Setup wasmtime
+        # `zig build test` runs tests/wasi_runtime.py, which compiles Fola
+        # programs to WebAssembly and runs them on wasmtime.
+        uses: bytecodealliance/actions/wasmtime/setup@v1
+
       - name: Build
         run: zig build
 
