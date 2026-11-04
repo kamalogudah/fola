@@ -15,6 +15,7 @@
 //! directly from this file.
 
 const std = @import("std");
+const profiler = @import("profiler.zig");
 const value = @import("value");
 const array = @import("array.zig");
 
@@ -53,6 +54,7 @@ fn tagByte(key: Value) ?u8 {
 pub fn create(allocator: std.mem.Allocator) Error!*Table {
     const table = allocator.create(Table) catch return error.OutOfMemory;
     table.* = .{};
+    profiler.noteObject("Hash");
     return table;
 }
 

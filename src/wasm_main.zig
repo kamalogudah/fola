@@ -96,13 +96,18 @@ pub fn main(init: std.process.Init) !u8 {
     std.process.exit(status);
 }
 
+var tracking_allocator: fola.profiler.TrackingAllocator = undefined;
+
 fn run(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const io = init.io;
     // Values the script creates live for the whole run (there is no
     // collector here), so allocate them from libc's malloc, which reuses
-    // what the interpreter frees itself.
-    const rt = std.heap.c_allocator;
+    // what the interpreter frees itself. The wrapper reports allocations to
+    // `Profile`'s memory profiler. It lives for the whole run: JavaScript
+    // callbacks keep allocating through `rt` after `run` returns.
+    tracking_allocator = .{ .child = std.heap.c_allocator };
+    const rt = tracking_allocator.allocator();
 
     stdout_writer = .initStreaming(.stdout(), io, &stdout_buffer);
     const stdout = &stdout_writer.interface;

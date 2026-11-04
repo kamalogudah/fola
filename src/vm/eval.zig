@@ -44,6 +44,7 @@ const env_mod = @import("env.zig");
 const threads = @import("thread.zig");
 const wasi = @import("wasi.zig");
 const js = @import("js.zig");
+const profiler = @import("profiler.zig");
 
 const Value = value.Value;
 const Environment = env_mod.Environment;
@@ -82,6 +83,7 @@ pub const EvalError = error{
 /// (e.g. string concatenation) and `writer` for builtin output (`puts`).
 pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     @import("spec.zig").recordHit(node, env);
+    profiler.tick();
     if (threads.current()) |t| try t.scheduler.checkpoint(t);
     return switch (node) {
         .program => |n| evalStatements(n.statements, env, allocator, writer),
@@ -7630,7 +7632,7 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 /// The standard libraries whose classes are builtin here, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js" };
+const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
 const source_extensions = [_][]const u8{ ".fola", ".rb", extension.suffix };
@@ -8020,6 +8022,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             if (try evalProcessClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalWasiClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalJsClassCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try evalProfileClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalJsonClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalPersistenceClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalDatabaseClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
@@ -10284,7 +10287,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS")) {
+    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -10318,7 +10321,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "IndexError",       "KeyError",           "IOError",         "RangeError",    "RegexpError",      "ZeroDivisionError",   "LocalJumpError",
         "LoadError",        "EOFError",           "SystemCallError", "ScriptError",   "SyntaxError",      "NotImplementedError", "SystemExit",
         "NoMemoryError",    "SignalException",    "StopIteration",   "SecurityError", "SystemStackError", "EncodingError",       "FrozenError",
-        "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",           "WASI",             "JS",
+        "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",           "WASI",             "JS",                  "Profile",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -12792,6 +12795,8 @@ pub fn evalArguments(arg_nodes: []ast.Node, env: *Environment, allocator: std.me
 
 fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?*value.Closure, self_value: ?Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     if (args.len > func.params.len) return error.ArgumentError;
+    const profile_token = profiler.enter(@intFromPtr(func), ProfileFunctionLabel{ .func = func });
+    defer profiler.exit(profile_token);
 
     const call_env = Environment.create(allocator, env.root()) catch return error.OutOfMemory;
     defer call_env.release();
@@ -12859,6 +12864,8 @@ pub fn invokeClosureValues(closure: *value.Closure, args: []const Value, allocat
 /// from the block instead of the enclosing method's.
 fn invokeClosureScoped(closure: *value.Closure, args: []const Value, return_slot: ?*Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const captured_env: *Environment = @ptrCast(@alignCast(closure.env));
+    const profile_token = profiler.enter(nodeKey(closure.body), ProfileBlockLabel{ .closure = closure, .env = captured_env });
+    defer profiler.exit(profile_token);
     const block_env = Environment.create(allocator, captured_env) catch return error.OutOfMemory;
     defer block_env.release();
     block_env.call_frame = captured_env.call_frame;
@@ -15534,4 +15541,199 @@ fn jsRunCallback(closure: *value.Closure, env: *Environment, allocator: std.mem.
         else => return err,
     };
     return jsFromValue(env, allocator, returned, 0);
+}
+
+//------------------------------------------------------------------------------
+// Profiling (`require 'profile'`)
+//------------------------------------------------------------------------------
+//
+// `Profile` drives the built-in profiler (see `profiler.zig`):
+//
+//     Profile.start                  # or Profile.start(interval: 0.0005)
+//     ... code to profile ...
+//     Profile.stop
+//     Profile.print_report           # or Profile.print_report(limit: 10)
+//
+// `Profile.profile { ... }` profiles a block (stopping however it ends),
+// `Profile.report` returns the report text, and `Profile.result` returns the
+// raw data as a Hash (functions, allocations, objects, collapsed stacks).
+
+/// A method's profiler label: `Owner#name`, or `Owner.name` for a singleton
+/// method. Top-level methods are `Object`'s, as in Ruby.
+const ProfileFunctionLabel = struct {
+    func: *value.UserFunction,
+
+    pub fn label(self: ProfileFunctionLabel, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const owner = if (self.func.owner) |c| c.name else "Object";
+        try w.print("{s}{s}{s}", .{ owner, if (self.func.kind == .singleton) "." else "#", self.func.name });
+    }
+};
+
+/// A block's profiler label: where it was written, as `block (file:line)`.
+const ProfileBlockLabel = struct {
+    closure: *const value.Closure,
+    env: *Environment,
+
+    pub fn label(self: ProfileBlockLabel, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const root = self.env.root();
+        const path = self.env.active_path orelse root.active_path orelse root.script_path orelse "(eval)";
+        try w.print("block ({s}:{d})", .{ std.fs.path.basename(path), nodeLine(self.closure.body) });
+    }
+};
+
+fn nodeKey(node: ast.Node) usize {
+    return switch (node) {
+        inline else => |n| @intFromPtr(n),
+    };
+}
+
+fn nodeLine(node: ast.Node) u32 {
+    return switch (node) {
+        inline else => |n| if (@hasField(@TypeOf(n.*), "loc")) n.loc.line else 0,
+    };
+}
+
+const ProfileMethod = enum { start, stop, @"running?", reset, print_report, report, result, profile };
+
+fn evalProfileClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, class_obj, "Profile")) return null;
+    const method = std.meta.stringToEnum(ProfileMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .start => return .{ .boolean = try profileStart(args, env, allocator) },
+        .stop => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = profiler.stop() };
+        },
+        .@"running?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = profiler.isRunning() };
+        },
+        .reset => {
+            try expectArity(args, 0, 0);
+            profiler.reset();
+            return .nil;
+        },
+        .print_report, .report => {
+            try expectArity(args, 0, 1);
+            const options = try profileReportOptions(args, env, allocator);
+            if (method == .print_report) {
+                profiler.writeReport(writer, options) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.WriteFailed => error.WriteFailed,
+                };
+                return .nil;
+            }
+            var text: std.Io.Writer.Allocating = .init(allocator);
+            errdefer text.deinit();
+            profiler.writeReport(&text.writer, options) catch return error.OutOfMemory;
+            return .{ .string = text.toOwnedSlice() catch return error.OutOfMemory };
+        },
+        .result => {
+            try expectArity(args, 0, 0);
+            return try profileResult(allocator);
+        },
+        .profile => {
+            const b = block orelse return error.NoBlockGiven;
+            if (!try profileStart(args, env, allocator)) return raiseNamed(env, allocator, "RuntimeError", "a profile is already running", null);
+            defer _ = profiler.stop();
+            return try invokeClosureValues(b, &.{}, allocator, writer);
+        },
+    }
+}
+
+/// The `key:` option of a trailing options Hash in `args[index..]`.
+fn profileOption(args: []const Value, index: usize, key: []const u8, allocator: std.mem.Allocator) EvalError!?Value {
+    if (args.len <= index) return null;
+    const table = switch (args[index]) {
+        .hash => |t| t,
+        else => return error.TypeMismatch,
+    };
+    return hash.get(table, allocator, .{ .symbol = key }) catch |err| mapHashError(err);
+}
+
+/// `Profile.start(interval: seconds)`: whether a profile started (false if
+/// one is already running).
+fn profileStart(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!bool {
+    try expectArity(args, 0, 1);
+    var options: profiler.Options = .{};
+    if (try profileOption(args, 0, "interval", allocator)) |interval| {
+        const seconds: f64 = switch (interval) {
+            .integer => |i| @floatFromInt(i),
+            .float => |x| x,
+            else => return error.TypeMismatch,
+        };
+        if (!(seconds > 0) or seconds > 3600) return raiseNamed(env, allocator, "ArgumentError", "interval must be a positive number of seconds", null);
+        options.interval_ns = @max(1, @as(u64, @intFromFloat(seconds * std.time.ns_per_s)));
+    }
+    profiler.start(options) catch |err| return switch (err) {
+        error.AlreadyRunning => false,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    return true;
+}
+
+fn profileReportOptions(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!profiler.ReportOptions {
+    var options: profiler.ReportOptions = .{};
+    if (try profileOption(args, 0, "limit", allocator)) |limit| {
+        if (limit != .integer or limit.integer < 1) return raiseNamed(env, allocator, "ArgumentError", "limit must be a positive Integer", null);
+        options.limit = @intCast(limit.integer);
+    }
+    return options;
+}
+
+fn profileSet(table: *value.Hash, allocator: std.mem.Allocator, key: []const u8, val: Value) EvalError!void {
+    _ = hash.set(table, allocator, .{ .symbol = key }, val) catch |err| return mapHashError(err);
+}
+
+fn profileMs(ns: u64) Value {
+    return .{ .float = @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms };
+}
+
+fn profileInt(x: u64) Value {
+    return .{ .integer = @intCast(@min(x, std.math.maxInt(i64))) };
+}
+
+/// `Profile.result`: the current (or last) profile as a Hash, or nil.
+fn profileResult(allocator: std.mem.Allocator) EvalError!Value {
+    const s = profiler.results() orelse return .nil;
+    const out = hash.create(allocator) catch return error.OutOfMemory;
+    try profileSet(out, allocator, "running", .{ .boolean = s.running });
+    try profileSet(out, allocator, "elapsed_ms", profileMs(s.elapsedNs()));
+    try profileSet(out, allocator, "interval_ms", profileMs(s.interval_ns));
+    try profileSet(out, allocator, "samples", profileInt(s.samples));
+
+    const functions = array.create(allocator) catch return error.OutOfMemory;
+    for (s.functions.items) |f| {
+        const row = hash.create(allocator) catch return error.OutOfMemory;
+        try profileSet(row, allocator, "name", .{ .string = allocator.dupe(u8, f.label) catch return error.OutOfMemory });
+        try profileSet(row, allocator, "calls", profileInt(f.calls));
+        try profileSet(row, allocator, "self_ms", profileMs(f.self_ns));
+        try profileSet(row, allocator, "total_ms", profileMs(f.total_ns));
+        try profileSet(row, allocator, "self_samples", profileInt(f.self_samples));
+        try profileSet(row, allocator, "total_samples", profileInt(f.total_samples));
+        try profileSet(row, allocator, "allocations", profileInt(f.alloc_count));
+        try profileSet(row, allocator, "allocated_bytes", profileInt(f.alloc_bytes));
+        functions.append(allocator, .{ .hash = row }) catch return error.OutOfMemory;
+    }
+    try profileSet(out, allocator, "functions", .{ .array = functions });
+
+    const allocations = hash.create(allocator) catch return error.OutOfMemory;
+    try profileSet(allocations, allocator, "count", profileInt(s.alloc_count));
+    try profileSet(allocations, allocator, "bytes", profileInt(s.alloc_bytes));
+    try profileSet(out, allocator, "allocations", .{ .hash = allocations });
+
+    const objects = hash.create(allocator) catch return error.OutOfMemory;
+    for (s.objects.keys(), s.objects.values()) |name, count| {
+        _ = hash.set(objects, allocator, .{ .string = allocator.dupe(u8, name) catch return error.OutOfMemory }, profileInt(count)) catch |err| return mapHashError(err);
+    }
+    try profileSet(out, allocator, "objects", .{ .hash = objects });
+
+    const stacks = hash.create(allocator) catch return error.OutOfMemory;
+    for (s.stacks.keys(), s.stacks.values()) |key, count| {
+        _ = hash.set(stacks, allocator, .{ .string = allocator.dupe(u8, key) catch return error.OutOfMemory }, profileInt(count)) catch |err| return mapHashError(err);
+    }
+    try profileSet(out, allocator, "stacks", .{ .hash = stacks });
+    return .{ .hash = out };
 }

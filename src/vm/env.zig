@@ -5,6 +5,7 @@
 //! `get()` walks to resolve names declared in an outer scope.
 
 const std = @import("std");
+const profiler = @import("profiler.zig");
 const ast = @import("ast");
 const value = @import("value");
 const time = @import("time.zig");
@@ -382,6 +383,7 @@ pub const Environment = struct {
     /// `deinit()` unless a collection has already.
     pub fn registerObject(self: *Environment, obj: *value.Object) error{OutOfMemory}!void {
         const root_scope = self.root();
+        profiler.noteObject(obj.class.name);
         try root_scope.objects.append(root_scope.objects_allocator orelse root_scope.allocator, obj);
     }
 

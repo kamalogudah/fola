@@ -40,6 +40,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const profiler = @import("profiler.zig");
 
 /// Size and alignment of a small-object chunk.
 pub const chunk_size: usize = 256 * 1024;
@@ -285,6 +286,7 @@ pub const Heap = struct {
         _ = ret_addr;
         const self: *Heap = @ptrCast(@alignCast(context));
         self.maybeCollect();
+        profiler.noteAlloc(len);
         if (len <= large_threshold and alignment.toByteUnits() <= 16) return self.allocSmall(len);
         return self.allocLarge(len, alignment);
     }

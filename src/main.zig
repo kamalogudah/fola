@@ -147,7 +147,10 @@ pub fn main(init: std.process.Init) !void {
             if (init.environ_map.get("FOLA_GC_STRESS")) |setting| h.stress_interval = std.fmt.parseInt(usize, setting, 10) catch 0;
         }
         defer if (heap) |h| if (init.environ_map.get("FOLA_GC_STATS") != null) reportGcStats(h, stderr);
-        const rt = if (heap) |h| h.allocator() else std.heap.smp_allocator;
+        // Without the collecting heap (which reports its own), allocations
+        // reach `Profile`'s memory profiler through a tracking wrapper.
+        var tracking: fola.profiler.TrackingAllocator = .{ .child = std.heap.smp_allocator };
+        const rt = if (heap) |h| h.allocator() else tracking.allocator();
         var env = env_mod.Environment.init(rt, null);
         defer env.deinit();
         if (heap) |h| {

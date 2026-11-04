@@ -140,6 +140,24 @@ as `~> 1.0` and `>= 2.0` work with local stores and registries.
 See the [package format and CLI guide](docs/folagem-format.md) for metadata,
 registry configuration, loading installed libraries, and current limitations.
 
+### Profile a program
+
+`require 'profile'` adds a built-in profiler. It reports the hottest
+functions (calls, self and total time, and sampled hotspots), which functions
+allocate the most memory, and how many objects of each class were created:
+
+```ruby
+require 'profile'
+
+Profile.start
+# ... code to profile ...
+Profile.stop
+Profile.print_report
+```
+
+See [Profiling](docs/profiling.md) for the report, `Profile.result`'s raw
+data, and what is measured.
+
 ### Compile to WebAssembly
 
 `zig build` also installs `zig-out/bin/fola-wasi.wasm`, the interpreter built

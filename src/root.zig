@@ -15,6 +15,7 @@ test {
     _ = @import("spec_test.zig");
     _ = wasi;
     _ = js;
+    _ = profiler;
     _ = wasm;
     _ = doc_parser;
     _ = doc_generator;
@@ -99,6 +100,9 @@ pub const eval = @import("vm/eval.zig");
 
 /// Conservative mark-and-sweep heap the `run` command evaluates on.
 pub const gc_heap = @import("vm/gc_heap.zig");
+
+/// The built-in CPU and memory profiler behind `require 'profile'`.
+pub const profiler = @import("vm/profiler.zig");
 
 /// Bytecode instruction set for the Fola VM.
 pub const instructions = @import("instructions");
@@ -7511,4 +7515,152 @@ test "e2e: JS is unavailable outside the browser runtime" {
         "false\nStandardError\nJS::Object\nJavaScript is not available here: JS needs the browser runtime (fola build --target web)\neval too\n",
         try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
     );
+}
+
+// The built-in profiler (`require 'profile'`). Each test resets it, since
+// its results are process-wide.
+test "e2e: Profile counts calls of methods and blocks" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    defer profiler.reset();
+    const source =
+        \\require 'profile'
+        \\class Point
+        \\  def initialize(x)
+        \\    @x = x
+        \\  end
+        \\  def self.make(x)
+        \\    Point.new(x)
+        \\  end
+        \\end
+        \\def fib(n)
+        \\  n < 2 ? n : fib(n - 1) + fib(n - 2)
+        \\end
+        \\puts Profile.running?
+        \\p Profile.result
+        \\puts Profile.start
+        \\puts Profile.start
+        \\puts Profile.running?
+        \\fib(10)
+        \\3.times { |i| Point.make(i) }
+        \\puts Profile.stop
+        \\puts Profile.stop
+        \\fib(5)
+        \\r = Profile.result
+        \\r[:functions].each { |f| puts f[:name] + " " + f[:calls].to_s }
+        \\puts r[:objects]["Point"]
+        \\puts r[:running]
+        \\puts r[:functions][0][:total_ms] >= r[:functions][1][:total_ms]
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\false
+        \\nil
+        \\true
+        \\false
+        \\true
+        \\true
+        \\false
+        \\<main> 1
+        \\Object#fib 177
+        \\block ((eval):19) 3
+        \\Point.make 3
+        \\Point#initialize 3
+        \\3
+        \\false
+        \\true
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Profile.print_report names the hottest function and allocations" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    defer profiler.reset();
+    // Allocations are only seen through the runtime allocator, so track the
+    // arena the way `fola run` tracks its heap.
+    var tracking: profiler.TrackingAllocator = .{ .child = runtime_arena.allocator() };
+    const source =
+        \\require 'profile'
+        \\def busy(n)
+        \\  total = 0
+        \\  i = 0
+        \\  while i < n
+        \\    total += i * i
+        \\    i += 1
+        \\  end
+        \\  total
+        \\end
+        \\def idle
+        \\  1
+        \\end
+        \\Profile.profile(interval: 0.0001) do
+        \\  idle
+        \\  busy(20000)
+        \\  [1, 2, 3].map { |x| "s" + x.to_s }
+        \\end
+        \\puts Profile.running?
+        \\Profile.print_report(limit: 3)
+        \\r = Profile.result
+        \\puts r[:samples] > 0
+        \\puts r[:allocations][:count] > 0
+        \\puts r[:stacks]["<main>;block ((eval):15);Object#busy"] > 0
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    const out = try evalPrinted(gpa, tracking.allocator(), source, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, out, "false\nFola profile: "));
+    // `busy` is the hottest function: first in the CPU table and on top of
+    // the hotspot list.
+    const cpu = std.mem.indexOf(u8, out, "CPU (by self time)\n").?;
+    const first_row_end = std.mem.indexOfScalarPos(u8, out, cpu + "CPU (by self time)\n".len, '\n').?;
+    const second_row_end = std.mem.indexOfScalarPos(u8, out, first_row_end + 1, '\n').?;
+    try std.testing.expect(std.mem.endsWith(u8, out[first_row_end + 1 .. second_row_end], "  Object#busy"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "Hotspots (by samples on top of the stack)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Allocations: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Objects allocated (by class)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "  Array\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, out, "true\ntrue\ntrue\n"));
+}
+
+test "e2e: Profile.profile stops when its block raises, and rejects bad options" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    defer profiler.reset();
+    const source =
+        \\require 'profile'
+        \\begin
+        \\  Profile.profile { raise "boom" }
+        \\rescue => e
+        \\  puts e.message
+        \\end
+        \\puts Profile.running?
+        \\begin
+        \\  Profile.start(interval: 0)
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  Profile.report(limit: 0)
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\Profile.reset
+        \\puts Profile.report
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\boom
+        \\false
+        \\interval must be a positive number of seconds
+        \\limit must be a positive Integer
+        \\No profile data: call Profile.start first.
+        \\
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }

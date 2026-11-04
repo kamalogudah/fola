@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `require 'profile'`: the built-in CPU and memory profiler
+  (`src/vm/profiler.zig`). `Profile.start`/`Profile.stop`/`Profile.print_report`
+  (also `Profile.profile { }`, `Profile.report`, `Profile.result`,
+  `Profile.running?` and `Profile.reset`). It tracks the call stack of Fola
+  methods and blocks, recording calls and self and total time for each. A
+  sampling profiler records the stack at a configurable interval
+  (`interval:`, default 1 ms), giving hotspots and collapsed stacks for flame
+  graphs. Allocation tracking attributes every runtime-heap allocation to the
+  running function, and an object allocation histogram counts instances by
+  class. Without the collecting heap (`FOLA_GC=0`), allocations are tracked
+  through a wrapper allocator. See [Profiling](docs/profiling.md).
 - Browser target: `fola build --target web -o site/app.html app.fola` bundles
   a program into the browser runtime, `zig-out/bin/fola-web.wasm` (`zig build
   web`), and writes the loader `fola.mjs` beside it, plus a page that runs it
