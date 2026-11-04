@@ -152,9 +152,29 @@ wasmtime --dir . app.wasm
 ```
 
 `require 'wasi'` adds `WASI::File`, `WASI.environ`, `WASI.preopens` and the
-rest of the WASI interface. See [WebAssembly (WASI) target](docs/webassembly.md)
+rest of the WASI interface. See [WebAssembly target](docs/webassembly.md)
 for how modules are built, how paths map onto preopened directories, and what
 WASI can't do.
+
+For the browser, `--target web` builds on `zig-out/bin/fola-web.wasm`, and the
+`JS` module reaches the page's JavaScript and DOM:
+
+```ruby
+require 'js'
+
+button = JS.document.createElement("button")
+button.textContent = "Click me"
+button.addEventListener("click") { |event| puts "clicked" }
+JS.document.body.appendChild(button)
+```
+
+```bash
+zig-out/bin/fola build --target web -o site/app.html app.fola
+python3 -m http.server -d site    # open http://localhost:8000/app.html
+```
+
+There is also a playground that runs Fola in the browser:
+`zig build playground`, then serve `zig-out/playground` the same way.
 
 ### Your first parse
 
@@ -336,12 +356,16 @@ After completing the [Getting Started](#getting-started) steps (clone,
 submodules, template generation):
 
 ```bash
-# Build the fola executable (also libprism.a, libfola.a and fola-wasi.wasm;
-# pass -Dwasm=false to skip the WebAssembly runtime)
+# Build the fola executable (also libprism.a, libfola.a, fola-wasi.wasm and
+# fola-web.wasm; pass -Dwasm=false to skip the WebAssembly runtimes)
 zig build
 
-# Just the WebAssembly runtime, zig-out/bin/fola-wasi.wasm
+# Just the WebAssembly runtimes: zig-out/bin/fola-wasi.wasm, fola-web.wasm
 zig build wasm
+zig build web
+
+# The web playground, in zig-out/playground
+zig build playground
 
 # Run the executable
 zig build run

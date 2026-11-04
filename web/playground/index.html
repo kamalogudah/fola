@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fola Playground</title>
+<meta name="description" content="Write and run Fola in your browser, compiled to WebAssembly.">
+<link rel="stylesheet" href="playground.css">
+<script type="module" src="playground.js"></script>
+</head>
+<body>
+<header class="bar">
+  <h1 class="brand">Fola <span>playground</span></h1>
+  <label class="field">
+    <span class="sr-only">Example</span>
+    <select id="examples" aria-label="Load an example"></select>
+  </label>
+  <div class="actions">
+    <button id="share" type="button" title="Copy a link to this program">Share</button>
+    <button id="run" type="button" class="primary" disabled title="Run (Ctrl+Enter)">Loading…</button>
+  </div>
+</header>
+
+<main class="panes">
+  <section class="pane editor-pane" aria-label="Editor">
+    <div class="pane-head">
+      <span>main.fola</span>
+      <span id="cursor" class="muted">Ln 1, Col 1</span>
+    </div>
+    <div id="editor" class="editor">
+      <div class="gutter" aria-hidden="true"><div id="lines"></div></div>
+      <div class="code">
+        <pre id="highlight" aria-hidden="true"></pre>
+        <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-label="Fola source code"></textarea>
+      </div>
+    </div>
+  </section>
+
+  <section class="side">
+    <div class="pane output-pane" aria-label="Output">
+      <div class="pane-head">
+        <span>Output</span>
+        <span class="head-actions">
+          <span id="status" class="muted" role="status">Loading the runtime…</span>
+          <button id="clear" type="button" class="link">Clear</button>
+        </span>
+      </div>
+      <pre id="output" class="output" aria-live="polite"></pre>
+    </div>
+    <div class="pane preview-pane" aria-label="Page preview">
+      <div class="pane-head">
+        <span>Page <code>#app</code></span>
+        <span class="muted">JS.document.getElementById("app")</span>
+      </div>
+      <div id="app" class="preview"></div>
+    </div>
+  </section>
+</main>
+</body>
+</html>

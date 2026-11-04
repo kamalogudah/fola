@@ -46,6 +46,14 @@ jobs:
         # programs to WebAssembly and runs them on wasmtime.
         uses: bytecodealliance/actions/wasmtime/setup@v1
 
+      - name: Setup Node.js
+        # `zig build test` runs tests/web_runtime.mjs: the browser runtime
+        # through web/fola.mjs, and the DOM and playground in the runner's
+        # preinstalled Chrome (Node 22+ for its WebSocket client).
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Build
         run: zig build
 

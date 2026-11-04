@@ -43,6 +43,7 @@ const processes = @import("process.zig");
 const env_mod = @import("env.zig");
 const threads = @import("thread.zig");
 const wasi = @import("wasi.zig");
+const js = @import("js.zig");
 
 const Value = value.Value;
 const Environment = env_mod.Environment;
@@ -7629,7 +7630,7 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 /// The standard libraries whose classes are builtin here, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi" };
+const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
 const source_extensions = [_][]const u8{ ".fola", ".rb", extension.suffix };
@@ -8018,6 +8019,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             if (try evalSignalClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalProcessClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalWasiClassCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try evalJsClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalJsonClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalPersistenceClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalDatabaseClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
@@ -8052,6 +8054,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             return error.UnknownMethod;
         },
         .object => |obj| {
+            if (try evalJsObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (evalFfiObjectCall(obj, n, env, allocator, writer) catch |err| return ffiCallError(err, env, allocator)) |result| return result;
             if (try regexpObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (try matchDataCall(obj, n, env, allocator, writer)) |result| return result;
@@ -10227,6 +10230,8 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
     // Ruby's numeric tower, rather than chaining straight to `Object`.
     if (std.mem.eql(u8, name, "FFI::NotFoundError")) {
         c.superclass = try getBuiltinClass(root, allocator, "LoadError");
+    } else if (std.mem.eql(u8, name, "JS::Error")) {
+        c.superclass = try getBuiltinClass(root, allocator, "StandardError");
     } else if (std.mem.eql(u8, name, "Integer") or std.mem.eql(u8, name, "Float") or std.mem.eql(u8, name, "Complex") or std.mem.eql(u8, name, "Rational")) {
         c.superclass = try getBuiltinClass(root, allocator, "Numeric");
     } else if (std.mem.eql(u8, name, "Enumerator::Lazy")) {
@@ -10279,7 +10284,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI")) {
+    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -10313,7 +10318,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "IndexError",       "KeyError",           "IOError",         "RangeError",    "RegexpError",      "ZeroDivisionError",   "LocalJumpError",
         "LoadError",        "EOFError",           "SystemCallError", "ScriptError",   "SyntaxError",      "NotImplementedError", "SystemExit",
         "NoMemoryError",    "SignalException",    "StopIteration",   "SecurityError", "SystemStackError", "EncodingError",       "FrozenError",
-        "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",              "WASI",
+        "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",           "WASI",             "JS",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -12890,7 +12895,9 @@ fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) 
         .nil => try writer.writeAll(""),
         .array => |list| try writeArrayValue(writer, list.items, allocator),
         .hash => |table| try writeHashValue(writer, table, allocator),
-        .object => |o| if (pathnamePath(o)) |path|
+        .object => |o| if (jsRefOf(o)) |h|
+            try writeJsText(writer, h, allocator, false)
+        else if (pathnamePath(o)) |path|
             try writer.writeAll(path)
         else if (try uriObjectString(o, allocator)) |text|
             try writer.writeAll(text)
@@ -12929,7 +12936,9 @@ pub fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.
         .nil => try writer.writeAll("nil"),
         .array => |list| try writeArrayValue(writer, list.items, allocator),
         .hash => |table| try writeHashValue(writer, table, allocator),
-        .object => |o| if (pathnamePath(o)) |path|
+        .object => |o| if (jsRefOf(o)) |h|
+            try writeJsText(writer, h, allocator, true)
+        else if (pathnamePath(o)) |path|
             try writer.print("#<Pathname:{s}>", .{path})
         else if (try uriObjectString(o, allocator)) |text|
             try writer.print("#<{s} {s}>", .{ o.class.name, text })
@@ -15076,3 +15085,453 @@ const FfiCallback = struct {
         }
     }
 };
+
+//------------------------------------------------------------------------------
+// JavaScript interop (`require 'js'`)
+//------------------------------------------------------------------------------
+//
+// `JS` reaches the page's JavaScript in the browser runtime (see `js.zig`).
+// JavaScript objects are `JS::Object` instances wrapping a host handle;
+// primitives convert both ways (undefined/null <-> nil, booleans, numbers,
+// strings), and Fola arrays, hashes and blocks become JavaScript arrays,
+// plain objects and functions. Any method a `JS::Object` doesn't define
+// itself reaches the JavaScript object: `el.textContent = "hi"` sets a
+// property, `document.getElementById("app")` calls a method, `el.id` reads
+// a property, and a block becomes the last argument, as a function.
+
+/// A `JS::Object`'s host handle, owned by the object.
+const JsRef = struct {
+    handle: js.Handle,
+
+    fn destroy(raw: *anyopaque, allocator: std.mem.Allocator) void {
+        const self: *JsRef = @ptrCast(@alignCast(raw));
+        js.release(self.handle);
+        allocator.destroy(self);
+    }
+};
+
+/// `puts` (`String(x)`) or `inspect` text for a `JS::Object`.
+fn writeJsText(writer: *std.Io.Writer, h: js.Handle, allocator: std.mem.Allocator, inspect: bool) error{ WriteFailed, OutOfMemory }!void {
+    const text_handle = (if (inspect) js.describe(h) else js.toString(h)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return writer.writeAll("#<JS::Object>"),
+    };
+    const text = js.readString(allocator, text_handle) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return writer.writeAll("#<JS::Object>"),
+    };
+    defer allocator.free(text);
+    if (inspect) try writer.print("#<JS::Object {s}>", .{text}) else try writer.writeAll(text);
+}
+
+/// Fola blocks handed to JavaScript as functions, by callback id. They live
+/// as long as the page: JavaScript may call a listener at any time.
+var js_callbacks: std.ArrayListUnmanaged(value.Closure) = .empty;
+/// The error a callback raised while Fola code further up the stack was
+/// waiting on JavaScript (see `js.Error.Unwind`).
+var js_pending_error: ?EvalError = null;
+
+fn jsRefOf(object: *value.Object) ?js.Handle {
+    if (!object.class.is_builtin or !std.mem.eql(u8, object.class.name, "JS::Object")) return null;
+    const raw = object.native_ffi orelse return null;
+    return @as(*JsRef, @ptrCast(@alignCast(raw))).handle;
+}
+
+/// Raise the Fola side of a failed host call.
+fn jsFailure(err: js.Error, env: *Environment, allocator: std.mem.Allocator) EvalError {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unavailable => return raiseNamed(env, allocator, "NotImplementedError", "JavaScript is not available here: JS needs the browser runtime (fola build --target web)", null),
+        error.Unwind => {
+            const pending = js_pending_error orelse return raiseNamed(env, allocator, "JS::Error", "a callback failed", null);
+            js_pending_error = null;
+            return pending;
+        },
+        error.Thrown => {
+            const exception = js.takeException();
+            defer js.release(exception);
+            const message = js.stringify(allocator, exception) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => allocator.dupe(u8, "JavaScript exception") catch return error.OutOfMemory,
+            };
+            return raiseNamed(env, allocator, "JS::Error", message, null);
+        },
+    }
+}
+
+/// Wrap `h` (which the new object takes over) as a `JS::Object`.
+fn jsWrap(env: *Environment, allocator: std.mem.Allocator, h: js.Handle) EvalError!Value {
+    errdefer js.release(h);
+    const ref = allocator.create(JsRef) catch return error.OutOfMemory;
+    errdefer allocator.destroy(ref);
+    const object = try specialObject(env.root(), allocator, "JS::Object");
+    ref.* = .{ .handle = h };
+    object.native_ffi = ref;
+    object.native_ffi_deinit = JsRef.destroy;
+    return .{ .object = object };
+}
+
+/// The Fola value for `h`, which this consumes: primitives convert, the
+/// rest is wrapped.
+fn jsToValue(env: *Environment, allocator: std.mem.Allocator, h: js.Handle) EvalError!Value {
+    switch (js.kind(h)) {
+        .undefined, .null => {
+            js.release(h);
+            return .nil;
+        },
+        .boolean => {
+            js.release(h);
+            return .{ .boolean = h == js.true_handle };
+        },
+        .number => {
+            defer js.release(h);
+            const x = js.toNumber(h);
+            // Integral numbers JavaScript represents exactly are Integers.
+            if (x == @trunc(x) and @abs(x) <= 9007199254740991.0) return .{ .integer = @intFromFloat(x) };
+            return .{ .float = x };
+        },
+        .string => return .{ .string = js.readString(allocator, h) catch |err| return jsFailure(err, env, allocator) },
+        .object => return jsWrap(env, allocator, h),
+    }
+}
+
+/// A Fola block as a JavaScript function.
+fn jsFunction(env: *Environment, closure: value.Closure) EvalError!js.Handle {
+    const id = js_callbacks.items.len;
+    js_callbacks.append(std.heap.page_allocator, closure) catch return error.OutOfMemory;
+    @as(*Environment, @ptrCast(@alignCast(closure.env))).markEscaped();
+    return js.function(@intCast(id)) catch |err| jsFailure(err, env, std.heap.page_allocator);
+}
+
+/// A new handle for the JavaScript form of `v` (the caller releases it).
+fn jsFromValue(env: *Environment, allocator: std.mem.Allocator, v: Value, depth: usize) EvalError!js.Handle {
+    if (depth > 64) return raiseNamed(env, allocator, "ArgumentError", "nesting too deep to convert to JavaScript", null);
+    const fail = struct {
+        fn f(e: *Environment, a: std.mem.Allocator, err: js.Error) EvalError {
+            return jsFailure(err, e, a);
+        }
+    }.f;
+    return switch (v) {
+        .nil => js.null_handle,
+        .boolean => |b| js.boolean(b),
+        .integer => |i| js.number(@floatFromInt(i)) catch |err| fail(env, allocator, err),
+        .float => |x| js.number(x) catch |err| fail(env, allocator, err),
+        .string, .symbol => |s| js.string(s) catch |err| fail(env, allocator, err),
+        .array => |list| blk: {
+            const out = js.arrayNew() catch |err| return fail(env, allocator, err);
+            errdefer js.release(out);
+            for (list.items) |item| {
+                const h = try jsFromValue(env, allocator, item, depth + 1);
+                js.arrayPush(out, h);
+                js.release(h);
+            }
+            break :blk out;
+        },
+        .hash => |table| blk: {
+            const out = js.objectNew() catch |err| return fail(env, allocator, err);
+            errdefer js.release(out);
+            for (table.entries.keys(), table.entries.values()) |encoded, item| {
+                const key = switch (hash.decodeKey(encoded)) {
+                    .string, .symbol => |s| js.string(s) catch |err| return fail(env, allocator, err),
+                    else => |k| inner: {
+                        var text: std.Io.Writer.Allocating = .init(allocator);
+                        defer text.deinit();
+                        writeValue(&text.writer, k, allocator) catch return error.OutOfMemory;
+                        break :inner js.string(text.written()) catch |err| return fail(env, allocator, err);
+                    },
+                };
+                defer js.release(key);
+                const h = try jsFromValue(env, allocator, item, depth + 1);
+                defer js.release(h);
+                js.set(out, key, h) catch |err| return fail(env, allocator, err);
+            }
+            break :blk out;
+        },
+        .closure => |c| try jsFunction(env, c.*),
+        .object => |o| if (jsRefOf(o)) |h| blk: {
+            // A fresh reference, so the caller can release it either way.
+            const copy = js.arrayNew() catch |err| return fail(env, allocator, err);
+            defer js.release(copy);
+            js.arrayPush(copy, h);
+            break :blk js.arrayGet(copy, 0) catch |err| fail(env, allocator, err);
+        } else raiseNamed(env, allocator, "TypeError", try std.fmt.allocPrint(allocator, "can't convert {s} into a JavaScript value", .{o.class.name}), null),
+        else => raiseNamed(env, allocator, "TypeError", try std.fmt.allocPrint(allocator, "can't convert {s} into a JavaScript value", .{v.typeName()}), null),
+    };
+}
+
+/// A JavaScript array of `args`, plus `block` (as a function) last.
+fn jsArguments(env: *Environment, allocator: std.mem.Allocator, args: []const Value, block: ?value.Closure) EvalError!js.Handle {
+    const list = js.arrayNew() catch |err| return jsFailure(err, env, allocator);
+    errdefer js.release(list);
+    for (args) |arg| {
+        const h = try jsFromValue(env, allocator, arg, 0);
+        js.arrayPush(list, h);
+        js.release(h);
+    }
+    if (block) |b| {
+        const h = try jsFunction(env, b);
+        js.arrayPush(list, h);
+        js.release(h);
+    }
+    return list;
+}
+
+fn jsKey(env: *Environment, allocator: std.mem.Allocator, key: Value) EvalError!js.Handle {
+    return switch (key) {
+        .string, .symbol, .integer => jsFromValue(env, allocator, key, 0),
+        else => error.TypeMismatch,
+    };
+}
+
+fn jsString(env: *Environment, allocator: std.mem.Allocator, h: js.Error!js.Handle) EvalError![]u8 {
+    const handle = h catch |err| return jsFailure(err, env, allocator);
+    return js.readString(allocator, handle) catch |err| jsFailure(err, env, allocator);
+}
+
+fn jsBlock(n: *ast.CallNode, env: *Environment) ?value.Closure {
+    const node = n.block orelse return null;
+    if (node != .block) return null;
+    return .{ .params = node.block.params, .body = node.block.body, .env = env };
+}
+
+const JsModuleMethod = enum { @"available?", global, window, document, eval, function, undefined, null, Object, Error };
+
+/// `JS.<method>`.
+fn evalJsClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, class_obj, "JS")) return null;
+    const method = std.meta.stringToEnum(JsModuleMethod, n.method) orelse return null;
+    switch (method) {
+        .Object, .Error => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .class = try getBuiltinClass(env.root(), allocator, if (method == .Object) "JS::Object" else "JS::Error") };
+        },
+        .@"available?" => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .boolean = js.enabled };
+        },
+        else => {},
+    }
+    if (!js.enabled) return jsFailure(error.Unavailable, env, allocator);
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .Object, .Error, .@"available?" => unreachable,
+        .global, .window => {
+            try expectArity(args, 0, 0);
+            return try jsWrap(env, allocator, js.global_handle);
+        },
+        .undefined, .null => {
+            try expectArity(args, 0, 0);
+            return try jsWrap(env, allocator, if (method == .undefined) js.undefined_handle else js.null_handle);
+        },
+        .document => {
+            try expectArity(args, 0, 0);
+            const key = js.string("document") catch |err| return jsFailure(err, env, allocator);
+            defer js.release(key);
+            return try jsToValue(env, allocator, js.get(js.global_handle, key) catch |err| return jsFailure(err, env, allocator));
+        },
+        .eval => {
+            try expectArity(args, 1, 1);
+            return try jsToValue(env, allocator, js.eval(try stringArg(args[0])) catch |err| return jsFailure(err, env, allocator));
+        },
+        .function => {
+            try expectArity(args, 0, 1);
+            const body: value.Closure = jsBlock(n, env) orelse if (args.len == 1 and args[0] == .closure) args[0].closure.* else return error.NoBlockGiven;
+            return try jsWrap(env, allocator, try jsFunction(env, body));
+        },
+    }
+}
+
+/// Methods every Fola object answers that a `JS::Object` keeps for itself;
+/// reach JavaScript properties of these names with `obj[:name]` or
+/// `obj.call(:name, ...)`.
+const js_fola_methods = [_][]const u8{
+    "class",              "is_a?",                      "kind_of?",              "instance_of?",      "nil?",
+    "object_id",          "respond_to?",                "send",                  "__send__",          "public_send",
+    "tap",                "then",                       "yield_self",            "itself",            "freeze",
+    "frozen?",            "dup",                        "clone",                 "equal?",            "hash",
+    "instance_variables", "instance_variable_get",      "instance_variable_set", "method",            "methods",
+    "singleton_class",    "define_singleton_method",    "extend",                "display",           "!",
+    "!=",                 "instance_variable_defined?", "public_methods",        "singleton_methods",
+};
+
+/// Methods on `JS::Object` instances.
+fn evalJsObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const h = jsRefOf(object) orelse return null;
+    const m = n.method;
+    for (js_fola_methods) |name| if (std.mem.eql(u8, m, name)) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const block = jsBlock(n, env);
+    const fail = struct {
+        fn f(e: *Environment, a: std.mem.Allocator, err: js.Error) EvalError {
+            return jsFailure(err, e, a);
+        }
+    }.f;
+
+    if (std.mem.eql(u8, m, "[]")) {
+        try expectArity(args, 1, 1);
+        const key = try jsKey(env, allocator, args[0]);
+        defer js.release(key);
+        return try jsToValue(env, allocator, js.get(h, key) catch |err| return fail(env, allocator, err));
+    }
+    if (std.mem.eql(u8, m, "[]=")) {
+        try expectArity(args, 2, 2);
+        const key = try jsKey(env, allocator, args[0]);
+        defer js.release(key);
+        const item = try jsFromValue(env, allocator, args[1], 0);
+        defer js.release(item);
+        js.set(h, key, item) catch |err| return fail(env, allocator, err);
+        return args[1];
+    }
+    if (std.mem.eql(u8, m, "call")) {
+        try expectArity(args, 1, null);
+        const key = try jsKey(env, allocator, args[0]);
+        defer js.release(key);
+        const list = try jsArguments(env, allocator, args[1..], block);
+        defer js.release(list);
+        return try jsToValue(env, allocator, js.method(h, key, list) catch |err| return fail(env, allocator, err));
+    }
+    if (std.mem.eql(u8, m, "apply") or std.mem.eql(u8, m, "new")) {
+        const list = try jsArguments(env, allocator, args, block);
+        defer js.release(list);
+        const result = if (m[0] == 'a') js.call(h, js.undefined_handle, list) else js.construct(h, list);
+        return try jsToValue(env, allocator, result catch |err| return fail(env, allocator, err));
+    }
+    if (std.mem.eql(u8, m, "typeof")) {
+        try expectArity(args, 0, 0);
+        return .{ .string = try jsString(env, allocator, js.typeOf(h)) };
+    }
+    if (std.mem.eql(u8, m, "to_s") or std.mem.eql(u8, m, "to_str")) {
+        try expectArity(args, 0, 0);
+        return .{ .string = try jsString(env, allocator, js.toString(h)) };
+    }
+    if (std.mem.eql(u8, m, "inspect")) {
+        try expectArity(args, 0, 0);
+        const text = try jsString(env, allocator, js.describe(h));
+        return .{ .string = std.fmt.allocPrint(allocator, "#<JS::Object {s}>", .{text}) catch return error.OutOfMemory };
+    }
+    if (std.mem.eql(u8, m, "to_f") or std.mem.eql(u8, m, "to_i")) {
+        try expectArity(args, 0, 0);
+        const x = js.toNumber(h);
+        if (m[3] == 'f') return .{ .float = x };
+        if (std.math.isNan(x) or std.math.isInf(x)) return .{ .integer = 0 };
+        return .{ .integer = std.math.lossyCast(i64, @trunc(x)) };
+    }
+    if (std.mem.eql(u8, m, "to_a")) {
+        try expectArity(args, 0, 0);
+        const list = js.toArray(h) catch |err| return fail(env, allocator, err);
+        defer js.release(list);
+        const len = js.arrayLength(list) catch |err| return fail(env, allocator, err);
+        const out = array.create(allocator) catch return error.OutOfMemory;
+        for (0..len) |i| {
+            const item = js.arrayGet(list, i) catch |err| return fail(env, allocator, err);
+            out.append(allocator, try jsToValue(env, allocator, item)) catch return error.OutOfMemory;
+        }
+        return .{ .array = out };
+    }
+    if (std.mem.eql(u8, m, "each")) {
+        try expectArity(args, 0, 0);
+        var body = block orelse return error.NoBlockGiven;
+        const list = js.toArray(h) catch |err| return fail(env, allocator, err);
+        defer js.release(list);
+        const len = js.arrayLength(list) catch |err| return fail(env, allocator, err);
+        for (0..len) |i| {
+            const item = try jsToValue(env, allocator, js.arrayGet(list, i) catch |err| return fail(env, allocator, err));
+            _ = try invokeClosureValues(&body, &.{item}, allocator, writer);
+        }
+        return .{ .object = object };
+    }
+    if (std.mem.eql(u8, m, "==") or std.mem.eql(u8, m, "eql?") or std.mem.eql(u8, m, "===")) {
+        try expectArity(args, 1, 1);
+        const other = jsFromValue(env, allocator, args[0], 0) catch |err| switch (err) {
+            // Something with no JavaScript form equals no JavaScript value.
+            error.RaisedException => {
+                env.root().pending_exception = .nil;
+                env.root().current_exception = .nil;
+                return .{ .boolean = false };
+            },
+            else => return err,
+        };
+        defer js.release(other);
+        return .{ .boolean = js.strictEqual(h, other) };
+    }
+    if (std.mem.eql(u8, m, "instanceof?")) {
+        try expectArity(args, 1, 1);
+        const constructor = try jsFromValue(env, allocator, args[0], 0);
+        defer js.release(constructor);
+        return .{ .boolean = js.instanceOf(h, constructor) catch |err| return fail(env, allocator, err) };
+    }
+
+    // Anything else is the JavaScript object's own: `name = value` sets a
+    // property, a function property is called, and any other is read.
+    if (m.len > 1 and m[m.len - 1] == '=' and std.mem.indexOfAny(u8, m[0 .. m.len - 1], "=!<>") == null) {
+        try expectArity(args, 1, 1);
+        const key = js.string(m[0 .. m.len - 1]) catch |err| return fail(env, allocator, err);
+        defer js.release(key);
+        const item = try jsFromValue(env, allocator, args[0], 0);
+        defer js.release(item);
+        js.set(h, key, item) catch |err| return fail(env, allocator, err);
+        return args[0];
+    }
+    const key = js.string(m) catch |err| return fail(env, allocator, err);
+    defer js.release(key);
+    const property = js.get(h, key) catch |err| return fail(env, allocator, err);
+    const is_function = js.kind(property) == .object and blk: {
+        const type_name = js.readString(allocator, js.typeOf(property) catch |err| return fail(env, allocator, err)) catch |err| return fail(env, allocator, err);
+        defer allocator.free(type_name);
+        break :blk std.mem.eql(u8, type_name, "function");
+    };
+    if (is_function) {
+        js.release(property);
+        const list = try jsArguments(env, allocator, args, block);
+        defer js.release(list);
+        return try jsToValue(env, allocator, js.method(h, key, list) catch |err| return fail(env, allocator, err));
+    }
+    if (args.len != 0 or block != null) {
+        js.release(property);
+        const message = std.fmt.allocPrint(allocator, "undefined method '{s}' for a JS::Object (its '{s}' property is not a function)", .{ m, m }) catch return error.OutOfMemory;
+        return raiseNamed(env, allocator, "NoMethodError", message, null);
+    }
+    return try jsToValue(env, allocator, property);
+}
+
+/// `fola_js_callback(id, args)`: JavaScript calling Fola callback `id` with
+/// the arguments in array handle `args_handle`. Returns the result's handle,
+/// `-2` when the callback raised and Fola code is waiting further up the
+/// stack (the error then unwinds to it), or `-1` when it raised from the
+/// event loop (the error has been reported).
+pub fn jsInvokeCallback(id: i32, args_handle: js.Handle) i32 {
+    const session = js.session orelse return -1;
+    const index = std.math.cast(usize, id) orelse return -1;
+    if (index >= js_callbacks.items.len) return -1;
+    var closure = js_callbacks.items[index];
+    const env: *Environment = @ptrCast(@alignCast(closure.env));
+    const nested = js.active;
+    js.active = true;
+    defer js.active = nested;
+    const result = jsRunCallback(&closure, env, session.allocator, session.writer, args_handle);
+    if (!nested) session.writer.flush() catch {};
+    if (result) |h| return h else |err| {
+        if (nested) {
+            js_pending_error = err;
+            return -2;
+        }
+        session.report(err);
+        return -1;
+    }
+}
+
+fn jsRunCallback(closure: *value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, args_handle: js.Handle) EvalError!js.Handle {
+    const len = js.arrayLength(args_handle) catch |err| return jsFailure(err, env, allocator);
+    const args = allocator.alloc(Value, len) catch return error.OutOfMemory;
+    defer allocator.free(args);
+    for (args, 0..) |*arg, i| {
+        arg.* = try jsToValue(env, allocator, js.arrayGet(args_handle, i) catch |err| return jsFailure(err, env, allocator));
+    }
+    const returned = invokeClosureValues(closure, args, allocator, writer) catch |err| switch (err) {
+        error.Return => .nil,
+        else => return err,
+    };
+    return jsFromValue(env, allocator, returned, 0);
+}

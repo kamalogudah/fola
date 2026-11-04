@@ -1,8 +1,9 @@
-# WebAssembly (WASI) target
+# WebAssembly target
 
 Fola programs compile to standalone WebAssembly modules that run on any
 WASI preview 1 host: [wasmtime](https://wasmtime.dev), wasmer, WasmEdge,
-Node's built-in `node:wasi`, or a browser WASI shim.
+Node's built-in `node:wasi`, or, with `--target web`, a web page, where they
+can use JavaScript and the DOM (see [In the browser](#in-the-browser)).
 
 ```sh
 zig build                      # also installs zig-out/bin/fola-wasi.wasm
@@ -51,9 +52,9 @@ be readable at run time.
 
 | Option | Meaning |
 | --- | --- |
-| `--target wasm32-wasi` | The only target so far (also accepts `wasm32-wasip1`); it is the default. |
-| `-o OUTPUT` | Output path (default: the script's name with `.wasm`). |
-| `--runtime PATH` | The runtime to build on. Otherwise `$FOLA_WASM_RUNTIME`, else `fola-wasi.wasm` beside the `fola` executable. |
+| `--target wasm32-wasi` | The default (also `wasm32-wasip1`). `--target web` (or `wasm32-web`) builds for browsers instead; see [In the browser](#in-the-browser). |
+| `-o OUTPUT` | Output path (default: the script's name with `.wasm`). Missing directories are created. |
+| `--runtime PATH` | The runtime to build on. Otherwise `$FOLA_WASM_RUNTIME` (`$FOLA_WEB_RUNTIME` for the web), else `fola-wasi.wasm` (`fola-web.wasm`) beside the `fola` executable. |
 
 The bare runtime runs scripts directly as well:
 
@@ -125,11 +126,158 @@ collector scans the native stack, and WebAssembly keeps locals where it can't
 be scanned, so memory used by a script is only freed when the interpreter
 frees it itself.
 
+## In the browser
+
+The browser runtime, `fola-web.wasm`, is the same interpreter with one more
+module, `JS`, which reaches the page's JavaScript and DOM. `zig build`
+installs it next to `fola-wasi.wasm` (`zig build web` builds just that).
+`fola build --target web` bundles a script into it:
+
+```sh
+zig-out/bin/fola build --target web -o site/app.html app.fola
+python3 -m http.server -d site     # then open http://localhost:8000/app.html
+```
+
+That writes `site/app.wasm`, the loader `site/fola.mjs`, and, because the
+output ends in `.html`, a page that runs the module: its output goes to
+`<pre id="output">` and `<main id="app">` is free for the program to fill.
+With `-o app.wasm` you get the module and the loader only; load it from your
+own page:
+
+```html
+<script type="module">
+  import { run } from './fola.mjs';
+  await run('app.wasm', {
+    args: ['--verbose'],
+    stdout: (text) => console.log(text),
+    stderr: (text) => console.error(text),
+  });
+</script>
+```
+
+`run(source, options)` takes a URL, a `Response`, bytes or a compiled
+`WebAssembly.Module`, and resolves with `{ exitCode, instance }`. Pass
+`code: '...'` to run source on the bare `fola-web.wasm` (as `-e` does), and
+`env: {...}` for `ENV`. `compile(source)` compiles once for many runs. The
+loader works in Node too.
+
+`fola.mjs` is a small WASI preview 1 host: arguments, environment, clocks,
+randomness, and stdout/stderr go to your callbacks. Stdin is empty, and there
+is no filesystem (opening a file raises `Errno::ENOENT`). `sleep` spins,
+because a page can't block. Programs run on the page's main thread, so they
+can touch the DOM, but a long loop freezes the page until it ends.
+
+The program's state outlives it. When the script finishes, the event
+listeners and timers it registered keep calling its blocks, and their output
+still reaches `stdout`. The runtime ends with `proc_exit` without returning
+from `main`, and the loader implements `proc_exit` by throwing, so nothing
+is freed.
+
+### The `JS` module
+
+```ruby
+require 'js'
+
+document = JS.document
+button = document.createElement("button")
+button.textContent = "Click me"
+button.addEventListener("click") do |event|
+  puts "clicked " + event.type
+end
+document.body.appendChild(button)
+```
+
+| Call | Does |
+| --- | --- |
+| `JS.global`, `JS.window` | JavaScript's `globalThis`, as a `JS::Object`. |
+| `JS.document` | `globalThis.document`. |
+| `JS.eval(source)` | Evaluates JavaScript in the global scope. |
+| `JS.function { \|args\| ... }` | A JavaScript function that runs the block. Keep it to pass the same function again, e.g. to `removeEventListener`. |
+| `JS.undefined`, `JS.null` | Those values, to pass where `nil` (`null`) won't do. |
+| `JS.available?` | `true` in the browser runtime. |
+
+A `JS::Object` stands for a JavaScript value. Calling a method it doesn't
+define reaches the JavaScript object:
+
+| Fola | JavaScript |
+| --- | --- |
+| `el.textContent` | `el.textContent` (a property is read) |
+| `el.focus`, `el.setAttribute("id", "x")` | `el.focus()`, `el.setAttribute("id", "x")` (a function property is called) |
+| `el.hidden = true` | `el.hidden = true` |
+| `list.forEach { \|x\| ... }` | `list.forEach((x) => ...)` (a block is passed as the last argument) |
+| `obj[:key]`, `obj["key"]`, `arr[0]`, `obj[:key] = v` | Property access by name or index. |
+| `obj.call(:name, *args)` | `obj.name(...args)`, for names Fola keeps (below). |
+| `fn.apply(*args)` | `fn(...args)` |
+| `JS.global[:Date].new(0)` | `new Date(0)` |
+| `obj.typeof`, `obj.instanceof?(ctor)` | `typeof obj`, `obj instanceof ctor` |
+| `obj.to_s`, `to_i`, `to_f`, `to_a` | `String(obj)`, `Number(obj)`, `Array.from(obj)` (converted) |
+| `obj.each { \|x\| ... }` | Iterates `Array.from(obj)`. |
+| `obj == other` | `obj === other` |
+
+`class`, `is_a?`, `nil?`, `respond_to?`, `send`, `tap`, `then`, `dup`,
+`freeze`, `method`, `object_id` and the other `Object` methods keep their
+Fola meaning. Reach JavaScript properties with those names through `[]` or
+`call`, e.g. `promise.call(:then) { |v| ... }`.
+
+Values convert at the boundary:
+
+| JavaScript | Fola |
+| --- | --- |
+| `undefined`, `null` | `nil` (Fola's `nil` becomes `null`) |
+| booleans, strings | `true`/`false`, `String` (symbols become strings on the way in) |
+| numbers | `Integer` when integral and within ±2^53, else `Float` |
+| anything else (objects, arrays, functions, symbols, BigInts) | `JS::Object` |
+| array, plain object, function | from a Fola `Array`, `Hash` (keys become strings) or block, recursively |
+
+Other Fola objects don't convert: passing one raises `TypeError`.
+
+A JavaScript exception raises `JS::Error` (a `StandardError`) with the
+exception's `String()` as the message. A Fola exception raised in a block
+that JavaScript called propagates back through the JavaScript frames to
+the Fola code that called them. If that Fola code was itself called from
+the event loop, as in a listener or a timer, the error is printed to stderr
+the way an uncaught exception is, and the page carries on.
+
+Outside the browser runtime (`fola run`, `fola-wasi.wasm`), `require 'js'`
+works, `JS.available?` is `false`, and the other calls raise
+`NotImplementedError`. The WASI runtime imports nothing but WASI, so it
+still runs on wasmtime and other plain hosts.
+
+Under the hood, JavaScript values stay in a handle table in `fola.mjs`, and
+the module holds only their integer handles. The bridge is the `fola_js`
+import namespace (`src/vm/js.zig`) plus the `fola_js_callback` export, which
+JavaScript calls to run a Fola block.
+
+## Playground
+
+`web/playground/` is an in-browser playground. It has an editor with Fola
+highlighting, line numbers and auto-indent, the program's output, and a page
+area (`#app`) that programs can draw into. It comes with examples for DOM
+events, a todo list, canvas drawing and timers. Ctrl+Enter runs the program,
+and Share puts the program in the URL.
+
+```sh
+zig build playground                          # assembles zig-out/playground
+python3 -m http.server -d zig-out/playground  # then open http://localhost:8000
+```
+
+Each run instantiates a fresh copy of `fola-web.wasm` (compiled once) with
+`-e SOURCE`. Starting a new run clears the page area and cancels the timers
+the last program started.
+
 ## Tests
 
 ```sh
 zig build test-wasi    # also part of `zig build test`
+zig build test-web     # also part of `zig build test`
 ```
+
+`tests/web_runtime.mjs` (run through `tests/web_runtime.py`) tests the `JS`
+module and `fola build --target web` on Node. When Chrome or Chromium is
+installed (`$CHROME_BIN` picks one), it also drives a headless browser over
+the DevTools protocol to test DOM interop, event listeners, timers, canvas,
+a page `fola build` made, and the playground. It skips when Node 22+ is
+missing.
 
 `tests/wasi_runtime.py` builds modules with `fola build` and runs them on
 wasmtime when it's installed (or the host named by `$FOLA_WASI_HOST`), else on

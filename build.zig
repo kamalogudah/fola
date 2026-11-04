@@ -220,6 +220,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.linkSystemLibrary("readline", .{});
+    // `fola build --target web` writes the browser loader next to modules.
+    exe.root_module.addAnonymousImport("fola_web_loader", .{ .root_source_file = b.path("web/fola.mjs") });
 
     // This declares intent for the executable to be installed into the
     // install prefix when running `zig build` (i.e. when executing the default
@@ -320,6 +322,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe_tests.root_module.linkSystemLibrary("readline", .{});
+    exe_tests.root_module.addAnonymousImport("fola_web_loader", .{ .root_source_file = b.path("web/fola.mjs") });
 
     // A run step that will run the second test executable.
     const run_exe_tests = b.addRunArtifact(exe_tests);
@@ -838,10 +841,33 @@ pub fn build(b: *std.Build) void {
 
     // The WebAssembly runtime `fola build --target wasm32-wasi` bundles
     // scripts into, installed next to `fola` (where it looks for it).
-    const wasm_runtime = addWasmRuntime(b, optimize);
-    if (b.option(bool, "wasm", "Build and install the WASI runtime fola-wasi.wasm (default: true)") orelse true) {
+    const wasm_runtime = addWasmRuntime(b, optimize, false);
+    const web_runtime = addWasmRuntime(b, optimize, true);
+    if (b.option(bool, "wasm", "Build and install the WebAssembly runtimes fola-wasi.wasm and fola-web.wasm (default: true)") orelse true) {
         b.getInstallStep().dependOn(&b.addInstallArtifact(wasm_runtime, .{}).step);
+        b.getInstallStep().dependOn(&b.addInstallArtifact(web_runtime, .{}).step);
     }
+    // The web playground, ready to serve: `zig build playground`, then
+    // `python3 -m http.server -d zig-out/playground`.
+    const playground = b.step("playground", "Assemble the web playground in zig-out/playground");
+    const playground_dir: std.Build.InstallDir = .{ .custom = "playground" };
+    playground.dependOn(&b.addInstallDirectory(.{ .source_dir = b.path("web/playground"), .install_dir = playground_dir, .install_subdir = "" }).step);
+    playground.dependOn(&b.addInstallFileWithDir(b.path("web/fola.mjs"), playground_dir, "fola.mjs").step);
+    playground.dependOn(&b.addInstallArtifact(web_runtime, .{ .dest_dir = .{ .override = playground_dir } }).step);
+
+    // The test needs the assembled playground, so it runs from the install
+    // prefix (zig-out/playground) after `playground` has filled it.
+    const web_tests = b.addSystemCommand(&.{"python3"});
+    web_tests.addFileArg(b.path("tests/web_runtime.py"));
+    web_tests.addArtifactArg(exe);
+    web_tests.addArtifactArg(web_runtime);
+    web_tests.addArg(b.getInstallPath(playground_dir, ""));
+    web_tests.step.dependOn(playground);
+    web_tests.has_side_effects = true;
+    const test_web = b.step("test-web", "Run the browser runtime, JS interop and playground tests (Node, plus headless Chrome when installed)");
+    test_web.dependOn(&web_tests.step);
+    test_step.dependOn(&web_tests.step);
+
     const wasi_tests = b.addSystemCommand(&.{"python3"});
     wasi_tests.addFileArg(b.path("tests/wasi_runtime.py"));
     wasi_tests.addArtifactArg(exe);
@@ -867,7 +893,12 @@ pub fn build(b: *std.Build) void {
 /// The WebAssembly runtime: the interpreter built for `wasm32-wasi`
 /// (`zig build wasm` -> `zig-out/bin/fola-wasi.wasm`). The `fola build`
 /// command bundles a script into a copy of it.
-fn addWasmRuntime(b: *std.Build, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+///
+/// With `browser`, it is the browser runtime instead (`zig build web` ->
+/// `fola-web.wasm`): the same interpreter plus the `JS` module, which
+/// imports its host functions from the `fola_js` namespace `web/fola.mjs`
+/// provides, so it needs that loader (or another host implementing them).
+fn addWasmRuntime(b: *std.Build, optimize: std.builtin.OptimizeMode, browser: bool) *std.Build.Step.Compile {
     const target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
     const wasm_optimize: std.builtin.OptimizeMode = if (optimize == .Debug) .ReleaseSmall else optimize;
 
@@ -903,20 +934,32 @@ fn addWasmRuntime(b: *std.Build, optimize: std.builtin.OptimizeMode) *std.Build.
     fola_mod.linkLibrary(prism_lib);
     fola_mod.addIncludePath(b.path("vendor/prism/include"));
 
+    const options = b.addOptions();
+    options.addOption(bool, "js", browser);
     const runtime = b.addExecutable(.{
-        .name = "fola-wasi",
+        .name = if (browser) "fola-web" else "fola-wasi",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/wasm_main.zig"),
             .target = target,
             .optimize = wasm_optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "fola", .module = fola_mod }},
+            .imports = &.{
+                .{ .name = "fola", .module = fola_mod },
+                .{ .name = "runtime_options", .module = options.createModule() },
+            },
         }),
     });
-    // `fola build` finds the payload hooks by their export names.
-    runtime.root_module.export_symbol_names = &.{ "fola_payload_size", "fola_payload_copy" };
+    // `fola build` finds the payload hooks by their export names; the
+    // browser loader calls back into Fola through `fola_js_callback`.
+    runtime.root_module.export_symbol_names = if (browser)
+        &.{ "fola_payload_size", "fola_payload_copy", "fola_js_callback" }
+    else
+        &.{ "fola_payload_size", "fola_payload_copy" };
     const install = b.addInstallArtifact(runtime, .{});
-    const wasm_step = b.step("wasm", "Build the WebAssembly (WASI) runtime, zig-out/bin/fola-wasi.wasm");
+    const wasm_step = if (browser)
+        b.step("web", "Build the browser runtime, zig-out/bin/fola-web.wasm")
+    else
+        b.step("wasm", "Build the WebAssembly (WASI) runtime, zig-out/bin/fola-wasi.wasm");
     wasm_step.dependOn(&install.step);
     return runtime;
 }

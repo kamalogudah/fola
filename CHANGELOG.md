@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Browser target: `fola build --target web -o site/app.html app.fola` bundles
+  a program into the browser runtime, `zig-out/bin/fola-web.wasm` (`zig build
+  web`), and writes the loader `fola.mjs` beside it, plus a page that runs it
+  when the output ends in `.html`. `web/fola.mjs` exports `run`/`compile`
+  for any page (or Node). It hosts WASI preview 1 in the browser (arguments,
+  environment, clocks, randomness, stdout/stderr to callbacks, no filesystem)
+  and the JavaScript bridge. The WASI runtime still imports nothing but WASI.
+- `require 'js'`: the `JS` module (`src/vm/js.zig`). `JS.global`,
+  `JS.document`, `JS.eval`, `JS.function { }` and `JS::Object`, whose unknown
+  methods reach the JavaScript object: properties read and set, functions
+  called, a block passed as a function, `[]`, `call`, `apply`, `new`,
+  `typeof`, `instanceof?`, `to_a`, `each`. Primitives, arrays and hashes
+  convert both ways. JavaScript exceptions raise `JS::Error`, and Fola
+  exceptions unwind through JavaScript frames. Listeners and timers keep
+  calling Fola blocks after the program ends. Errors from those blocks are
+  reported to stderr.
+- Web playground (`web/playground`, `zig build playground`): an editor with
+  Fola highlighting, line numbers and auto-indent, output and status panes,
+  a page area programs can draw into, examples (DOM events, a todo list,
+  canvas, timers), Ctrl+Enter to run, and shareable links.
+- `zig build test-web` (part of `zig build test`): `tests/web_runtime.mjs`
+  tests the `JS` module and `fola build --target web` on Node, and the DOM,
+  a built page and the playground in headless Chrome.
+
 - WebAssembly target: `fola build --target wasm32-wasi -o app.wasm app.fola`
   compiles a program into a standalone WASI preview 1 module (run it with
   `wasmtime --dir . app.wasm`, or `node tests/wasi_host.mjs`). `zig build`

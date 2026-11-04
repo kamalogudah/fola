@@ -14,6 +14,7 @@ pub const doc_generator = @import("compiler/doc_generator.zig");
 test {
     _ = @import("spec_test.zig");
     _ = wasi;
+    _ = js;
     _ = wasm;
     _ = doc_parser;
     _ = doc_generator;
@@ -86,6 +87,9 @@ pub const process = @import("vm/process.zig");
 
 /// WASI system calls backing the `WASI` builtin module.
 pub const wasi = @import("vm/wasi.zig");
+
+/// The JavaScript bridge backing the `JS` builtin module (browser runtime).
+pub const js = @import("vm/js.zig");
 
 /// WebAssembly binary reading/writing and `fola build`'s WASI bundler.
 pub const wasm = @import("compiler/wasm.zig");
@@ -7480,3 +7484,31 @@ test "e2e: threads still running when the program ends are stopped" {
 
 /// FolaSpec DSL registration and runner.
 pub const spec = @import("vm/spec.zig");
+
+test "e2e: JS is unavailable outside the browser runtime" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'js'
+        \\puts JS.available?
+        \\puts JS::Error.superclass.name
+        \\puts JS::Object.name
+        \\begin
+        \\  JS.global
+        \\rescue NotImplementedError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  JS.eval("1")
+        \\rescue NotImplementedError
+        \\  puts "eval too"
+        \\end
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "false\nStandardError\nJS::Object\nJavaScript is not available here: JS needs the browser runtime (fola build --target web)\neval too\n",
+        try evalPrinted(gpa, runtime_arena.allocator(), source, &buf),
+    );
+}

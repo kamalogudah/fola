@@ -13,8 +13,28 @@
 //! offer: the collecting heap (it scans the native stack, and WebAssembly
 //! keeps locals off the linear memory it could scan), threads, `fork`,
 //! signals, sockets, and native code (FFI and extensions).
+//!
+//! The same file is the browser runtime, `fola-web.wasm` (`zig build web`),
+//! when built with `runtime_options.js`: that turns on the `JS` module's
+//! bridge to the page (`vm/js.zig`) and exports `fola_js_callback`, through
+//! which JavaScript calls Fola blocks. The interpreter then outlives `main`:
+//! its state stays in place after the program finishes, so event listeners
+//! and timers the program registered keep running Fola code.
 const std = @import("std");
 const fola = @import("fola");
+
+/// Read by `vm/js.zig` (as `@import("root")`): whether to talk to a
+/// JavaScript host.
+pub const fola_js_bridge = @import("runtime_options").js;
+const browser = fola_js_bridge;
+
+comptime {
+    if (browser) @export(&jsCallback, .{ .name = "fola_js_callback" });
+}
+
+fn jsCallback(id: i32, args: i32) callconv(.c) i32 {
+    return fola.eval.jsInvokeCallback(id, args);
+}
 
 const prism = fola.prism;
 const ast = fola.ast;
@@ -52,7 +72,31 @@ const usage =
     \\
 ;
 
+// Output, and what reporting an error needs, outlive `main` in the browser
+// runtime, where callbacks print after the program has finished.
+var stdout_buffer: [4096]u8 = undefined;
+var stdout_writer: std.Io.File.Writer = undefined;
+var stderr_buffer: [1024]u8 = undefined;
+var stderr_writer: std.Io.File.Writer = undefined;
+var program_env: ?*fola.env.Environment = null;
+var program_name: []const u8 = "fola";
+
 pub fn main(init: std.process.Init) !u8 {
+    if (!browser) return run(init);
+    // The browser runtime never returns from `main`: it ends the program
+    // with `proc_exit`, which the loader implements by throwing. Nothing
+    // after that call runs, so the start code never frees what it handed
+    // `main` (the arena holding the arguments and the payload, the `Io`
+    // instance, the environment map), and the shadow stack keeps its
+    // frame. Callbacks from the page then run against all of it intact.
+    const status = run(init) catch |err| status: {
+        std.log.err("{t}", .{err});
+        break :status 1;
+    };
+    std.process.exit(status);
+}
+
+fn run(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const io = init.io;
     // Values the script creates live for the whole run (there is no
@@ -60,11 +104,9 @@ pub fn main(init: std.process.Init) !u8 {
     // what the interpreter frees itself.
     const rt = std.heap.c_allocator;
 
-    var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer: std.Io.File.Writer = .initStreaming(.stdout(), io, &stdout_buffer);
+    stdout_writer = .initStreaming(.stdout(), io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
-    var stderr_buffer: [1024]u8 = undefined;
-    var stderr_writer: std.Io.File.Writer = .initStreaming(.stderr(), io, &stderr_buffer);
+    stderr_writer = .initStreaming(.stderr(), io, &stderr_buffer);
     const stderr = &stderr_writer.interface;
     defer stderr.flush() catch {};
 
@@ -102,14 +144,20 @@ pub fn main(init: std.process.Init) !u8 {
         return if (args.len >= 2) 0 else 2;
     }
 
+    // In the browser runtime the program's state is never freed: closures
+    // the page holds as listeners point into the tree and the environment.
     const prism_arena = prism.pm_arena_new();
-    defer prism.pm_arena_free(prism_arena);
+    defer if (!browser) prism.pm_arena_free(prism_arena);
     const root = prism.parse(prism_arena, source);
 
-    var tree = ast.Ast.init(rt);
-    defer tree.deinit();
-    var trans = fola.translator.Translator.init(rt, &tree, source);
-    defer trans.deinit();
+    const tree = try rt.create(ast.Ast);
+    tree.* = ast.Ast.init(rt);
+    defer if (!browser) {
+        tree.deinit();
+        rt.destroy(tree);
+    };
+    var trans = fola.translator.Translator.init(rt, tree, source);
+    defer if (!browser) trans.deinit();
     const program = fola.translator.translate(&trans, root);
     for (trans.errors.items) |diag| {
         try stderr.print("{s}:{d}:{d}: {s}\n", .{ script_name, diag.line, diag.column, diag.message });
@@ -124,8 +172,12 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     }
 
-    var env = fola.env.Environment.init(rt, null);
-    defer env.deinit();
+    const env = try rt.create(fola.env.Environment);
+    env.* = fola.env.Environment.init(rt, null);
+    defer if (!browser) {
+        env.deinit();
+        rt.destroy(env);
+    };
     env.io = io;
     env.home_dir = init.environ_map.get("HOME");
     env.tmp_dir = init.environ_map.get("TMPDIR");
@@ -141,39 +193,65 @@ pub fn main(init: std.process.Init) !u8 {
         while (it.next()) |dir| try lib_paths.append(arena, dir);
         env.lib_paths = lib_paths.items;
     }
-    fola.loader.install(&env);
+    fola.loader.install(env);
 
-    if (eval_mod.eval(program, &env, rt, stdout)) |_| {} else |err| if (err != error.ThreadKilled) {
-        eval_mod.runExitTrap(&env, rt, stdout) catch {};
+    program_env = env;
+    program_name = script_name;
+    if (browser) {
+        fola.js.session = .{ .allocator = rt, .writer = stdout, .report = reportCallbackError };
+        fola.js.active = true;
+    }
+    defer fola.js.active = false;
+
+    if (eval_mod.eval(program, env, rt, stdout)) |_| {} else |err| if (err != error.ThreadKilled) {
+        eval_mod.runExitTrap(env, rt, stdout) catch {};
         try stdout.flush();
-        switch (err) {
-            error.RaisedException => {
-                const message = switch (env.pending_exception) {
-                    .object => |o| if (o.ivars.get("@message")) |m| switch (m) {
-                        .string => |s| s,
-                        else => o.class.name,
-                    } else o.class.name,
-                    else => "unhandled exception",
-                };
-                try stderr.print("{s}: {s}\n", .{ script_name, message });
-                if (env.pending_exception == .object) {
-                    if (env.pending_exception.object.ivars.get("@backtrace")) |trace| {
-                        if (trace == .array) for (trace.array.items) |entry| {
-                            if (entry == .string) try stderr.print("\tfrom {s}\n", .{entry.string});
-                        };
-                    }
-                }
-            },
-            error.Thrown => try stderr.print("{s}: uncaught throw\n", .{script_name}),
-            else => try stderr.print("{s}: {s}\n", .{ script_name, eval_mod.errorMessage(err) }),
-        }
+        try reportError(err, env, script_name, stderr);
         return 1;
     }
-    eval_mod.runExitTrap(&env, rt, stdout) catch |err| {
+    eval_mod.runExitTrap(env, rt, stdout) catch |err| {
         try stdout.flush();
         try stderr.print("{s}: {s}\n", .{ script_name, eval_mod.errorMessage(err) });
         return 1;
     };
     try stdout.flush();
     return 0;
+}
+
+/// Print an error that escaped the program, as `fola run` does.
+fn reportError(err: fola.eval.EvalError, env: *fola.env.Environment, script_name: []const u8, stderr: *std.Io.Writer) !void {
+    switch (err) {
+        error.RaisedException => {
+            const message = switch (env.pending_exception) {
+                .object => |o| if (o.ivars.get("@message")) |m| switch (m) {
+                    .string => |s| s,
+                    else => o.class.name,
+                } else o.class.name,
+                else => "unhandled exception",
+            };
+            try stderr.print("{s}: {s}\n", .{ script_name, message });
+            if (env.pending_exception == .object) {
+                if (env.pending_exception.object.ivars.get("@backtrace")) |trace| {
+                    if (trace == .array) for (trace.array.items) |entry| {
+                        if (entry == .string) try stderr.print("\tfrom {s}\n", .{entry.string});
+                    };
+                }
+            }
+        },
+        error.Thrown => try stderr.print("{s}: uncaught throw\n", .{script_name}),
+        else => try stderr.print("{s}: {s}\n", .{ script_name, eval_mod.errorMessage(err) }),
+    }
+}
+
+/// An exception escaped a Fola block JavaScript called from the event loop
+/// (a listener, a timer): report it and let the page carry on.
+fn reportCallbackError(err: anyerror) void {
+    const env = program_env orelse return;
+    stdout_writer.interface.flush() catch {};
+    const stderr = &stderr_writer.interface;
+    // Callbacks fail with the interpreter's own errors (`jsInvokeCallback`).
+    reportError(@errorCast(err), env, program_name, stderr) catch {};
+    stderr.flush() catch {};
+    env.pending_exception = .nil;
+    env.current_exception = .nil;
 }
