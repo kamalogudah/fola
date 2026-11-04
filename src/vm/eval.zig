@@ -15555,8 +15555,11 @@ fn jsRunCallback(closure: *value.Closure, env: *Environment, allocator: std.mem.
 //     Profile.print_report           # or Profile.print_report(limit: 10)
 //
 // `Profile.profile { ... }` profiles a block (stopping however it ends),
-// `Profile.report` returns the report text, and `Profile.result` returns the
-// raw data as a Hash (functions, allocations, objects, collapsed stacks).
+// `Profile.report(format: :text | :html | :collapsed)` returns the report,
+// `Profile.save(path)` writes it (in the format the extension names),
+// `Profile.flamegraph` returns the collapsed stacks, `Profile.hotspots` the
+// hottest functions, and `Profile.result` the raw data as a Hash (functions,
+// allocations, objects by type, collapsed stacks).
 
 /// A method's profiler label: `Owner#name`, or `Owner.name` for a singleton
 /// method. Top-level methods are `Object`'s, as in Ruby.
@@ -15593,7 +15596,7 @@ fn nodeLine(node: ast.Node) u32 {
     };
 }
 
-const ProfileMethod = enum { start, stop, @"running?", reset, print_report, report, result, profile };
+const ProfileMethod = enum { start, stop, @"running?", reset, print_report, report, result, profile, flamegraph, hotspots, save };
 
 fn evalProfileClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     if (!isBuiltinClass(env, class_obj, "Profile")) return null;
@@ -15615,20 +15618,40 @@ fn evalProfileClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*valu
             profiler.reset();
             return .nil;
         },
-        .print_report, .report => {
+        .print_report => {
             try expectArity(args, 0, 1);
-            const options = try profileReportOptions(args, env, allocator);
-            if (method == .print_report) {
-                profiler.writeReport(writer, options) catch |err| return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    error.WriteFailed => error.WriteFailed,
-                };
-                return .nil;
-            }
-            var text: std.Io.Writer.Allocating = .init(allocator);
-            errdefer text.deinit();
-            profiler.writeReport(&text.writer, options) catch return error.OutOfMemory;
-            return .{ .string = text.toOwnedSlice() catch return error.OutOfMemory };
+            const options = try profileReportOptions(args, 0, .text, env, allocator);
+            profiler.writeReport(writer, options) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.WriteFailed => error.WriteFailed,
+            };
+            return .nil;
+        },
+        .report => {
+            try expectArity(args, 0, 1);
+            return .{ .string = try profileReportText(try profileReportOptions(args, 0, .text, env, allocator), allocator) };
+        },
+        .flamegraph => {
+            try expectArity(args, 0, 0);
+            if (profiler.results() == null) return .nil;
+            return .{ .string = try profileReportText(.{ .format = .collapsed }, allocator) };
+        },
+        .hotspots => {
+            try expectArity(args, 0, 1);
+            return try profileHotspots(args, env, allocator);
+        },
+        .save => {
+            // Profile.save(path, format: :html, limit: 20)
+            try expectArity(args, 1, 2);
+            const path = switch (args[0]) {
+                .string => |p| p,
+                else => return error.TypeMismatch,
+            };
+            const options = try profileReportOptions(args, 1, profiler.Format.fromPath(path), env, allocator);
+            const text = try profileReportText(options, allocator);
+            defer allocator.free(text);
+            _ = file.writeFile(fileIo(env), path, text, false) catch |err| return fileError(env, allocator, err, path);
+            return .{ .string = path };
         },
         .result => {
             try expectArity(args, 0, 0);
@@ -15641,6 +15664,13 @@ fn evalProfileClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*valu
             return try invokeClosureValues(b, &.{}, allocator, writer);
         },
     }
+}
+
+fn profileReportText(options: profiler.ReportOptions, allocator: std.mem.Allocator) EvalError![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    errdefer text.deinit();
+    profiler.writeReport(&text.writer, options) catch return error.OutOfMemory;
+    return text.toOwnedSlice() catch return error.OutOfMemory;
 }
 
 /// The `key:` option of a trailing options Hash in `args[index..]`.
@@ -15674,13 +15704,63 @@ fn profileStart(args: []const Value, env: *Environment, allocator: std.mem.Alloc
     return true;
 }
 
-fn profileReportOptions(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!profiler.ReportOptions {
-    var options: profiler.ReportOptions = .{};
-    if (try profileOption(args, 0, "limit", allocator)) |limit| {
-        if (limit != .integer or limit.integer < 1) return raiseNamed(env, allocator, "ArgumentError", "limit must be a positive Integer", null);
-        options.limit = @intCast(limit.integer);
+fn profileLimit(args: []const Value, index: usize, env: *Environment, allocator: std.mem.Allocator) EvalError!?usize {
+    const limit = try profileOption(args, index, "limit", allocator) orelse return null;
+    if (limit != .integer or limit.integer < 1) return raiseNamed(env, allocator, "ArgumentError", "limit must be a positive Integer", null);
+    return @intCast(limit.integer);
+}
+
+/// `threshold:` (a fraction, 0..1), for hotspots.
+fn profileThreshold(args: []const Value, index: usize, env: *Environment, allocator: std.mem.Allocator) EvalError!?f64 {
+    const threshold = try profileOption(args, index, "threshold", allocator) orelse return null;
+    const x: f64 = switch (threshold) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => return error.TypeMismatch,
+    };
+    if (!(x >= 0 and x <= 1)) return raiseNamed(env, allocator, "ArgumentError", "threshold must be between 0 and 1", null);
+    return x;
+}
+
+/// The `format:`, `limit:` and `threshold:` options in `args[index..]`.
+fn profileReportOptions(args: []const Value, index: usize, default_format: profiler.Format, env: *Environment, allocator: std.mem.Allocator) EvalError!profiler.ReportOptions {
+    var options: profiler.ReportOptions = .{ .format = default_format };
+    if (try profileLimit(args, index, env, allocator)) |limit| options.limit = limit;
+    if (try profileThreshold(args, index, env, allocator)) |threshold| options.hotspot_threshold = threshold;
+    if (try profileOption(args, index, "format", allocator)) |format| {
+        const name = switch (format) {
+            .symbol => |name| name,
+            .string => |name| name,
+            else => return error.TypeMismatch,
+        };
+        options.format = std.meta.stringToEnum(profiler.Format, name) orelse
+            return raiseNamed(env, allocator, "ArgumentError", "format must be :text, :html or :collapsed", null);
     }
     return options;
+}
+
+/// `Profile.hotspots(limit: 10, threshold: 0.05)`: the hottest functions as
+/// an Array of Hashes, or nil before the first `start`.
+fn profileHotspots(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    var options: profiler.HotspotOptions = .{};
+    if (try profileLimit(args, 0, env, allocator)) |limit| options.limit = limit;
+    if (try profileThreshold(args, 0, env, allocator)) |threshold| options.threshold = threshold;
+    const s = profiler.results() orelse return .nil;
+    const found = try profiler.hotspots(s, allocator, options);
+    defer allocator.free(found);
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    for (found) |h| {
+        const row = hash.create(allocator) catch return error.OutOfMemory;
+        try profileSet(row, allocator, "name", .{ .string = allocator.dupe(u8, h.label) catch return error.OutOfMemory });
+        try profileSet(row, allocator, "self_percent", .{ .float = 100 * h.self_share });
+        try profileSet(row, allocator, "self_ms", profileMs(h.self_ns));
+        try profileSet(row, allocator, "total_ms", profileMs(h.total_ns));
+        try profileSet(row, allocator, "calls", profileInt(h.calls));
+        try profileSet(row, allocator, "self_samples", profileInt(h.self_samples));
+        try profileSet(row, allocator, "total_samples", profileInt(h.total_samples));
+        list.append(allocator, .{ .hash = row }) catch return error.OutOfMemory;
+    }
+    return .{ .array = list };
 }
 
 fn profileSet(table: *value.Hash, allocator: std.mem.Allocator, key: []const u8, val: Value) EvalError!void {
@@ -15725,10 +15805,16 @@ fn profileResult(allocator: std.mem.Allocator) EvalError!Value {
     try profileSet(out, allocator, "allocations", .{ .hash = allocations });
 
     const objects = hash.create(allocator) catch return error.OutOfMemory;
-    for (s.objects.keys(), s.objects.values()) |name, count| {
-        _ = hash.set(objects, allocator, .{ .string = allocator.dupe(u8, name) catch return error.OutOfMemory }, profileInt(count)) catch |err| return mapHashError(err);
+    const types = hash.create(allocator) catch return error.OutOfMemory;
+    for (s.types.keys(), s.types.values()) |name, stats| {
+        _ = hash.set(objects, allocator, .{ .string = allocator.dupe(u8, name) catch return error.OutOfMemory }, profileInt(stats.count)) catch |err| return mapHashError(err);
+        const row = hash.create(allocator) catch return error.OutOfMemory;
+        try profileSet(row, allocator, "count", profileInt(stats.count));
+        try profileSet(row, allocator, "bytes", profileInt(stats.bytes));
+        _ = hash.set(types, allocator, .{ .string = allocator.dupe(u8, name) catch return error.OutOfMemory }, .{ .hash = row }) catch |err| return mapHashError(err);
     }
     try profileSet(out, allocator, "objects", .{ .hash = objects });
+    try profileSet(out, allocator, "types", .{ .hash = types });
 
     const stacks = hash.create(allocator) catch return error.OutOfMemory;
     for (s.stacks.keys(), s.stacks.values()) |key, count| {

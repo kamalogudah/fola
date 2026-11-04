@@ -21,7 +21,7 @@ pub const Error = error{ OutOfMemory, TypeMismatch, ArgumentError, IndexError };
 pub fn create(allocator: std.mem.Allocator) Error!*List {
     const list = allocator.create(List) catch return error.OutOfMemory;
     list.* = .empty;
-    profiler.noteObject("Array");
+    profiler.noteObject("Array", @sizeOf(List));
     return list;
 }
 

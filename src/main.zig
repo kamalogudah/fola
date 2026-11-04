@@ -65,9 +65,16 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, command, "parse") or std.mem.eql(u8, command, "run")) {
         // `-I dir` / `-Idir` options before the file add to `$LOAD_PATH`.
+        // `--profile[=PATH]` profiles the whole run (see `finishProfile`).
         var lib_paths: std.ArrayList([]const u8) = .empty;
+        var profile: ?ProfileOutput = null;
         var file_index: usize = 2;
-        while (file_index < args.len and std.mem.startsWith(u8, args[file_index], "-I")) : (file_index += 1) {
+        while (file_index < args.len and (std.mem.startsWith(u8, args[file_index], "-I") or isProfileFlag(args[file_index]))) : (file_index += 1) {
+            if (isProfileFlag(args[file_index])) {
+                const flag = args[file_index];
+                profile = .{ .path = if (flag.len > "--profile=".len) flag["--profile=".len..] else null };
+                continue;
+            }
             if (args[file_index].len > 2) {
                 try lib_paths.append(gpa, args[file_index][2..]);
             } else {
@@ -172,12 +179,19 @@ pub fn main(init: std.process.Init) !void {
         env.data_offset = loader.dataOffsetOf(source, root);
         loader.install(&env);
 
+        if (profile != null) fola.profiler.start(.{}) catch |err| {
+            try stderr.print("Error: cannot start the profiler: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            return err;
+        };
+
         // The `EXIT` trap runs however the script ends, before an uncaught
         // exception is reported (as in Ruby). Killing the main thread
         // (`Thread.main.kill`) ends the script normally, as in Ruby.
         if (eval_mod.eval(fola_ast, &env, rt, stdout)) |_| {} else |err| if (err != error.ThreadKilled) {
             eval_mod.runExitTrap(&env, rt, stdout) catch {};
             try stdout.flush();
+            if (profile) |output| finishProfile(io, output, stderr);
             switch (err) {
                 error.RaisedException => {
                     const message = switch (env.pending_exception) {
@@ -205,17 +219,55 @@ pub fn main(init: std.process.Init) !void {
         }
         eval_mod.runExitTrap(&env, rt, stdout) catch |err| {
             try stdout.flush();
+            if (profile) |output| finishProfile(io, output, stderr);
             try stderr.print("{s}: {s}\n", .{ file_path, eval_mod.errorMessage(err) });
             try stderr.flush();
             return err;
         };
         try stdout.flush();
+        if (profile) |output| finishProfile(io, output, stderr);
         return;
     }
 
     try stderr.print("Unknown command: {s}\n", .{command});
     try stderr.flush();
     return error.InvalidUsage;
+}
+
+/// Where `fola run --profile[=PATH]` sends its report: the text report to
+/// stderr, or a file whose extension picks the format (`.html`, `.folded`
+/// for collapsed stacks, anything else for text).
+const ProfileOutput = struct {
+    path: ?[]const u8,
+};
+
+fn isProfileFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--profile") or std.mem.startsWith(u8, arg, "--profile=");
+}
+
+/// Stop the whole-run profile and write its report.
+fn finishProfile(io: std.Io, output: ProfileOutput, stderr: *std.Io.Writer) void {
+    _ = fola.profiler.stop();
+    const path = output.path orelse {
+        stderr.writeAll("\n") catch {};
+        fola.profiler.writeReport(stderr, .{}) catch {};
+        stderr.flush() catch {};
+        return;
+    };
+    var text: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
+    defer text.deinit();
+    fola.profiler.writeReport(&text.writer, .{ .format = .fromPath(path) }) catch {
+        stderr.print("Error: out of memory writing the profile\n", .{}) catch {};
+        stderr.flush() catch {};
+        return;
+    };
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text.written() }) catch |err| {
+        stderr.print("Error writing the profile to '{s}': {s}\n", .{ path, @errorName(err) }) catch {};
+        stderr.flush() catch {};
+        return;
+    };
+    stderr.print("Profile written to {s}\n", .{path}) catch {};
+    stderr.flush() catch {};
 }
 
 fn pruneObjectRegistry(context: *anyopaque, heap: *fola.gc_heap.Heap) void {

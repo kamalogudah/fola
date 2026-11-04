@@ -7619,10 +7619,12 @@ test "e2e: Profile.print_report names the hottest function and allocations" {
     const first_row_end = std.mem.indexOfScalarPos(u8, out, cpu + "CPU (by self time)\n".len, '\n').?;
     const second_row_end = std.mem.indexOfScalarPos(u8, out, first_row_end + 1, '\n').?;
     try std.testing.expect(std.mem.endsWith(u8, out[first_row_end + 1 .. second_row_end], "  Object#busy"));
-    try std.testing.expect(std.mem.indexOf(u8, out, "Hotspots (by samples on top of the stack)\n") != null);
+    // `busy` is also the top hotspot.
+    try std.testing.expect(std.mem.indexOf(u8, out, "Hotspots (>= 5.0% of the time in their own code)\n   1. Object#busy: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Hottest stacks (by samples)\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "Allocations: ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "Objects allocated (by class)\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "  Array\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "Objects allocated (by type)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "  Array (block ((eval):15): 2)\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, out, "true\ntrue\ntrue\n"));
 }
 
@@ -7661,6 +7663,86 @@ test "e2e: Profile.profile stops when its block raises, and rejects bad options"
         \\limit must be a positive Integer
         \\No profile data: call Profile.start first.
         \\
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Profile finds hotspots, exports flame graph stacks and reports allocations by type" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    defer profiler.reset();
+    const source =
+        \\require 'profile'
+        \\class Point
+        \\  def initialize(x)
+        \\    @x = x
+        \\  end
+        \\end
+        \\def busy(n)
+        \\  i = 0
+        \\  i += 1 while i < n
+        \\  i
+        \\end
+        \\def build
+        \\  3.times { |i| Point.new(i) }
+        \\end
+        \\p Profile.hotspots
+        \\p Profile.flamegraph
+        \\Profile.profile(interval: 0.0001) do
+        \\  busy(30000)
+        \\  build
+        \\end
+        \\hot = Profile.hotspots(limit: 1, threshold: 0.2)
+        \\puts hot.length
+        \\puts hot[0][:name]
+        \\puts hot[0][:self_percent] >= 20
+        \\puts Profile.hotspots(threshold: 1).length
+        \\folded = Profile.flamegraph
+        \\puts folded.end_with?("\n")
+        \\puts folded.split("\n").all? { |l| l.start_with?("<main>") }
+        \\puts folded.split("\n").all? { |l| l.split(" ").last.to_i > 0 }
+        \\puts folded.include?("<main>;block ((eval):18);Object#busy ")
+        \\puts Profile.report(format: :collapsed) == folded
+        \\types = Profile.result[:types]
+        \\puts types["Point"][:count]
+        \\puts types["Point"][:bytes] > 0
+        \\html = Profile.report(format: :html, limit: 5)
+        \\puts html.start_with?("<!doctype html>")
+        \\puts html.include?("<svg class=\"flame\"")
+        \\puts html.include?("Object#busy")
+        \\begin
+        \\  Profile.report(format: :pdf)
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  Profile.hotspots(threshold: 2)
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\nil
+        \\nil
+        \\1
+        \\Object#busy
+        \\true
+        \\0
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\3
+        \\true
+        \\true
+        \\true
+        \\true
+        \\format must be :text, :html or :collapsed
+        \\threshold must be between 0 and 1
         \\
     , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }

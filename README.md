@@ -155,6 +155,11 @@ Profile.stop
 Profile.print_report
 ```
 
+To profile a whole program, run it with `fola run --profile=profile.html
+app.fola`. That writes an HTML report with the hotspots, a flame graph and the
+allocation tables. `--profile=app.folded` writes collapsed stacks for
+`flamegraph.pl`, and a bare `--profile` prints the text report to stderr.
+
 See [Profiling](docs/profiling.md) for the report, `Profile.result`'s raw
 data, and what is measured.
 

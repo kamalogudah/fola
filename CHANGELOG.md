@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Profiling analysis and reports. `fola run --profile[=PATH]` profiles a
+  whole program and writes a text report to stderr, or to `PATH` as an HTML
+  page with an SVG flame graph (`.html`) or as collapsed stacks for
+  `flamegraph.pl`, inferno and speedscope (`.folded`). Reports list
+  *hotspots*: functions with at least 5% of the time in their own code
+  (`threshold:`). They also list the hottest sampled stacks and allocations
+  by type, with each type's bytes and the function creating most of it.
+  `Profile.report`/`print_report` take `format: :text | :html | :collapsed`.
+  New: `Profile.save(path)`, `Profile.hotspots`, `Profile.flamegraph`, and
+  `types` in `Profile.result`. The text report's "Hotspots" and "Objects
+  allocated" sections changed accordingly. See [Profiling](docs/profiling.md).
 - `require 'profile'`: the built-in CPU and memory profiler
   (`src/vm/profiler.zig`). `Profile.start`/`Profile.stop`/`Profile.print_report`
   (also `Profile.profile { }`, `Profile.report`, `Profile.result`,

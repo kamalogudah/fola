@@ -17,8 +17,14 @@
 //!   flame graph is drawn from (`stacks`).
 //! - **Allocations.** `noteAlloc` counts every allocation the runtime heap
 //!   makes, attributing bytes to the function on top of the shadow stack.
-//! - **Objects.** `noteObject` counts instances created, by class name: the
-//!   object allocation histogram.
+//! - **Objects.** `noteObject` counts instances created, and their bytes,
+//!   by type (class name), and which function created them: allocation
+//!   tracking by type.
+//!
+//! From these, the report side finds *hotspots* (functions with the biggest
+//! share of self time), writes the collapsed stacks a flame graph is drawn
+//! from (`writeCollapsed`), and renders the whole profile as text or as a
+//! self-contained HTML page with an SVG flame graph (`writeReport`).
 //!
 //! Builtin methods (`Array#each`, `String#+`, ...) aren't frames of their own:
 //! their time and allocations count towards the Fola method that called them.
@@ -79,6 +85,22 @@ pub const FunctionStats = struct {
     last_sample: u64 = 0,
 };
 
+/// Instances of one type created while profiling.
+pub const TypeStats = struct {
+    count: u64 = 0,
+    /// The instances' own (shallow) size: not the elements, ivars or
+    /// strings they go on to hold, which count as allocations of the
+    /// function that adds them.
+    bytes: u64 = 0,
+};
+
+pub const TypeSite = struct {
+    /// `State.types` index.
+    type_index: u32,
+    /// `State.functions` index.
+    function: u32,
+};
+
 const Frame = struct {
     function: u32,
     start_ns: u64,
@@ -100,8 +122,10 @@ pub const State = struct {
     /// Collapsed stacks (`<main>;Object#a;Object#b`) -> sample count: the
     /// input of a flame graph.
     stacks: std.StringArrayHashMapUnmanaged(u64) = .empty,
-    /// Class name -> instances created.
-    objects: std.StringArrayHashMapUnmanaged(u64) = .empty,
+    /// Type (class name) -> instances created and their bytes.
+    types: std.StringArrayHashMapUnmanaged(TypeStats) = .empty,
+    /// (type, function) -> instances of the type that function created.
+    type_sites: std.AutoHashMapUnmanaged(TypeSite, u64) = .empty,
     samples: u64 = 0,
     alloc_count: u64 = 0,
     alloc_bytes: u64 = 0,
@@ -119,8 +143,9 @@ pub const State = struct {
         self.stack.deinit(a);
         for (self.stacks.keys()) |k| a.free(k);
         self.stacks.deinit(a);
-        for (self.objects.keys()) |k| a.free(k);
-        self.objects.deinit(a);
+        for (self.types.keys()) |k| a.free(k);
+        self.types.deinit(a);
+        self.type_sites.deinit(a);
         self.key_buffer.deinit(a);
     }
 
@@ -176,7 +201,10 @@ pub const State = struct {
                 f.total_samples += 1;
             }
             if (i > 0) self.key_buffer.append(backing, ';') catch return;
+            const at = self.key_buffer.items.len;
             self.key_buffer.appendSlice(backing, f.label) catch return;
+            // `;` separates frames in the collapsed format.
+            std.mem.replaceScalar(u8, self.key_buffer.items[at..], ';', ',');
         }
         if (self.top()) |f| f.self_samples += 1;
         const entry = self.stacks.getOrPut(backing, self.key_buffer.items) catch return;
@@ -334,23 +362,33 @@ fn noteAllocSlow(len: usize) void {
     }
 }
 
-/// Record a new instance of `class_name`.
-pub inline fn noteObject(class_name: []const u8) void {
+/// Record a new instance of `type_name` (a class name), `bytes` in size,
+/// created by the function on top of the stack.
+pub inline fn noteObject(type_name: []const u8, bytes: usize) void {
     if (!@atomicLoad(bool, &enabled, .monotonic)) return;
-    noteObjectSlow(class_name);
+    noteObjectSlow(type_name, bytes);
 }
 
-fn noteObjectSlow(class_name: []const u8) void {
+fn noteObjectSlow(type_name: []const u8, bytes: usize) void {
     const s = active() orelse return;
-    const entry = s.objects.getOrPut(backing, class_name) catch return;
+    const entry = s.types.getOrPut(backing, type_name) catch return;
     if (!entry.found_existing) {
-        entry.key_ptr.* = backing.dupe(u8, class_name) catch {
-            s.objects.swapRemoveAt(entry.index);
+        entry.key_ptr.* = backing.dupe(u8, type_name) catch {
+            // The new entry is the last, so removing it moves no other.
+            s.types.swapRemoveAt(entry.index);
             return;
         };
-        entry.value_ptr.* = 0;
+        entry.value_ptr.* = .{};
     }
-    entry.value_ptr.* += 1;
+    entry.value_ptr.count += 1;
+    entry.value_ptr.bytes += bytes;
+    if (s.stack.items.len == 0) return;
+    const site = s.type_sites.getOrPut(backing, .{
+        .type_index = @intCast(entry.index),
+        .function = s.stack.items[s.stack.items.len - 1].function,
+    }) catch return;
+    if (!site.found_existing) site.value_ptr.* = 0;
+    site.value_ptr.* += 1;
 }
 
 /// An allocator that reports every allocation to `noteAlloc`, for runtimes
@@ -397,15 +435,231 @@ pub const TrackingAllocator = struct {
 };
 
 //------------------------------------------------------------------------------
+// Analysis
+//------------------------------------------------------------------------------
+
+/// A function that takes a large share of the profile's time in its own code.
+pub const Hotspot = struct {
+    label: []const u8,
+    calls: u64,
+    self_ns: u64,
+    total_ns: u64,
+    self_samples: u64,
+    total_samples: u64,
+    /// `self_ns` as a fraction (0..1) of the profile's elapsed time.
+    self_share: f64,
+};
+
+pub const HotspotOptions = struct {
+    /// At most this many hotspots, hottest first.
+    limit: usize = 10,
+    /// The smallest share (0..1) of the elapsed time a function must spend
+    /// in its own code to count as a hotspot.
+    threshold: f64 = 0.05,
+};
+
+/// The functions spending at least `options.threshold` of the profile's time
+/// in their own code, hottest first. Self time is measured exactly (not
+/// sampled), so hotspots are found however short the profile. The caller
+/// frees the slice with `allocator`; labels point into `s`.
+pub fn hotspots(s: *const State, allocator: std.mem.Allocator, options: HotspotOptions) error{OutOfMemory}![]Hotspot {
+    const elapsed = s.elapsedNs();
+    var list: std.ArrayList(Hotspot) = .empty;
+    errdefer list.deinit(allocator);
+    for (s.functions.items) |f| {
+        const share = fraction(f.self_ns, elapsed);
+        if (f.self_ns == 0 or share < options.threshold) continue;
+        try list.append(allocator, .{
+            .label = f.label,
+            .calls = f.calls,
+            .self_ns = f.self_ns,
+            .total_ns = f.total_ns,
+            .self_samples = f.self_samples,
+            .total_samples = f.total_samples,
+            .self_share = share,
+        });
+    }
+    std.mem.sort(Hotspot, list.items, {}, struct {
+        fn lessThan(_: void, a: Hotspot, b: Hotspot) bool {
+            if (a.self_ns != b.self_ns) return a.self_ns > b.self_ns;
+            return std.mem.lessThan(u8, a.label, b.label);
+        }
+    }.lessThan);
+    list.shrinkRetainingCapacity(@min(list.items.len, options.limit));
+    return list.toOwnedSlice(allocator);
+}
+
+/// A collapsed stack and how many samples saw it.
+pub const StackCount = struct {
+    stack: []const u8,
+    count: u64,
+};
+
+fn byCountDesc(_: void, a: StackCount, b: StackCount) bool {
+    if (a.count != b.count) return a.count > b.count;
+    return std.mem.lessThan(u8, a.stack, b.stack);
+}
+
+fn byStack(_: void, a: StackCount, b: StackCount) bool {
+    return std.mem.lessThan(u8, a.stack, b.stack);
+}
+
+/// Every sampled stack, sorted by `lessThan`. Freed with `backing`.
+fn sortedStacks(s: *const State, comptime lessThan: fn (void, StackCount, StackCount) bool) error{OutOfMemory}![]StackCount {
+    const rows = try backing.alloc(StackCount, s.stacks.count());
+    for (s.stacks.keys(), s.stacks.values(), rows) |k, v, *row| row.* = .{ .stack = k, .count = v };
+    std.mem.sort(StackCount, rows, {}, lessThan);
+    return rows;
+}
+
+/// The sampled stacks in the collapsed ("folded") format flame graph tools
+/// read (`flamegraph.pl`, speedscope, inferno): one line per distinct stack,
+/// frames root first and joined with `;`, then a space and the sample count.
+pub fn writeCollapsed(s: *const State, w: *std.Io.Writer) (std.Io.Writer.Error || error{OutOfMemory})!void {
+    const rows = try sortedStacks(s, byStack);
+    defer backing.free(rows);
+    for (rows) |row| try w.print("{s} {d}\n", .{ row.stack, row.count });
+}
+
+/// One type's allocations, with the function that created most of them.
+pub const TypeRow = struct {
+    name: []const u8,
+    count: u64,
+    bytes: u64,
+    /// The label of the function that created the most instances, and how
+    /// many it created; null when none were created inside the profile's
+    /// frames.
+    top_function: ?[]const u8 = null,
+    top_count: u64 = 0,
+};
+
+/// Allocations by type, most instances first. Freed with `backing`.
+fn typeRows(s: *const State) error{OutOfMemory}![]TypeRow {
+    const rows = try backing.alloc(TypeRow, s.types.count());
+    for (s.types.keys(), s.types.values(), rows) |k, v, *row| row.* = .{ .name = k, .count = v.count, .bytes = v.bytes };
+    var it = s.type_sites.iterator();
+    while (it.next()) |entry| {
+        const row = &rows[entry.key_ptr.type_index];
+        const label = s.functions.items[entry.key_ptr.function].label;
+        const count = entry.value_ptr.*;
+        const better = count > row.top_count or
+            (count == row.top_count and row.top_function != null and std.mem.lessThan(u8, label, row.top_function.?));
+        if (better) {
+            row.top_function = label;
+            row.top_count = count;
+        }
+    }
+    std.mem.sort(TypeRow, rows, {}, struct {
+        fn lessThan(_: void, a: TypeRow, b: TypeRow) bool {
+            if (a.count != b.count) return a.count > b.count;
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lessThan);
+    return rows;
+}
+
+/// The call tree the sampled stacks form: what a flame graph draws. Each
+/// node is a frame reached by one path from the root, `value` samples wide.
+pub const FlameGraph = struct {
+    nodes: std.ArrayList(Node) = .empty,
+    /// Samples in all stacks: the root's width.
+    total: u64 = 0,
+    /// The deepest node's depth (the root, `<main>`, is depth 0).
+    max_depth: u32 = 0,
+
+    pub const none = std.math.maxInt(u32);
+
+    pub const Node = struct {
+        label: []const u8,
+        value: u64 = 0,
+        depth: u32,
+        first_child: u32 = none,
+        last_child: u32 = none,
+        next_sibling: u32 = none,
+    };
+
+    /// Build the tree from `s`'s stacks. Labels point into `s`.
+    pub fn build(s: *const State, allocator: std.mem.Allocator) error{OutOfMemory}!FlameGraph {
+        var graph: FlameGraph = .{};
+        errdefer graph.deinit(allocator);
+        // Inserting stacks in sorted order leaves children sorted by label,
+        // as flame graphs are drawn.
+        const rows = try sortedStacks(s, byStack);
+        defer backing.free(rows);
+        // A virtual root above every stack's first frame.
+        try graph.nodes.append(allocator, .{ .label = "", .depth = 0 });
+        for (rows) |row| {
+            graph.total += row.count;
+            graph.nodes.items[0].value += row.count;
+            var parent: u32 = 0;
+            var depth: u32 = 0;
+            var frames = std.mem.splitScalar(u8, row.stack, ';');
+            while (frames.next()) |label| : (depth += 1) {
+                parent = try graph.child(allocator, parent, label, depth);
+                graph.nodes.items[parent].value += row.count;
+            }
+            graph.max_depth = @max(graph.max_depth, depth -| 1);
+        }
+        return graph;
+    }
+
+    pub fn deinit(self: *FlameGraph, allocator: std.mem.Allocator) void {
+        self.nodes.deinit(allocator);
+    }
+
+    /// `parent`'s child labelled `label`, added if missing.
+    fn child(self: *FlameGraph, allocator: std.mem.Allocator, parent: u32, label: []const u8, depth: u32) error{OutOfMemory}!u32 {
+        // Stacks arrive sorted, so a matching child is the last one added.
+        const last = self.nodes.items[parent].last_child;
+        if (last != none and std.mem.eql(u8, self.nodes.items[last].label, label)) return last;
+        const index: u32 = @intCast(self.nodes.items.len);
+        try self.nodes.append(allocator, .{ .label = label, .depth = depth });
+        const p = &self.nodes.items[parent];
+        if (last == none) p.first_child = index else self.nodes.items[last].next_sibling = index;
+        p.last_child = index;
+        return index;
+    }
+
+    /// The real roots (children of the virtual root).
+    pub fn roots(self: *const FlameGraph) u32 {
+        return self.nodes.items[0].first_child;
+    }
+};
+
+//------------------------------------------------------------------------------
 // Report
 //------------------------------------------------------------------------------
 
-pub const ReportOptions = struct {
-    /// Rows per table.
-    limit: usize = 20,
+pub const Format = enum {
+    /// The plain-text report (`writeTextReport`).
+    text,
+    /// A self-contained HTML page with an SVG flame graph (`writeHtmlReport`).
+    html,
+    /// Collapsed stacks, for external flame graph tools (`writeCollapsed`).
+    collapsed,
+
+    /// The format a report saved to `path` should have, by its extension:
+    /// `.html`/`.htm`, `.folded`/`.collapsed`/`.stacks`, else text.
+    pub fn fromPath(path: []const u8) Format {
+        const ext = std.fs.path.extension(path);
+        const eq = std.ascii.eqlIgnoreCase;
+        if (eq(ext, ".html") or eq(ext, ".htm")) return .html;
+        if (eq(ext, ".folded") or eq(ext, ".collapsed") or eq(ext, ".stacks")) return .collapsed;
+        return .text;
+    }
 };
 
-/// `functions` indices, sorted by `lessThan`.
+pub const ReportOptions = struct {
+    format: Format = .text,
+    /// Rows per table.
+    limit: usize = 20,
+    /// See `HotspotOptions.threshold`.
+    hotspot_threshold: f64 = 0.05,
+};
+
+pub const ReportError = std.Io.Writer.Error || error{OutOfMemory};
+
+/// `functions` copied and sorted by `lessThan`. Freed with `backing`.
 fn sortedFunctions(s: *const State, comptime lessThan: fn (void, FunctionStats, FunctionStats) bool) error{OutOfMemory}![]FunctionStats {
     const list = try backing.dupe(FunctionStats, s.functions.items);
     std.mem.sort(FunctionStats, list, {}, lessThan);
@@ -426,9 +680,13 @@ fn ms(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
 }
 
-fn percent(part: u64, whole: u64) f64 {
+fn fraction(part: u64, whole: u64) f64 {
     if (whole == 0) return 0;
-    return 100.0 * @as(f64, @floatFromInt(part)) / @as(f64, @floatFromInt(whole));
+    return @as(f64, @floatFromInt(part)) / @as(f64, @floatFromInt(whole));
+}
+
+fn percent(part: u64, whole: u64) f64 {
+    return 100.0 * fraction(part, whole);
 }
 
 fn writeBytes(w: *std.Io.Writer, bytes: u64) std.Io.Writer.Error!void {
@@ -438,13 +696,22 @@ fn writeBytes(w: *std.Io.Writer, bytes: u64) std.Io.Writer.Error!void {
     return w.print("{d:.1} MiB", .{b / (1024 * 1024)});
 }
 
+const no_data = "No profile data: call Profile.start first.\n";
+
+/// The report on the current (or last) profile, in `options.format`.
+pub fn writeReport(w: *std.Io.Writer, options: ReportOptions) ReportError!void {
+    switch (options.format) {
+        .text => return writeTextReport(w, options),
+        .html => return writeHtmlReport(w, options),
+        .collapsed => if (state) |s| return writeCollapsed(s, w),
+    }
+}
+
 /// The human-readable report: the hottest functions by self time, the
-/// biggest allocators, and the object allocation histogram.
-pub fn writeReport(w: *std.Io.Writer, options: ReportOptions) (std.Io.Writer.Error || error{OutOfMemory})!void {
-    const s = state orelse {
-        try w.writeAll("No profile data: call Profile.start first.\n");
-        return;
-    };
+/// hotspots and hottest stacks, the biggest allocators, and allocations by
+/// type.
+pub fn writeTextReport(w: *std.Io.Writer, options: ReportOptions) ReportError!void {
+    const s = state orelse return w.writeAll(no_data);
     const elapsed = s.elapsedNs();
     try w.print("Fola profile: {d:.2} ms, {d} samples ({d:.3} ms interval){s}\n", .{
         ms(elapsed), s.samples, ms(s.interval_ns), if (s.running) " [still running]" else "",
@@ -462,25 +729,23 @@ pub fn writeReport(w: *std.Io.Writer, options: ReportOptions) (std.Io.Writer.Err
     }
     if (cpu.len > options.limit) try w.print("  ... {d} more\n", .{cpu.len - options.limit});
 
+    const hot = try hotspots(s, backing, .{ .limit = options.limit, .threshold = options.hotspot_threshold });
+    defer backing.free(hot);
+    try w.print("\nHotspots (>= {d:.1}% of the time in their own code)\n", .{100 * options.hotspot_threshold});
+    if (hot.len == 0) try w.writeAll("  (none)\n");
+    for (hot, 1..) |h, rank| {
+        try w.print("  {d:>2}. {s}: {d:.1}% self ({d:.3} ms in {d} calls)", .{ rank, h.label, 100 * h.self_share, ms(h.self_ns), h.calls });
+        if (s.samples > 0) try w.print(", on top in {d:.1}% of samples", .{percent(h.self_samples, s.samples)});
+        try w.writeAll("\n");
+    }
+
     if (s.samples > 0) {
-        // Hotspots: where samples landed, most first.
-        try w.writeAll("\nHotspots (by samples on top of the stack)\n");
-        var shown: usize = 0;
-        const by_samples = try backing.dupe(FunctionStats, s.functions.items);
-        defer backing.free(by_samples);
-        std.mem.sort(FunctionStats, by_samples, {}, struct {
-            fn lessThan(_: void, a: FunctionStats, b: FunctionStats) bool {
-                if (a.self_samples != b.self_samples) return a.self_samples > b.self_samples;
-                return std.mem.lessThan(u8, a.label, b.label);
-            }
-        }.lessThan);
-        for (by_samples) |f| {
-            if (f.self_samples == 0 or shown == options.limit) break;
-            shown += 1;
-            try w.print("  {d:>6.1}% {d:>8}  {s} ({d:.1}% on stack)\n", .{
-                percent(f.self_samples, s.samples), f.self_samples, f.label, percent(f.total_samples, s.samples),
-            });
-        }
+        const stacks = try sortedStacks(s, byCountDesc);
+        defer backing.free(stacks);
+        const shown = @min(stacks.len, options.limit, 5);
+        try w.writeAll("\nHottest stacks (by samples)\n");
+        for (stacks[0..shown]) |row| try w.print("  {d:>6.1}% {d:>8}  {s}\n", .{ percent(row.count, s.samples), row.count, row.stack });
+        if (stacks.len > shown) try w.print("  ... {d} more (Profile.flamegraph has them all)\n", .{stacks.len - shown});
     }
 
     // Memory.
@@ -500,23 +765,262 @@ pub fn writeReport(w: *std.Io.Writer, options: ReportOptions) (std.Io.Writer.Err
         }
     }
 
-    try w.writeAll("\nObjects allocated (by class)\n");
-    if (s.objects.count() == 0) {
+    try w.writeAll("\nObjects allocated (by type)\n");
+    if (s.types.count() == 0) {
         try w.writeAll("  (none)\n");
     } else {
-        const Row = struct { name: []const u8, count: u64 };
-        const rows = try backing.alloc(Row, s.objects.count());
+        const rows = try typeRows(s);
         defer backing.free(rows);
-        for (s.objects.keys(), s.objects.values(), 0..) |k, v, i| rows[i] = .{ .name = k, .count = v };
-        std.mem.sort(Row, rows, {}, struct {
-            fn lessThan(_: void, a: Row, b: Row) bool {
-                if (a.count != b.count) return a.count > b.count;
-                return std.mem.lessThan(u8, a.name, b.name);
-            }
-        }.lessThan);
-        for (rows[0..@min(rows.len, options.limit)]) |row| try w.print("  {d:>9}  {s}\n", .{ row.count, row.name });
+        try w.print("  {s:>9} {s:>12}  {s}\n", .{ "count", "bytes", "type (created most by)" });
+        for (rows[0..@min(rows.len, options.limit)]) |row| {
+            try w.print("  {d:>9} {d:>12}  {s}", .{ row.count, row.bytes, row.name });
+            if (row.top_function) |f| try w.print(" ({s}: {d})", .{ f, row.top_count });
+            try w.writeAll("\n");
+        }
         if (rows.len > options.limit) try w.print("  ... {d} more\n", .{rows.len - options.limit});
     }
+}
+
+/// `text` with HTML's special characters escaped.
+fn writeEscaped(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    var done: usize = 0;
+    for (text, 0..) |c, i| {
+        const entity: []const u8 = switch (c) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#39;",
+            else => continue,
+        };
+        try w.writeAll(text[done..i]);
+        try w.writeAll(entity);
+        done = i + 1;
+    }
+    try w.writeAll(text[done..]);
+}
+
+const html_head =
+    \\<!doctype html>
+    \\<html lang="en">
+    \\<head>
+    \\<meta charset="utf-8">
+    \\<meta name="viewport" content="width=device-width, initial-scale=1">
+    \\<title>Fola profile</title>
+    \\<style>
+    \\:root { --bg: #fbfaf8; --fg: #1f1d1a; --muted: #6b665e; --line: #e4e0d8; --card: #ffffff; --bar: #d9622b; color-scheme: light dark; }
+    \\@media (prefers-color-scheme: dark) { :root { --bg: #161513; --fg: #ece9e3; --muted: #a39d93; --line: #34312c; --card: #1f1d1a; --bar: #f08a4b; } }
+    \\* { box-sizing: border-box; }
+    \\body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+    \\main { max-width: 1240px; margin: 0 auto; padding: 24px 16px 48px; }
+    \\h1 { font-size: 22px; margin: 0 0 4px; }
+    \\h2 { font-size: 16px; margin: 32px 0 8px; }
+    \\p.note, .muted { color: var(--muted); }
+    \\.summary { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 8px 0 0; color: var(--muted); }
+    \\.summary b { color: var(--fg); font-variant-numeric: tabular-nums; }
+    \\.scroll { overflow-x: auto; }
+    \\table { border-collapse: collapse; width: 100%; background: var(--card); }
+    \\th, td { padding: 4px 10px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    \\th { font-weight: 600; color: var(--muted); }
+    \\td.name, th.name { text-align: left; white-space: normal; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; word-break: break-all; }
+    \\th.name { font-family: inherit; font-size: 14px; }
+    \\.share { position: relative; min-width: 90px; }
+    \\.share span { position: absolute; left: 0; top: 4px; bottom: 4px; background: var(--bar); opacity: .25; border-radius: 2px; }
+    \\ol.hot { padding-left: 24px; }
+    \\ol.hot code, td code { font-size: 13px; }
+    \\svg.flame { width: 100%; height: auto; display: block; background: var(--card); border: 1px solid var(--line); }
+    \\svg.flame text { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #1f1d1a; pointer-events: none; }
+    \\svg.flame g:hover rect { stroke: var(--fg); stroke-width: 1; }
+    \\</style>
+    \\</head>
+    \\<body>
+    \\<main>
+    \\
+;
+
+/// A share of the total as a cell with a proportional bar behind it.
+fn writeShareCell(w: *std.Io.Writer, part: u64, whole: u64) std.Io.Writer.Error!void {
+    const p = percent(part, whole);
+    try w.print("<td class=\"share\"><span style=\"width:{d:.1}%\"></span>{d:.1}%</td>", .{ @min(p, 100), p });
+}
+
+/// The report as a self-contained HTML page: a summary, the hotspots, an SVG
+/// flame graph of the samples, and the CPU, allocation and type tables.
+pub fn writeHtmlReport(w: *std.Io.Writer, options: ReportOptions) ReportError!void {
+    try w.writeAll(html_head);
+    const s = state orelse {
+        try w.writeAll("<h1>Fola profile</h1>\n<p class=\"note\">No profile data: call <code>Profile.start</code> first.</p>\n</main>\n</body>\n</html>\n");
+        return;
+    };
+    const elapsed = s.elapsedNs();
+    try w.writeAll("<h1>Fola profile</h1>\n<div class=\"summary\">");
+    try w.print("<span><b>{d:.2} ms</b> elapsed</span>", .{ms(elapsed)});
+    try w.print("<span><b>{d}</b> samples every {d:.3} ms</span>", .{ s.samples, ms(s.interval_ns) });
+    try w.print("<span><b>{d}</b> functions</span>", .{s.functions.items.len});
+    try w.print("<span><b>{d}</b> allocations (", .{s.alloc_count});
+    try writeBytes(w, s.alloc_bytes);
+    try w.writeAll(")</span>");
+    if (s.running) try w.writeAll("<span><b>still running</b></span>");
+    try w.writeAll("</div>\n");
+
+    // Hotspots.
+    const hot = try hotspots(s, backing, .{ .limit = options.limit, .threshold = options.hotspot_threshold });
+    defer backing.free(hot);
+    try w.print("<h2>Hotspots</h2>\n<p class=\"note\">Functions spending at least {d:.1}% of the time in their own code.</p>\n", .{100 * options.hotspot_threshold});
+    if (hot.len == 0) {
+        try w.writeAll("<p class=\"muted\">None.</p>\n");
+    } else {
+        try w.writeAll("<ol class=\"hot\">\n");
+        for (hot) |h| {
+            try w.writeAll("<li><code>");
+            try writeEscaped(w, h.label);
+            try w.print("</code>: <b>{d:.1}%</b> self, {d:.3} ms in {d} calls", .{ 100 * h.self_share, ms(h.self_ns), h.calls });
+            if (s.samples > 0) try w.print(", on top in {d:.1}% of samples", .{percent(h.self_samples, s.samples)});
+            try w.writeAll("</li>\n");
+        }
+        try w.writeAll("</ol>\n");
+    }
+
+    // Flame graph.
+    try w.writeAll("<h2>Flame graph</h2>\n");
+    try writeFlameGraphSvg(s, w);
+
+    // CPU.
+    const cpu = try sortedFunctions(s, bySelfTime);
+    defer backing.free(cpu);
+    try w.writeAll("<h2>CPU (by self time)</h2>\n<div class=\"scroll\"><table>\n<tr><th>% self</th><th>self ms</th><th>total ms</th><th>calls</th><th>samples</th><th class=\"name\">function</th></tr>\n");
+    for (cpu[0..@min(cpu.len, options.limit)]) |f| {
+        try w.writeAll("<tr>");
+        try writeShareCell(w, f.self_ns, elapsed);
+        try w.print("<td>{d:.3}</td><td>{d:.3}</td><td>{d}</td><td>{d}</td><td class=\"name\">", .{ ms(f.self_ns), ms(f.total_ns), f.calls, f.self_samples });
+        try writeEscaped(w, f.label);
+        try w.writeAll("</td></tr>\n");
+    }
+    try w.writeAll("</table></div>\n");
+    if (cpu.len > options.limit) try w.print("<p class=\"muted\">... {d} more</p>\n", .{cpu.len - options.limit});
+
+    // Memory by function.
+    try w.writeAll("<h2>Allocations (by function)</h2>\n");
+    if (s.alloc_count == 0) {
+        try w.writeAll("<p class=\"muted\">None.</p>\n");
+    } else {
+        const mem = try sortedFunctions(s, byAllocBytes);
+        defer backing.free(mem);
+        try w.writeAll("<div class=\"scroll\"><table>\n<tr><th>% bytes</th><th>bytes</th><th>allocations</th><th class=\"name\">function</th></tr>\n");
+        var shown: usize = 0;
+        for (mem) |f| {
+            if (f.alloc_count == 0 or shown == options.limit) break;
+            shown += 1;
+            try w.writeAll("<tr>");
+            try writeShareCell(w, f.alloc_bytes, s.alloc_bytes);
+            try w.print("<td>{d}</td><td>{d}</td><td class=\"name\">", .{ f.alloc_bytes, f.alloc_count });
+            try writeEscaped(w, f.label);
+            try w.writeAll("</td></tr>\n");
+        }
+        try w.writeAll("</table></div>\n");
+    }
+
+    // Memory by type.
+    try w.writeAll("<h2>Objects allocated (by type)</h2>\n");
+    if (s.types.count() == 0) {
+        try w.writeAll("<p class=\"muted\">None.</p>\n");
+    } else {
+        const rows = try typeRows(s);
+        defer backing.free(rows);
+        var total: u64 = 0;
+        for (rows) |row| total += row.count;
+        try w.writeAll("<div class=\"scroll\"><table>\n<tr><th>% objects</th><th>count</th><th>bytes</th><th class=\"name\">type</th><th class=\"name\">created most by</th></tr>\n");
+        for (rows[0..@min(rows.len, options.limit)]) |row| {
+            try w.writeAll("<tr>");
+            try writeShareCell(w, row.count, total);
+            try w.print("<td>{d}</td><td>{d}</td><td class=\"name\">", .{ row.count, row.bytes });
+            try writeEscaped(w, row.name);
+            try w.writeAll("</td><td class=\"name\">");
+            if (row.top_function) |f| {
+                try writeEscaped(w, f);
+                try w.print(" ({d})", .{row.top_count});
+            }
+            try w.writeAll("</td></tr>\n");
+        }
+        try w.writeAll("</table></div>\n");
+        if (rows.len > options.limit) try w.print("<p class=\"muted\">... {d} more</p>\n", .{rows.len - options.limit});
+    }
+    try w.writeAll("<p class=\"note\">Generated by Fola's built-in profiler (<code>require 'profile'</code>).</p>\n</main>\n</body>\n</html>\n");
+}
+
+const flame_width: f64 = 1200;
+const flame_row: u32 = 17;
+
+/// A warm, stable color for a frame: the same label always gets the same.
+fn flameColor(label: []const u8) struct { h: u32, s: u32, l: u32 } {
+    if (std.mem.eql(u8, label, root_label)) return .{ .h = 30, .s = 10, .l = 70 };
+    const hash = std.hash.Wyhash.hash(0, label);
+    return .{ .h = @intCast(hash % 50), .s = @intCast(65 + (hash >> 8) % 25), .l = @intCast(58 + (hash >> 16) % 12) };
+}
+
+/// The sampled stacks drawn as an SVG flame graph: the root at the bottom,
+/// callees stacked above their callers, each frame as wide as its share of
+/// the samples. Hovering a frame shows its full name and share.
+pub fn writeFlameGraphSvg(s: *const State, w: *std.Io.Writer) ReportError!void {
+    if (s.samples == 0) {
+        try w.writeAll("<p class=\"muted\">No samples were taken: the profile was shorter than the sampling interval. Profile with a smaller <code>interval:</code>.</p>\n");
+        return;
+    }
+    var graph = try FlameGraph.build(s, backing);
+    defer graph.deinit(backing);
+    const rows = graph.max_depth + 1;
+    const height = rows * flame_row;
+    try w.print("<svg class=\"flame\" viewBox=\"0 0 {d} {d}\" role=\"img\" aria-label=\"Flame graph\">\n", .{ flame_width, height });
+
+    // Depth-first, with an explicit stack: recursion can be deep.
+    const Item = struct { node: u32, x: f64 };
+    var pending: std.ArrayList(Item) = .empty;
+    defer pending.deinit(backing);
+    var x: f64 = 0;
+    var root = graph.roots();
+    const scale = flame_width / @as(f64, @floatFromInt(graph.total));
+    while (root != FlameGraph.none) : (root = graph.nodes.items[root].next_sibling) {
+        try pending.append(backing, .{ .node = root, .x = x });
+        x += @as(f64, @floatFromInt(graph.nodes.items[root].value)) * scale;
+    }
+    while (pending.pop()) |item| {
+        const node = graph.nodes.items[item.node];
+        const width = @as(f64, @floatFromInt(node.value)) * scale;
+        // Frames narrower than this are invisible (and so are their callees,
+        // which are narrower still).
+        if (width < 0.3) continue;
+        const y = (graph.max_depth - node.depth) * flame_row;
+        const color = flameColor(node.label);
+        try w.writeAll("<g><title>");
+        try writeEscaped(w, node.label);
+        try w.print(" ({d} samples, {d:.2}%)</title>", .{ node.value, percent(node.value, graph.total) });
+        try w.print("<rect x=\"{d:.2}\" y=\"{d}\" width=\"{d:.2}\" height=\"{d}\" rx=\"2\" fill=\"hsl({d},{d}%,{d}%)\"/>", .{
+            item.x, y, @max(width - 0.5, 0.1), flame_row - 1, color.h, color.s, color.l,
+        });
+        // Label the frame with as much of its name as fits.
+        const fits: usize = @intFromFloat(@max((width - 6) / 6.7, 0));
+        if (fits >= 3) {
+            try w.print("<text x=\"{d:.2}\" y=\"{d}\">", .{ item.x + 3, y + flame_row - 5 });
+            if (node.label.len <= fits) {
+                try writeEscaped(w, node.label);
+            } else {
+                var cut = fits - 2;
+                // Don't split a UTF-8 sequence.
+                while (cut > 0 and node.label[cut] & 0xC0 == 0x80) cut -= 1;
+                try writeEscaped(w, node.label[0..cut]);
+                try w.writeAll("..");
+            }
+            try w.writeAll("</text>");
+        }
+        try w.writeAll("</g>\n");
+        var cx = item.x;
+        var c = node.first_child;
+        while (c != FlameGraph.none) : (c = graph.nodes.items[c].next_sibling) {
+            try pending.append(backing, .{ .node = c, .x = cx });
+            cx += @as(f64, @floatFromInt(graph.nodes.items[c].value)) * scale;
+        }
+    }
+    try w.writeAll("</svg>\n<p class=\"note\">Each box is a function; its width is its share of the samples, and the functions it called sit on top of it. Hover a box for its full name.</p>\n");
 }
 
 //------------------------------------------------------------------------------
@@ -542,13 +1046,26 @@ fn restoreAllocator() void {
     backing = default_backing;
 }
 
+/// Take a sample now, with whatever is on the stack.
+fn forceSample() void {
+    state.?.sample();
+}
+
+/// Pretend `ns` passed in the frame on top of the stack, so tests needn't
+/// depend on the clock.
+fn spend(ns: u64) void {
+    const s = state.?;
+    for (s.stack.items) |*frame| frame.start_ns -|= ns;
+    s.start_ns -|= ns;
+}
+
 test "profiler: hooks do nothing until started" {
     useTestingAllocator();
     defer restoreAllocator();
     try testing.expect(enter(1, TestLabel{ .text = "a" }) == null);
     tick();
     noteAlloc(16);
-    noteObject("Point");
+    noteObject("Point", 32);
     try testing.expect(results() == null);
     try testing.expect(!stop());
 }
@@ -615,26 +1132,41 @@ test "profiler: samples record collapsed stacks" {
     try testing.expectEqual(@as(u64, 0), s.functions.items[1].self_samples);
 }
 
-test "profiler: attributes allocations and counts objects" {
+test "profiler: attributes allocations and tracks objects by type" {
     useTestingAllocator();
     defer restoreAllocator();
     try start(.{});
     noteAlloc(8);
+    noteObject("Array", 24);
     const a = enter(1, TestLabel{ .text = "Point.build" });
     noteAlloc(32);
     noteAlloc(32);
-    noteObject("Point");
-    noteObject("Point");
-    noteObject("Array");
+    noteObject("Point", 100);
+    noteObject("Point", 100);
+    noteObject("Array", 24);
     exit(a);
     _ = stop();
     noteAlloc(1000); // after stop: ignored
+    noteObject("Point", 100);
     const s = results().?;
     try testing.expectEqual(@as(u64, 3), s.alloc_count);
     try testing.expectEqual(@as(u64, 72), s.alloc_bytes);
     try testing.expectEqual(@as(u64, 64), s.functions.items[1].alloc_bytes);
-    try testing.expectEqual(@as(u64, 2), s.objects.get("Point").?);
-    try testing.expectEqual(@as(u64, 1), s.objects.get("Array").?);
+    try testing.expectEqual(TypeStats{ .count = 2, .bytes = 200 }, s.types.get("Point").?);
+    try testing.expectEqual(TypeStats{ .count = 2, .bytes = 48 }, s.types.get("Array").?);
+
+    const rows = try typeRows(s);
+    defer backing.free(rows);
+    try testing.expectEqual(@as(usize, 2), rows.len);
+    // Ties in count are broken by name.
+    try testing.expectEqualStrings("Array", rows[0].name);
+    // One Array each from <main> and Point.build: the tie goes to the
+    // label sorting first.
+    try testing.expectEqualStrings("<main>", rows[0].top_function.?);
+    try testing.expectEqual(@as(u64, 1), rows[0].top_count);
+    try testing.expectEqualStrings("Point", rows[1].name);
+    try testing.expectEqualStrings("Point.build", rows[1].top_function.?);
+    try testing.expectEqual(@as(u64, 2), rows[1].top_count);
 }
 
 test "profiler: stop closes open frames and ignores their late exits" {
@@ -667,18 +1199,131 @@ test "profiler: TrackingAllocator reports allocations" {
     try testing.expectEqual(@as(u64, 100), results().?.alloc_bytes);
 }
 
-test "profiler: report lists hottest functions, allocations and objects" {
+test "profiler: hotspots are the functions over the threshold, hottest first" {
+    useTestingAllocator();
+    defer restoreAllocator();
+    try start(.{});
+    const hot = enter(1, TestLabel{ .text = "Object#hot" });
+    spend(80 * std.time.ns_per_ms);
+    exit(hot);
+    const warm = enter(2, TestLabel{ .text = "Object#warm" });
+    spend(15 * std.time.ns_per_ms);
+    exit(warm);
+    const cold = enter(3, TestLabel{ .text = "Object#cold" });
+    exit(cold);
+    _ = stop();
+    const s = results().?;
+
+    const found = try hotspots(s, testing.allocator, .{});
+    defer testing.allocator.free(found);
+    try testing.expectEqual(@as(usize, 2), found.len);
+    try testing.expectEqualStrings("Object#hot", found[0].label);
+    try testing.expectEqualStrings("Object#warm", found[1].label);
+    try testing.expect(found[0].self_share > 0.75 and found[0].self_share <= 1);
+    try testing.expect(found[1].self_share > 0.10);
+    try testing.expectEqual(@as(u64, 1), found[0].calls);
+
+    const top = try hotspots(s, testing.allocator, .{ .limit = 1 });
+    defer testing.allocator.free(top);
+    try testing.expectEqual(@as(usize, 1), top.len);
+    const strict = try hotspots(s, testing.allocator, .{ .threshold = 0.9 });
+    defer testing.allocator.free(strict);
+    try testing.expectEqual(@as(usize, 0), strict.len);
+}
+
+test "profiler: collapsed stacks are sorted and escape separators" {
+    useTestingAllocator();
+    defer restoreAllocator();
+    try start(.{});
+    const b = enter(2, TestLabel{ .text = "Object#b" });
+    forceSample();
+    forceSample();
+    exit(b);
+    const a = enter(1, TestLabel{ .text = "Object#a" });
+    const odd = enter(3, TestLabel{ .text = "block (x;y.fola:1)" });
+    forceSample();
+    exit(odd);
+    exit(a);
+    forceSample();
+    _ = stop();
+
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeCollapsed(results().?, &w);
+    try testing.expectEqualStrings(
+        \\<main> 1
+        \\<main>;Object#a;block (x,y.fola:1) 1
+        \\<main>;Object#b 2
+        \\
+    , w.buffered());
+
+    w = .fixed(&buf);
+    try writeReport(&w, .{ .format = .collapsed });
+    try testing.expect(std.mem.startsWith(u8, w.buffered(), "<main> 1\n"));
+}
+
+test "profiler: flame graph tree merges common prefixes" {
+    useTestingAllocator();
+    defer restoreAllocator();
+    try start(.{});
+    const a = enter(1, TestLabel{ .text = "A" });
+    const b = enter(2, TestLabel{ .text = "B" });
+    forceSample();
+    forceSample();
+    exit(b);
+    const c = enter(3, TestLabel{ .text = "C" });
+    forceSample();
+    exit(c);
+    exit(a);
+    forceSample();
+    _ = stop();
+
+    var graph = try FlameGraph.build(results().?, testing.allocator);
+    defer graph.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 4), graph.total);
+    try testing.expectEqual(@as(u32, 2), graph.max_depth);
+    // <main> (4) -> A (3) -> B (2), C (1)
+    const main = graph.nodes.items[graph.roots()];
+    try testing.expectEqualStrings(root_label, main.label);
+    try testing.expectEqual(@as(u64, 4), main.value);
+    try testing.expectEqual(FlameGraph.none, main.next_sibling);
+    const node_a = graph.nodes.items[main.first_child];
+    try testing.expectEqualStrings("A", node_a.label);
+    try testing.expectEqual(@as(u64, 3), node_a.value);
+    try testing.expectEqual(FlameGraph.none, node_a.next_sibling);
+    const node_b = graph.nodes.items[node_a.first_child];
+    try testing.expectEqualStrings("B", node_b.label);
+    try testing.expectEqual(@as(u64, 2), node_b.value);
+    try testing.expectEqual(@as(u32, 2), node_b.depth);
+    const node_c = graph.nodes.items[node_b.next_sibling];
+    try testing.expectEqualStrings("C", node_c.label);
+    try testing.expectEqual(@as(u64, 1), node_c.value);
+    try testing.expectEqual(FlameGraph.none, node_c.next_sibling);
+}
+
+test "profiler: report formats follow the file extension" {
+    try testing.expectEqual(Format.html, Format.fromPath("out/profile.html"));
+    try testing.expectEqual(Format.html, Format.fromPath("p.HTM"));
+    try testing.expectEqual(Format.collapsed, Format.fromPath("p.folded"));
+    try testing.expectEqual(Format.collapsed, Format.fromPath("p.collapsed"));
+    try testing.expectEqual(Format.text, Format.fromPath("p.txt"));
+    try testing.expectEqual(Format.text, Format.fromPath("profile"));
+}
+
+test "profiler: text report lists hottest functions, hotspots, allocations and types" {
     useTestingAllocator();
     defer restoreAllocator();
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writeReport(&w, .{});
-    try testing.expectEqualStrings("No profile data: call Profile.start first.\n", w.buffered());
+    try testing.expectEqualStrings(no_data, w.buffered());
 
     try start(.{});
     const a = enter(1, TestLabel{ .text = "Object#busy" });
+    spend(10 * std.time.ns_per_ms);
     noteAlloc(40);
-    noteObject("Point");
+    noteObject("Point", 56);
+    forceSample();
     exit(a);
     _ = stop();
     w = .fixed(&buf);
@@ -686,7 +1331,51 @@ test "profiler: report lists hottest functions, allocations and objects" {
     const text = w.buffered();
     try testing.expect(std.mem.startsWith(u8, text, "Fola profile: "));
     try testing.expect(std.mem.indexOf(u8, text, "CPU (by self time)") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "Object#busy") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "Hotspots (>= 5.0% of the time in their own code)\n   1. Object#busy: ") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "on top in 100.0% of samples") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "Hottest stacks (by samples)\n   100.0%        1  <main>;Object#busy\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "Allocations: 1 (40 B)") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "        1  Point") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "        1           56  Point (Object#busy: 1)\n") != null);
+}
+
+test "profiler: HTML report is a page with hotspots, a flame graph and tables" {
+    useTestingAllocator();
+    defer restoreAllocator();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeReport(&out.writer, .{ .format = .html });
+    try testing.expect(std.mem.indexOf(u8, out.written(), "No profile data") != null);
+
+    try start(.{});
+    const a = enter(1, TestLabel{ .text = "Box<T>#run" });
+    spend(10 * std.time.ns_per_ms);
+    noteAlloc(40);
+    noteObject("Point", 56);
+    forceSample();
+    exit(a);
+    _ = stop();
+    out.clearRetainingCapacity();
+    try writeReport(&out.writer, .{ .format = .html });
+    const html = out.written();
+    try testing.expect(std.mem.startsWith(u8, html, "<!doctype html>"));
+    try testing.expect(std.mem.endsWith(u8, html, "</html>\n"));
+    try testing.expect(std.mem.indexOf(u8, html, "<h2>Hotspots</h2>") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "<li><code>Box&lt;T&gt;#run</code>: <b>") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "<svg class=\"flame\"") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "<title>Box&lt;T&gt;#run (1 samples, 100.00%)</title>") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "<h2>Objects allocated (by type)</h2>") != null);
+    // Labels are always escaped.
+    try testing.expect(std.mem.indexOf(u8, html, "Box<T>") == null);
+}
+
+test "profiler: HTML flame graph explains a profile without samples" {
+    useTestingAllocator();
+    defer restoreAllocator();
+    try start(.{});
+    _ = stop();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeReport(&out.writer, .{ .format = .html });
+    try testing.expect(std.mem.indexOf(u8, out.written(), "No samples were taken") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "<svg") == null);
 }

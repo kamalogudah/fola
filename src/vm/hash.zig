@@ -54,7 +54,7 @@ fn tagByte(key: Value) ?u8 {
 pub fn create(allocator: std.mem.Allocator) Error!*Table {
     const table = allocator.create(Table) catch return error.OutOfMemory;
     table.* = .{};
-    profiler.noteObject("Hash");
+    profiler.noteObject("Hash", @sizeOf(Table));
     return table;
 }
 

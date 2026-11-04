@@ -383,7 +383,7 @@ pub const Environment = struct {
     /// `deinit()` unless a collection has already.
     pub fn registerObject(self: *Environment, obj: *value.Object) error{OutOfMemory}!void {
         const root_scope = self.root();
-        profiler.noteObject(obj.class.name);
+        profiler.noteObject(obj.class.name, @sizeOf(value.Object));
         try root_scope.objects.append(root_scope.objects_allocator orelse root_scope.allocator, obj);
     }
 
