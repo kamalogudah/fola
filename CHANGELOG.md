@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Fola::Web` routing and middleware. `Fola::Web::Router.new { ... }` takes
+  a routing DSL: `get`/`post`/`put`/`patch`/`delete`/`head`/`options` and
+  `route(verbs, path)`, with `:name` parameters (also within a segment,
+  `/:name.:ext`) and `*`/`*name` splats. Captures are passed to the block
+  and merged into `params`. Route blocks run in a `Fola::Web::Context`
+  (`params`, `request`, `response`, `status`, `headers`, `content_type`,
+  `body`, `halt`, `redirect`) and may return a String, Integer,
+  `[status, body]`, a `Response`, or a triple. A GET route answers HEAD;
+  unmatched verbs get a 405 with `allow`; unmatched paths get `not_found`
+  or a 404. `Router#use` builds a middleware chain as `Builder#use` does.
+  `Fola::Web::Static` (`root:`, `urls:`, `index:`, `cache_control:`) serves
+  files and refuses path traversal. After `require 'fola/web'`, a
+  top-level `get "/" do ... end` defines routes on `Fola::Web.app`.
 - Profiling analysis and reports. `fola run --profile[=PATH]` profiles a
   whole program and writes a text report to stderr, or to `PATH` as an HTML
   page with an SVG flame graph (`.html`) or as collapsed stacks for

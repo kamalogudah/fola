@@ -14,8 +14,13 @@
 //! errors. A bare LF ends a line, as RFC 9112 allows. Each error maps to
 //! the status a server should answer it with (`errorStatus`).
 //!
+//! It also holds the routing side: matching route patterns like
+//! `/users/:id` and `/files/*path` against request paths, and resolving
+//! request paths to files for static serving without leaving the root.
+//!
 //! Everything here is pure and unit-tested below; `eval.zig` builds the
-//! `Fola::Web::Request`, `Response`, and `Builder` objects on top of it.
+//! `Fola::Web::Request`, `Response`, `Builder`, `Router`, and `Static`
+//! objects on top of it.
 
 const std = @import("std");
 
@@ -708,6 +713,177 @@ pub fn writeResponse(w: *std.Io.Writer, status: u16, headers: []const Header, bo
 }
 
 //------------------------------------------------------------------------------
+// Routes
+//------------------------------------------------------------------------------
+//
+// A route pattern is a path whose segments are literal text, `:name`
+// parameters (which may share a segment with literal text, as in
+// `/files/:name.:ext`, but not sit back to back), or, as the whole last
+// segment, a splat: `*name`, or a bare `*` captured as `splat`, which
+// takes the rest of the path, slashes and all.
+
+pub const RouteError = error{InvalidRoute};
+
+/// What a route pattern captured from a path: `value` is still
+/// percent-encoded, as the path was.
+pub const Capture = struct { name: []const u8, value: []const u8, splat: bool };
+
+fn isParamChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_';
+}
+
+fn paramEnd(segment: []const u8, start: usize) usize {
+    var i = start;
+    while (i < segment.len and isParamChar(segment[i])) i += 1;
+    return i;
+}
+
+/// Check that `pattern` is a route pattern (see above).
+pub fn validateRoute(pattern: []const u8) RouteError!void {
+    if (pattern.len == 0 or pattern[0] != '/') return error.InvalidRoute;
+    var segments = std.mem.splitScalar(u8, pattern[1..], '/');
+    while (segments.next()) |segment| {
+        if (segment.len > 0 and segment[0] == '*') {
+            if (segments.peek() != null or paramEnd(segment, 1) != segment.len) return error.InvalidRoute;
+            continue;
+        }
+        var i: usize = 0;
+        var after_param = false;
+        while (i < segment.len) {
+            switch (segment[i]) {
+                '*', '?', '#' => return error.InvalidRoute,
+                ':' => {
+                    const end = paramEnd(segment, i + 1);
+                    if (after_param or end == i + 1) return error.InvalidRoute;
+                    i = end;
+                    after_param = true;
+                },
+                else => {
+                    i += 1;
+                    after_param = false;
+                },
+            }
+        }
+    }
+}
+
+/// Match `path` against the valid route `pattern`, appending what it
+/// captures to `out` in pattern order. On no match, `out` is left as it
+/// was. Matching is exact: `/users` and `/users/` are different paths,
+/// and a splat needs the slash before it (`/files/*` doesn't match
+/// `/files`). A parameter matches one or more characters within a
+/// segment, as many as still let the rest of the segment match.
+pub fn matchRoute(allocator: Allocator, pattern: []const u8, path: []const u8, out: *std.ArrayList(Capture)) Allocator.Error!bool {
+    const mark = out.items.len;
+    if (matchSegments(allocator, pattern, path, out)) |matched| {
+        if (matched) return true;
+    } else |err| {
+        out.shrinkRetainingCapacity(mark);
+        return err;
+    }
+    out.shrinkRetainingCapacity(mark);
+    return false;
+}
+
+fn matchSegments(allocator: Allocator, pattern: []const u8, path: []const u8, out: *std.ArrayList(Capture)) Allocator.Error!bool {
+    if (pattern.len == 0 or path.len == 0 or path[0] != '/') return false;
+    var segments = std.mem.splitScalar(u8, pattern[1..], '/');
+    var rest: ?[]const u8 = path[1..];
+    while (segments.next()) |segment| {
+        const remaining = rest orelse return false;
+        if (segment.len > 0 and segment[0] == '*') {
+            try out.append(allocator, .{ .name = if (segment.len == 1) "splat" else segment[1..], .value = remaining, .splat = true });
+            return true;
+        }
+        const piece = if (std.mem.indexOfScalar(u8, remaining, '/')) |slash| blk: {
+            rest = remaining[slash + 1 ..];
+            break :blk remaining[0..slash];
+        } else blk: {
+            rest = null;
+            break :blk remaining;
+        };
+        if (!try matchSegment(allocator, segment, piece, out)) return false;
+    }
+    return rest == null;
+}
+
+fn matchSegment(allocator: Allocator, segment: []const u8, piece: []const u8, out: *std.ArrayList(Capture)) Allocator.Error!bool {
+    if (segment.len == 0) return piece.len == 0;
+    if (segment[0] != ':') {
+        const literal = segment[0 .. std.mem.indexOfScalar(u8, segment, ':') orelse segment.len];
+        if (!std.mem.startsWith(u8, piece, literal)) return false;
+        return matchSegment(allocator, segment[literal.len..], piece[literal.len..], out);
+    }
+    const end = paramEnd(segment, 1);
+    var len = piece.len;
+    while (len >= 1) : (len -= 1) {
+        const mark = out.items.len;
+        try out.append(allocator, .{ .name = segment[1..end], .value = piece[0..len], .splat = false });
+        if (try matchSegment(allocator, segment[end..], piece[len..], out)) return true;
+        out.shrinkRetainingCapacity(mark);
+    }
+    return false;
+}
+
+//------------------------------------------------------------------------------
+// Static files
+//------------------------------------------------------------------------------
+
+/// Whether request path `path` is `prefix` or under it, segment-wise:
+/// `/assets` covers `/assets` and `/assets/app.css`, not `/assetsx`.
+pub fn pathUnder(path: []const u8, prefix: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, prefix)) return false;
+    if (path.len == prefix.len or prefix.len == 0 or prefix[prefix.len - 1] == '/') return true;
+    return path[prefix.len] == '/';
+}
+
+/// The file under the directory `root` that request path `path` names,
+/// percent-decoded, with `index` appended to a path ending in `/`; `null`
+/// when `path` could reach outside `root` (a `.` or `..` segment, a
+/// backslash, or a NUL byte, encoded or not).
+pub fn staticPath(allocator: Allocator, root: []const u8, path: []const u8, index: []const u8) Allocator.Error!?[]u8 {
+    const decoded = try unescape(allocator, path, false);
+    defer allocator.free(decoded);
+    if (decoded.len == 0 or decoded[0] != '/') return null;
+    if (std.mem.indexOfAny(u8, decoded, "\\\x00") != null) return null;
+    var segments = std.mem.splitScalar(u8, decoded[1..], '/');
+    while (segments.next()) |segment| {
+        if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return null;
+    }
+    const base = std.mem.trimEnd(u8, root, "/");
+    const suffix: []const u8 = if (decoded[decoded.len - 1] == '/') index else "";
+    return try std.mem.concat(allocator, u8, &.{ base, decoded, suffix });
+}
+
+/// The media type for a file named `path`, by its extension (any case).
+pub fn mimeType(path: []const u8) []const u8 {
+    const dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse return "application/octet-stream";
+    if (std.mem.indexOfScalarPos(u8, path, dot, '/') != null) return "application/octet-stream";
+    const ext = path[dot + 1 ..];
+    const table = [_]struct { []const u8, []const u8 }{
+        .{ "html", "text/html; charset=utf-8" },     .{ "htm", "text/html; charset=utf-8" },
+        .{ "css", "text/css; charset=utf-8" },       .{ "js", "text/javascript; charset=utf-8" },
+        .{ "mjs", "text/javascript; charset=utf-8" }, .{ "json", "application/json" },
+        .{ "map", "application/json" },              .{ "txt", "text/plain; charset=utf-8" },
+        .{ "md", "text/markdown; charset=utf-8" },   .{ "csv", "text/csv; charset=utf-8" },
+        .{ "xml", "application/xml" },               .{ "svg", "image/svg+xml" },
+        .{ "png", "image/png" },                     .{ "jpg", "image/jpeg" },
+        .{ "jpeg", "image/jpeg" },                   .{ "gif", "image/gif" },
+        .{ "webp", "image/webp" },                   .{ "avif", "image/avif" },
+        .{ "ico", "image/x-icon" },                  .{ "wasm", "application/wasm" },
+        .{ "pdf", "application/pdf" },               .{ "zip", "application/zip" },
+        .{ "woff", "font/woff" },                    .{ "woff2", "font/woff2" },
+        .{ "ttf", "font/ttf" },                      .{ "otf", "font/otf" },
+        .{ "mp3", "audio/mpeg" },                    .{ "wav", "audio/wav" },
+        .{ "mp4", "video/mp4" },                     .{ "webm", "video/webm" },
+    };
+    for (table) |entry| {
+        if (std.ascii.eqlIgnoreCase(ext, entry[0])) return entry[1];
+    }
+    return "application/octet-stream";
+}
+
+//------------------------------------------------------------------------------
 // Tests
 //------------------------------------------------------------------------------
 
@@ -963,4 +1139,109 @@ test "writeResponse: status line, Content-Length, HEAD, and bodiless statuses" {
     w = .fixed(&buf);
     try testing.expectError(error.InvalidHeader, writeResponse(&w, 200, &.{.{ .name = "X", .value = "a\r\nb: c" }}, "", .{}));
     try testing.expectError(error.InvalidStatus, writeResponse(&w, 42, &.{}, "", .{}));
+}
+
+fn expectRoute(pattern: []const u8, path: []const u8, expected: ?[]const []const u8) !void {
+    try validateRoute(pattern);
+    var out: std.ArrayList(Capture) = .empty;
+    defer out.deinit(testing.allocator);
+    const matched = try matchRoute(testing.allocator, pattern, path, &out);
+    const want = expected orelse {
+        try testing.expect(!matched);
+        try testing.expectEqual(@as(usize, 0), out.items.len);
+        return;
+    };
+    try testing.expect(matched);
+    try testing.expectEqual(want.len, out.items.len * 2);
+    for (out.items, 0..) |c, i| {
+        try testing.expectEqualStrings(want[i * 2], c.name);
+        try testing.expectEqualStrings(want[i * 2 + 1], c.value);
+    }
+}
+
+test "matchRoute: literal paths match exactly" {
+    try expectRoute("/", "/", &.{});
+    try expectRoute("/", "/x", null);
+    try expectRoute("/users", "/users", &.{});
+    try expectRoute("/users", "/users/", null);
+    try expectRoute("/users/", "/users", null);
+    try expectRoute("/users", "/user", null);
+    try expectRoute("/users", "", null);
+    try expectRoute("/a/b", "/a/b", &.{});
+    try expectRoute("/a/b", "/a/c", null);
+}
+
+test "matchRoute: named parameters" {
+    try expectRoute("/users/:id", "/users/42", &.{ "id", "42" });
+    try expectRoute("/users/:id", "/users/", null);
+    try expectRoute("/users/:id", "/users/42/edit", null);
+    try expectRoute("/users/:user_id/posts/:id", "/users/7/posts/a%20b", &.{ "user_id", "7", "id", "a%20b" });
+    try expectRoute("/files/:name.:ext", "/files/archive.tar.gz", &.{ "name", "archive.tar", "ext", "gz" });
+    try expectRoute("/files/:name.json", "/files/a.b.json", &.{ "name", "a.b" });
+    try expectRoute("/files/:name.json", "/files/.json", null);
+    try expectRoute("/v:version/x", "/v2/x", &.{ "version", "2" });
+}
+
+test "matchRoute: splats take the rest of the path" {
+    try expectRoute("/files/*", "/files/a/b.txt", &.{ "splat", "a/b.txt" });
+    try expectRoute("/files/*path", "/files/a/b.txt", &.{ "path", "a/b.txt" });
+    try expectRoute("/files/*path", "/files/", &.{ "path", "" });
+    try expectRoute("/files/*path", "/files", null);
+    try expectRoute("/:kind/*rest", "/docs/a/b", &.{ "kind", "docs", "rest", "a/b" });
+    try expectRoute("/*", "/", &.{ "splat", "" });
+}
+
+test "validateRoute: rejects malformed patterns" {
+    for ([_][]const u8{ "", "users", "/users/:", "/:a:b", "/*/x", "/a*", "/x/*a/b", "/*a-b", "/a?b", "/a#b" }) |pattern| {
+        try testing.expectError(error.InvalidRoute, validateRoute(pattern));
+    }
+    for ([_][]const u8{ "/", "/a/:b", "/:a.:b", "/:a-:b", "/x/*", "/x/*rest" }) |pattern| try validateRoute(pattern);
+}
+
+test "matchRoute: no leaks when appending fails" {
+    var out: std.ArrayList(Capture) = .empty;
+    defer out.deinit(testing.allocator);
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, matchRoute(failing.allocator(), "/:a/:b", "/1/2", &out));
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+}
+
+test "pathUnder: prefixes match on segment boundaries" {
+    try testing.expect(pathUnder("/assets/app.css", "/assets"));
+    try testing.expect(pathUnder("/assets", "/assets"));
+    try testing.expect(pathUnder("/assets/x", "/assets/"));
+    try testing.expect(pathUnder("/anything", "/"));
+    try testing.expect(!pathUnder("/assetsx", "/assets"));
+    try testing.expect(!pathUnder("/asset", "/assets"));
+}
+
+test "staticPath: maps request paths under the root and refuses traversal" {
+    const a = testing.allocator;
+    const cases = [_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ "public", "/app.css", "public/app.css" },
+        .{ "public/", "/css/a%20b.css", "public/css/a b.css" },
+        .{ "public", "/", "public/index.html" },
+        .{ "public", "/docs/", "public/docs/index.html" },
+        .{ "/", "/x", "/x" },
+        .{ "public", "/../secret", null },
+        .{ "public", "/a/%2e%2e/%2E%2E/secret", null },
+        .{ "public", "/./x", null },
+        .{ "public", "/a%00b", null },
+        .{ "public", "/a%5cb", null },
+        .{ "public", "relative", null },
+    };
+    for (cases) |c| {
+        const got = try staticPath(a, c[0], c[1], "index.html");
+        defer if (got) |g| a.free(g);
+        if (c[2]) |want| try testing.expectEqualStrings(want, got.?) else try testing.expect(got == null);
+    }
+}
+
+test "mimeType: by extension, case-insensitively" {
+    try testing.expectEqualStrings("text/html; charset=utf-8", mimeType("public/index.html"));
+    try testing.expectEqualStrings("text/css; charset=utf-8", mimeType("a/B.CSS"));
+    try testing.expectEqualStrings("image/png", mimeType("x.png"));
+    try testing.expectEqualStrings("application/octet-stream", mimeType("README"));
+    try testing.expectEqualStrings("application/octet-stream", mimeType("dir.d/file"));
+    try testing.expectEqualStrings("application/octet-stream", mimeType("x.unknown"));
 }

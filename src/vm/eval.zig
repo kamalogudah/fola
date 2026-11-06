@@ -757,6 +757,9 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
         return evalReceiverCall(self_val, n, env, allocator, writer);
     }
 
+    // `get "/" do ... end` at the top level, once `fola/web` is required.
+    if (try webClassicCall(n, env, allocator, writer)) |result| return result;
+
     return error.UnknownMethod;
 }
 
@@ -8426,7 +8429,7 @@ fn runThread(t: *threads.Thread) void {
     const allocator = t.scheduler.allocator;
     const root = t.scheduler.root;
     var returned: Value = .{ .nil = {} };
-    if (invokeClosureScoped(&t.block, t.args, &returned, allocator, t.writer)) |result| {
+    if (invokeClosureScoped(&t.block, t.args, null, &returned, allocator, t.writer)) |result| {
         t.result = result;
     } else |err| switch (err) {
         error.ThreadKilled => t.killed = true,
@@ -12910,12 +12913,13 @@ fn invokeClosure(closure: *value.Closure, arg_nodes: []ast.Node, env: *Environme
 /// lexical environment, making it a true closure over the locals visible
 /// where the block literal was written.
 pub fn invokeClosureValues(closure: *value.Closure, args: []const Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    return invokeClosureScoped(closure, args, null, allocator, writer);
+    return invokeClosureScoped(closure, args, null, null, allocator, writer);
 }
 
 /// `invokeClosureValues`, with `return_slot` (if any) receiving a `return`
-/// from the block instead of the enclosing method's.
-fn invokeClosureScoped(closure: *value.Closure, args: []const Value, return_slot: ?*Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+/// from the block instead of the enclosing method's, and `self_value` (if
+/// any) as `self` in the block, like `instance_exec`.
+fn invokeClosureScoped(closure: *value.Closure, args: []const Value, self_value: ?Value, return_slot: ?*Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const captured_env: *Environment = @ptrCast(@alignCast(closure.env));
     const profile_token = profiler.enter(nodeKey(closure.body), ProfileBlockLabel{ .closure = closure, .env = captured_env });
     defer profiler.exit(profile_token);
@@ -12924,6 +12928,7 @@ fn invokeClosureScoped(closure: *value.Closure, args: []const Value, return_slot
     block_env.call_frame = captured_env.call_frame;
     block_env.is_block = true;
     block_env.return_slot = return_slot;
+    if (self_value) |self_v| block_env.current_self = self_v;
 
     for (closure.params, 0..) |param, i| {
         if (i < args.len) {
@@ -15902,7 +15907,7 @@ fn profileResult(allocator: std.mem.Allocator) EvalError!Value {
 
 const web = @import("web.zig");
 
-const web_constants = [_][]const u8{ "Fola::Web::Request", "Fola::Web::Response", "Fola::Web::Builder", "Fola::Web::Error", "Fola::Web::ParseError" };
+const web_constants = [_][]const u8{ "Fola::Web::Request", "Fola::Web::Response", "Fola::Web::Builder", "Fola::Web::Router", "Fola::Web::Context", "Fola::Web::Static", "Fola::Web::Error", "Fola::Web::ParseError" };
 
 /// The superclass of a `Fola::Web` builtin class that isn't `Object`'s
 /// (see `getBuiltinClass`).
@@ -16258,7 +16263,7 @@ fn webAppendQuery(env: *Environment, allocator: std.mem.Allocator, out: *std.Arr
 //------------------------------------------------------------------------------
 
 /// Call `app` with `rack_env`: a block, a method object, an object or
-/// class with `call`, or a `Builder`.
+/// class with `call`, a `Builder`, a `Router`, or a `Static`.
 fn webCallApp(app: Value, rack_env: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const args = [_]Value{rack_env};
     switch (app) {
@@ -16266,6 +16271,9 @@ fn webCallApp(app: Value, rack_env: Value, env: *Environment, allocator: std.mem
         .method => |m| return invokeFunctionValues(m.func, &args, null, m.receiver, env, allocator, writer),
         .object => |o| {
             if (isBuiltinClass(env, o.class, "Fola::Web::Builder")) return webCallApp(try webBuilderApp(o, env, allocator, writer), rack_env, env, allocator, writer);
+            if (isBuiltinClass(env, o.class, "Fola::Web::Router")) return webRouterCall(o, rack_env, env, allocator, writer);
+            if (isBuiltinClass(env, o.class, "Fola::Web::Static")) return webStaticCall(o, rack_env, env, allocator, writer);
+            if (isBuiltinClass(env, o.class, "Fola::Web::Endpoint")) return webRouterDispatch((try specialGet(o, "router")).object, rack_env, env, allocator, writer);
             if (findMethod(o.class, "call")) |func| return invokeFunctionValues(func, &args, null, app, env, allocator, writer);
         },
         .class => |c| if (findSingletonMethod(c, "call")) |func| return invokeFunctionValues(func, &args, null, app, env, allocator, writer),
@@ -16347,7 +16355,7 @@ fn webSerialize(response: Value, head: bool, env: *Environment, allocator: std.m
 // Fola, Fola::Web, and the classes in it
 //------------------------------------------------------------------------------
 
-const WebModuleMethod = enum { parse, env_for, call, serialize, escape, unescape, parse_query, build_query, status_message };
+const WebModuleMethod = enum { parse, env_for, call, serialize, escape, unescape, parse_query, build_query, status_message, app };
 
 fn evalWebClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const root = env.root();
@@ -16398,6 +16406,12 @@ fn evalWebClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Cl
                 if (code < 0 or code > 999) return .{ .nil = {} };
                 return optionalString(web.reasonPhrase(@intCast(code)));
             },
+            .app => {
+                // `Fola::Web.app`: the router top-level `get`/`post`/...
+                // define routes on.
+                try expectArity(args, 0, 0);
+                return .{ .object = try webClassicRouter(env, allocator) };
+            },
         }
     }
     if (isBuiltinClass(env, class_obj, "Fola::Web::Request")) {
@@ -16441,6 +16455,22 @@ fn evalWebClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Cl
         if (block) |b| _ = try invokeClosureValues(b, &.{.{ .object = object }}, allocator, writer);
         return .{ .object = object };
     }
+    if (isBuiltinClass(env, class_obj, "Fola::Web::Router")) {
+        if (!std.mem.eql(u8, n.method, "new")) return null;
+        // `Router.new { get "/" do ... end }`: the block runs with the
+        // router as `self` (and as its argument).
+        if (n.args.len != 0) return error.ArgumentError;
+        const object = try webRouterObject(env, allocator);
+        if (block) |b| _ = try invokeClosureScoped(b, &.{.{ .object = object }}, .{ .object = object }, null, allocator, writer);
+        return .{ .object = object };
+    }
+    if (isBuiltinClass(env, class_obj, "Fola::Web::Static")) {
+        if (!std.mem.eql(u8, n.method, "new")) return null;
+        // `Static.new(app, root: "public", urls: ["/"], index: "index.html")`
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        return try webStaticObject(args, env, allocator);
+    }
     return null;
 }
 
@@ -16448,6 +16478,16 @@ fn evalWebObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Clo
     if (isBuiltinClass(env, object.class, "Fola::Web::Request")) return try evalWebRequestCall(object, n, env, allocator, writer);
     if (isBuiltinClass(env, object.class, "Fola::Web::Response")) return try evalWebResponseCall(object, n, block, env, allocator, writer);
     if (isBuiltinClass(env, object.class, "Fola::Web::Builder")) return try evalWebBuilderCall(object, n, block, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Fola::Web::Router")) return try evalWebRouterCall(object, n, block, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Fola::Web::Context")) return try evalWebContextCall(object, n, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Fola::Web::Static")) return try evalWebStaticCall(object, n, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Fola::Web::Endpoint") and std.mem.eql(u8, n.method, "call")) {
+        // The innermost app of a router with middleware: its routes.
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 1, 1);
+        return try webRouterDispatch((try specialGet(object, "router")).object, args[0], env, allocator, writer);
+    }
     if (isBuiltinClass(env, object.class, "Fola::Web::ParseError") and std.mem.eql(u8, n.method, "status") and n.args.len == 0) {
         return object.ivars.get("status") orelse .{ .integer = 400 };
     }
@@ -16458,8 +16498,9 @@ fn evalWebObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Clo
 // Fola::Web::Request
 //------------------------------------------------------------------------------
 
-/// `inspect` for a `Fola::Web` request, response, or builder (by class
-/// name, like `httpMessageInspect`); `null` for any other object.
+/// `inspect` for a `Fola::Web` request, response, builder, router, route
+/// context, or static file server (by class name, like
+/// `httpMessageInspect`); `null` for any other object.
 fn webInspect(object: *value.Object, allocator: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
     const name = object.class.name;
     if (std.mem.eql(u8, name, "Fola::Web::Request")) {
@@ -16475,6 +16516,20 @@ fn webInspect(object: *value.Object, allocator: std.mem.Allocator) error{OutOfMe
     if (std.mem.eql(u8, name, "Fola::Web::Builder")) {
         const uses = (object.ivars.get("uses") orelse return null).array;
         return try std.fmt.allocPrint(allocator, "#<Fola::Web::Builder middleware={d}>", .{uses.items.len});
+    }
+    if (std.mem.eql(u8, name, "Fola::Web::Router")) {
+        const routes = (object.ivars.get("routes") orelse return null).array;
+        const uses = (object.ivars.get("uses") orelse return null).array;
+        return try std.fmt.allocPrint(allocator, "#<Fola::Web::Router routes={d} middleware={d}>", .{ routes.items.len, uses.items.len });
+    }
+    if (std.mem.eql(u8, name, "Fola::Web::Static")) {
+        const root = (object.ivars.get("root") orelse return null).string;
+        return try std.fmt.allocPrint(allocator, "#<Fola::Web::Static root={s}>", .{root});
+    }
+    if (std.mem.eql(u8, name, "Fola::Web::Context")) {
+        const request = (object.ivars.get("request") orelse return null).object;
+        const text = (try webInspect(request, allocator)) orelse return null;
+        return try std.fmt.allocPrint(allocator, "#<Fola::Web::Context {s}>", .{text["#<Fola::Web::Request ".len .. text.len - 1]});
     }
     return null;
 }
@@ -17015,9 +17070,17 @@ fn evalWebResponseCall(object: *value.Object, n: *ast.CallNode, block: ?*value.C
 fn webBuilderApp(object: *value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const cached = try specialGet(object, "app");
     if (cached != .nil) return cached;
-    var app = try specialGet(object, "endpoint");
-    if (app == .nil) return webError(env, allocator, "missing run statement", .{});
-    const uses = (try specialGet(object, "uses")).array.items;
+    const endpoint = try specialGet(object, "endpoint");
+    if (endpoint == .nil) return webError(env, allocator, "missing run statement", .{});
+    const app = try webWrap((try specialGet(object, "uses")).array.items, endpoint, env, allocator, writer);
+    try specialIvar(object, allocator, "app", app);
+    return app;
+}
+
+/// `endpoint` inside the middleware `uses` (each `[Klass, args...]`),
+/// the first outermost.
+fn webWrap(uses: []const Value, endpoint: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    var app = endpoint;
     var i = uses.len;
     while (i > 0) {
         i -= 1;
@@ -17029,12 +17092,12 @@ fn webBuilderApp(object: *value.Object, env: *Environment, allocator: std.mem.Al
         @memcpy(init_args[1..], entry[1..]);
         app = try webInstantiate(class_obj, init_args, env, allocator, writer);
     }
-    try specialIvar(object, allocator, "app", app);
     return app;
 }
 
 /// `class_obj.new(*args)` for a middleware class.
 fn webInstantiate(class_obj: *value.Class, args: []const Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (isBuiltinClass(env, class_obj, "Fola::Web::Static")) return webStaticObject(args, env, allocator);
     if (class_obj.is_builtin or class_obj.is_module) return raiseNamed(env, allocator, "TypeError", std.fmt.allocPrint(allocator, "{s} can't be used as middleware", .{class_obj.name}) catch return error.OutOfMemory, null);
     const obj = try allocateInstance(class_obj, env, allocator);
     const init = findMethod(class_obj, "initialize") orelse return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "middleware {s} must take the app in initialize", .{class_obj.name}) catch return error.OutOfMemory, null);
@@ -17051,21 +17114,14 @@ fn evalWebBuilderCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Cl
     const uses = (try specialGet(object, "uses")).array;
     switch (method) {
         .use => {
-            // `use Klass, args...`
-            if (args.len == 0) return error.ArgumentError;
-            if (args[0] != .class) return raiseNamed(env, allocator, "TypeError", "middleware must be a class", null);
-            uses.append(allocator, .{ .array = array.copy(allocator, args) catch return error.OutOfMemory }) catch return error.OutOfMemory;
-            try specialIvar(object, allocator, "app", .{ .nil = {} });
+            try webUse(object, args, env, allocator);
             return .{ .object = object };
         },
         .run => {
             // `run app` or `run { |env| ... }`
             const endpoint: Value = if (block) |b| blk: {
                 try expectArity(args, 0, 0);
-                const closure = allocator.create(value.Closure) catch return error.OutOfMemory;
-                closure.* = b.*;
-                @as(*Environment, @ptrCast(@alignCast(b.env))).markEscaped();
-                break :blk .{ .closure = closure };
+                break :blk .{ .closure = try webKeepBlock(b, allocator) };
             } else blk: {
                 try expectArity(args, 1, 1);
                 break :blk args[0];
@@ -17087,6 +17143,520 @@ fn evalWebBuilderCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Cl
             const list = array.create(allocator) catch return error.OutOfMemory;
             for (uses.items) |entry| list.append(allocator, entry.array.items[0]) catch return error.OutOfMemory;
             return .{ .array = list };
+        },
+        .to_s, .inspect => {
+            try expectArity(args, 0, 0);
+            return .{ .string = (try webInspect(object, allocator)).? };
+        },
+    }
+}
+
+//------------------------------------------------------------------------------
+// Fola::Web::Router: the routing DSL
+//------------------------------------------------------------------------------
+//
+//     app = Fola::Web::Router.new do
+//       use Fola::Web::Static, root: "public", urls: ["/assets"]
+//       get "/" do
+//         "Hello, World!"
+//       end
+//       get "/users/:id" do |id|
+//         halt 404 unless id == "1"
+//         "user " + params["id"]
+//       end
+//       not_found { "nothing at " + request.path }
+//     end
+//
+// A router is an app. Its block, and each route's, runs with the router
+// (or the route's `Fola::Web::Context`) as `self`. Routes are tried in
+// the order they were defined; the first whose verb and pattern match
+// the request runs (a GET route answers HEAD too). Its block gets the
+// captured values as arguments, and `params` holds them by name over the
+// query and form parameters. What the block returns becomes the
+// response: a String is the body, an Integer the status, `[status,
+// body]` both, and a `Response` or `[status, headers, body]` replaces the
+// response outright. A path that matches only other verbs' routes gets a
+// 405 with `allow`; one that matches nothing gets the `not_found` block's
+// response, or a plain 404.
+//
+// `use` wraps the router in middleware, as `Builder#use` does. Top-level
+// `get "/" do ... end` (and `post`, `put`, ..., `not_found`), once
+// `fola/web` is required, defines routes on `Fola::Web.app`.
+
+/// The verbs `Router#get`, `#post`, ... define routes for, by method name.
+const WebVerb = enum { get, post, put, patch, delete, head, options };
+
+/// A block a builtin keeps past the call that gave it.
+fn webKeepBlock(b: *value.Closure, allocator: std.mem.Allocator) EvalError!*value.Closure {
+    const closure = allocator.create(value.Closure) catch return error.OutOfMemory;
+    closure.* = b.*;
+    @as(*Environment, @ptrCast(@alignCast(b.env))).markEscaped();
+    return closure;
+}
+
+/// `use Klass, args...` on a builder or router.
+fn webUse(object: *value.Object, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if (args.len == 0) return error.ArgumentError;
+    if (args[0] != .class) return raiseNamed(env, allocator, "TypeError", "middleware must be a class", null);
+    const uses = (try specialGet(object, "uses")).array;
+    uses.append(allocator, .{ .array = array.copy(allocator, args) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+    try specialIvar(object, allocator, "app", .{ .nil = {} });
+}
+
+fn webRouterObject(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    const object = try specialObject(env.root(), allocator, "Fola::Web::Router");
+    try specialIvar(object, allocator, "routes", .{ .array = array.create(allocator) catch return error.OutOfMemory });
+    try specialIvar(object, allocator, "uses", .{ .array = array.create(allocator) catch return error.OutOfMemory });
+    try specialIvar(object, allocator, "not_found", .{ .nil = {} });
+    try specialIvar(object, allocator, "app", .{ .nil = {} });
+    return object;
+}
+
+/// `Fola::Web.app`, made on first use.
+fn webClassicRouter(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    const module = try getBuiltinClass(env.root(), allocator, "Fola::Web");
+    if (module.ivars.get("app")) |app| return app.object;
+    const router = try webRouterObject(env, allocator);
+    module.ivars.put(allocator, "app", .{ .object = router }) catch return error.OutOfMemory;
+    return router;
+}
+
+/// A top-level `get "/" do ... end` (any verb, or `not_found`) with no
+/// `self` to take it, once `fola/web` is required: a route on
+/// `Fola::Web.app`.
+fn webClassicCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (n.block == null) return null;
+    if (std.meta.stringToEnum(WebVerb, n.method) == null and !std.mem.eql(u8, n.method, "not_found")) return null;
+    if (!featureLoaded(try loadedFeatures(env, allocator), "fola/web.rb")) return null;
+    return try evalReceiverCall(.{ .object = try webClassicRouter(env, allocator) }, n, env, allocator, writer);
+}
+
+/// Add a `verb` route for `pattern` to `router`.
+fn webAddRoute(router: *value.Object, verb: []const u8, pattern_arg: Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const pattern = try stringArg(pattern_arg);
+    web.validateRoute(pattern) catch return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "invalid route pattern: {s}", .{pattern}) catch return error.OutOfMemory, null);
+    const b = block orelse return error.NoBlockGiven;
+    const entry = array.create(allocator) catch return error.OutOfMemory;
+    entry.append(allocator, .{ .string = verb }) catch return error.OutOfMemory;
+    entry.append(allocator, .{ .string = pattern }) catch return error.OutOfMemory;
+    entry.append(allocator, .{ .closure = try webKeepBlock(b, allocator) }) catch return error.OutOfMemory;
+    (try specialGet(router, "routes")).array.append(allocator, .{ .array = entry }) catch return error.OutOfMemory;
+}
+
+const WebRouterMethod = enum { get, post, put, patch, delete, head, options, route, use, not_found, routes, middleware, call, to_app, to_s, inspect };
+
+fn evalWebRouterCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(WebRouterMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .get, .post, .put, .patch, .delete, .head, .options => {
+            // `get "/path" do |captures...| ... end`
+            try expectArity(args, 1, 1);
+            const verb = std.ascii.allocUpperString(allocator, n.method) catch return error.OutOfMemory;
+            try webAddRoute(object, verb, args[0], block, env, allocator);
+            return .{ .object = object };
+        },
+        .route => {
+            // `route "PATCH", "/path" do ... end`, or a list of verbs.
+            try expectArity(args, 2, 2);
+            const verbs: []const Value = if (args[0] == .array) args[0].array.items else args[0..1];
+            if (verbs.len == 0) return error.ArgumentError;
+            for (verbs) |v| {
+                const verb = std.ascii.allocUpperString(allocator, try webName(v)) catch return error.OutOfMemory;
+                if (!web.isToken(verb)) return raiseNamed(env, allocator, "ArgumentError", "invalid request method", null);
+                try webAddRoute(object, verb, args[1], block, env, allocator);
+            }
+            return .{ .object = object };
+        },
+        .use => {
+            try webUse(object, args, env, allocator);
+            return .{ .object = object };
+        },
+        .not_found => {
+            // `not_found { ... }`: the route for paths nothing matches.
+            try expectArity(args, 0, 0);
+            const b = block orelse return error.NoBlockGiven;
+            try specialIvar(object, allocator, "not_found", .{ .closure = try webKeepBlock(b, allocator) });
+            return .{ .object = object };
+        },
+        .routes => {
+            // `["GET /", "POST /users", ...]`, in matching order.
+            try expectArity(args, 0, 0);
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for ((try specialGet(object, "routes")).array.items) |entry| {
+                const items = entry.array.items;
+                const text = std.fmt.allocPrint(allocator, "{s} {s}", .{ items[0].string, items[1].string }) catch return error.OutOfMemory;
+                list.append(allocator, .{ .string = text }) catch return error.OutOfMemory;
+            }
+            return .{ .array = list };
+        },
+        .middleware => {
+            try expectArity(args, 0, 0);
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for ((try specialGet(object, "uses")).array.items) |entry| list.append(allocator, entry.array.items[0]) catch return error.OutOfMemory;
+            return .{ .array = list };
+        },
+        .call => {
+            try expectArity(args, 1, 1);
+            return try webRouterCall(object, args[0], env, allocator, writer);
+        },
+        .to_app => {
+            try expectArity(args, 0, 0);
+            return try webRouterApp(object, env, allocator, writer);
+        },
+        .to_s, .inspect => {
+            try expectArity(args, 0, 0);
+            return .{ .string = (try webInspect(object, allocator)).? };
+        },
+    }
+}
+
+/// The app a router stands for: its routes inside its middleware. Built
+/// on first use and kept until the next `use`; routes added later still
+/// count, since the innermost app looks them up on each call.
+fn webRouterApp(router: *value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const uses = (try specialGet(router, "uses")).array.items;
+    if (uses.len == 0) return .{ .object = router };
+    const cached = try specialGet(router, "app");
+    if (cached != .nil) return cached;
+    const endpoint = try specialObject(env.root(), allocator, "Fola::Web::Endpoint");
+    try specialIvar(endpoint, allocator, "router", .{ .object = router });
+    const app = try webWrap(uses, .{ .object = endpoint }, env, allocator, writer);
+    try specialIvar(router, allocator, "app", app);
+    return app;
+}
+
+fn webRouterCall(router: *value.Object, rack_env: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (rack_env != .hash) return error.TypeMismatch;
+    const app = try webRouterApp(router, env, allocator, writer);
+    if (app == .object and app.object == router) return webRouterDispatch(router, rack_env, env, allocator, writer);
+    return webCallApp(app, rack_env, env, allocator, writer);
+}
+
+/// Run the route that matches `rack_env`'s request, without middleware.
+fn webRouterDispatch(router: *value.Object, rack_env: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (rack_env != .hash) return error.TypeMismatch;
+    const table = rack_env.hash;
+    const verb = (try webGetString(table, allocator, "REQUEST_METHOD")) orelse "GET";
+    const raw_path = (try webGetString(table, allocator, "PATH_INFO")) orelse "";
+    const path = if (raw_path.len == 0) "/" else raw_path;
+
+    var captures: std.ArrayList(web.Capture) = .empty;
+    defer captures.deinit(allocator);
+    var allowed: std.ArrayList(u8) = .empty;
+    defer allowed.deinit(allocator);
+    for ((try specialGet(router, "routes")).array.items) |entry| {
+        const items = entry.array.items;
+        const route_verb = items[0].string;
+        captures.clearRetainingCapacity();
+        if (!(web.matchRoute(allocator, items[1].string, path, &captures) catch return error.OutOfMemory)) continue;
+        if (std.mem.eql(u8, route_verb, verb) or (std.mem.eql(u8, verb, "HEAD") and std.mem.eql(u8, route_verb, "GET"))) {
+            try webSet(table, allocator, "fola.route", .{ .string = items[1].string });
+            return webRunRoute(items[2].closure, captures.items, 200, table, env, allocator, writer);
+        }
+        if (!webListHas(allowed.items, route_verb)) {
+            if (allowed.items.len > 0) allowed.appendSlice(allocator, ", ") catch return error.OutOfMemory;
+            allowed.appendSlice(allocator, route_verb) catch return error.OutOfMemory;
+        }
+    }
+    if (allowed.items.len > 0) {
+        const response = try webResponseObject(env, allocator, .{ .string = "Method Not Allowed" }, .{ .integer = 405 }, .{ .nil = {} });
+        const headers = (try specialGet(response, "headers")).hash;
+        try webSet(headers, allocator, "content-type", .{ .string = "text/plain; charset=utf-8" });
+        try webSet(headers, allocator, "allow", .{ .string = allocator.dupe(u8, allowed.items) catch return error.OutOfMemory });
+        return webResponseFinish(response, env, allocator);
+    }
+    const not_found = try specialGet(router, "not_found");
+    if (not_found == .closure) return webRunRoute(not_found.closure, &.{}, 404, table, env, allocator, writer);
+    const response = try webResponseObject(env, allocator, .{ .string = "Not Found" }, .{ .integer = 404 }, .{ .nil = {} });
+    try webSet((try specialGet(response, "headers")).hash, allocator, "content-type", .{ .string = "text/plain; charset=utf-8" });
+    return webResponseFinish(response, env, allocator);
+}
+
+/// Whether the `, `-separated `list` holds `item`.
+fn webListHas(list: []const u8, item: []const u8) bool {
+    var it = std.mem.splitSequence(u8, list, ", ");
+    while (it.next()) |entry| if (std.mem.eql(u8, entry, item)) return true;
+    return false;
+}
+
+/// Run a route's block for a request whose path it matched with
+/// `captures`, in a fresh `Context` whose response starts at `status`.
+fn webRunRoute(block: *value.Closure, captures: []const web.Capture, status: i64, table: *value.Hash, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const request = try webRequestObject(env, allocator, table);
+    const response = try webResponseObject(env, allocator, .{ .nil = {} }, .{ .integer = status }, .{ .nil = {} });
+
+    // Route parameters over the query and form ones; a bare `*` collects
+    // into `params["splat"]`.
+    const params = hash.copy(allocator, try webRequestParams(table, env, allocator)) catch |err| return mapHashError(err);
+    const block_args = allocator.alloc(Value, captures.len) catch return error.OutOfMemory;
+    defer allocator.free(block_args);
+    for (captures, 0..) |c, i| {
+        const decoded: Value = .{ .string = web.unescape(allocator, c.value, false) catch return error.OutOfMemory };
+        block_args[i] = decoded;
+        if (c.splat and std.mem.eql(u8, c.name, "splat")) {
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            list.append(allocator, decoded) catch return error.OutOfMemory;
+            try webSet(params, allocator, "splat", .{ .array = list });
+        } else {
+            try webSet(params, allocator, c.name, decoded);
+        }
+    }
+    try webSet(table, allocator, "fola.route_params", .{ .hash = params });
+
+    const context = try specialObject(env.root(), allocator, "Fola::Web::Context");
+    try specialIvar(context, allocator, "env", .{ .hash = table });
+    try specialIvar(context, allocator, "request", request);
+    try specialIvar(context, allocator, "response", .{ .object = response });
+    try specialIvar(context, allocator, "params", .{ .hash = params });
+
+    const root = env.root();
+    var returned: Value = .{ .nil = {} };
+    const result: Value = invokeClosureScoped(block, block_args, .{ .object = context }, &returned, allocator, writer) catch |err| switch (err) {
+        error.Return => if (root.pending_return_target == &returned) blk: {
+            root.pending_return_target = null;
+            break :blk returned;
+        } else return err,
+        // `halt` has already set the response.
+        error.Thrown => if (root.pending_throw_tag) |tag| blk: {
+            if (tag != .object or tag.object != context) return err;
+            root.pending_throw_tag = null;
+            root.pending_throw_value = .{ .nil = {} };
+            break :blk .{ .nil = {} };
+        } else return err,
+        else => return err,
+    };
+    if (try webApplyResult(response, result, env, allocator)) |replacement| return replacement;
+
+    const headers = (try specialGet(response, "headers")).hash;
+    if ((try webGet(headers, allocator, "content-type")) == null) {
+        var length: usize = 0;
+        for ((try specialGet(response, "body")).array.items) |chunk| length += chunk.string.len;
+        if (length > 0) try webSet(headers, allocator, "content-type", .{ .string = "text/html; charset=utf-8" });
+    }
+    return webResponseFinish(response, env, allocator);
+}
+
+/// Apply what a route block (or `halt`) gave to `response`; a whole
+/// response (a `Response`, or a `[status, headers, body]` triple) comes
+/// back to be answered instead.
+fn webApplyResult(response: *value.Object, result: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
+    switch (result) {
+        .nil => {},
+        .string => try specialIvar(response, allocator, "body", .{ .array = try webBodyArg(result, allocator) }),
+        .integer => try specialIvar(response, allocator, "status", .{ .integer = try webStatusArg(env, allocator, result) }),
+        .array => |list| {
+            const items = list.items;
+            if (items.len == 3 and items[0] == .integer) return result;
+            if (items.len == 2 and items[0] == .integer and (items[1] == .string or items[1] == .array)) {
+                try specialIvar(response, allocator, "status", .{ .integer = try webStatusArg(env, allocator, items[0]) });
+                try specialIvar(response, allocator, "body", .{ .array = try webBodyArg(items[1], allocator) });
+            } else {
+                for (items) |chunk| if (chunk != .string) return webRouteResultError(result, env, allocator);
+                try specialIvar(response, allocator, "body", .{ .array = try webBodyArg(result, allocator) });
+            }
+        },
+        .object => |o| {
+            if (!isBuiltinClass(env, o.class, "Fola::Web::Response")) return webRouteResultError(result, env, allocator);
+            if (o == response) return null;
+            return try webResponseFinish(o, env, allocator);
+        },
+        else => return webRouteResultError(result, env, allocator),
+    }
+    return null;
+}
+
+fn webRouteResultError(result: Value, env: *Environment, allocator: std.mem.Allocator) EvalError {
+    return webError(env, allocator, "route must return a String, Integer, Array, or Response (got {s})", .{result.typeName()});
+}
+
+//------------------------------------------------------------------------------
+// Fola::Web::Context: `self` in a route
+//------------------------------------------------------------------------------
+
+const WebContextMethod = enum { params, request, response, env, status, headers, content_type, body, halt, redirect, to_s, inspect };
+
+fn evalWebContextCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(WebContextMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const response = (try specialGet(object, "response")).object;
+    const headers = (try specialGet(response, "headers")).hash;
+    switch (method) {
+        .params, .request, .response, .env => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, n.method);
+        },
+        .status => {
+            // `status` or `status 201`
+            try expectArity(args, 0, 1);
+            if (args.len == 1) try specialIvar(response, allocator, "status", .{ .integer = try webStatusArg(env, allocator, args[0]) });
+            return try specialGet(response, "status");
+        },
+        .headers => {
+            // `headers` or `headers "x-a" => "1", ...` (merged in)
+            try expectArity(args, 0, 1);
+            if (args.len == 1) {
+                if (args[0] != .hash) return error.TypeMismatch;
+                var it = args[0].hash.entries.iterator();
+                while (it.next()) |entry| try webResponseSetHeader(env, allocator, headers, try webName(hash.decodeKey(entry.key_ptr.*)), entry.value_ptr.*);
+            }
+            return .{ .hash = headers };
+        },
+        .content_type => {
+            // `content_type "text/plain"`, or by extension: `content_type :json`
+            try expectArity(args, 0, 1);
+            if (args.len == 1) {
+                const media: Value = switch (args[0]) {
+                    .symbol => |ext| .{ .string = web.mimeType(std.fmt.allocPrint(allocator, ".{s}", .{ext}) catch return error.OutOfMemory) },
+                    else => args[0],
+                };
+                try webResponseSetHeader(env, allocator, headers, "content-type", media);
+            }
+            return (try webGet(headers, allocator, "content-type")) orelse .{ .nil = {} };
+        },
+        .body => {
+            try expectArity(args, 0, 1);
+            if (args.len == 1) try specialIvar(response, allocator, "body", .{ .array = try webBodyArg(args[0], allocator) });
+            return try specialGet(response, "body");
+        },
+        .halt => {
+            // `halt`, `halt 404`, `halt "body"`, `halt 401, "body"`,
+            // `halt 401, {headers}, "body"`, or `halt [status, headers, body]`.
+            try expectArity(args, 0, 3);
+            if (args.len == 1 and args[0] == .array and args[0].array.items.len == 3) {
+                try webHaltWith(response, args[0].array.items, env, allocator);
+            } else if (args.len == 3) {
+                try webHaltWith(response, args, env, allocator);
+            } else if (args.len == 1) {
+                if (args[0] == .array and args[0].array.items.len != 2) return error.TypeMismatch;
+                if (try webApplyResult(response, args[0], env, allocator) != null) return error.TypeMismatch;
+            } else if (args.len == 2) {
+                try specialIvar(response, allocator, "status", .{ .integer = try webStatusArg(env, allocator, args[0]) });
+                try specialIvar(response, allocator, "body", .{ .array = try webBodyArg(args[1], allocator) });
+            }
+            return webHalt(object, env);
+        },
+        .redirect => {
+            // `redirect "/login"` or `redirect "/new", 301`: ends the route.
+            try expectArity(args, 1, 2);
+            const code = if (args.len == 2) try webStatusArg(env, allocator, args[1]) else 302;
+            try specialIvar(response, allocator, "status", .{ .integer = code });
+            try webResponseSetHeader(env, allocator, headers, "location", .{ .string = try stringArg(args[0]) });
+            return webHalt(object, env);
+        },
+        .to_s, .inspect => {
+            try expectArity(args, 0, 0);
+            return .{ .string = (try webInspect(object, allocator)).? };
+        },
+    }
+}
+
+/// `halt status, headers, body`: the response replaced by those.
+fn webHaltWith(response: *value.Object, triple: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if (triple[1] != .hash) return error.TypeMismatch;
+    try specialIvar(response, allocator, "status", .{ .integer = try webStatusArg(env, allocator, triple[0]) });
+    const headers = hash.create(allocator) catch return error.OutOfMemory;
+    var it = triple[1].hash.entries.iterator();
+    while (it.next()) |entry| try webResponseSetHeader(env, allocator, headers, try webName(hash.decodeKey(entry.key_ptr.*)), entry.value_ptr.*);
+    try specialIvar(response, allocator, "headers", .{ .hash = headers });
+    try specialIvar(response, allocator, "body", .{ .array = try webBodyArg(triple[2], allocator) });
+}
+
+/// End the route `context` runs, with its response as it stands: a
+/// `throw` whose tag is the context, so only `webRunRoute` catches it.
+fn webHalt(context: *value.Object, env: *Environment) EvalError {
+    const root = env.root();
+    root.pending_throw_tag = .{ .object = context };
+    root.pending_throw_value = .{ .nil = {} };
+    return error.Thrown;
+}
+
+//------------------------------------------------------------------------------
+// Fola::Web::Static: static file serving middleware
+//------------------------------------------------------------------------------
+//
+//     use Fola::Web::Static, root: "public", urls: ["/assets", "/favicon.ico"],
+//         index: "index.html", cache_control: "public, max-age=3600"
+//
+// A GET or HEAD under one of `urls` (all paths by default) is answered
+// with the file at that path under `root` when there is one, with its
+// `content-type` by extension; anything else goes on to the app. A path
+// with a `.` or `..` segment (or a backslash or NUL), encoded or not, is
+// refused with a 403 rather than looked up.
+
+fn webStaticObject(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    try expectArity(args, 1, 2);
+    const options: ?*value.Hash = if (args.len == 2) switch (args[1]) {
+        .hash => |h| h,
+        .nil => null,
+        else => return error.TypeMismatch,
+    } else null;
+    const object = try specialObject(env.root(), allocator, "Fola::Web::Static");
+    try specialIvar(object, allocator, "app", args[0]);
+    const root_dir: []const u8 = if (try webOption(options, allocator, "root")) |r| try filePathArg(r, env) else "public";
+    try specialIvar(object, allocator, "root", .{ .string = root_dir });
+    const urls = array.create(allocator) catch return error.OutOfMemory;
+    if (try webOption(options, allocator, "urls")) |u| switch (u) {
+        .array => |list| for (list.items) |item| urls.append(allocator, .{ .string = try stringArg(item) }) catch return error.OutOfMemory,
+        .string => urls.append(allocator, u) catch return error.OutOfMemory,
+        else => return error.TypeMismatch,
+    } else urls.append(allocator, .{ .string = "/" }) catch return error.OutOfMemory;
+    try specialIvar(object, allocator, "urls", .{ .array = urls });
+    try specialIvar(object, allocator, "index", .{ .string = if (try webOption(options, allocator, "index")) |i| try stringArg(i) else "index.html" });
+    try specialIvar(object, allocator, "cache_control", if (try webOption(options, allocator, "cache_control")) |c| .{ .string = try stringArg(c) } else .{ .nil = {} });
+    return .{ .object = object };
+}
+
+fn webStaticCall(object: *value.Object, rack_env: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (rack_env != .hash) return error.TypeMismatch;
+    const table = rack_env.hash;
+    const app = try specialGet(object, "app");
+    const verb = (try webGetString(table, allocator, "REQUEST_METHOD")) orelse "GET";
+    if (!std.mem.eql(u8, verb, "GET") and !std.mem.eql(u8, verb, "HEAD")) return webCallApp(app, rack_env, env, allocator, writer);
+    const raw_path = (try webGetString(table, allocator, "PATH_INFO")) orelse "";
+    const path = if (raw_path.len == 0) "/" else raw_path;
+    const covered = for ((try specialGet(object, "urls")).array.items) |url| {
+        if (web.pathUnder(path, url.string)) break true;
+    } else false;
+    if (!covered) return webCallApp(app, rack_env, env, allocator, writer);
+
+    const root_dir = (try specialGet(object, "root")).string;
+    const index = (try specialGet(object, "index")).string;
+    const file_path = (web.staticPath(allocator, root_dir, path, index) catch return error.OutOfMemory) orelse {
+        const response = try webResponseObject(env, allocator, .{ .string = "Forbidden" }, .{ .integer = 403 }, .{ .nil = {} });
+        try webSet((try specialGet(response, "headers")).hash, allocator, "content-type", .{ .string = "text/plain; charset=utf-8" });
+        return webResponseFinish(response, env, allocator);
+    };
+    const io = fileIo(env);
+    if (file.kindOf(io, file_path, true) != .file) return webCallApp(app, rack_env, env, allocator, writer);
+    const contents = file.readFile(io, allocator, file_path) catch |err| return fileError(env, allocator, err, file_path);
+
+    const headers = hash.create(allocator) catch return error.OutOfMemory;
+    try webSet(headers, allocator, "content-type", .{ .string = web.mimeType(file_path) });
+    try webSet(headers, allocator, "content-length", .{ .string = std.fmt.allocPrint(allocator, "{d}", .{contents.len}) catch return error.OutOfMemory });
+    const cache_control = try specialGet(object, "cache_control");
+    if (cache_control != .nil) try webSet(headers, allocator, "cache-control", cache_control);
+    const body = array.create(allocator) catch return error.OutOfMemory;
+    body.append(allocator, .{ .string = contents }) catch return error.OutOfMemory;
+    return webTripleValue(.{ .status = 200, .headers = headers, .body = body }, allocator);
+}
+
+const WebStaticMethod = enum { call, root, urls, to_s, inspect };
+
+fn evalWebStaticCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(WebStaticMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .call => {
+            try expectArity(args, 1, 1);
+            return try webStaticCall(object, args[0], env, allocator, writer);
+        },
+        .root, .urls => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, n.method);
         },
         .to_s, .inspect => {
             try expectArity(args, 0, 0);

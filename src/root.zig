@@ -8185,3 +8185,290 @@ test "e2e: Fola::Web errors for malformed requests, bad apps, and conflicting pa
         \\
     , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }
+
+test "e2e: a top-level get route answers GET / with Hello, World!" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/web'
+        \\get "/" do
+        \\  "Hello, World!"
+        \\end
+        \\post("/echo") { request.body }
+        \\p Fola::Web.app
+        \\response = Fola::Web.call(Fola::Web.app, Fola::Web.env_for("/"))
+        \\p response
+        \\puts response[2].join
+        \\p Fola::Web.call(Fola::Web.app, Fola::Web.env_for("/echo", method: "POST", input: "ping"))[2]
+        \\puts Fola::Web.serialize(Fola::Web.app.call(Fola::Web.parse("GET / HTTP/1.1\r\nHost: x\r\n\r\n"))).gsub("\r\n", "\n")
+        \\
+    ;
+    var buf: [2048]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<Fola::Web::Router routes=2 middleware=0>
+        \\[200, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"13"}, ["Hello, World!"]]
+        \\Hello, World!
+        \\["ping"]
+        \\HTTP/1.1 200 OK
+        \\content-type: text/html; charset=utf-8
+        \\content-length: 13
+        \\
+        \\Hello, World!
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::Web::Router matches verbs and patterns, extracts params, and builds responses" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/web'
+        \\app = Fola::Web::Router.new do
+        \\  get "/" do
+        \\    "home"
+        \\  end
+        \\  get "/users/:id" do |id|
+        \\    halt 404, "no user " + id unless id == "7"
+        \\    "user " + params["id"] + " page " + params["page"].to_s
+        \\  end
+        \\  get "/users/:user_id/posts/:slug.:format" do |user_id, slug, format|
+        \\    content_type :json
+        \\    "{\"user\":" + user_id + ",\"slug\":\"" + slug + "\",\"format\":\"" + format + "\"}"
+        \\  end
+        \\  get("/files/*path") { |path| params["path"] }
+        \\  get("/any/*") { params["splat"].join("|") + " " + params["splat"].size.to_s }
+        \\  post "/users" do
+        \\    status 201
+        \\    headers "location" => "/users/8"
+        \\    "created " + params["name"]
+        \\  end
+        \\  route ["PUT", :patch], "/users/:id" do
+        \\    request.request_method + " " + params["id"]
+        \\  end
+        \\  delete("/users/:id") { 204 }
+        \\  get("/pair") { [202, "accepted"] }
+        \\  get("/triple") { [200, {"x-raw" => "1"}, ["raw"]] }
+        \\  get("/object") { Fola::Web::Response.new("obj", 203) }
+        \\  get("/early") do
+        \\    return "returned early"
+        \\    "not reached"
+        \\  end
+        \\  get("/redirect") { redirect "/login", 301 }
+        \\  get("/halt3") { halt 401, {"www-authenticate" => "Basic"}, "who?" }
+        \\  get("/self") { p self; p response; env["fola.route"] }
+        \\end
+        \\p app
+        \\p app.routes
+        \\[
+        \\  "/", "/users/7?page=2", "/users/8", "/users/7/posts/hello%20world.json", "/files/a/b%2Fc.txt", "/any/x/y",
+        \\  "/pair", "/triple", "/object", "/early", "/redirect", "/halt3", "/self",
+        \\].each { |path| p Fola::Web.call(app, Fola::Web.env_for(path)) }
+        \\p Fola::Web.call(app, Fola::Web.env_for("/users", method: "POST", params: {name: "ada"}))
+        \\p Fola::Web.call(app, Fola::Web.env_for("/users/3", method: :put))
+        \\p Fola::Web.call(app, Fola::Web.env_for("/users/3", method: :patch))
+        \\p Fola::Web.call(app, Fola::Web.env_for("/users/3", method: :delete))
+        \\head = Fola::Web.call(app, Fola::Web.env_for("/", method: "HEAD"))
+        \\p head
+        \\puts Fola::Web.serialize(head, true).inspect
+        \\p Fola::Web.call(app, Fola::Web.env_for("/users/3", method: "OPTIONS"))
+        \\p Fola::Web.call(app, Fola::Web.env_for("/missing"))
+        \\app.not_found { "lost: " + request.path }
+        \\p Fola::Web.call(app, Fola::Web.env_for("/missing"))
+        \\r = Fola::Web::Router.new { |router| router.get("/arg") { "block arg" } }
+        \\p r.call(Fola::Web.env_for("/arg"))[2]
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<Fola::Web::Router routes=16 middleware=0>
+        \\["GET /", "GET /users/:id", "GET /users/:user_id/posts/:slug.:format", "GET /files/*path", "GET /any/*", "POST /users", "PUT /users/:id", "PATCH /users/:id", "DELETE /users/:id", "GET /pair", "GET /triple", "GET /object", "GET /early", "GET /redirect", "GET /halt3", "GET /self"]
+        \\[200, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"4"}, ["home"]]
+        \\[200, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"13"}, ["user 7 page 2"]]
+        \\[404, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"9"}, ["no user 8"]]
+        \\[200, {"content-type"=>"application/json", "content-length"=>"47"}, ["{"user":7,"slug":"hello world","format":"json"}"]]
+        \\[200, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"9"}, ["a/b/c.txt"]]
+        \\[200, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"5"}, ["x/y 1"]]
+        \\[202, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"8"}, ["accepted"]]
+        \\[200, {"x-raw"=>"1"}, ["raw"]]
+        \\[203, {"content-length"=>"3"}, ["obj"]]
+        \\[200, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"14"}, ["returned early"]]
+        \\[301, {"location"=>"/login", "content-length"=>"0"}, []]
+        \\[401, {"www-authenticate"=>"Basic", "content-type"=>"text/html; charset=utf-8", "content-length"=>"4"}, ["who?"]]
+        \\#<Fola::Web::Context GET /self>
+        \\#<Fola::Web::Response 200 OK>
+        \\[200, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"5"}, ["/self"]]
+        \\[201, {"location"=>"/users/8", "content-type"=>"text/html; charset=utf-8", "content-length"=>"11"}, ["created ada"]]
+        \\[200, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"5"}, ["PUT 3"]]
+        \\[200, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"7"}, ["PATCH 3"]]
+        \\[204, {}, []]
+        \\[200, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"4"}, ["home"]]
+        \\"HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: 4\r\n\r\n"
+        \\[405, {"content-type"=>"text/plain; charset=utf-8", "allow"=>"GET, PUT, PATCH, DELETE", "content-length"=>"18"}, ["Method Not Allowed"]]
+        \\[404, {"content-type"=>"text/plain; charset=utf-8", "content-length"=>"9"}, ["Not Found"]]
+        \\[404, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"14"}, ["lost: /missing"]]
+        \\["block arg"]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::Web::Router runs its middleware chain and rejects bad routes" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/web'
+        \\class Trace
+        \\  def initialize(app, label)
+        \\    @app = app
+        \\    @label = label
+        \\  end
+        \\  def call(env)
+        \\    env["trace"] = (env["trace"] || "") + ">" + @label
+        \\    response = @app.call(env)
+        \\    response[1]["x-trace"] = env["trace"] + "<" + @label
+        \\    response
+        \\  end
+        \\end
+        \\class Guard
+        \\  def initialize(app)
+        \\    @app = app
+        \\  end
+        \\  def call(env)
+        \\    return [403, {}, ["denied"]] if env["PATH_INFO"].start_with?("/admin")
+        \\    @app.call(env)
+        \\  end
+        \\end
+        \\app = Fola::Web::Router.new do
+        \\  use Trace, "outer"
+        \\  use Guard
+        \\  use Trace, "inner"
+        \\  get("/") { "root " + env["trace"] + " " + env["fola.route"] }
+        \\  get("/admin") { "secret" }
+        \\end
+        \\p app, app.middleware == [Trace, Guard, Trace]
+        \\p app.call(Fola::Web.env_for("/"))
+        \\p app.call(Fola::Web.env_for("/admin"))
+        \\p app.call(Fola::Web.env_for("/nowhere"))
+        \\app.get("/late") { "added after the chain was built" }
+        \\p app.call(Fola::Web.env_for("/late"))[2]
+        \\p app.to_app.class == Trace
+        \\stack = Fola::Web::Builder.new do |b|
+        \\  b.use Trace, "builder"
+        \\  b.run app
+        \\end
+        \\p Fola::Web.call(stack, Fola::Web.env_for("/"))[1]["x-trace"]
+        \\raw = "GET /?x=1 HTTP/1.1\r\nHost: t\r\n\r\n"
+        \\puts Fola::Web.serialize(app.call(Fola::Web.parse(raw))).gsub("\r\n", "\n")
+        \\def attempt
+        \\  yield
+        \\  puts "no error"
+        \\rescue Fola::Web::Error => e
+        \\  puts "Fola::Web::Error: " + e.message
+        \\rescue ArgumentError => e
+        \\  puts "ArgumentError: " + e.message
+        \\rescue TypeError => e
+        \\  puts "TypeError: " + e.message
+        \\end
+        \\attempt { Fola::Web::Router.new { get("users") { "x" } } }
+        \\attempt { Fola::Web::Router.new { get("/a/*rest/b") { "x" } } }
+        \\attempt { Fola::Web::Router.new { get("/:a:b") { "x" } } }
+        \\attempt { Fola::Web::Router.new { use "Trace" } }
+        \\attempt { Fola::Web::Router.new { get("/") { {a: 1} } }.call(Fola::Web.env_for("/")) }
+        \\attempt { Fola::Web::Router.new { get("/") { status 42 } }.call(Fola::Web.env_for("/")) }
+        \\attempt { Fola::Web::Router.new { get("/") { raise ArgumentError, "boom" } }.call(Fola::Web.env_for("/")) }
+        \\caught = catch(:done) do
+        \\  Fola::Web::Router.new { get("/") { throw :done, "thrown out" } }.call(Fola::Web.env_for("/"))
+        \\end
+        \\p caught
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<Fola::Web::Router routes=2 middleware=3>
+        \\true
+        \\[200, {"content-type"=>"text/html; charset=utf-8", "content-length"=>"19", "x-trace"=>">outer>inner<outer"}, ["root >outer>inner /"]]
+        \\[403, {"x-trace"=>">outer<outer"}, ["denied"]]
+        \\[404, {"content-type"=>"text/plain; charset=utf-8", "content-length"=>"9", "x-trace"=>">outer>inner<outer"}, ["Not Found"]]
+        \\["added after the chain was built"]
+        \\true
+        \\">builder>outer>inner<builder"
+        \\HTTP/1.1 200 OK
+        \\content-type: text/html; charset=utf-8
+        \\content-length: 19
+        \\x-trace: >outer>inner<outer
+        \\
+        \\root >outer>inner /
+        \\ArgumentError: invalid route pattern: users
+        \\ArgumentError: invalid route pattern: /a/*rest/b
+        \\ArgumentError: invalid route pattern: /:a:b
+        \\TypeError: middleware must be a class
+        \\Fola::Web::Error: route must return a String, Integer, Array, or Response (got Hash)
+        \\ArgumentError: invalid status 42
+        \\ArgumentError: boom
+        \\"thrown out"
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::Web::Static serves files under its root and falls through to the app" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = file.defaultIo();
+    const site = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/site", .{tmp.sub_path});
+    const files = [_]struct { []const u8, []const u8 }{
+        .{ "assets/app.css", "body{}" },
+        .{ "assets/APP.JS", "go()" },
+        .{ "robots.txt", "User-agent: *" },
+        .{ "assets/sub/index.html", "sub index" },
+        .{ "index.html", "<h1>home</h1>" },
+    };
+    try tmp.dir.createDirPath(io, "site/assets/sub");
+    for (files) |f| _ = try file.writeFile(io, try file.join(arena, &.{ site, f[0] }), f[1], false);
+    _ = try file.writeFile(io, try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/secret.txt", .{tmp.sub_path}), "nope", false);
+    const script =
+        \\require 'fola/web'
+        \\app = Fola::Web::Router.new do
+        \\  use Fola::Web::Static, root: dir, urls: ["/assets", "/robots.txt"], cache_control: "public, max-age=60"
+        \\  get("/assets/missing.css") { "fell through to the app" }
+        \\  get("/") { "dynamic home" }
+        \\end
+        \\%w[/assets/app.css /assets/APP.JS /robots.txt /assets/sub/ /assets/missing.css / /assets/%2e%2e/secret.txt /assets/../secret.txt].each do |path|
+        \\  p Fola::Web.call(app, Fola::Web.env_for(path))
+        \\end
+        \\p Fola::Web.call(app, Fola::Web.env_for("/assets/app.css", method: "POST"))[0]
+        \\site = Fola::Web::Static.new(Fola::Web::Router.new { get("/api") { "api" } }, root: dir + "/")
+        \\p site, site.root, site.urls
+        \\p site.call(Fola::Web.env_for("/"))[2], site.call(Fola::Web.env_for("/api"))[2], site.call(Fola::Web.env_for("/nope"))[0]
+        \\default = Fola::Web::Static.new(Fola::Web::Router.new)
+        \\p default.root, default.call(Fola::Web.env_for("/x"))[0]
+        \\
+    ;
+    const source = try std.mem.concat(arena, u8, &.{ "dir = \"", site, "\"\n", script });
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena,
+        \\[200, {{"content-type"=>"text/css; charset=utf-8", "content-length"=>"6", "cache-control"=>"public, max-age=60"}}, ["body{{}}"]]
+        \\[200, {{"content-type"=>"text/javascript; charset=utf-8", "content-length"=>"4", "cache-control"=>"public, max-age=60"}}, ["go()"]]
+        \\[200, {{"content-type"=>"text/plain; charset=utf-8", "content-length"=>"13", "cache-control"=>"public, max-age=60"}}, ["User-agent: *"]]
+        \\[200, {{"content-type"=>"text/html; charset=utf-8", "content-length"=>"9", "cache-control"=>"public, max-age=60"}}, ["sub index"]]
+        \\[200, {{"content-type"=>"text/html; charset=utf-8", "content-length"=>"23"}}, ["fell through to the app"]]
+        \\[200, {{"content-type"=>"text/html; charset=utf-8", "content-length"=>"12"}}, ["dynamic home"]]
+        \\[403, {{"content-type"=>"text/plain; charset=utf-8", "content-length"=>"9"}}, ["Forbidden"]]
+        \\[403, {{"content-type"=>"text/plain; charset=utf-8", "content-length"=>"9"}}, ["Forbidden"]]
+        \\404
+        \\#<Fola::Web::Static root={s}/>
+        \\"{s}/"
+        \\["/"]
+        \\["<h1>home</h1>"]
+        \\["api"]
+        \\404
+        \\"public"
+        \\404
+        \\
+    , .{ site, site }), try evalPrinted(gpa, arena, source, &buf));
+}
