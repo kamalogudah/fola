@@ -8,6 +8,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Fola::Web` templates. `Fola::Web::Template.new(source, path)` (or
+  `.load(path)`) is an ERB-like template: `<%= expr %>` (HTML-escaped),
+  `<%== expr %>` (raw), `<% code %>`, `<%# comment %>`, `<%%`/`%%>`, and
+  `-%>`/`<%-` trimming; a `<% %>` tag alone on its line takes the whole
+  line. `#render(locals = {}, scope = nil) { content }` runs it with
+  `self` as `scope` and `yield` giving the block's content. Templates
+  compile to Fola source (`#src`), parsed once per template and set of
+  local names (`Template.cache_size`, `Template.clear_cache`), keeping
+  template line numbers in errors. In routes, `render "users/show", user:
+  user` renders `views/users/show.erb` inside `views/layout.erb` (when
+  present) with the route's `Context` as `self`, so `params`, `request`,
+  and instance variables work in templates; the router takes `views
+  "dir"` and `layout "name"`/`layout false`, and `render` takes
+  `layout:`. Partials rendered from templates get no layout.
+  `Fola::Web.escape_html` (`h`) escapes HTML.
+- `Fola::Web` WebSockets (RFC 6455). `Request#websocket?` spots an
+  upgrade request; `Fola::Web::WebSocket.handshake(env, protocols)` gives
+  the 101 response (with `Sec-WebSocket-Accept` and subprotocol
+  negotiation) or a 426/400; `websocket(protocols: [...]) { |ws| ... }` in
+  a route answers with it. `Fola::Web.handle(app, io)` serves the requests
+  on one connection (keep-alive and pipelining included) and runs the
+  upgraded WebSocket session. A `Fola::Web::WebSocket` on any IO (a
+  `TCPSocket`, or an object with `readpartial` and `write`) has `send`,
+  `binary`, `ping`, `receive`, `each`, and `close`; it reassembles
+  fragmented messages, answers pings, checks masking, UTF-8, and frame
+  limits, and closes with the RFC's status code when the peer breaks the
+  protocol (`close_code`). `client: true` masks its own frames.
+  `WebSocket.encode_frame` and `decode_frame` expose the framing.
 - `Fola::Web` routing and middleware. `Fola::Web::Router.new { ... }` takes
   a routing DSL: `get`/`post`/`put`/`patch`/`delete`/`head`/`options` and
   `route(verbs, path)`, with `:name` parameters (also within a segment,

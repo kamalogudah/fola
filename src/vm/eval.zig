@@ -15907,13 +15907,14 @@ fn profileResult(allocator: std.mem.Allocator) EvalError!Value {
 
 const web = @import("web.zig");
 
-const web_constants = [_][]const u8{ "Fola::Web::Request", "Fola::Web::Response", "Fola::Web::Builder", "Fola::Web::Router", "Fola::Web::Context", "Fola::Web::Static", "Fola::Web::Error", "Fola::Web::ParseError" };
+const web_constants = [_][]const u8{ "Fola::Web::Request", "Fola::Web::Response", "Fola::Web::Builder", "Fola::Web::Router", "Fola::Web::Context", "Fola::Web::Static", "Fola::Web::Template", "Fola::Web::WebSocket", "Fola::Web::Error", "Fola::Web::ParseError", "Fola::Web::TemplateError" };
 
 /// The superclass of a `Fola::Web` builtin class that isn't `Object`'s
 /// (see `getBuiltinClass`).
 fn webSuperclassName(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "Fola::Web::Error")) return "StandardError";
     if (std.mem.eql(u8, name, "Fola::Web::ParseError")) return "Fola::Web::Error";
+    if (std.mem.eql(u8, name, "Fola::Web::TemplateError")) return "Fola::Web::Error";
     return null;
 }
 
@@ -16355,7 +16356,7 @@ fn webSerialize(response: Value, head: bool, env: *Environment, allocator: std.m
 // Fola, Fola::Web, and the classes in it
 //------------------------------------------------------------------------------
 
-const WebModuleMethod = enum { parse, env_for, call, serialize, escape, unescape, parse_query, build_query, status_message, app };
+const WebModuleMethod = enum { parse, env_for, call, serialize, escape, unescape, parse_query, build_query, status_message, app, escape_html, h, handle };
 
 fn evalWebClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const root = env.root();
@@ -16412,8 +16413,15 @@ fn evalWebClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Cl
                 try expectArity(args, 0, 0);
                 return .{ .object = try webClassicRouter(env, allocator) };
             },
+            .escape_html, .h => {
+                try expectArity(args, 1, 1);
+                return .{ .string = web.escapeHtml(allocator, try valueToS(args[0], allocator)) catch return error.OutOfMemory };
+            },
+            .handle => return try webHandle(args, env, allocator, writer),
         }
     }
+    if (isBuiltinClass(env, class_obj, "Fola::Web::Template")) return try evalWebTemplateClassCall(n, env, allocator, writer);
+    if (isBuiltinClass(env, class_obj, "Fola::Web::WebSocket")) return try evalWebSocketClassCall(n, env, allocator, writer);
     if (isBuiltinClass(env, class_obj, "Fola::Web::Request")) {
         if (std.mem.eql(u8, n.method, "new")) {
             // `Request.new(env)`
@@ -16479,8 +16487,10 @@ fn evalWebObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Clo
     if (isBuiltinClass(env, object.class, "Fola::Web::Response")) return try evalWebResponseCall(object, n, block, env, allocator, writer);
     if (isBuiltinClass(env, object.class, "Fola::Web::Builder")) return try evalWebBuilderCall(object, n, block, env, allocator, writer);
     if (isBuiltinClass(env, object.class, "Fola::Web::Router")) return try evalWebRouterCall(object, n, block, env, allocator, writer);
-    if (isBuiltinClass(env, object.class, "Fola::Web::Context")) return try evalWebContextCall(object, n, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Fola::Web::Context")) return try evalWebContextCall(object, n, block, env, allocator, writer);
     if (isBuiltinClass(env, object.class, "Fola::Web::Static")) return try evalWebStaticCall(object, n, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Fola::Web::Template")) return try evalWebTemplateCall(object, n, block, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Fola::Web::WebSocket")) return try evalWebSocketCall(object, n, block, env, allocator, writer);
     if (isBuiltinClass(env, object.class, "Fola::Web::Endpoint") and std.mem.eql(u8, n.method, "call")) {
         // The innermost app of a router with middleware: its routes.
         const args = try evalArguments(n.args, env, allocator, writer);
@@ -16525,6 +16535,15 @@ fn webInspect(object: *value.Object, allocator: std.mem.Allocator) error{OutOfMe
     if (std.mem.eql(u8, name, "Fola::Web::Static")) {
         const root = (object.ivars.get("root") orelse return null).string;
         return try std.fmt.allocPrint(allocator, "#<Fola::Web::Static root={s}>", .{root});
+    }
+    if (std.mem.eql(u8, name, "Fola::Web::Template")) {
+        const path = (object.ivars.get("path") orelse return null).string;
+        return try std.fmt.allocPrint(allocator, "#<Fola::Web::Template {s}>", .{path});
+    }
+    if (std.mem.eql(u8, name, "Fola::Web::WebSocket")) {
+        const closed = (object.ivars.get("closed") orelse return null).boolean;
+        const client = (object.ivars.get("client") orelse return null).boolean;
+        return try std.fmt.allocPrint(allocator, "#<Fola::Web::WebSocket {s}{s}>", .{ if (client) "client" else "server", if (closed) " closed" else "" });
     }
     if (std.mem.eql(u8, name, "Fola::Web::Context")) {
         const request = (object.ivars.get("request") orelse return null).object;
@@ -16582,6 +16601,7 @@ const WebRequestMethod = enum {
     @"xhr?",
     ip,
     @"keep_alive?",
+    @"websocket?",
     get_header,
     @"has_header?",
     set_header,
@@ -16675,6 +16695,7 @@ fn evalWebRequestCall(object: *value.Object, n: *ast.CallNode, env: *Environment
         },
         .ip => return str(table, allocator, "REMOTE_ADDR"),
         .@"keep_alive?" => return .{ .boolean = ((try webGet(table, allocator, "fola.keep_alive")) orelse Value{ .boolean = false }).isTruthy() },
+        .@"websocket?" => return .{ .boolean = try webIsWebSocket(table, allocator) },
         .get_header => return (try webGet(table, allocator, try webName(args[0]))) orelse .{ .nil = {} },
         .@"has_header?" => return .{ .boolean = (try webGet(table, allocator, try webName(args[0]))) != null },
         .set_header => {
@@ -17209,6 +17230,8 @@ fn webRouterObject(env: *Environment, allocator: std.mem.Allocator) EvalError!*v
     try specialIvar(object, allocator, "uses", .{ .array = array.create(allocator) catch return error.OutOfMemory });
     try specialIvar(object, allocator, "not_found", .{ .nil = {} });
     try specialIvar(object, allocator, "app", .{ .nil = {} });
+    try specialIvar(object, allocator, "views", .{ .string = "views" });
+    try specialIvar(object, allocator, "layout", .{ .string = "layout" });
     return object;
 }
 
@@ -17243,7 +17266,7 @@ fn webAddRoute(router: *value.Object, verb: []const u8, pattern_arg: Value, bloc
     (try specialGet(router, "routes")).array.append(allocator, .{ .array = entry }) catch return error.OutOfMemory;
 }
 
-const WebRouterMethod = enum { get, post, put, patch, delete, head, options, route, use, not_found, routes, middleware, call, to_app, to_s, inspect };
+const WebRouterMethod = enum { get, post, put, patch, delete, head, options, route, use, not_found, routes, middleware, views, layout, call, to_app, to_s, inspect };
 
 fn evalWebRouterCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const method = std.meta.stringToEnum(WebRouterMethod, n.method) orelse return null;
@@ -17279,6 +17302,21 @@ fn evalWebRouterCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Clo
             const b = block orelse return error.NoBlockGiven;
             try specialIvar(object, allocator, "not_found", .{ .closure = try webKeepBlock(b, allocator) });
             return .{ .object = object };
+        },
+        .views => {
+            // `views "templates"`: where `render` looks for templates.
+            try expectArity(args, 0, 1);
+            if (args.len == 1) try specialIvar(object, allocator, "views", .{ .string = try filePathArg(args[0], env) });
+            return try specialGet(object, "views");
+        },
+        .layout => {
+            // `layout "main"`, or `layout false` for none.
+            try expectArity(args, 0, 1);
+            if (args.len == 1) try specialIvar(object, allocator, "layout", switch (args[0]) {
+                .nil, .boolean => if (args[0].isTruthy()) return error.TypeMismatch else Value{ .nil = {} },
+                else => .{ .string = try webName(args[0]) },
+            });
+            return try specialGet(object, "layout");
         },
         .routes => {
             // `["GET /", "POST /users", ...]`, in matching order.
@@ -17353,7 +17391,7 @@ fn webRouterDispatch(router: *value.Object, rack_env: Value, env: *Environment, 
         if (!(web.matchRoute(allocator, items[1].string, path, &captures) catch return error.OutOfMemory)) continue;
         if (std.mem.eql(u8, route_verb, verb) or (std.mem.eql(u8, verb, "HEAD") and std.mem.eql(u8, route_verb, "GET"))) {
             try webSet(table, allocator, "fola.route", .{ .string = items[1].string });
-            return webRunRoute(items[2].closure, captures.items, 200, table, env, allocator, writer);
+            return webRunRoute(router, items[2].closure, captures.items, 200, table, env, allocator, writer);
         }
         if (!webListHas(allowed.items, route_verb)) {
             if (allowed.items.len > 0) allowed.appendSlice(allocator, ", ") catch return error.OutOfMemory;
@@ -17368,7 +17406,7 @@ fn webRouterDispatch(router: *value.Object, rack_env: Value, env: *Environment, 
         return webResponseFinish(response, env, allocator);
     }
     const not_found = try specialGet(router, "not_found");
-    if (not_found == .closure) return webRunRoute(not_found.closure, &.{}, 404, table, env, allocator, writer);
+    if (not_found == .closure) return webRunRoute(router, not_found.closure, &.{}, 404, table, env, allocator, writer);
     const response = try webResponseObject(env, allocator, .{ .string = "Not Found" }, .{ .integer = 404 }, .{ .nil = {} });
     try webSet((try specialGet(response, "headers")).hash, allocator, "content-type", .{ .string = "text/plain; charset=utf-8" });
     return webResponseFinish(response, env, allocator);
@@ -17383,7 +17421,7 @@ fn webListHas(list: []const u8, item: []const u8) bool {
 
 /// Run a route's block for a request whose path it matched with
 /// `captures`, in a fresh `Context` whose response starts at `status`.
-fn webRunRoute(block: *value.Closure, captures: []const web.Capture, status: i64, table: *value.Hash, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+fn webRunRoute(router: *value.Object, block: *value.Closure, captures: []const web.Capture, status: i64, table: *value.Hash, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const request = try webRequestObject(env, allocator, table);
     const response = try webResponseObject(env, allocator, .{ .nil = {} }, .{ .integer = status }, .{ .nil = {} });
 
@@ -17410,6 +17448,8 @@ fn webRunRoute(block: *value.Closure, captures: []const web.Capture, status: i64
     try specialIvar(context, allocator, "request", request);
     try specialIvar(context, allocator, "response", .{ .object = response });
     try specialIvar(context, allocator, "params", .{ .hash = params });
+    try specialIvar(context, allocator, "router", .{ .object = router });
+    try specialIvar(context, allocator, "rendering", .{ .integer = 0 });
 
     const root = env.root();
     var returned: Value = .{ .nil = {} };
@@ -17475,9 +17515,9 @@ fn webRouteResultError(result: Value, env: *Environment, allocator: std.mem.Allo
 // Fola::Web::Context: `self` in a route
 //------------------------------------------------------------------------------
 
-const WebContextMethod = enum { params, request, response, env, status, headers, content_type, body, halt, redirect, to_s, inspect };
+const WebContextMethod = enum { params, request, response, env, status, headers, content_type, body, halt, redirect, render, escape_html, h, websocket, to_s, inspect };
 
-fn evalWebContextCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+fn evalWebContextCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const method = std.meta.stringToEnum(WebContextMethod, n.method) orelse return null;
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
@@ -17544,6 +17584,29 @@ fn evalWebContextCall(object: *value.Object, n: *ast.CallNode, env: *Environment
             const code = if (args.len == 2) try webStatusArg(env, allocator, args[1]) else 302;
             try specialIvar(response, allocator, "status", .{ .integer = code });
             try webResponseSetHeader(env, allocator, headers, "location", .{ .string = try stringArg(args[0]) });
+            return webHalt(object, env);
+        },
+        .render => return .{ .string = try webContextRender(object, args, env, allocator, writer) },
+        .escape_html, .h => {
+            try expectArity(args, 1, 1);
+            return .{ .string = web.escapeHtml(allocator, try valueToS(args[0], allocator)) catch return error.OutOfMemory };
+        },
+        .websocket => {
+            // `websocket { |ws| ... }` or `websocket(protocols: [...]) { ... }`:
+            // answer the upgrade and leave the block for the server to run
+            // on the connection; a request that isn't one gets a 4xx.
+            try expectArity(args, 0, 1);
+            const b = block orelse return error.NoBlockGiven;
+            const options: ?*value.Hash = if (args.len == 1) switch (args[0]) {
+                .hash => |h| h,
+                else => return error.TypeMismatch,
+            } else null;
+            const table = (try specialGet(object, "env")).hash;
+            const handshake = try webHandshake(table, try webOption(options, allocator, "protocols"), env, allocator);
+            try specialIvar(response, allocator, "status", try specialGet(handshake, "status"));
+            try specialIvar(response, allocator, "headers", try specialGet(handshake, "headers"));
+            try specialIvar(response, allocator, "body", try specialGet(handshake, "body"));
+            if ((try specialGet(handshake, "status")).integer == 101) try webSet(table, allocator, "fola.websocket", .{ .closure = try webKeepBlock(b, allocator) });
             return webHalt(object, env);
         },
         .to_s, .inspect => {
@@ -17655,6 +17718,751 @@ fn evalWebStaticCall(object: *value.Object, n: *ast.CallNode, env: *Environment,
             return try webStaticCall(object, args[0], env, allocator, writer);
         },
         .root, .urls => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, n.method);
+        },
+        .to_s, .inspect => {
+            try expectArity(args, 0, 0);
+            return .{ .string = (try webInspect(object, allocator)).? };
+        },
+    }
+}
+
+//------------------------------------------------------------------------------
+// Fola::Web::Template: ERB-like templates
+//------------------------------------------------------------------------------
+//
+//     t = Fola::Web::Template.new("Hi <%= name %>!")
+//     t.render(name: "<Ada>")                  # => "Hi &lt;Ada&gt;!"
+//     Fola::Web::Template.load("views/page.erb").render({items: [1, 2]}, self)
+//
+// A template compiles (`web.compileTemplate`) to Fola source that reads
+// its locals and builds the output, which is parsed once and kept in the
+// root's `template_cache` by path and compiled source: rendering the same
+// template with the same local names again skips the parser, and an
+// edited file compiles to new source and so is parsed afresh. It runs in
+// a scope of its own under the top level, with `self` the scope object
+// given (a route's `Context` for `render`), so `params`, `request`, and
+// instance variables set in the route all work in it. `yield` in a
+// template gives the content it wraps (a layout's page).
+//
+// In a route, `render "users/show", user: user` renders
+// `<views>/users/show.erb` (`views "dir"` on the router; `views` by
+// default) inside the layout (`<views>/layout.erb` when there is one;
+// `layout "name"` or `layout false` on the router, or `layout:` in the
+// call). Templates rendered from templates (partials) get no layout.
+
+fn webTemplateObject(env: *Environment, allocator: std.mem.Allocator, source: []const u8, path: []const u8) EvalError!Value {
+    const object = try specialObject(env.root(), allocator, "Fola::Web::Template");
+    try specialIvar(object, allocator, "source", .{ .string = source });
+    try specialIvar(object, allocator, "path", .{ .string = path });
+    return .{ .object = object };
+}
+
+/// A template file's contents; a missing file raises `TemplateError`.
+fn webReadTemplate(path: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError![]const u8 {
+    const io = fileIo(env);
+    if (file.kindOf(io, path, true) != .file) return webTemplateError(env, allocator, "template not found: {s}", .{path});
+    return file.readFile(io, allocator, path) catch |err| fileError(env, allocator, err, path);
+}
+
+fn webTemplateError(env: *Environment, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) EvalError {
+    return raiseNamed(env, allocator, "Fola::Web::TemplateError", std.fmt.allocPrint(allocator, fmt, args) catch return error.OutOfMemory, null);
+}
+
+/// The local names in `locals` (Symbol or String keys), sorted, and the
+/// same locals keyed by Symbol, as compiled templates read them.
+const WebLocals = struct { names: []const []const u8, table: *value.Hash };
+
+fn webTemplateLocals(locals: ?*value.Hash, env: *Environment, allocator: std.mem.Allocator) EvalError!WebLocals {
+    const table = hash.create(allocator) catch return error.OutOfMemory;
+    var names: std.ArrayList([]const u8) = .empty;
+    if (locals) |l| {
+        var it = l.entries.iterator();
+        while (it.next()) |entry| {
+            const name = try webName(hash.decodeKey(entry.key_ptr.*));
+            if (!web.isLocalName(name)) return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "invalid template local: {s}", .{name}) catch return error.OutOfMemory, null);
+            const existed = hash.hasKey(table, allocator, .{ .symbol = name }) catch |err| return mapHashError(err);
+            _ = hash.set(table, allocator, .{ .symbol = name }, entry.value_ptr.*) catch |err| return mapHashError(err);
+            if (!existed) names.append(allocator, name) catch return error.OutOfMemory;
+        }
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    return .{ .names = names.items, .table = table };
+}
+
+/// `source` compiled for `names`, raising `TemplateError` for a tag left
+/// open.
+fn webCompileTemplate(source: []const u8, path: []const u8, names: []const []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError![]const u8 {
+    var diagnostic: web.TemplateDiagnostic = .{};
+    return web.compileTemplate(allocator, source, names, &diagnostic) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.UnterminatedTag => webTemplateError(env, allocator, "{s}:{d}: unterminated <% tag", .{ path, diagnostic.line }),
+        error.InvalidLocal => raiseNamed(env, allocator, "ArgumentError", "invalid template local", null),
+    };
+}
+
+/// The parsed program for `compiled` (from the template at `path`), from
+/// the cache or parsed now and cached.
+fn webTemplateProgram(path: []const u8, compiled: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!ast.Node {
+    const root = env.root();
+    const key = std.mem.concat(allocator, u8, &.{ path, "\x00", compiled }) catch return error.OutOfMemory;
+    if (root.template_cache.get(key)) |program| {
+        allocator.free(key);
+        return program;
+    }
+    const parser = root.source_parser orelse return raiseNamed(env, allocator, "NotImplementedError", "templates need a source parser", null);
+    // Parsed as a method's body, where `yield` is allowed, keeping the
+    // template's line numbers; only the body is evaluated.
+    const wrapped = std.mem.concat(allocator, u8, &.{ "def __fola_template; ", compiled, "end\n" }) catch return error.OutOfMemory;
+    const parsed = switch (parser(root.allocator, path, wrapped) catch return error.OutOfMemory) {
+        .parsed => |unit| unit,
+        .syntax_error => |message| return raiseNamed(env, allocator, "SyntaxError", message, null),
+    };
+    root.parsed_sources.append(root.allocator, parsed) catch {
+        parsed.release(parsed.context);
+        return error.OutOfMemory;
+    };
+    const statements: []ast.Node = switch (parsed.root) {
+        .program => |p| p.statements,
+        .statements => |st| st.statements,
+        else => &.{},
+    };
+    if (statements.len != 1 or statements[0] != .def) return webTemplateError(env, allocator, "{s}: template did not compile to a single program", .{path});
+    const program = statements[0].def.body;
+    const owned_key = root.allocator.dupe(u8, key) catch return error.OutOfMemory;
+    root.template_cache.put(root.allocator, owned_key, program) catch return error.OutOfMemory;
+    return program;
+}
+
+/// Render the template `source` (read from `path`) with `locals`, `self`
+/// as `scope` (the top level's when `null`), and `yield` giving
+/// `content`.
+fn webRenderTemplate(source: []const u8, path: []const u8, locals: ?*value.Hash, scope: ?Value, content: ?[]const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]const u8 {
+    const root = env.root();
+    const l = try webTemplateLocals(locals, env, allocator);
+    const compiled = try webCompileTemplate(source, path, l.names, env, allocator);
+    const program = try webTemplateProgram(path, compiled, env, allocator);
+
+    // Blocks in the template may outlive the render, so its scope does too.
+    const scope_env = Environment.create(allocator, root) catch return error.OutOfMemory;
+    scope_env.set("__fola_locals", .{ .hash = l.table }) catch return error.OutOfMemory;
+    if (scope) |s| scope_env.current_self = s;
+    if (content) |c| {
+        const node = allocator.create(ast.StringLiteralNode) catch return error.OutOfMemory;
+        node.* = .{ .loc = std.mem.zeroes(ast.Location), .value = c };
+        const closure = allocator.create(value.Closure) catch return error.OutOfMemory;
+        closure.* = .{ .params = &.{}, .body = .{ .string_literal = node }, .env = scope_env };
+        scope_env.current_block = closure;
+    }
+    const old_path = root.active_path;
+    root.active_path = path;
+    defer root.active_path = old_path;
+    return valueToS(try eval(program, scope_env, allocator, writer), allocator);
+}
+
+const WebTemplateClassMethod = enum { new, load, cache_size, clear_cache };
+
+fn evalWebTemplateClassCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(WebTemplateClassMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .new => {
+            // `Template.new(source, path = "(template)")`
+            try expectArity(args, 1, 2);
+            return try webTemplateObject(env, allocator, try stringArg(args[0]), if (args.len == 2) try filePathArg(args[1], env) else "(template)");
+        },
+        .load => {
+            // `Template.load(path)`: the template in a file.
+            try expectArity(args, 1, 1);
+            const path = try filePathArg(args[0], env);
+            return try webTemplateObject(env, allocator, try webReadTemplate(path, env, allocator), path);
+        },
+        .cache_size => {
+            try expectArity(args, 0, 0);
+            return .{ .integer = @intCast(env.root().template_cache.count()) };
+        },
+        .clear_cache => {
+            // Later renders parse again; programs already parsed stay
+            // alive, since methods and blocks they defined point into them.
+            try expectArity(args, 0, 0);
+            env.root().template_cache.clearRetainingCapacity();
+            return .{ .nil = {} };
+        },
+    }
+}
+
+const WebTemplateMethod = enum { render, result, src, source, path, to_s, inspect };
+
+fn evalWebTemplateCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(WebTemplateMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const source = (try specialGet(object, "source")).string;
+    const path = (try specialGet(object, "path")).string;
+    switch (method) {
+        .render, .result => {
+            // `render(locals = {}, scope = nil) { content }`
+            try expectArity(args, 0, 2);
+            const locals: ?*value.Hash = if (args.len >= 1) switch (args[0]) {
+                .hash => |h| h,
+                .nil => null,
+                else => return error.TypeMismatch,
+            } else null;
+            const scope: ?Value = if (args.len == 2 and args[1] != .nil) args[1] else null;
+            var content: ?[]const u8 = null;
+            if (block) |b| content = try valueToS(try invokeClosureValues(b, &.{}, allocator, writer), allocator);
+            return .{ .string = try webRenderTemplate(source, path, locals, scope, content, env, allocator, writer) };
+        },
+        .src => {
+            // `src(*local_names)`: the Fola source the template compiles to.
+            const names = allocator.alloc([]const u8, args.len) catch return error.OutOfMemory;
+            for (args, 0..) |arg, i| {
+                names[i] = try webName(arg);
+                if (!web.isLocalName(names[i])) return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "invalid template local: {s}", .{names[i]}) catch return error.OutOfMemory, null);
+            }
+            return .{ .string = try webCompileTemplate(source, path, names, env, allocator) };
+        },
+        .source, .path => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, n.method);
+        },
+        .to_s, .inspect => {
+            try expectArity(args, 0, 0);
+            return .{ .string = (try webInspect(object, allocator)).? };
+        },
+    }
+}
+
+/// The file for template `name` under `views`: `name.erb`, or `name` as
+/// it is when it already ends in `.erb`. A name may not climb out of
+/// `views`.
+fn webTemplatePath(views: []const u8, name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError![]const u8 {
+    var invalid = name.len == 0 or name[0] == '/' or std.mem.indexOfScalar(u8, name, 0) != null or std.mem.indexOfScalar(u8, name, '\\') != null;
+    var it = std.mem.splitScalar(u8, name, '/');
+    while (it.next()) |segment| {
+        if (std.mem.eql(u8, segment, "..")) invalid = true;
+    }
+    if (invalid) return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "invalid template name: {s}", .{name}) catch return error.OutOfMemory, null);
+    const file_name = if (std.mem.endsWith(u8, name, ".erb")) name else std.mem.concat(allocator, u8, &.{ name, ".erb" }) catch return error.OutOfMemory;
+    return file.join(allocator, &.{ views, file_name }) catch error.OutOfMemory;
+}
+
+/// `Context#render(template, locals = {})`, with `layout:` among the
+/// locals naming the layout (or `false` for none).
+fn webContextRender(context: *value.Object, args: []const Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]const u8 {
+    try expectArity(args, 1, 2);
+    var locals: ?*value.Hash = null;
+    var layout_option: ?Value = null;
+    if (args.len == 2) switch (args[1]) {
+        .hash => |h| {
+            layout_option = try webOption(h, allocator, "layout");
+            const copy = hash.copy(allocator, h) catch |err| return mapHashError(err);
+            _ = hash.delete(copy, allocator, .{ .symbol = "layout" }) catch |err| return mapHashError(err);
+            _ = hash.delete(copy, allocator, .{ .string = "layout" }) catch |err| return mapHashError(err);
+            locals = copy;
+        },
+        .nil => {},
+        else => return error.TypeMismatch,
+    };
+    const router = (try specialGet(context, "router")).object;
+    const views = (try specialGet(router, "views")).string;
+    const scope: Value = .{ .object = context };
+
+    const depth = (try specialGet(context, "rendering")).integer;
+    try specialIvar(context, allocator, "rendering", .{ .integer = depth + 1 });
+    defer context.ivars.put(allocator, "rendering", .{ .integer = depth }) catch {};
+
+    const page = switch (args[0]) {
+        .object => |o| if (isBuiltinClass(env, o.class, "Fola::Web::Template"))
+            try webRenderTemplate((try specialGet(o, "source")).string, (try specialGet(o, "path")).string, locals, scope, null, env, allocator, writer)
+        else
+            return error.TypeMismatch,
+        else => blk: {
+            const path = try webTemplatePath(views, try webName(args[0]), env, allocator);
+            break :blk try webRenderTemplate(try webReadTemplate(path, env, allocator), path, locals, scope, null, env, allocator, writer);
+        },
+    };
+    if (depth > 0) return page;
+
+    // The layout: one named in the call must exist; the router's default
+    // is used only when its file does.
+    const layout: Value = layout_option orelse try specialGet(router, "layout");
+    if (!layout.isTruthy()) return page;
+    const layout_path = try webTemplatePath(views, try webName(layout), env, allocator);
+    if (layout_option == null and file.kindOf(fileIo(env), layout_path, true) != .file) return page;
+    return webRenderTemplate(try webReadTemplate(layout_path, env, allocator), layout_path, locals, scope, page, env, allocator, writer);
+}
+
+//------------------------------------------------------------------------------
+// Fola::Web::WebSocket
+//------------------------------------------------------------------------------
+//
+//     get "/chat" do
+//       websocket(protocols: ["chat"]) do |ws|
+//         ws.each { |message| ws.send("echo: " + message) }
+//       end
+//     end
+//
+//     server = TCPServer.new(8080)
+//     loop { client = server.accept; Fola::Web.handle(app, client); client.close }
+//
+// `websocket` in a route answers a WebSocket upgrade request with the 101
+// handshake (`WebSocket.handshake`), or a request that isn't one with a
+// 426 (400 for a malformed key), and leaves its block in the env under
+// `fola.websocket`. `Fola::Web.handle(app, io)` serves the HTTP requests
+// on a connection (keep-alive, pipelined) and, once a response upgrades
+// it, runs that block with a `WebSocket` on the connection, closing it
+// after if the block didn't.
+//
+// A `WebSocket` reads and writes frames on any IO: a `TCPSocket`, or an
+// object with `readpartial(n)` (returning `nil` or raising `EOFError` at
+// the end) and `write(s)`. `receive` gives the next whole message (a
+// String; `message_type` says `:text` or `:binary`), answering pings and
+// skipping pongs on the way, or `nil` once the connection has closed. A
+// frame that breaks the protocol closes the connection with the status
+// RFC 6455 gives for it (`close_code`). A server's WebSocket requires its
+// peer's frames to be masked; one made with `client: true` masks its own.
+
+fn webHeaderValue(table: *value.Hash, allocator: std.mem.Allocator, key: []const u8) EvalError![]const u8 {
+    return (try webGetString(table, allocator, key)) orelse "";
+}
+
+/// Whether the env's request asks to upgrade to a WebSocket.
+fn webIsWebSocket(table: *value.Hash, allocator: std.mem.Allocator) EvalError!bool {
+    if (!std.mem.eql(u8, try webHeaderValue(table, allocator, "REQUEST_METHOD"), "GET")) return false;
+    if (!web.headerListHas(try webHeaderValue(table, allocator, "HTTP_UPGRADE"), "websocket")) return false;
+    if (!web.headerListHas(try webHeaderValue(table, allocator, "HTTP_CONNECTION"), "upgrade")) return false;
+    return (try webGetString(table, allocator, "HTTP_SEC_WEBSOCKET_KEY")) != null;
+}
+
+/// The response to a WebSocket upgrade request: a 101 that accepts it
+/// (with the first of the client's subprotocols in `protocols`, a String
+/// or an Array of them, if any is), a 426 for a request that isn't one or
+/// asks for a version other than 13, or a 400 for a malformed key.
+fn webHandshake(table: *value.Hash, protocols: ?Value, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    const plain = struct {
+        fn response(e: *Environment, a: std.mem.Allocator, status: i64) EvalError!*value.Object {
+            const r = try webResponseObject(e, a, .{ .string = web.reasonPhrase(@intCast(status)).? }, .{ .integer = status }, .{ .nil = {} });
+            try webSet((try specialGet(r, "headers")).hash, a, "content-type", .{ .string = "text/plain; charset=utf-8" });
+            return r;
+        }
+    }.response;
+    if (!try webIsWebSocket(table, allocator)) {
+        const r = try plain(env, allocator, 426);
+        const headers = (try specialGet(r, "headers")).hash;
+        try webSet(headers, allocator, "upgrade", .{ .string = "websocket" });
+        try webSet(headers, allocator, "connection", .{ .string = "Upgrade" });
+        return r;
+    }
+    if (!std.mem.eql(u8, std.mem.trim(u8, try webHeaderValue(table, allocator, "HTTP_SEC_WEBSOCKET_VERSION"), " \t"), "13")) {
+        const r = try plain(env, allocator, 426);
+        try webSet((try specialGet(r, "headers")).hash, allocator, "sec-websocket-version", .{ .string = "13" });
+        return r;
+    }
+    const key = try webHeaderValue(table, allocator, "HTTP_SEC_WEBSOCKET_KEY");
+    if (!web.validWebSocketKey(key)) return plain(env, allocator, 400);
+
+    const r = try webResponseObject(env, allocator, .{ .nil = {} }, .{ .integer = 101 }, .{ .nil = {} });
+    const headers = (try specialGet(r, "headers")).hash;
+    try webSet(headers, allocator, "upgrade", .{ .string = "websocket" });
+    try webSet(headers, allocator, "connection", .{ .string = "Upgrade" });
+    const accept = web.acceptKey(key);
+    try webSet(headers, allocator, "sec-websocket-accept", .{ .string = allocator.dupe(u8, &accept) catch return error.OutOfMemory });
+    if (protocols) |p| if (p != .nil) {
+        const supported: []const Value = switch (p) {
+            .array => |list| list.items,
+            .string, .symbol => (&p)[0..1],
+            else => return error.TypeMismatch,
+        };
+        var offered = std.mem.splitScalar(u8, try webHeaderValue(table, allocator, "HTTP_SEC_WEBSOCKET_PROTOCOL"), ',');
+        outer: while (offered.next()) |item| {
+            const name = std.mem.trim(u8, item, " \t");
+            for (supported) |s| if (std.mem.eql(u8, try webName(s), name)) {
+                try webSet(headers, allocator, "sec-websocket-protocol", .{ .string = name });
+                break :outer;
+            };
+        }
+    };
+    return r;
+}
+
+//------------------------------------------------------------------------------
+// Reading and writing a connection
+//------------------------------------------------------------------------------
+
+/// The next bytes from `io` (a stream socket, or an object with
+/// `readpartial`), or `null` at the end of the stream.
+fn webIoRead(io: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?[]const u8 {
+    if (io == .object) {
+        const o = io.object;
+        if (isStreamSocket(env, o)) {
+            if ((try specialGet(o, "closed")).boolean) return null;
+            if ((try specialGet(o, "rbuf")).string.len == 0 and !try fillSocketBuffer(o, env, allocator)) return null;
+            return try takeSocketBuffer(o, allocator, (try specialGet(o, "rbuf")).string.len);
+        }
+        if (findMethod(o.class, "readpartial")) |func| {
+            const result = invokeFunctionValues(func, &.{.{ .integer = 16384 }}, null, io, env, allocator, writer) catch |err| {
+                const root = env.root();
+                if (err == error.RaisedException and root.pending_exception == .object and webIsA(env, root.pending_exception.object.class, "EOFError")) {
+                    root.pending_exception = .{ .nil = {} };
+                    return null;
+                }
+                return err;
+            };
+            return switch (result) {
+                .nil => null,
+                .string => |s| if (s.len == 0) null else s,
+                else => error.TypeMismatch,
+            };
+        }
+    }
+    return raiseNamed(env, allocator, "TypeError", std.fmt.allocPrint(allocator, "connection must respond to readpartial and write (got {s})", .{io.typeName()}) catch return error.OutOfMemory, null);
+}
+
+fn webIoWrite(io: Value, bytes: []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    if (io == .object) {
+        const o = io.object;
+        if (isStreamSocket(env, o)) return socketWrite(o, bytes, env, allocator);
+        if (findMethod(o.class, "write")) |func| {
+            _ = try invokeFunctionValues(func, &.{.{ .string = bytes }}, null, io, env, allocator, writer);
+            return;
+        }
+    }
+    return raiseNamed(env, allocator, "TypeError", std.fmt.allocPrint(allocator, "connection must respond to readpartial and write (got {s})", .{io.typeName()}) catch return error.OutOfMemory, null);
+}
+
+/// Whether `class_obj` is the builtin class `name` or inherits from it.
+fn webIsA(env: *Environment, class_obj: *value.Class, name: []const u8) bool {
+    var c: ?*value.Class = class_obj;
+    while (c) |k| : (c = k.superclass) if (isBuiltinClass(env, k, name)) return true;
+    return false;
+}
+
+/// `Fola::Web.handle(app, io, defaults = {})`: serve the requests on one
+/// connection, as long as it's kept alive, and the WebSocket session a
+/// response upgrades it to. Returns how many requests were answered.
+fn webHandle(args: []const Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    try expectArity(args, 2, 3);
+    const app = args[0];
+    const io = args[1];
+    const defaults: ?*value.Hash = if (args.len == 3) switch (args[2]) {
+        .hash => |h| h,
+        .nil => null,
+        else => return error.TypeMismatch,
+    } else null;
+    var buffer: []const u8 = "";
+    var served: i64 = 0;
+    while (true) {
+        const parsed = web.parse(allocator, buffer, .{}) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            // A request the parser can't trust ends the connection.
+            const status = web.errorStatus(err);
+            const headers = [_]web.Header{ .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" }, .{ .name = "Connection", .value = "close" } };
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            web.writeResponse(&out.writer, status, &headers, web.reasonPhrase(status) orelse "", .{}) catch return error.OutOfMemory;
+            try webIoWrite(io, out.written(), env, allocator, writer);
+            return .{ .integer = served };
+        };
+        switch (parsed) {
+            .incomplete => {
+                const chunk = (try webIoRead(io, env, allocator, writer)) orelse return .{ .integer = served };
+                buffer = std.mem.concat(allocator, u8, &.{ buffer, chunk }) catch return error.OutOfMemory;
+            },
+            .complete => |c| {
+                const table = try webEnvFromRequest(allocator, c.request, c.consumed, defaults);
+                buffer = buffer[c.consumed..];
+                const response = try webTriple(try webCallApp(app, .{ .hash = table }, env, allocator, writer), env, allocator);
+                served += 1;
+                if (response.status == 101) {
+                    try webIoWrite(io, (try webSerialize(try webTripleValue(response, allocator), false, env, allocator)).string, env, allocator, writer);
+                    const session = (try webGet(table, allocator, "fola.websocket")) orelse return .{ .integer = served };
+                    if (session != .closure) return .{ .integer = served };
+                    const protocol = (try webGet(response.headers, allocator, "sec-websocket-protocol")) orelse Value{ .nil = {} };
+                    const ws = try webSocketObject(env, allocator, io, false, protocol, buffer, web.FrameLimits.default_max);
+                    _ = invokeClosureValues(session.closure, &.{.{ .object = ws }}, allocator, writer) catch |err| {
+                        // Tell the peer the server failed, then report it.
+                        if (!(try specialGet(ws, "closed")).boolean) {
+                            const saved = env.root().pending_exception;
+                            webSocketFail(ws, 1011, env, allocator, writer) catch {};
+                            env.root().pending_exception = saved;
+                        }
+                        return err;
+                    };
+                    if (!(try specialGet(ws, "closed")).boolean) try webSocketClose(ws, 1000, "", env, allocator, writer);
+                    return .{ .integer = served };
+                }
+                if (!c.request.keep_alive) try webSet(response.headers, allocator, "connection", .{ .string = "close" });
+                const head = std.mem.eql(u8, c.request.method, "HEAD");
+                try webIoWrite(io, (try webSerialize(try webTripleValue(response, allocator), head, env, allocator)).string, env, allocator, writer);
+                if (!c.request.keep_alive) return .{ .integer = served };
+            },
+        }
+    }
+}
+
+//------------------------------------------------------------------------------
+// The WebSocket object
+//------------------------------------------------------------------------------
+
+fn webSocketObject(env: *Environment, allocator: std.mem.Allocator, io: Value, client: bool, protocol: Value, buffered: []const u8, max_message: usize) EvalError!*value.Object {
+    const object = try specialObject(env.root(), allocator, "Fola::Web::WebSocket");
+    try specialIvar(object, allocator, "io", io);
+    try specialIvar(object, allocator, "client", .{ .boolean = client });
+    try specialIvar(object, allocator, "protocol", protocol);
+    try specialIvar(object, allocator, "rbuf", .{ .string = buffered });
+    try specialIvar(object, allocator, "max_message", .{ .integer = @intCast(max_message) });
+    try specialIvar(object, allocator, "closed", .{ .boolean = false });
+    try specialIvar(object, allocator, "close_sent", .{ .boolean = false });
+    try specialIvar(object, allocator, "close_code", .{ .nil = {} });
+    try specialIvar(object, allocator, "close_reason", .{ .nil = {} });
+    try specialIvar(object, allocator, "message_type", .{ .nil = {} });
+    return object;
+}
+
+/// Write one frame, masked when the WebSocket is a client's.
+fn webSocketWriteFrame(object: *value.Object, opcode: web.Opcode, payload: []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    var mask: ?[4]u8 = null;
+    if ((try specialGet(object, "client")).boolean) {
+        var key: [4]u8 = undefined;
+        fileIo(env).random(&key);
+        mask = key;
+    }
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    web.writeFrame(&out.writer, true, opcode, payload, mask) catch return error.OutOfMemory;
+    try webIoWrite(try specialGet(object, "io"), out.written(), env, allocator, writer);
+}
+
+/// Send a data or control frame on an open WebSocket.
+fn webSocketSend(object: *value.Object, opcode: web.Opcode, payload: []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    if ((try specialGet(object, "closed")).boolean or (try specialGet(object, "close_sent")).boolean) return raiseNamed(env, allocator, "IOError", "closed WebSocket", null);
+    if (opcode.isControl() and payload.len > 125) return raiseNamed(env, allocator, "ArgumentError", "control frame payload over 125 bytes", null);
+    if (opcode == .text and !std.unicode.utf8ValidateSlice(payload)) return raiseNamed(env, allocator, "ArgumentError", "text message is not valid UTF-8", null);
+    try webSocketWriteFrame(object, opcode, payload, env, allocator, writer);
+}
+
+fn webSocketSendClose(object: *value.Object, code: ?u16, reason: []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    if ((try specialGet(object, "close_sent")).boolean) return;
+    try specialIvar(object, allocator, "close_sent", .{ .boolean = true });
+    const payload: []const u8 = if (code) |c| web.closePayload(allocator, c, reason) catch return error.OutOfMemory else "";
+    try webSocketWriteFrame(object, .close, payload, env, allocator, writer);
+}
+
+/// End the connection after the peer broke the protocol.
+fn webSocketFail(object: *value.Object, code: u16, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    try specialIvar(object, allocator, "closed", .{ .boolean = true });
+    try specialIvar(object, allocator, "close_code", .{ .integer = code });
+    try webSocketSendClose(object, code, "", env, allocator, writer);
+}
+
+/// The next whole message, or `null` once the connection has closed.
+fn webSocketReceive(object: *value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?[]const u8 {
+    if ((try specialGet(object, "closed")).boolean) return null;
+    const client = (try specialGet(object, "client")).boolean;
+    const max: usize = @intCast((try specialGet(object, "max_message")).integer);
+    var assembler: web.Assembler = .{ .max_message = max };
+    defer assembler.deinit(allocator);
+    while (true) {
+        const rbuf = (try specialGet(object, "rbuf")).string;
+        const parsed = web.parseFrame(allocator, rbuf, .{ .max_payload = max, .require_mask = !client }) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try webSocketFail(object, web.closeCodeFor(err), env, allocator, writer);
+            return null;
+        };
+        const c = switch (parsed) {
+            .incomplete => {
+                const chunk = (try webIoRead(try specialGet(object, "io"), env, allocator, writer)) orelse {
+                    // Gone without a close frame: 1006, "abnormal closure".
+                    try specialIvar(object, allocator, "closed", .{ .boolean = true });
+                    if ((try specialGet(object, "close_code")) == .nil) try specialIvar(object, allocator, "close_code", .{ .integer = 1006 });
+                    return null;
+                };
+                try specialIvar(object, allocator, "rbuf", .{ .string = std.mem.concat(allocator, u8, &.{ rbuf, chunk }) catch return error.OutOfMemory });
+                continue;
+            },
+            .complete => |c| c,
+        };
+        try specialIvar(object, allocator, "rbuf", .{ .string = rbuf[c.consumed..] });
+        const message = (assembler.feed(allocator, c.frame) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try webSocketFail(object, web.closeCodeFor(err), env, allocator, writer);
+            return null;
+        }) orelse continue;
+        switch (message.kind) {
+            .ping => if (!(try specialGet(object, "close_sent")).boolean) try webSocketWriteFrame(object, .pong, message.data, env, allocator, writer),
+            .pong => {},
+            .close => {
+                try specialIvar(object, allocator, "close_code", .{ .integer = message.code });
+                try specialIvar(object, allocator, "close_reason", .{ .string = message.data });
+                // Answer with the same status, as RFC 6455 says to.
+                try webSocketSendClose(object, if (message.code == 1005) null else message.code, "", env, allocator, writer);
+                try specialIvar(object, allocator, "closed", .{ .boolean = true });
+                return null;
+            },
+            .text, .binary => {
+                try specialIvar(object, allocator, "message_type", .{ .symbol = @tagName(message.kind) });
+                return message.data;
+            },
+        }
+    }
+}
+
+/// Send a close frame and read until the peer answers it (or goes).
+fn webSocketClose(object: *value.Object, code: u16, reason: []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    if ((try specialGet(object, "closed")).boolean) return;
+    try webSocketSendClose(object, code, reason, env, allocator, writer);
+    while (try webSocketReceive(object, env, allocator, writer) != null) {}
+}
+
+fn webOpcodeArg(val: Value) EvalError!web.Opcode {
+    return switch (val) {
+        .symbol, .string => |name| std.meta.stringToEnum(web.Opcode, name) orelse error.ArgumentError,
+        .integer => |i| if (i >= 0 and i <= 15) @enumFromInt(@as(u4, @intCast(i))) else error.ArgumentError,
+        else => error.TypeMismatch,
+    };
+}
+
+const WebSocketClassMethod = enum { new, accept_key, handshake, @"websocket?", encode_frame, decode_frame };
+
+fn evalWebSocketClassCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(WebSocketClassMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .new => {
+            // `WebSocket.new(io, client: false, protocol: nil, max_message: 16 MiB)`
+            try expectArity(args, 1, 2);
+            const options: ?*value.Hash = if (args.len == 2) switch (args[1]) {
+                .hash => |h| h,
+                else => return error.TypeMismatch,
+            } else null;
+            const client = if (try webOption(options, allocator, "client")) |c| c.isTruthy() else false;
+            const protocol = (try webOption(options, allocator, "protocol")) orelse Value{ .nil = {} };
+            const max: usize = if (try webOption(options, allocator, "max_message")) |m| std.math.cast(usize, try expectInteger(m)) orelse return error.ArgumentError else web.FrameLimits.default_max;
+            return .{ .object = try webSocketObject(env, allocator, args[0], client, protocol, "", max) };
+        },
+        .accept_key => {
+            try expectArity(args, 1, 1);
+            const accept = web.acceptKey(try stringArg(args[0]));
+            return .{ .string = allocator.dupe(u8, &accept) catch return error.OutOfMemory };
+        },
+        .handshake => {
+            // `WebSocket.handshake(env, protocols = nil)`: the Response.
+            try expectArity(args, 1, 2);
+            if (args[0] != .hash) return error.TypeMismatch;
+            return .{ .object = try webHandshake(args[0].hash, if (args.len == 2) args[1] else null, env, allocator) };
+        },
+        .@"websocket?" => {
+            try expectArity(args, 1, 1);
+            if (args[0] != .hash) return error.TypeMismatch;
+            return .{ .boolean = try webIsWebSocket(args[0].hash, allocator) };
+        },
+        .encode_frame => {
+            // `encode_frame(data, opcode = :text, mask: nil, fin: true)`,
+            // `mask` being 4 bytes to mask with.
+            try expectArity(args, 1, 3);
+            var options: ?*value.Hash = null;
+            var positional = args;
+            if (args.len >= 2 and args[args.len - 1] == .hash) {
+                options = args[args.len - 1].hash;
+                positional = args[0 .. args.len - 1];
+            }
+            if (positional.len > 2) return error.ArgumentError;
+            const opcode = if (positional.len == 2) try webOpcodeArg(positional[1]) else .text;
+            const fin = if (try webOption(options, allocator, "fin")) |f| f.isTruthy() else true;
+            var mask: ?[4]u8 = null;
+            if (try webOption(options, allocator, "mask")) |m| if (m != .nil) {
+                const bytes = try stringArg(m);
+                if (bytes.len != 4) return raiseNamed(env, allocator, "ArgumentError", "mask must be 4 bytes", null);
+                mask = bytes[0..4].*;
+            };
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            web.writeFrame(&out.writer, fin, opcode, try stringArg(positional[0]), mask) catch return error.OutOfMemory;
+            return .{ .string = out.toOwnedSlice() catch return error.OutOfMemory };
+        },
+        .decode_frame => {
+            // `decode_frame(bytes)`: `{fin:, opcode:, masked:, payload:,
+            // length:}` (`length` being the bytes the frame took), or `nil`
+            // when `bytes` doesn't hold all of it yet.
+            try expectArity(args, 1, 1);
+            const parsed = web.parseFrame(allocator, try stringArg(args[0]), .{}) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return webError(env, allocator, "{s}", .{web.frameErrorMessage(err)});
+            };
+            const c = switch (parsed) {
+                .incomplete => return .{ .nil = {} },
+                .complete => |c| c,
+            };
+            const table = hash.create(allocator) catch return error.OutOfMemory;
+            const entries = [_]struct { []const u8, Value }{
+                .{ "fin", .{ .boolean = c.frame.fin } },
+                .{ "opcode", .{ .symbol = @tagName(c.frame.opcode) } },
+                .{ "masked", .{ .boolean = c.frame.masked } },
+                .{ "payload", .{ .string = c.frame.payload } },
+                .{ "length", .{ .integer = @intCast(c.consumed) } },
+            };
+            for (entries) |e| _ = hash.set(table, allocator, .{ .symbol = e[0] }, e[1]) catch |err| return mapHashError(err);
+            return .{ .hash = table };
+        },
+    }
+}
+
+const WebSocketMethod = enum { send, text, binary, ping, pong, receive, each, close, @"closed?", close_code, close_reason, protocol, message_type, @"client?", io, to_s, inspect };
+
+fn evalWebSocketCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(WebSocketMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .send, .text, .binary => {
+            // `send(text)`, `send(bytes, :binary)`, `text(s)`, `binary(s)`
+            try expectArity(args, 1, if (method == .send) 2 else 1);
+            const opcode: web.Opcode = switch (method) {
+                .binary => .binary,
+                .text => .text,
+                else => if (args.len == 2) try webOpcodeArg(args[1]) else .text,
+            };
+            if (opcode != .text and opcode != .binary) return raiseNamed(env, allocator, "ArgumentError", "send takes :text or :binary", null);
+            try webSocketSend(object, opcode, try valueToS(args[0], allocator), env, allocator, writer);
+            return .{ .object = object };
+        },
+        .ping, .pong => {
+            try expectArity(args, 0, 1);
+            try webSocketSend(object, if (method == .ping) .ping else .pong, if (args.len == 1) try stringArg(args[0]) else "", env, allocator, writer);
+            return .{ .object = object };
+        },
+        .receive => {
+            try expectArity(args, 0, 0);
+            return optionalString(try webSocketReceive(object, env, allocator, writer));
+        },
+        .each => {
+            // `each { |message| ... }` until the connection closes.
+            try expectArity(args, 0, 0);
+            const b = block orelse return error.NoBlockGiven;
+            while (try webSocketReceive(object, env, allocator, writer)) |message| {
+                _ = try invokeClosureValues(b, &.{.{ .string = message }}, allocator, writer);
+            }
+            return .{ .nil = {} };
+        },
+        .close => {
+            // `close(code = 1000, reason = "")`
+            try expectArity(args, 0, 2);
+            const code_arg = if (args.len >= 1) try expectInteger(args[0]) else 1000;
+            const code = std.math.cast(u16, code_arg) orelse 0;
+            if (!web.validCloseCode(code)) return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "invalid close code {d}", .{code_arg}) catch return error.OutOfMemory, null);
+            const reason = if (args.len == 2) try stringArg(args[1]) else "";
+            if (reason.len > 123) return raiseNamed(env, allocator, "ArgumentError", "close reason over 123 bytes", null);
+            try webSocketClose(object, code, reason, env, allocator, writer);
+            return .{ .nil = {} };
+        },
+        .@"closed?" => return .{ .boolean = (try specialGet(object, "closed")).boolean },
+        .@"client?" => return .{ .boolean = (try specialGet(object, "client")).boolean },
+        .close_code, .close_reason, .protocol, .message_type, .io => {
             try expectArity(args, 0, 0);
             return try specialGet(object, n.method);
         },

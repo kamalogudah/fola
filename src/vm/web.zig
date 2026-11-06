@@ -884,6 +884,489 @@ pub fn mimeType(path: []const u8) []const u8 {
 }
 
 //------------------------------------------------------------------------------
+// Templates
+//------------------------------------------------------------------------------
+//
+// An ERB-like template is text with tags in it:
+//
+//   <%= expr %>    the value of `expr`, HTML-escaped
+//   <%== expr %>   the value of `expr`, as it is
+//   <% code %>     code run for its effect (`if`, `each do |x|`, `end`, ...)
+//   <%# note %>    a comment
+//   <%% and %%>    a literal `<%` and `%>`
+//
+// A `<% %>` or `<%# %>` tag alone on its line takes the whole line with
+// it, indentation and newline, so control flow leaves no blank lines.
+// Elsewhere `-%>` drops the newline after a tag, and `<%-` the spaces and
+// tabs before it.
+//
+// `compileTemplate` turns a template into Fola source that builds the
+// result in `__fola_out` and evaluates to it, with each local in
+// `locals` first read from the `__fola_locals` Hash (by Symbol). Text is
+// emitted as single-quoted literals holding its newlines as they are, so
+// line N of the template is line N of the source and a parse or runtime
+// error points at the right template line.
+
+pub const TemplateError = error{ UnterminatedTag, InvalidLocal, OutOfMemory };
+
+/// Where a template failed to compile.
+pub const TemplateDiagnostic = struct { line: usize = 0 };
+
+const TagKind = enum { expr, raw, code, comment };
+
+/// Whether `name` can be a local variable: a lowercase letter or `_`
+/// first, then letters, digits, and `_`.
+pub fn isLocalName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (!(std.ascii.isLower(name[0]) or name[0] == '_')) return false;
+    for (name[1..]) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    const keywords = [_][]const u8{ "alias", "and", "begin", "break", "case", "class", "def", "defined", "do", "else", "elsif", "end", "ensure", "false", "for", "if", "in", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "return", "self", "super", "then", "true", "undef", "unless", "until", "when", "while", "yield", "__method__", "__FILE__", "__LINE__" };
+    for (keywords) |k| if (std.mem.eql(u8, name, k)) return false;
+    return true;
+}
+
+/// Compile the ERB-like `source` (see above) to Fola source.
+pub fn compileTemplate(allocator: Allocator, source: []const u8, locals: []const []const u8, diagnostic: ?*TemplateDiagnostic) TemplateError![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (locals) |name| {
+        if (!isLocalName(name)) return error.InvalidLocal;
+        try out.print(allocator, "{s} = __fola_locals[:{s}]; ", .{ name, name });
+    }
+    try out.appendSlice(allocator, "__fola_out = []; ");
+
+    // Text not yet emitted, gathered so `<%%` joins the text around it.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(allocator);
+    var pos: usize = 0;
+    while (pos < source.len) {
+        const open = std.mem.indexOfPos(u8, source, pos, "<%") orelse {
+            try appendLiteral(allocator, &text, source[pos..]);
+            break;
+        };
+        try appendLiteral(allocator, &text, source[pos..open]);
+        var start = open + 2;
+        if (start < source.len and source[start] == '%') {
+            try text.appendSlice(allocator, "<%");
+            pos = start + 1;
+            continue;
+        }
+        var kind: TagKind = .code;
+        var strip_before = false;
+        if (std.mem.startsWith(u8, source[start..], "==")) {
+            kind = .raw;
+            start += 2;
+        } else if (std.mem.startsWith(u8, source[start..], "=")) {
+            kind = .expr;
+            start += 1;
+        } else if (std.mem.startsWith(u8, source[start..], "#")) {
+            kind = .comment;
+            start += 1;
+        } else if (std.mem.startsWith(u8, source[start..], "-")) {
+            strip_before = true;
+            start += 1;
+        }
+        const close = std.mem.indexOfPos(u8, source, start, "%>") orelse {
+            if (diagnostic) |d| d.line = std.mem.count(u8, source[0..open], "\n") + 1;
+            return error.UnterminatedTag;
+        };
+        var content = source[start..close];
+        var after = close + 2;
+        var strip_newline = false;
+        if (content.len > 0 and content[content.len - 1] == '-') {
+            content = content[0 .. content.len - 1];
+            strip_newline = true;
+        }
+
+        // A code or comment tag alone on its line takes the line.
+        // Only spaces and tabs sit between the line's start and the tag,
+        // and they are all in `text` (another tag would have been seen).
+        const newline_len = newlineAt(source, after);
+        const alone = (kind == .code or kind == .comment) and isLineStart(source, open) and (newline_len > 0 or after == source.len);
+        if (alone or strip_before) {
+            var keep = text.items.len;
+            while (keep > 0 and (text.items[keep - 1] == ' ' or text.items[keep - 1] == '\t')) keep -= 1;
+            text.shrinkRetainingCapacity(keep);
+        }
+        if (alone or strip_newline) {
+            after += newline_len;
+            strip_newline = newline_len > 0;
+        }
+
+        try flushText(allocator, &out, &text);
+        switch (kind) {
+            .expr => try out.print(allocator, "__fola_out << Fola::Web.escape_html(({s})); ", .{content}),
+            .raw => try out.print(allocator, "__fola_out << (({s})).to_s; ", .{content}),
+            .code => try out.print(allocator, "{s}; ", .{content}),
+            // Keep the comment's lines, so later lines still line up.
+            .comment => for (0..std.mem.count(u8, content, "\n")) |_| try out.append(allocator, '\n'),
+        }
+        // The newline the tag took still ends a source line.
+        if (strip_newline) try out.append(allocator, '\n');
+        pos = after;
+    }
+    try flushText(allocator, &out, &text);
+    try out.appendSlice(allocator, "__fola_out.join\n");
+    return out.toOwnedSlice(allocator);
+}
+
+/// Append template text, turning `%%>` into `%>`.
+fn appendLiteral(allocator: Allocator, text: *std.ArrayList(u8), piece: []const u8) Allocator.Error!void {
+    var rest = piece;
+    while (std.mem.indexOf(u8, rest, "%%>")) |i| {
+        try text.appendSlice(allocator, rest[0..i]);
+        try text.appendSlice(allocator, "%>");
+        rest = rest[i + 3 ..];
+    }
+    try text.appendSlice(allocator, rest);
+}
+
+fn isLineStart(source: []const u8, index: usize) bool {
+    var i = index;
+    while (i > 0) {
+        i -= 1;
+        switch (source[i]) {
+            ' ', '\t' => continue,
+            '\n' => return true,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+/// The length of the line end (`\n` or `\r\n`) at `index`, or 0.
+fn newlineAt(source: []const u8, index: usize) usize {
+    if (std.mem.startsWith(u8, source[index..], "\n")) return 1;
+    if (std.mem.startsWith(u8, source[index..], "\r\n")) return 2;
+    return 0;
+}
+
+/// Emit the gathered text as a single-quoted literal.
+fn flushText(allocator: Allocator, out: *std.ArrayList(u8), text: *std.ArrayList(u8)) Allocator.Error!void {
+    if (text.items.len == 0) return;
+    try out.appendSlice(allocator, "__fola_out << '");
+    for (text.items) |c| {
+        if (c == '\\' or c == '\'') try out.append(allocator, '\\');
+        try out.append(allocator, c);
+    }
+    try out.appendSlice(allocator, "'; ");
+    text.clearRetainingCapacity();
+}
+
+/// `s` with `&`, `<`, `>`, `"`, and `'` escaped for HTML text and
+/// attribute values.
+pub fn escapeHtml(allocator: Allocator, s: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, s.len);
+    for (s) |c| switch (c) {
+        '&' => try out.appendSlice(allocator, "&amp;"),
+        '<' => try out.appendSlice(allocator, "&lt;"),
+        '>' => try out.appendSlice(allocator, "&gt;"),
+        '"' => try out.appendSlice(allocator, "&quot;"),
+        '\'' => try out.appendSlice(allocator, "&#39;"),
+        else => try out.append(allocator, c),
+    };
+    return out.toOwnedSlice(allocator);
+}
+
+//------------------------------------------------------------------------------
+// WebSockets (RFC 6455)
+//------------------------------------------------------------------------------
+//
+// The opening handshake is an HTTP/1.1 GET with `Upgrade: websocket`,
+// `Connection: Upgrade`, `Sec-WebSocket-Version: 13`, and a
+// `Sec-WebSocket-Key` (16 random bytes in base64), answered with a 101
+// whose `Sec-WebSocket-Accept` is `acceptKey` of that key. After it both
+// sides send frames: `parseFrame` reads one from the start of a buffer
+// (or reports it isn't all there yet), `writeFrame` writes one, and an
+// `Assembler` joins fragmented frames into messages and checks what the
+// protocol requires of them along the way.
+
+pub const websocket_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// `Sec-WebSocket-Accept` for a `Sec-WebSocket-Key`: the base64 SHA-1 of
+/// the key and the protocol's GUID.
+pub fn acceptKey(key: []const u8) [28]u8 {
+    var sha = std.crypto.hash.Sha1.init(.{});
+    sha.update(std.mem.trim(u8, key, " \t"));
+    sha.update(websocket_guid);
+    var digest: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+    sha.final(&digest);
+    var out: [28]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&out, &digest);
+    return out;
+}
+
+/// Whether `key` is a valid `Sec-WebSocket-Key`: 16 bytes in base64.
+pub fn validWebSocketKey(key: []const u8) bool {
+    const trimmed = std.mem.trim(u8, key, " \t");
+    if (trimmed.len != 24) return false;
+    var decoded: [18]u8 = undefined;
+    const size = std.base64.standard.Decoder.calcSizeForSlice(trimmed) catch return false;
+    if (size != 16) return false;
+    std.base64.standard.Decoder.decode(decoded[0..size], trimmed) catch return false;
+    return true;
+}
+
+/// Whether the comma-separated header `list` holds `token`, in any case
+/// (`Connection: keep-alive, Upgrade`).
+pub fn headerListHas(list: []const u8, token: []const u8) bool {
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |item| {
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, item, " \t"), token)) return true;
+    }
+    return false;
+}
+
+pub const Opcode = enum(u4) {
+    continuation = 0x0,
+    text = 0x1,
+    binary = 0x2,
+    close = 0x8,
+    ping = 0x9,
+    pong = 0xA,
+    _,
+
+    pub fn isControl(op: Opcode) bool {
+        return @intFromEnum(op) & 0x8 != 0;
+    }
+
+    pub fn known(op: Opcode) bool {
+        return switch (op) {
+            .continuation, .text, .binary, .close, .ping, .pong => true,
+            _ => false,
+        };
+    }
+};
+
+/// One frame, with its payload unmasked (allocated).
+pub const Frame = struct {
+    fin: bool,
+    opcode: Opcode,
+    masked: bool,
+    payload: []u8,
+};
+
+pub const FrameLimits = struct {
+    pub const default_max: usize = 16 * 1024 * 1024;
+
+    /// The largest payload accepted, in a frame or a whole message.
+    max_payload: usize = default_max,
+    /// Whether frames must be masked (`true`: frames from a client, read
+    /// by a server), must not be (`false`: from a server), or either.
+    require_mask: ?bool = null,
+};
+
+pub const FrameError = error{
+    ReservedBits,
+    UnknownOpcode,
+    ControlFrameTooLong,
+    FragmentedControlFrame,
+    NonMinimalLength,
+    FrameTooLarge,
+    UnmaskedFrame,
+    MaskedFrame,
+    OutOfMemory,
+};
+
+pub const FrameParsed = union(enum) {
+    incomplete,
+    complete: struct { frame: Frame, consumed: usize },
+};
+
+/// Read one frame from the start of `bytes`.
+pub fn parseFrame(allocator: Allocator, bytes: []const u8, limits: FrameLimits) FrameError!FrameParsed {
+    if (bytes.len < 2) return .incomplete;
+    const b0 = bytes[0];
+    const b1 = bytes[1];
+    if (b0 & 0x70 != 0) return error.ReservedBits;
+    const opcode: Opcode = @enumFromInt(@as(u4, @truncate(b0)));
+    if (!opcode.known()) return error.UnknownOpcode;
+    const fin = b0 & 0x80 != 0;
+    const masked = b1 & 0x80 != 0;
+    if (limits.require_mask) |must| {
+        if (must and !masked) return error.UnmaskedFrame;
+        if (!must and masked) return error.MaskedFrame;
+    }
+    var pos: usize = 2;
+    var length: u64 = b1 & 0x7F;
+    if (opcode.isControl()) {
+        if (!fin) return error.FragmentedControlFrame;
+        if (length > 125) return error.ControlFrameTooLong;
+    }
+    if (length == 126) {
+        if (bytes.len < 4) return .incomplete;
+        length = std.mem.readInt(u16, bytes[2..4], .big);
+        if (length < 126) return error.NonMinimalLength;
+        pos = 4;
+    } else if (length == 127) {
+        if (bytes.len < 10) return .incomplete;
+        length = std.mem.readInt(u64, bytes[2..10], .big);
+        if (length >> 63 != 0) return error.FrameTooLarge;
+        if (length <= 0xFFFF) return error.NonMinimalLength;
+        pos = 10;
+    }
+    if (length > limits.max_payload) return error.FrameTooLarge;
+    var mask: [4]u8 = .{ 0, 0, 0, 0 };
+    if (masked) {
+        if (bytes.len < pos + 4) return .incomplete;
+        mask = bytes[pos..][0..4].*;
+        pos += 4;
+    }
+    const len: usize = @intCast(length);
+    if (bytes.len - pos < len) return .incomplete;
+    const payload = try allocator.dupe(u8, bytes[pos .. pos + len]);
+    if (masked) applyMask(payload, mask);
+    return .{ .complete = .{ .frame = .{ .fin = fin, .opcode = opcode, .masked = masked, .payload = payload }, .consumed = pos + len } };
+}
+
+fn applyMask(payload: []u8, mask: [4]u8) void {
+    for (payload, 0..) |*b, i| b.* ^= mask[i % 4];
+}
+
+/// Write one frame, masked with `mask` when given (as a client must).
+pub fn writeFrame(w: *std.Io.Writer, fin: bool, opcode: Opcode, payload: []const u8, mask: ?[4]u8) std.Io.Writer.Error!void {
+    try w.writeByte(@as(u8, if (fin) 0x80 else 0) | @intFromEnum(opcode));
+    const mask_bit: u8 = if (mask != null) 0x80 else 0;
+    if (payload.len < 126) {
+        try w.writeByte(mask_bit | @as(u8, @intCast(payload.len)));
+    } else if (payload.len <= 0xFFFF) {
+        try w.writeByte(mask_bit | 126);
+        try w.writeInt(u16, @intCast(payload.len), .big);
+    } else {
+        try w.writeByte(mask_bit | 127);
+        try w.writeInt(u64, payload.len, .big);
+    }
+    if (mask) |m| {
+        try w.writeAll(&m);
+        for (payload, 0..) |b, i| try w.writeByte(b ^ m[i % 4]);
+    } else {
+        try w.writeAll(payload);
+    }
+}
+
+/// Whether a close frame may carry status `code` (RFC 6455 section 7.4).
+pub fn validCloseCode(code: u16) bool {
+    return switch (code) {
+        1000...1003, 1007...1011 => true,
+        3000...4999 => true,
+        else => false,
+    };
+}
+
+/// A close frame's payload: the status code (big-endian) and reason.
+pub fn closePayload(allocator: Allocator, code: u16, reason: []const u8) Allocator.Error![]u8 {
+    const out = try allocator.alloc(u8, 2 + reason.len);
+    std.mem.writeInt(u16, out[0..2], code, .big);
+    @memcpy(out[2..], reason);
+    return out;
+}
+
+pub const MessageKind = enum { text, binary, ping, pong, close };
+
+/// A whole message, or a control frame. A `close` with no status code
+/// has `code` 1005 ("no status received").
+pub const Message = struct {
+    kind: MessageKind,
+    data: []const u8,
+    code: u16 = 0,
+};
+
+pub const AssembleError = error{
+    UnexpectedContinuation,
+    ExpectedContinuation,
+    InvalidUtf8,
+    MessageTooLarge,
+    InvalidClosePayload,
+    OutOfMemory,
+};
+
+/// What went wrong, for a `FrameError` or `AssembleError`.
+pub fn frameErrorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ReservedBits => "reserved bits set",
+        error.UnknownOpcode => "unknown opcode",
+        error.ControlFrameTooLong => "control frame payload over 125 bytes",
+        error.FragmentedControlFrame => "fragmented control frame",
+        error.NonMinimalLength => "payload length not minimally encoded",
+        error.FrameTooLarge => "frame too large",
+        error.UnmaskedFrame => "unmasked frame from a client",
+        error.MaskedFrame => "masked frame from a server",
+        error.UnexpectedContinuation => "continuation frame with no message to continue",
+        error.ExpectedContinuation => "new message before the last one finished",
+        error.InvalidUtf8 => "invalid UTF-8 in a text message",
+        error.MessageTooLarge => "message too large",
+        error.InvalidClosePayload => "invalid close frame",
+        else => "protocol error",
+    };
+}
+
+/// The status to close the connection with after `err`.
+pub fn closeCodeFor(err: anyerror) u16 {
+    return switch (err) {
+        error.InvalidUtf8 => 1007,
+        error.FrameTooLarge, error.MessageTooLarge => 1009,
+        else => 1002,
+    };
+}
+
+/// Joins the frames of fragmented messages. `feed` takes each frame in
+/// turn and returns a message once one is whole: a data message when its
+/// last frame arrives, or a control frame (which may arrive between the
+/// fragments of a data message) at once. Messages own their data.
+pub const Assembler = struct {
+    kind: ?MessageKind = null,
+    buffer: std.ArrayList(u8) = .empty,
+    max_message: usize = 16 * 1024 * 1024,
+
+    pub fn deinit(self: *Assembler, allocator: Allocator) void {
+        self.buffer.deinit(allocator);
+    }
+
+    pub fn feed(self: *Assembler, allocator: Allocator, frame: Frame) AssembleError!?Message {
+        switch (frame.opcode) {
+            .ping, .pong => return .{ .kind = if (frame.opcode == .ping) .ping else .pong, .data = try allocator.dupe(u8, frame.payload) },
+            .close => {
+                if (frame.payload.len == 0) return .{ .kind = .close, .data = "", .code = 1005 };
+                if (frame.payload.len == 1) return error.InvalidClosePayload;
+                const code = std.mem.readInt(u16, frame.payload[0..2], .big);
+                if (!validCloseCode(code)) return error.InvalidClosePayload;
+                const reason = frame.payload[2..];
+                if (!std.unicode.utf8ValidateSlice(reason)) return error.InvalidUtf8;
+                return .{ .kind = .close, .data = try allocator.dupe(u8, reason), .code = code };
+            },
+            .text, .binary => {
+                if (self.kind != null) return error.ExpectedContinuation;
+                const kind: MessageKind = if (frame.opcode == .text) .text else .binary;
+                if (frame.fin) {
+                    if (kind == .text and !std.unicode.utf8ValidateSlice(frame.payload)) return error.InvalidUtf8;
+                    return .{ .kind = kind, .data = try allocator.dupe(u8, frame.payload) };
+                }
+                self.kind = kind;
+                self.buffer.clearRetainingCapacity();
+                try self.append(allocator, frame.payload);
+                return null;
+            },
+            .continuation => {
+                const kind = self.kind orelse return error.UnexpectedContinuation;
+                try self.append(allocator, frame.payload);
+                if (!frame.fin) return null;
+                self.kind = null;
+                if (kind == .text and !std.unicode.utf8ValidateSlice(self.buffer.items)) return error.InvalidUtf8;
+                return .{ .kind = kind, .data = try allocator.dupe(u8, self.buffer.items) };
+            },
+            _ => unreachable,
+        }
+    }
+
+    fn append(self: *Assembler, allocator: Allocator, payload: []const u8) AssembleError!void {
+        if (self.buffer.items.len + payload.len > self.max_message) return error.MessageTooLarge;
+        try self.buffer.appendSlice(allocator, payload);
+    }
+};
+
+//------------------------------------------------------------------------------
 // Tests
 //------------------------------------------------------------------------------
 
@@ -1244,4 +1727,183 @@ test "mimeType: by extension, case-insensitively" {
     try testing.expectEqualStrings("application/octet-stream", mimeType("README"));
     try testing.expectEqualStrings("application/octet-stream", mimeType("dir.d/file"));
     try testing.expectEqualStrings("application/octet-stream", mimeType("x.unknown"));
+}
+
+test "compileTemplate: text, escaped and raw output, and locals" {
+    const a = testing.allocator;
+    const src = try compileTemplate(a, "Hi <%= name %>, <%== html %>!\nit's \\ fine", &.{ "name", "html" }, null);
+    defer a.free(src);
+    try testing.expectEqualStrings("name = __fola_locals[:name]; html = __fola_locals[:html]; __fola_out = []; " ++
+        "__fola_out << 'Hi '; __fola_out << Fola::Web.escape_html(( name )); __fola_out << ', '; __fola_out << (( html )).to_s; " ++
+        "__fola_out << '!\nit\\'s \\\\ fine'; __fola_out.join\n", src);
+}
+
+test "compileTemplate: a code tag alone on its line takes the line" {
+    const a = testing.allocator;
+    const template = "<ul>\n  <% items.each do |i| %>\n  <li><%= i %></li>\n  <% end %>\n</ul>\n";
+    const src = try compileTemplate(a, template, &.{}, null);
+    defer a.free(src);
+    try testing.expectEqualStrings("__fola_out = []; __fola_out << '<ul>\n';  items.each do |i| ; \n" ++
+        "__fola_out << '  <li>'; __fola_out << Fola::Web.escape_html(( i )); __fola_out << '</li>\n';  end ; \n" ++
+        "__fola_out << '</ul>\n'; __fola_out.join\n", src);
+    // Template line N is source line N.
+    try testing.expectEqual(std.mem.count(u8, template, "\n") + 1, std.mem.count(u8, src, "\n"));
+}
+
+test "compileTemplate: trim markers, comments, and literal delimiters" {
+    const a = testing.allocator;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "a <% x = 1 -%>\nb", "__fola_out = []; __fola_out << 'a ';  x = 1 ; \n__fola_out << 'b'; __fola_out.join\n" },
+        .{ "a  <%- x %>b", "__fola_out = []; __fola_out << 'a';  x ; __fola_out << 'b'; __fola_out.join\n" },
+        .{ "<%# a\nnote %>x", "__fola_out = []; \n__fola_out << 'x'; __fola_out.join\n" },
+        .{ "  <%# note %>\nx", "__fola_out = []; \n__fola_out << 'x'; __fola_out.join\n" },
+        .{ "<%% raw %%> <%= 1 %>", "__fola_out = []; __fola_out << '<% raw %> '; __fola_out << Fola::Web.escape_html(( 1 )); __fola_out.join\n" },
+        .{ "x <% y %> z\n", "__fola_out = []; __fola_out << 'x ';  y ; __fola_out << ' z\n'; __fola_out.join\n" },
+        .{ "<% y %>", "__fola_out = [];  y ; __fola_out.join\n" },
+        .{ "a\r\n<% y %>\r\nb", "__fola_out = []; __fola_out << 'a\r\n';  y ; \n__fola_out << 'b'; __fola_out.join\n" },
+        .{ "", "__fola_out = []; __fola_out.join\n" },
+    };
+    for (cases) |c| {
+        const src = try compileTemplate(a, c[0], &.{}, null);
+        defer a.free(src);
+        try testing.expectEqualStrings(c[1], src);
+    }
+}
+
+test "compileTemplate: unterminated tags and bad local names" {
+    const a = testing.allocator;
+    var diagnostic: TemplateDiagnostic = .{};
+    try testing.expectError(error.UnterminatedTag, compileTemplate(a, "ok\nfine\n<%= oops", &.{}, &diagnostic));
+    try testing.expectEqual(3, diagnostic.line);
+    try testing.expectError(error.InvalidLocal, compileTemplate(a, "", &.{"Name"}, null));
+    try testing.expectError(error.InvalidLocal, compileTemplate(a, "", &.{"end"}, null));
+    try testing.expectError(error.InvalidLocal, compileTemplate(a, "", &.{"a-b"}, null));
+    try testing.expect(isLocalName("_user2"));
+}
+
+test "escapeHtml" {
+    const a = testing.allocator;
+    const got = try escapeHtml(a, "<a href=\"x\">Tom & 'Jerry'</a>");
+    defer a.free(got);
+    try testing.expectEqualStrings("&lt;a href=&quot;x&quot;&gt;Tom &amp; &#39;Jerry&#39;&lt;/a&gt;", got);
+}
+
+test "acceptKey and validWebSocketKey follow RFC 6455" {
+    try testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", &acceptKey("dGhlIHNhbXBsZSBub25jZQ=="));
+    try testing.expect(validWebSocketKey("dGhlIHNhbXBsZSBub25jZQ=="));
+    try testing.expect(validWebSocketKey(" dGhlIHNhbXBsZSBub25jZQ== "));
+    try testing.expect(!validWebSocketKey("dGhlIHNhbXBsZSBub25jZQ"));
+    try testing.expect(!validWebSocketKey("dGhlIHNhbXBsZSBub25jZQ=!"));
+    try testing.expect(!validWebSocketKey("aGVsbG8="));
+    try testing.expect(headerListHas("keep-alive, Upgrade", "upgrade"));
+    try testing.expect(!headerListHas("keep-alive", "upgrade"));
+}
+
+fn expectFrame(bytes: []const u8, fin: bool, opcode: Opcode, payload: []const u8, limits: FrameLimits) !void {
+    const parsed = try parseFrame(testing.allocator, bytes, limits);
+    try testing.expect(parsed == .complete);
+    defer testing.allocator.free(parsed.complete.frame.payload);
+    try testing.expectEqual(bytes.len, parsed.complete.consumed);
+    try testing.expectEqual(fin, parsed.complete.frame.fin);
+    try testing.expectEqual(opcode, parsed.complete.frame.opcode);
+    try testing.expectEqualStrings(payload, parsed.complete.frame.payload);
+}
+
+test "parseFrame: the RFC 6455 examples" {
+    try expectFrame(&.{ 0x81, 0x05, 'H', 'e', 'l', 'l', 'o' }, true, .text, "Hello", .{});
+    try expectFrame(&.{ 0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58 }, true, .text, "Hello", .{ .require_mask = true });
+    try expectFrame(&.{ 0x01, 0x03, 'H', 'e', 'l' }, false, .text, "Hel", .{});
+    try expectFrame(&.{ 0x80, 0x02, 'l', 'o' }, true, .continuation, "lo", .{});
+    try expectFrame(&.{ 0x89, 0x05, 'H', 'e', 'l', 'l', 'o' }, true, .ping, "Hello", .{});
+
+    var big: [10 + 70000]u8 = undefined;
+    @memset(&big, 'z');
+    big[0..10].* = .{ 0x82, 0x7F, 0, 0, 0, 0, 0, 0x01, 0x11, 0x70 };
+    try expectFrame(&big, true, .binary, big[10..], .{});
+    big[0..4].* = .{ 0x82, 0x7E, 0x01, 0x00 };
+    try expectFrame(big[0 .. 4 + 256], true, .binary, big[4 .. 4 + 256], .{});
+}
+
+test "parseFrame: incomplete input at every cut point" {
+    const frame = [_]u8{ 0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58 };
+    for (0..frame.len) |cut| try testing.expect(try parseFrame(testing.allocator, frame[0..cut], .{}) == .incomplete);
+}
+
+test "parseFrame: protocol violations" {
+    const a = testing.allocator;
+    try testing.expectError(error.ReservedBits, parseFrame(a, &.{ 0xC1, 0x00 }, .{}));
+    try testing.expectError(error.UnknownOpcode, parseFrame(a, &.{ 0x83, 0x00 }, .{}));
+    try testing.expectError(error.FragmentedControlFrame, parseFrame(a, &.{ 0x09, 0x00 }, .{}));
+    try testing.expectError(error.ControlFrameTooLong, parseFrame(a, &.{ 0x89, 0x7E, 0x00, 0x80 }, .{}));
+    try testing.expectError(error.NonMinimalLength, parseFrame(a, &.{ 0x82, 0x7E, 0x00, 0x05 }, .{}));
+    try testing.expectError(error.NonMinimalLength, parseFrame(a, &.{ 0x82, 0x7F, 0, 0, 0, 0, 0, 0, 0x01, 0x00 }, .{}));
+    try testing.expectError(error.FrameTooLarge, parseFrame(a, &.{ 0x82, 0x7F, 0x80, 0, 0, 0, 0, 0, 0, 0 }, .{}));
+    try testing.expectError(error.FrameTooLarge, parseFrame(a, &.{ 0x82, 0x7E, 0x01, 0x00 }, .{ .max_payload = 255 }));
+    try testing.expectError(error.UnmaskedFrame, parseFrame(a, &.{ 0x81, 0x00 }, .{ .require_mask = true }));
+    try testing.expectError(error.MaskedFrame, parseFrame(a, &.{ 0x81, 0x80, 1, 2, 3, 4 }, .{ .require_mask = false }));
+}
+
+test "writeFrame: lengths and masking round-trip through parseFrame" {
+    const a = testing.allocator;
+    for ([_]usize{ 0, 5, 125, 126, 65535, 65536 }) |len| {
+        const payload = try a.alloc(u8, len);
+        defer a.free(payload);
+        for (payload, 0..) |*b, i| b.* = @truncate(i);
+        for ([_]?[4]u8{ null, .{ 9, 8, 7, 6 } }) |mask| {
+            var out: std.Io.Writer.Allocating = .init(a);
+            defer out.deinit();
+            try writeFrame(&out.writer, true, .binary, payload, mask);
+            const length_len: usize = if (len < 126) 2 else if (len <= 0xFFFF) 4 else 10;
+            const header_len = length_len + @as(usize, if (mask != null) 4 else 0);
+            try testing.expectEqual(header_len + len, out.written().len);
+            try expectFrame(out.written(), true, .binary, payload, .{ .require_mask = mask != null });
+        }
+    }
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try writeFrame(&out.writer, true, .text, "Hello", .{ 0x37, 0xfa, 0x21, 0x3d });
+    try testing.expectEqualSlices(u8, &.{ 0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58 }, out.written());
+}
+
+fn feedFrame(assembler: *Assembler, fin: bool, opcode: Opcode, payload: []const u8) !?Message {
+    return assembler.feed(testing.allocator, .{ .fin = fin, .opcode = opcode, .masked = false, .payload = @constCast(payload) });
+}
+
+test "Assembler: joins fragments, passes control frames through, and checks messages" {
+    const a = testing.allocator;
+    var assembler: Assembler = .{};
+    defer assembler.deinit(a);
+    try testing.expect(try feedFrame(&assembler, false, .text, "Hel") == null);
+    const ping = (try feedFrame(&assembler, true, .ping, "p")).?;
+    defer a.free(ping.data);
+    try testing.expectEqual(MessageKind.ping, ping.kind);
+    try testing.expectError(error.ExpectedContinuation, feedFrame(&assembler, true, .binary, "x"));
+    try testing.expect(try feedFrame(&assembler, false, .continuation, "l") == null);
+    const text = (try feedFrame(&assembler, true, .continuation, "o")).?;
+    defer a.free(text.data);
+    try testing.expectEqual(MessageKind.text, text.kind);
+    try testing.expectEqualStrings("Hello", text.data);
+
+    try testing.expectError(error.UnexpectedContinuation, feedFrame(&assembler, true, .continuation, "x"));
+    try testing.expectError(error.InvalidUtf8, feedFrame(&assembler, true, .text, "\xff"));
+    const bin = (try feedFrame(&assembler, true, .binary, "\xff")).?;
+    defer a.free(bin.data);
+    try testing.expectEqual(MessageKind.binary, bin.kind);
+
+    const close = (try feedFrame(&assembler, true, .close, "\x03\xe8bye")).?;
+    defer a.free(close.data);
+    try testing.expectEqual(1000, close.code);
+    try testing.expectEqualStrings("bye", close.data);
+    try testing.expectEqual(1005, (try feedFrame(&assembler, true, .close, "")).?.code);
+    try testing.expectError(error.InvalidClosePayload, feedFrame(&assembler, true, .close, "\x03"));
+    try testing.expectError(error.InvalidClosePayload, feedFrame(&assembler, true, .close, "\x03\xed"));
+    try testing.expectError(error.InvalidUtf8, feedFrame(&assembler, true, .close, "\x03\xe8\xff"));
+
+    var small: Assembler = .{ .max_message = 4 };
+    defer small.deinit(a);
+    try testing.expect(try feedFrame(&small, false, .binary, "abc") == null);
+    try testing.expectError(error.MessageTooLarge, feedFrame(&small, true, .continuation, "de"));
+    try testing.expectEqual(1009, closeCodeFor(error.MessageTooLarge));
+    try testing.expectEqual(1007, closeCodeFor(error.InvalidUtf8));
+    try testing.expectEqual(1002, closeCodeFor(error.ReservedBits));
 }

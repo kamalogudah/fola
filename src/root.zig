@@ -8472,3 +8472,385 @@ test "e2e: Fola::Web::Static serves files under its root and falls through to th
         \\
     , .{ site, site }), try evalPrinted(gpa, arena, source, &buf));
 }
+
+test "e2e: Fola::Web::Template renders ERB-like templates, escapes output, and caches compiled templates" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/web'
+        \\t = Fola::Web::Template.new("Hi <%= name %>, <%== html %>! <%% raw %%>")
+        \\puts t.render(name: "<Ada & 'Bob'>", html: "<b>bold</b>")
+        \\p t, t.path, t.source
+        \\list = Fola::Web::Template.new("<ul>\n  <% items.each do |i| %>\n  <li><%= i * 2 %></li>\n  <% end %>\n</ul>\n<%# a comment %>\n<% if items.empty? -%>\nnone\n<% else -%>\n<%= items.length %> items\n<% end -%>\n")
+        \\print list.render(items: [1, 2])
+        \\print list.render(items: [])
+        \\puts Fola::Web::Template.new("<%= a + b %>").render({a: 1, "b" => 2})
+        \\puts Fola::Web::Template.new("[<%== yield %>]").render { "<inner>" }
+        \\class Greeter
+        \\  def initialize; @who = "scope"; end
+        \\  def greet; "hello"; end
+        \\end
+        \\puts Fola::Web::Template.new("<%= greet %> from <%= @who %>").render(nil, Greeter.new)
+        \\puts Fola::Web.escape_html("<a href=\"x\">'&'</a>"), Fola::Web.h(42)
+        \\puts Fola::Web::Template.new("<%= x %> <% y = 1 %>").src(:x)
+        \\Fola::Web::Template.clear_cache
+        \\p Fola::Web::Template.cache_size
+        \\3.times { |i| Fola::Web::Template.new("n=<%= n %>").render(n: i) }
+        \\p Fola::Web::Template.cache_size
+        \\Fola::Web::Template.new("n=<%= n %>").render(n: 1, m: 2)
+        \\Fola::Web::Template.new("n=<%= n %>", "other.erb").render(n: 1)
+        \\p Fola::Web::Template.cache_size
+        \\begin
+        \\  Fola::Web::Template.new("ok\n<%= oops", "page.erb").render
+        \\rescue Fola::Web::TemplateError => e
+        \\  puts e.class.name + ": " + e.message
+        \\end
+        \\begin
+        \\  Fola::Web::Template.new("ok\n<%= 1 + %>", "page.erb").render
+        \\rescue SyntaxError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  Fola::Web::Template.new("<%= x %>").render("not-a-name" => 1)
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\p Fola::Web::TemplateError.ancestors.include?(Fola::Web::Error)
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\Hi &lt;Ada &amp; &#39;Bob&#39;&gt;, <b>bold</b>! <% raw %>
+        \\#<Fola::Web::Template (template)>
+        \\"(template)"
+        \\"Hi <%= name %>, <%== html %>! <%% raw %%>"
+        \\<ul>
+        \\  <li>2</li>
+        \\  <li>4</li>
+        \\</ul>
+        \\2 items
+        \\<ul>
+        \\</ul>
+        \\none
+        \\3
+        \\[<inner>]
+        \\hello from scope
+        \\&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;
+        \\42
+        \\x = __fola_locals[:x]; __fola_out = []; __fola_out << Fola::Web.escape_html(( x )); __fola_out << ' ';  y = 1 ; __fola_out.join
+        \\
+        \\0
+        \\1
+        \\3
+        \\Fola::Web::TemplateError: page.erb:2: unterminated <% tag
+        \\page.erb:2: unexpected ')'; expected an expression after the operator
+        \\invalid template local: not-a-name
+        \\true
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::Web::Router renders templates from its views, with layouts and partials" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = file.defaultIo();
+    const site = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/site", .{tmp.sub_path});
+    const files = [_]struct { []const u8, []const u8 }{
+        .{ "views/layout.erb", "<title><%= @title || \"Site\" %></title>\n<main><%== yield %></main>\n" },
+        .{ "views/users/show.erb", "<h1><%= user %></h1>\n<% tags.each do |t| -%>\n<%== render \"users/_tag\", tag: t %>\n<% end -%>\n<p><%= params[\"id\"] %> <%= request.path %></p>\n" },
+        .{ "views/users/_tag.erb", "<li><%= tag %></li>" },
+        .{ "views/alt.erb", "[alt <%== yield %>]" },
+        .{ "alt/page.erb", "other views: <%= x %>" },
+    };
+    try tmp.dir.createDirPath(io, "site/views/users");
+    try tmp.dir.createDirPath(io, "site/alt");
+    for (files) |f| _ = try file.writeFile(io, try file.join(arena, &.{ site, f[0] }), f[1], false);
+    const script =
+        \\require 'fola/web'
+        \\app = Fola::Web::Router.new do
+        \\  views dir + "/views"
+        \\  get "/users/:id" do |id|
+        \\    @title = "User " + id
+        \\    render "users/show", user: "<Ada>", tags: ["a", "<b>"]
+        \\  end
+        \\  get("/bare") { render :"users/_tag", tag: "solo", layout: false }
+        \\  get("/alt") { render "users/_tag.erb", tag: "x", layout: "alt" }
+        \\  get("/inline") { render Fola::Web::Template.new("inline <%= params['q'] %>"), layout: false }
+        \\  get("/missing") { render "nope" }
+        \\  get("/missing_layout") { render "users/_tag", tag: "t", layout: :gone }
+        \\  get("/escape") { render "../secret" }
+        \\end
+        \\p app.views.end_with?("/views"), app.layout
+        \\r = Fola::Web.call(app, Fola::Web.env_for("/users/7"))
+        \\p r[0], r[1]["content-type"]
+        \\puts r[2][0]
+        \\p Fola::Web.call(app, Fola::Web.env_for("/bare"))[2]
+        \\p Fola::Web.call(app, Fola::Web.env_for("/alt"))[2]
+        \\p Fola::Web.call(app, Fola::Web.env_for("/inline?q=%3Cq%3E"))[2]
+        \\%w[/missing /missing_layout].each do |path|
+        \\  begin
+        \\    Fola::Web.call(app, Fola::Web.env_for(path))
+        \\  rescue Fola::Web::TemplateError => e
+        \\    puts e.message.sub(dir, "DIR")
+        \\  end
+        \\end
+        \\begin
+        \\  Fola::Web.call(app, Fola::Web.env_for("/escape"))
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\other = Fola::Web::Router.new do
+        \\  views dir + "/alt"
+        \\  layout false
+        \\  get("/") { render "page", x: 1 }
+        \\end
+        \\p other.layout, Fola::Web.call(other, Fola::Web.env_for("/"))[2]
+        \\
+    ;
+    const source = try std.mem.concat(arena, u8, &.{ "dir = \"", site, "\"\n", script });
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\"layout"
+        \\200
+        \\"text/html; charset=utf-8"
+        \\<title>User 7</title>
+        \\<main><h1>&lt;Ada&gt;</h1>
+        \\<li>a</li>
+        \\<li>&lt;b&gt;</li>
+        \\<p>7 /users/7</p>
+        \\</main>
+        \\
+        \\["<li>solo</li>"]
+        \\["[alt <li>x</li>]"]
+        \\["inline &lt;q&gt;"]
+        \\template not found: DIR/views/nope.erb
+        \\template not found: DIR/views/gone.erb
+        \\invalid template name: ../secret
+        \\nil
+        \\["other views: 1"]
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Fola::Web::WebSocket handshakes, frame encoding, and the websocket route helper" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/web'
+        \\p Fola::Web::WebSocket.accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+        \\hello = Fola::Web::WebSocket.encode_frame("Hello", :text, mask: "\x37\xfa\x21\x3d")
+        \\p hello.bytes
+        \\p Fola::Web::WebSocket.encode_frame("Hello").bytes
+        \\p Fola::Web::WebSocket.decode_frame(hello)
+        \\p Fola::Web::WebSocket.decode_frame(hello[0, 3])
+        \\p Fola::Web::WebSocket.decode_frame(Fola::Web::WebSocket.encode_frame("abc", :binary, fin: false))
+        \\p Fola::Web::WebSocket.encode_frame("x" * 300, 2)[0, 4].bytes
+        \\["\xC1\x00", "\x83\x00", "\x09\x00", "\x82\x7E\x00\x05"].each do |bad|
+        \\  begin
+        \\    Fola::Web::WebSocket.decode_frame(bad)
+        \\  rescue Fola::Web::Error => e
+        \\    puts e.message
+        \\  end
+        \\end
+        \\upgrade = {"Upgrade" => "websocket", "Connection" => "keep-alive, Upgrade", "Sec-WebSocket-Key" => "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version" => "13", "Sec-WebSocket-Protocol" => "other, superchat, chat"}
+        \\env = Fola::Web.env_for("/chat", headers: upgrade)
+        \\p Fola::Web::WebSocket.websocket?(env), Fola::Web::Request.new(env).websocket?, Fola::Web::Request.new(Fola::Web.env_for("/chat")).websocket?
+        \\p Fola::Web::WebSocket.handshake(env).finish
+        \\p Fola::Web::WebSocket.handshake(env, ["chat", "superchat"]).headers["sec-websocket-protocol"]
+        \\p Fola::Web::WebSocket.handshake(env, "none").headers.key?("sec-websocket-protocol")
+        \\p Fola::Web::WebSocket.handshake(Fola::Web.env_for("/chat", method: "POST", headers: upgrade)).status
+        \\app = Fola::Web::Router.new do
+        \\  get("/chat") { websocket(protocols: ["chat"]) { |ws| ws.close } }
+        \\end
+        \\r = Fola::Web.call(app, env)
+        \\p env.key?("fola.websocket")
+        \\p r
+        \\p Fola::Web.call(app, Fola::Web.env_for("/chat"))
+        \\p Fola::Web.call(app, Fola::Web.env_for("/chat", headers: upgrade.merge("Sec-WebSocket-Version" => "8")))
+        \\p Fola::Web.call(app, Fola::Web.env_for("/chat", headers: upgrade.merge("Sec-WebSocket-Key" => "short")))[0]
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        \\[129, 133, 55, 250, 33, 61, 127, 159, 77, 81, 88]
+        \\[129, 5, 72, 101, 108, 108, 111]
+        \\{:fin=>true, :opcode=>:text, :masked=>true, :payload=>"Hello", :length=>11}
+        \\nil
+        \\{:fin=>false, :opcode=>:binary, :masked=>false, :payload=>"abc", :length=>5}
+        \\[130, 126, 1, 44]
+        \\reserved bits set
+        \\unknown opcode
+        \\fragmented control frame
+        \\payload length not minimally encoded
+        \\true
+        \\true
+        \\false
+        \\[101, {"upgrade"=>"websocket", "connection"=>"Upgrade", "sec-websocket-accept"=>"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="}, []]
+        \\"superchat"
+        \\false
+        \\426
+        \\true
+        \\[101, {"upgrade"=>"websocket", "connection"=>"Upgrade", "sec-websocket-accept"=>"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "sec-websocket-protocol"=>"chat"}, []]
+        \\[426, {"content-type"=>"text/plain; charset=utf-8", "upgrade"=>"websocket", "connection"=>"Upgrade", "content-length"=>"16"}, ["Upgrade Required"]]
+        \\[426, {"content-type"=>"text/plain; charset=utf-8", "sec-websocket-version"=>"13", "content-length"=>"16"}, ["Upgrade Required"]]
+        \\400
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::Web.handle serves a connection and runs the WebSocket session it upgrades to" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/web'
+        \\class Conn
+        \\  attr_reader :out
+        \\  def initialize(chunks)
+        \\    @chunks = chunks
+        \\    @out = []
+        \\  end
+        \\  def readpartial(n)
+        \\    @chunks.shift
+        \\  end
+        \\  def write(s)
+        \\    @out << s
+        \\    s.length
+        \\  end
+        \\end
+        \\class EofConn < Conn
+        \\  def readpartial(n)
+        \\    raise EOFError, "end of file reached" if @chunks.empty?
+        \\    @chunks.shift
+        \\  end
+        \\end
+        \\def frames(bytes)
+        \\  list = []
+        \\  while bytes && bytes.length > 0 && (f = Fola::Web::WebSocket.decode_frame(bytes))
+        \\    list << [f[:opcode], f[:masked], f[:opcode] == :text ? f[:payload] : f[:payload].bytes]
+        \\    bytes = bytes[f[:length], bytes.length]
+        \\  end
+        \\  list
+        \\end
+        \\app = Fola::Web::Router.new do
+        \\  get("/") { "home" }
+        \\  get "/chat" do
+        \\    websocket(protocols: ["chat", "superchat"]) do |ws|
+        \\      p ws, ws.protocol
+        \\      ws.each { |msg| ws.send("echo: " + msg + " (" + ws.message_type.to_s + ")") }
+        \\      p ws.closed?, ws.close_code, ws.close_reason
+        \\    end
+        \\  end
+        \\  get("/quiet") { websocket { |ws| ws.binary("\xff\x00") } }
+        \\end
+        \\handshake = "GET /chat HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: superchat, chat\r\n\r\n"
+        \\m = "\x01\x02\x03\x04"
+        \\session = Fola::Web::WebSocket.encode_frame("hi", :text, mask: m) + Fola::Web::WebSocket.encode_frame("ping!", :ping, mask: m) +
+        \\  Fola::Web::WebSocket.encode_frame("bi", :binary, mask: m, fin: false) + Fola::Web::WebSocket.encode_frame("n", :continuation, mask: m) +
+        \\  Fola::Web::WebSocket.encode_frame("\x03\xe8bye", :close, mask: m)
+        \\conn = Conn.new(["GET / HTTP/1.1\r\nHost: x\r\n\r\nHEAD / HTTP/1.1\r\nHost: x\r\n\r\n", handshake[0, 30], handshake[30, 1000] + session[0, 5], session[5, 1000]])
+        \\p Fola::Web.handle(app, conn)
+        \\out = conn.out
+        \\p out.length
+        \\p out[0].split("\r\n"), out[1].split("\r\n"), out[2].split("\r\n")
+        \\p frames(out.join[out[0].length + out[1].length + out[2].length, 100000])
+        \\
+        \\# The server closes a session its block leaves open, and waits for the answer.
+        \\quiet = EofConn.new([handshake.sub("/chat", "/quiet"), Fola::Web::WebSocket.encode_frame("\x03\xe8", :close, mask: m)])
+        \\p Fola::Web.handle(app, quiet)
+        \\p frames(quiet.out[1] + quiet.out[2])
+        \\
+        \\# A client frame that isn't masked breaks the protocol: 1002.
+        \\bad = Conn.new([handshake + Fola::Web::WebSocket.encode_frame("x")])
+        \\Fola::Web.handle(app, bad)
+        \\p frames(bad.out[1])
+        \\
+        \\# Malformed HTTP and connection: close
+        \\broken = Conn.new(["GET / HTTP/1.1\r\nHost : x\r\n\r\n"])
+        \\p Fola::Web.handle(app, broken)
+        \\p broken.out[0].split("\r\n")
+        \\closing = Conn.new(["GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\nGET / HTTP/1.1\r\n\r\n"])
+        \\p Fola::Web.handle(app, closing), closing.out[0].include?("connection: close")
+        \\
+        \\# A client WebSocket masks what it sends; the peer going away is 1006.
+        \\peer = Conn.new([Fola::Web::WebSocket.encode_frame("from server")])
+        \\c = Fola::Web::WebSocket.new(peer, client: true)
+        \\p c, c.client?
+        \\c.send("up")
+        \\p frames(peer.out[0]).length, Fola::Web::WebSocket.decode_frame(peer.out[0])[:masked]
+        \\p c.receive, c.message_type
+        \\p c.receive, c.closed?, c.close_code
+        \\
+        \\s = Fola::Web::WebSocket.new(Conn.new([]))
+        \\s.close(4000, "done")
+        \\p s.closed?, s.close_code
+        \\2.times do
+        \\  begin
+        \\    s.send("again")
+        \\  rescue IOError => e
+        \\    puts e.message
+        \\  end
+        \\end
+        \\begin
+        \\  Fola::Web::WebSocket.new(Conn.new([])).close(1005)
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  Fola::Web.handle(app, 42)
+        \\rescue TypeError => e
+        \\  puts e.message
+        \\end
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<Fola::Web::WebSocket server>
+        \\"superchat"
+        \\true
+        \\1000
+        \\"bye"
+        \\3
+        \\7
+        \\["HTTP/1.1 200 OK", "content-type: text/html; charset=utf-8", "content-length: 4", "", "home"]
+        \\["HTTP/1.1 200 OK", "content-type: text/html; charset=utf-8", "content-length: 4"]
+        \\["HTTP/1.1 101 Switching Protocols", "upgrade: websocket", "connection: Upgrade", "sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "sec-websocket-protocol: superchat"]
+        \\[[:text, false, "echo: hi (text)"], [:pong, false, [112, 105, 110, 103, 33]], [:text, false, "echo: bin (binary)"], [:close, false, [3, 232]]]
+        \\1
+        \\[[:binary, false, [255, 0]], [:close, false, [3, 232]]]
+        \\#<Fola::Web::WebSocket server>
+        \\"superchat"
+        \\true
+        \\1002
+        \\nil
+        \\[[:close, false, [3, 234]]]
+        \\0
+        \\["HTTP/1.1 400 Bad Request", "Content-Type: text/plain; charset=utf-8", "Connection: close", "Content-Length: 11", "", "Bad Request"]
+        \\1
+        \\true
+        \\#<Fola::Web::WebSocket client>
+        \\true
+        \\1
+        \\true
+        \\"from server"
+        \\:text
+        \\nil
+        \\true
+        \\1006
+        \\true
+        \\1006
+        \\closed WebSocket
+        \\closed WebSocket
+        \\invalid close code 1005
+        \\connection must respond to readpartial and write (got Integer)
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}

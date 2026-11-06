@@ -279,6 +279,10 @@ pub const Environment = struct {
     native_extensions: std.ArrayList(@import("extension.zig").Library) = .empty,
     /// The files `require`/`load` have parsed, released by `deinit()`.
     parsed_sources: std.ArrayList(ParsedSource) = .empty,
+    /// Compiled `Fola::Web` templates, parsed once each: the parsed
+    /// program by template path and compiled source (the parsed units
+    /// themselves are kept in `parsed_sources`).
+    template_cache: std.StringHashMapUnmanaged(ast.Node) = .empty,
     /// The directories `$LOAD_PATH` starts with (e.g. from `-I` and
     /// `$FOLALIB`). Set by the embedder on the root scope.
     lib_paths: []const []const u8 = &.{},
@@ -377,6 +381,7 @@ pub const Environment = struct {
         self.traps.deinit(self.allocator);
         for (self.parsed_sources.items) |parsed| parsed.release(parsed.context);
         self.parsed_sources.deinit(self.allocator);
+        self.template_cache.deinit(self.allocator);
     }
 
     /// Record `obj` in the root scope's registry, which frees it in
