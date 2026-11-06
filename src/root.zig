@@ -7746,3 +7746,442 @@ test "e2e: Profile finds hotspots, exports flame graph stacks and reports alloca
         \\
     , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }
+
+test "e2e: Fola::Web.parse builds a Rack-like env from request bytes" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts require('fola/web')
+        \\puts require('fola/web')
+        \\raw = "POST /users/7?debug=1 HTTP/1.1\r\nHost: example.com:8080\r\nContent-Type: application/x-www-form-urlencoded\r\nTransfer-Encoding: chunked\r\nCookie: a=1\r\nCookie: b=2\r\nAccept: text/html\r\nAccept: */*\r\nX_Spoofed: 1\r\n\r\n4\r\nname\r\n4\r\n=Ada\r\n0\r\n\r\nGET / HTTP/1.1\r\n"
+        \\env = Fola::Web.parse(raw, {"REMOTE_ADDR" => "10.1.1.1", "SERVER_NAME" => "default"})
+        \\%w[REQUEST_METHOD SCRIPT_NAME PATH_INFO QUERY_STRING SERVER_NAME SERVER_PORT SERVER_PROTOCOL CONTENT_TYPE CONTENT_LENGTH HTTP_COOKIE HTTP_ACCEPT REMOTE_ADDR fola.input fola.url_scheme].each { |k| puts k + "=" + env[k] }
+        \\p env.key?("HTTP_X_SPOOFED"), env.key?("HTTP_TRANSFER_ENCODING"), env["fola.keep_alive"]
+        \\p raw[env["fola.request_length"], raw.bytesize] == "GET / HTTP/1.1\r\n"
+        \\p Fola::Web.parse("GET / HTTP/1.1\r\nHost: x\r\n")
+        \\p Fola::Web.parse("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nab")
+        \\abs = Fola::Web.parse("GET https://secure.test/a?b=1 HTTP/1.1\r\nHost: other\r\nConnection: close\r\n\r\n")
+        \\p abs["SERVER_NAME"], abs["SERVER_PORT"], abs["fola.url_scheme"], abs["PATH_INFO"], abs["fola.keep_alive"]
+        \\old = Fola::Web.parse("GET /old HTTP/1.0\n\n")
+        \\p old["SERVER_NAME"], old["SERVER_PORT"], old["SERVER_PROTOCOL"], old["fola.keep_alive"]
+        \\
+    ;
+    var buf: [2048]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\false
+        \\REQUEST_METHOD=POST
+        \\SCRIPT_NAME=
+        \\PATH_INFO=/users/7
+        \\QUERY_STRING=debug=1
+        \\SERVER_NAME=example.com
+        \\SERVER_PORT=8080
+        \\SERVER_PROTOCOL=HTTP/1.1
+        \\CONTENT_TYPE=application/x-www-form-urlencoded
+        \\CONTENT_LENGTH=8
+        \\HTTP_COOKIE=a=1; b=2
+        \\HTTP_ACCEPT=text/html, */*
+        \\REMOTE_ADDR=10.1.1.1
+        \\fola.input=name=Ada
+        \\fola.url_scheme=http
+        \\false
+        \\false
+        \\true
+        \\true
+        \\nil
+        \\nil
+        \\"secure.test"
+        \\"443"
+        \\"https"
+        \\"/a"
+        \\false
+        \\"localhost"
+        \\"80"
+        \\"HTTP/1.0"
+        \\false
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::Web::Request reads method, path, params, cookies, and headers" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/web'
+        \\body = "user[name]=Ada+Lovelace&user[langs][]=en&user[langs][]=fr&id=9"
+        \\raw = "PUT /accounts/7?id=1&page=2&tags[]=x HTTP/1.1\r\nHost: shop.test\r\nContent-Type: application/x-www-form-urlencoded; charset=utf-8\r\nContent-Length: " + body.bytesize.to_s + "\r\nCookie: sid=a%20b; theme=\"dark\"; sid=ignored\r\nUser-Agent: curl/8\r\nReferer: /home\r\nX-Requested-With: XMLHttpRequest\r\nX-Forwarded-Proto: https\r\n\r\n" + body
+        \\req = Fola::Web::Request.parse(raw, {"REMOTE_ADDR" => "127.0.0.1"})
+        \\p req
+        \\p req.request_method, req.put?, req.get?, req.post?
+        \\p req.path, req.fullpath, req.query_string, req.script_name, req.path_info
+        \\p req.scheme, req.ssl?, req.host, req.port, req.host_with_port, req.base_url, req.url
+        \\p req.content_type, req.media_type, req.content_length, req.form_data?
+        \\p req.GET
+        \\p req.POST
+        \\p req.params["id"], req[:page], req[:user]["langs"], req[:missing]
+        \\p req.cookies
+        \\p req.user_agent, req.referer, req.xhr?, req.ip, req.keep_alive?
+        \\p req.header("user-agent"), req.get_header("HTTP_REFERER"), req.has_header?("HTTP_COOKIE")
+        \\p req.headers["Content-Length"], req.headers["X-Forwarded-Proto"]
+        \\req.script_name = "/api"
+        \\req.set_header("fola.user", "ada")
+        \\p req.path, req.env["fola.user"], req.delete_header("fola.user"), req.has_header?("fola.user")
+        \\get = Fola::Web::Request.new(Fola::Web.env_for("/search?q=zig+lang&n"))
+        \\p get.params, get.form_data?, get.POST, get.body, get.content_length, get.media_type, get.host, get.port
+        \\post = Fola::Web::Request.new(Fola::Web.env_for("http://localhost:3000/login", method: "post", params: {user: {name: "a b", roles: ["x", "y"]}}))
+        \\p post.post?, post.body, post.params, post.url
+        \\raw_body = Fola::Web::Request.new(Fola::Web.env_for("/upload", method: :put, input: "{\"a\":1}", content_type: "application/json", headers: {"X-Token" => "t0k"}))
+        \\puts raw_body.body
+        \\p raw_body.content_length, raw_body.POST, raw_body.header("X-Token")
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<Fola::Web::Request PUT /accounts/7?id=1&page=2&tags[]=x>
+        \\"PUT"
+        \\true
+        \\false
+        \\false
+        \\"/accounts/7"
+        \\"/accounts/7?id=1&page=2&tags[]=x"
+        \\"id=1&page=2&tags[]=x"
+        \\""
+        \\"/accounts/7"
+        \\"https"
+        \\true
+        \\"shop.test"
+        \\443
+        \\"shop.test"
+        \\"https://shop.test"
+        \\"https://shop.test/accounts/7?id=1&page=2&tags[]=x"
+        \\"application/x-www-form-urlencoded; charset=utf-8"
+        \\"application/x-www-form-urlencoded"
+        \\62
+        \\true
+        \\{"id"=>"1", "page"=>"2", "tags"=>["x"]}
+        \\{"user"=>{"name"=>"Ada Lovelace", "langs"=>["en", "fr"]}, "id"=>"9"}
+        \\"9"
+        \\"2"
+        \\["en", "fr"]
+        \\nil
+        \\{"sid"=>"a b", "theme"=>"dark"}
+        \\"curl/8"
+        \\"/home"
+        \\true
+        \\"127.0.0.1"
+        \\true
+        \\"curl/8"
+        \\"/home"
+        \\true
+        \\"62"
+        \\"https"
+        \\"/api/accounts/7"
+        \\"ada"
+        \\"ada"
+        \\false
+        \\{"q"=>"zig lang", "n"=>nil}
+        \\false
+        \\{}
+        \\""
+        \\nil
+        \\nil
+        \\"example.org"
+        \\80
+        \\true
+        \\"user[name]=a+b&user[roles][]=x&user[roles][]=y"
+        \\{"user"=>{"name"=>"a b", "roles"=>["x", "y"]}}
+        \\"http://localhost:3000/login"
+        \\{"a":1}
+        \\7
+        \\{}
+        \\"t0k"
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::Web::Response builds, finishes, and serializes responses" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/web'
+        \\res = Fola::Web::Response.new("Hello", 200, {"Content-Type" => "text/plain"})
+        \\res.write(", ")
+        \\res.write("world")
+        \\res["X-Frame-Options"] = "DENY"
+        \\res.set_cookie("sid", "a b")
+        \\res.set_cookie("theme", {value: "dark", path: "/", max_age: 60, secure: true, http_only: true, same_site: "Lax"})
+        \\p res, res.status, res.ok?, res.successful?, res.content_type, res["content-type"], res.has_header?("X-FRAME-OPTIONS")
+        \\p res.body
+        \\p res.finish
+        \\p res.content_length
+        \\puts res.to_http.gsub("\r\n", "\n")
+        \\puts Fola::Web::Response.new("abc").to_http(true).inspect
+        \\gone = Fola::Web::Response.new
+        \\gone.redirect("/login")
+        \\p gone.status, gone.location, gone.redirect?, gone.redirection?, gone.finish
+        \\moved = Fola::Web::Response.new
+        \\moved.redirect("/new", 301)
+        \\moved.delete_cookie("sid", {path: "/"})
+        \\p moved.status, moved["set-cookie"]
+        \\empty = Fola::Web::Response.new("ignored", 204, {"content-type" => "text/plain"})
+        \\p empty.empty?, empty.finish
+        \\err = Fola::Web::Response.new(["a", "b"], 503)
+        \\err.status = 404
+        \\err.body = "missing"
+        \\err.content_type = "text/html"
+        \\p err.not_found?, err.client_error?, err.server_error?, err.delete_header("content-type"), err.finish
+        \\chunks = []
+        \\Fola::Web::Response.new(["x", "y"]).each { |c| chunks << c }
+        \\p chunks
+        \\p Fola::Web::Response.new { |r| r.write("built") }.body
+        \\puts Fola::Web.serialize([201, {"location" => "/items/1", "set-cookie" => ["a=1", "b=2"], "x-multi" => "1\n2"}, ["made"]]).gsub("\r\n", "\n")
+        \\puts Fola::Web.serialize([200, {}, "plain"], true).inspect
+        \\p Fola::Web.status_message(418), Fola::Web.status_message(299)
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<Fola::Web::Response 200 OK>
+        \\200
+        \\true
+        \\true
+        \\"text/plain"
+        \\"text/plain"
+        \\true
+        \\["Hello", ", ", "world"]
+        \\[200, {"content-type"=>"text/plain", "x-frame-options"=>"DENY", "set-cookie"=>["sid=a+b", "theme=dark; path=/; max-age=60; samesite=Lax; secure; httponly"], "content-length"=>"12"}, ["Hello", ", ", "world"]]
+        \\12
+        \\HTTP/1.1 200 OK
+        \\content-type: text/plain
+        \\x-frame-options: DENY
+        \\set-cookie: sid=a+b
+        \\set-cookie: theme=dark; path=/; max-age=60; samesite=Lax; secure; httponly
+        \\content-length: 12
+        \\
+        \\Hello, world
+        \\"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n"
+        \\302
+        \\"/login"
+        \\true
+        \\true
+        \\[302, {"location"=>"/login", "content-length"=>"0"}, []]
+        \\301
+        \\"sid=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT"
+        \\true
+        \\[204, {}, []]
+        \\true
+        \\true
+        \\false
+        \\"text/html"
+        \\[404, {"content-length"=>"7"}, ["missing"]]
+        \\["x", "y"]
+        \\["built"]
+        \\HTTP/1.1 201 Created
+        \\location: /items/1
+        \\set-cookie: a=1
+        \\set-cookie: b=2
+        \\x-multi: 1
+        \\x-multi: 2
+        \\Content-Length: 4
+        \\
+        \\made
+        \\"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+        \\"I'm a teapot"
+        \\nil
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::Web::Builder wraps an app in middleware" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/web'
+        \\class Timing
+        \\  def initialize(app, label)
+        \\    @app = app
+        \\    @label = label
+        \\  end
+        \\  def call(env)
+        \\    env["trace"] = (env["trace"] || "") + ">" + @label
+        \\    response = @app.call(env)
+        \\    response[1]["x-trace"] = env["trace"] + "<" + @label
+        \\    response
+        \\  end
+        \\end
+        \\class Shout
+        \\  def initialize(app)
+        \\    @app = app
+        \\  end
+        \\  def call(env)
+        \\    response = @app.call(env)
+        \\    [response[0], response[1], response[2].map { |chunk| chunk.upcase }]
+        \\  end
+        \\end
+        \\class Greeter
+        \\  def call(env)
+        \\    req = Fola::Web::Request.new(env)
+        \\    Fola::Web::Response.new("hello " + req.params["name"] + " " + (env["trace"] || ""), 200, {"content-type" => "text/plain"}).finish
+        \\  end
+        \\end
+        \\class ClassApp
+        \\  def self.call(env)
+        \\    [200, {}, ["class " + env["PATH_INFO"]]]
+        \\  end
+        \\end
+        \\app = Fola::Web::Builder.new do |b|
+        \\  b.use Timing, "outer"
+        \\  b.use Shout
+        \\  b.use Timing, "inner"
+        \\  b.run Greeter.new
+        \\end
+        \\p app, app.middleware.size, app.middleware[1] == Shout
+        \\p app.call(Fola::Web.env_for("/?name=ada"))
+        \\p app.to_app.equal?(app.to_app), app.to_app.class == Timing
+        \\blocky = Fola::Web::Builder.new.use(Shout).run { |env| [200, {}, ["block " + env["REQUEST_METHOD"]]] }
+        \\p Fola::Web.call(blocky, Fola::Web.env_for("/", method: "DELETE"))
+        \\p Fola::Web.call(ClassApp, Fola::Web.env_for("/k"))
+        \\p Fola::Web.call(Greeter.new.method(:call), Fola::Web.env_for("/?name=m"))
+        \\p Fola::Web.call(Fola::Web::Builder.new(ClassApp), Fola::Web.env_for("/wrapped"))
+        \\outer = Fola::Web::Builder.new
+        \\outer.use Timing, "o"
+        \\outer.run app
+        \\p outer.call(Fola::Web.env_for("/?name=nest"))[1]["x-trace"]
+        \\p Fola::Web.call(Fola::Web::Builder.new.run { |env| Fola::Web::Response.new("as object", 201) }, {})
+        \\p Fola::Web.call(Fola::Web::Builder.new.run { |env| [200, {}, "string body"] }, {})
+        \\
+    ;
+    var buf: [2048]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\#<Fola::Web::Builder middleware=3>
+        \\3
+        \\true
+        \\[200, {"content-type"=>"text/plain", "content-length"=>"22", "x-trace"=>">outer>inner<outer"}, ["HELLO ADA >OUTER>INNER"]]
+        \\true
+        \\true
+        \\[200, {}, ["BLOCK DELETE"]]
+        \\[200, {}, ["class /k"]]
+        \\[200, {"content-type"=>"text/plain", "content-length"=>"8"}, ["hello m "]]
+        \\[200, {}, ["class /wrapped"]]
+        \\">o>outer>inner<o"
+        \\[201, {"content-length"=>"9"}, ["as object"]]
+        \\[200, {}, ["string body"]]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::Web errors for malformed requests, bad apps, and conflicting params" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/web'
+        \\p Fola::Web::ParseError.superclass == Fola::Web::Error, Fola::Web::Error.superclass == StandardError
+        \\[
+        \\  "GET / HTTP/2.0\r\nHost: x\r\n\r\n",
+        \\  "GET / HTTP/1.1\r\n\r\n",
+        \\  "GET / HTTP/1.1\r\nHost : x\r\n\r\n",
+        \\  "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n",
+        \\  "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n",
+        \\  "GET /" + "a" * 70000 + " HTTP/1.1\r\n",
+        \\].each do |raw|
+        \\  begin
+        \\    Fola::Web.parse(raw)
+        \\  rescue Fola::Web::ParseError => e
+        \\    puts e.status.to_s + " " + e.message
+        \\  end
+        \\end
+        \\begin
+        \\  Fola::Web::Request.parse("GET / HTTP/1.1\r\nHost: x\r\n")
+        \\rescue Fola::Web::Error => e
+        \\  puts e.status.to_s + " " + e.message
+        \\end
+        \\begin
+        \\  Fola::Web.parse_query("a=1&a[b]=2")
+        \\rescue Fola::Web::ParseError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  Fola::Web.parse_query("a[]=1&a[b]=2")
+        \\rescue Fola::Web::ParseError => e
+        \\  puts e.message
+        \\end
+        \\class NoCall
+        \\end
+        \\class Bad
+        \\  def initialize(result)
+        \\    @result = result
+        \\  end
+        \\  def call(env)
+        \\    @result
+        \\  end
+        \\end
+        \\[[NoCall.new], [Bad.new("nope")], [Bad.new([200, {}])], [Bad.new(["200", {}, []])], [Bad.new([42, {}, []])], [Bad.new([200, [], []])], [Bad.new([200, {}, [1]])], [Bad.new([200, {}, nil])]].each do |args|
+        \\  begin
+        \\    Fola::Web.call(args[0], {})
+        \\  rescue Fola::Web::Error => e
+        \\    puts "Fola::Web::Error: " + e.message
+        \\  rescue TypeError => e
+        \\    puts "TypeError: " + e.message
+        \\  end
+        \\end
+        \\begin
+        \\  Fola::Web::Builder.new.use(Bad).call({})
+        \\rescue Fola::Web::Error => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  Fola::Web::Builder.new.use("Bad")
+        \\rescue TypeError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  Fola::Web::Response.new("x", 99)
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  Fola::Web::Response.new["x-bad"] = "a\r\nb: c"
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  Fola::Web.serialize([200, {"x" => "ok\r"}, []])
+        \\rescue Fola::Web::Error => e
+        \\  puts e.message
+        \\end
+        \\
+    ;
+    var buf: [2048]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\true
+        \\505 unsupported HTTP version
+        \\400 HTTP/1.1 request needs exactly one Host header
+        \\400 invalid header field
+        \\400 both Transfer-Encoding and Content-Length
+        \\501 unsupported Transfer-Encoding
+        \\431 request header fields too large
+        \\400 incomplete request
+        \\expected Hash (got String) for param `a[b]'
+        \\expected Hash (got Array) for param `a[b]'
+        \\TypeError: app must respond to call (got NoCall)
+        \\Fola::Web::Error: app must return [status, headers, body] (got String)
+        \\Fola::Web::Error: app must return [status, headers, body] (got Array)
+        \\Fola::Web::Error: response status must be an Integer (got String)
+        \\Fola::Web::Error: invalid response status 42
+        \\Fola::Web::Error: response headers must be a Hash (got Array)
+        \\Fola::Web::Error: response body chunks must be Strings (got Integer)
+        \\Fola::Web::Error: response body must be a String or an Array of Strings (got NilClass)
+        \\missing run statement
+        \\middleware must be a class
+        \\invalid status 99
+        \\invalid header field: x-bad
+        \\invalid response header field
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
