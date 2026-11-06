@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Fola::DB` models and query builder (`require 'fola/db'`), an
+  ActiveRecord-style ORM over SQLite. `Fola::DB.connect(path)` opens the
+  shared connection. A model subclasses `Fola::DB::Model` and maps to its
+  pluralized snake_case table, which `self.table_name =` and
+  `self.primary_key =` can override. Its columns come from the table
+  itself. Records have column accessors and `save`, `update`, `destroy`,
+  and `reload`, plus dirty tracking: `changed?`, `changes`,
+  `<column>_changed?`, `<column>_was`, and `previous_changes`.
+  `new`, `create`, `find`, `find_by`, and `all` build and fetch records.
+  `Fola::DB::Relation` is a lazy, immutable query built with `where`
+  (hashes, ranges, arrays, `nil`, SQL with positional or named binds, and
+  `where.not`), `order`, `limit`, and `offset`. It reads results with
+  `to_a`, `each`, `first`, `last`, `count`, `pluck`, `exists?`, and
+  `to_sql`, and writes in bulk with `update_all`, `delete_all`, and
+  `destroy_all`. Other methods run on the loaded records. Failures
+  raise `Fola::DB::ConnectionNotEstablished`, `RecordNotFound`, or
+  `UnknownAttributeError`, all under `Fola::DB::Error`.
 - `Fola::Web` templates. `Fola::Web::Template.new(source, path)` (or
   `.load(path)`) is an ERB-like template: `<%= expr %>` (HTML-escaped),
   `<%== expr %>` (raw), `<% code %>`, `<%# comment %>`, `<%%`/`%%>`, and

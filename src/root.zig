@@ -8854,3 +8854,430 @@ test "e2e: Fola::Web.handle serves a connection and runs the WebSocket session i
         \\
     , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }
+
+//------------------------------------------------------------------------------
+// Fola::DB: models and the query builder (skipped without libsqlite3)
+//------------------------------------------------------------------------------
+
+test "e2e: Fola::DB acceptance: User.where(name: \"foo\").limit(10).to_a returns matching records" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/db'
+        \\Fola::DB.connect(":memory:")
+        \\Fola::DB.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)")
+        \\class User < Fola::DB::Model
+        \\end
+        \\12.times { |i| User.create(name: "foo", age: 20 + i) }
+        \\User.create(name: "bar", age: 99)
+        \\records = User.where(name: "foo").limit(10).to_a
+        \\p records.size
+        \\p records.all? { |u| u.is_a?(User) && u.name == "foo" }
+        \\p records.first
+        \\p records.last
+        \\p User.where(name: "foo").limit(10)
+        \\p User.where(name: "bar").to_a
+        \\Fola::DB.disconnect
+        \\p Fola::DB.connected?
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\10
+        \\true
+        \\#<User id: 1, name: "foo", age: 20>
+        \\#<User id: 10, name: "foo", age: 29>
+        \\#<Fola::DB::Relation SELECT * FROM "users" WHERE ("name" = ?) LIMIT 10>
+        \\[#<User id: 13, name: "bar", age: 99>]
+        \\false
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::DB::Model maps a table, runs CRUD, and honors table_name and primary_key" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/db'
+        \\p Fola::DB.connected?
+        \\Fola::DB.connect(":memory:")
+        \\p Fola::DB.connected?
+        \\Fola::DB.execute("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT, admin BOOLEAN DEFAULT 0, role TEXT DEFAULT 'member')")
+        \\Fola::DB.execute("CREATE TABLE accounts (code TEXT PRIMARY KEY, owner TEXT)")
+        \\class Person < Fola::DB::Model
+        \\  def greeting
+        \\    "Hi, " + name
+        \\  end
+        \\  def self.admins
+        \\    where(admin: true)
+        \\  end
+        \\end
+        \\class Account < Fola::DB::Model
+        \\  self.table_name = "accounts"
+        \\  self.primary_key = "code"
+        \\end
+        \\p Person.table_name
+        \\p Person.primary_key
+        \\p Person.column_names
+        \\p Account.primary_key
+        \\
+        \\ada = Person.new(name: "Ada", email: "ada@example.com")
+        \\p ada
+        \\p [ada.new_record?, ada.persisted?, ada.id]
+        \\p ada.save
+        \\p ada
+        \\p [ada.new_record?, ada.persisted?, ada.id]
+        \\p ada.greeting
+        \\
+        \\bob = Person.create(name: "Bob", admin: true) { |person| person.email = "bob@example.com" }
+        \\p bob
+        \\p Person.all.to_a.map(&:name)
+        \\p Person.find(2).email
+        \\p Person.find_by(name: "Ada").id
+        \\p Person.find_by(name: "Nobody")
+        \\p Person.admins.to_a
+        \\
+        \\p bob.update(role: "owner", email: "b@example.com")
+        \\p Person.find(bob.id).role
+        \\bob.name = "Robert"
+        \\bob.save
+        \\p Person.find(2).name
+        \\p bob.reload.name
+        \\p bob["email"]
+        \\bob[:email] = "rob@example.com"
+        \\p bob.attributes
+        \\p bob.attribute_names
+        \\
+        \\ada.destroy
+        \\p [ada.destroyed?, ada.persisted?]
+        \\p Person.count
+        \\p Person.find_by(id: 1)
+        \\p Person.find(2) == bob
+        \\p Person.find(2) != bob
+        \\p Person.new(name: "x") == Person.new(name: "x")
+        \\
+        \\acct = Account.create(code: "acc-1", owner: "Bob")
+        \\p acct
+        \\p acct.id
+        \\p Account.find("acc-1").owner
+        \\acct.owner = "Robert"
+        \\acct.save
+        \\p Account.find("acc-1").owner
+        \\p Account.find("acc-1").destroy.destroyed?
+        \\p Account.count
+        \\Fola::DB.disconnect
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\false
+        \\true
+        \\"people"
+        \\"id"
+        \\["id", "name", "email", "admin", "role"]
+        \\"code"
+        \\#<Person id: nil, name: "Ada", email: "ada@example.com", admin: false, role: "member">
+        \\[true, false, nil]
+        \\true
+        \\#<Person id: 1, name: "Ada", email: "ada@example.com", admin: false, role: "member">
+        \\[false, true, 1]
+        \\"Hi, Ada"
+        \\#<Person id: 2, name: "Bob", email: "bob@example.com", admin: true, role: "member">
+        \\["Ada", "Bob"]
+        \\"bob@example.com"
+        \\1
+        \\nil
+        \\[#<Person id: 2, name: "Bob", email: "bob@example.com", admin: true, role: "member">]
+        \\true
+        \\"owner"
+        \\"Robert"
+        \\"Robert"
+        \\"b@example.com"
+        \\{"id"=>2, "name"=>"Robert", "email"=>"rob@example.com", "admin"=>true, "role"=>"owner"}
+        \\["id", "name", "email", "admin", "role"]
+        \\[true, false]
+        \\1
+        \\nil
+        \\true
+        \\false
+        \\false
+        \\#<Account code: "acc-1", owner: "Bob">
+        \\"acc-1"
+        \\"Bob"
+        \\"Robert"
+        \\true
+        \\0
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::DB::Model tracks attribute changes until they are saved" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/db'
+        \\Fola::DB.connect(":memory:")
+        \\Fola::DB.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, views INTEGER DEFAULT 0)")
+        \\class Post < Fola::DB::Model
+        \\end
+        \\post = Post.new(title: "Draft")
+        \\p post.changed?
+        \\p post.changed
+        \\p post.changes
+        \\p post.views
+        \\post.save
+        \\p post.changed?
+        \\p post.changes
+        \\p post.previous_changes
+        \\post.title = "Draft"
+        \\p post.changed?
+        \\post.title = "Final"
+        \\post.views = 3
+        \\p post.changed
+        \\p post.title_changed?
+        \\p post.views_changed?
+        \\p post.title_was
+        \\p post.title_change
+        \\p post.changes
+        \\post.restore_attributes
+        \\p post.title
+        \\p post.changed?
+        \\post.title = "Final"
+        \\post.save
+        \\p post.previous_changes
+        \\p post.changed?
+        \\p post.title_was
+        \\p Post.find(post.id).title
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\["title"]
+        \\{"title"=>[nil, "Draft"]}
+        \\0
+        \\false
+        \\{}
+        \\{"title"=>[nil, "Draft"]}
+        \\false
+        \\["title", "views"]
+        \\true
+        \\true
+        \\"Draft"
+        \\["Draft", "Final"]
+        \\{"title"=>["Draft", "Final"], "views"=>[0, 3]}
+        \\"Draft"
+        \\false
+        \\{"title"=>["Draft", "Final"]}
+        \\false
+        \\"Final"
+        \\"Final"
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::DB::Relation builds where, order, limit, and offset queries lazily" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/db'
+        \\Fola::DB.connect(":memory:")
+        \\Fola::DB.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER, city TEXT)")
+        \\class User < Fola::DB::Model
+        \\end
+        \\[["ann", 31, "Paris"], ["bob", 17, "Oslo"], ["cy", 45, nil], ["dee", 22, "Paris"], ["eve", 17, "Lima"], ["fay", 60, "Oslo"]].each do |row|
+        \\  User.create(name: row[0], age: row[1], city: row[2])
+        \\end
+        \\adults = User.where("age >= ?", 18)
+        \\p adults.to_sql
+        \\p adults.count
+        \\p adults.order(:name).pluck(:name)
+        \\p adults.order(age: :desc).pluck(:name, :age)
+        \\p User.order("age DESC, name").limit(3).pluck(:name)
+        \\p User.order(:id).limit(2).offset(2).pluck(:name)
+        \\p User.offset(4).pluck(:name)
+        \\p User.where(city: "Paris").where("age > :min", min: 25).pluck(:name)
+        \\p User.where(city: nil).pluck(:name)
+        \\p User.where(city: ["Oslo", "Lima"]).order(:name).pluck(:name)
+        \\p User.where(city: []).count
+        \\p User.where(age: 18..45).order(:age).pluck(:age)
+        \\p User.where(age: 17...31).order(:age).pluck(:age)
+        \\p User.where("id IN (?)", [1, 3, 5]).pluck(:name)
+        \\p User.where(["name = ? OR name = ?", "ann", "bob"]).count
+        \\p User.where.not(city: "Paris").order(:name).pluck(:name)
+        \\p User.where.not(city: nil).count
+        \\p User.where(name: "it's").count
+        \\p User.all.count
+        \\p User.first.name
+        \\p User.last.name
+        \\p User.first(2).map(&:name)
+        \\p User.last(2).map(&:name)
+        \\p User.order(:age, :name).first.name
+        \\p User.order(:age).last.name
+        \\p User.where(age: 17).order(:name).last.name
+        \\p User.find(3, 1).map(&:name)
+        \\p User.find([2]).map(&:name)
+        \\p User.where(city: "Oslo").ids
+        \\p User.exists?
+        \\p User.exists?(name: "zed")
+        \\p User.where(age: 100).empty?
+        \\p User.where(age: 17).any?
+        \\p User.where(age: 17).size
+        \\p User.order(:age).reorder(:name).limit(1).pluck(:name)
+        \\p User.order(:name).limit(nil).count
+        \\paris = User.where(city: "Paris")
+        \\older = paris.where("age > 30")
+        \\p [paris.count, older.count]
+        \\p paris.map { |u| u.name.upcase }
+        \\p paris.select { |u| u.age > 30 }.map(&:name)
+        \\p paris.map(&:age).sum
+        \\names = []
+        \\paris.each { |u| names << u.name }
+        \\p names
+        \\p paris.limit(1)
+        \\p User.where(city: "Rome").new(name: "gio")
+        \\rome = User.where(city: "Rome").create(name: "gio", age: 30)
+        \\p rome.city
+        \\p User.where(age: 17).update_all(city: "Teen")
+        \\p User.where(city: "Teen").pluck(:name)
+        \\p User.order(:id).limit(2).update_all("age = age + ?", 1)
+        \\p User.order(:id).limit(3).pluck(:age)
+        \\p User.where(city: "Teen").delete_all
+        \\p User.where(age: 60).destroy_all.map(&:destroyed?)
+        \\p User.count
+        \\Fola::DB.disconnect
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\"SELECT * FROM "users" WHERE (age >= ?)"
+        \\4
+        \\["ann", "cy", "dee", "fay"]
+        \\[["fay", 60], ["cy", 45], ["ann", 31], ["dee", 22]]
+        \\["fay", "cy", "ann"]
+        \\["cy", "dee"]
+        \\["eve", "fay"]
+        \\["ann"]
+        \\["cy"]
+        \\["bob", "eve", "fay"]
+        \\0
+        \\[22, 31, 45]
+        \\[17, 17, 22]
+        \\["ann", "cy", "eve"]
+        \\2
+        \\["bob", "eve", "fay"]
+        \\5
+        \\0
+        \\6
+        \\"ann"
+        \\"fay"
+        \\["ann", "bob"]
+        \\["eve", "fay"]
+        \\"bob"
+        \\"fay"
+        \\"eve"
+        \\["cy", "ann"]
+        \\["bob"]
+        \\[2, 6]
+        \\true
+        \\false
+        \\true
+        \\true
+        \\2
+        \\["ann"]
+        \\6
+        \\[2, 1]
+        \\["ANN", "DEE"]
+        \\["ann"]
+        \\53
+        \\["ann", "dee"]
+        \\#<Fola::DB::Relation SELECT * FROM "users" WHERE ("city" = ?) LIMIT 1>
+        \\#<User id: nil, name: "gio", age: nil, city: "Rome">
+        \\"Rome"
+        \\2
+        \\["bob", "eve"]
+        \\2
+        \\[32, 18, 45]
+        \\2
+        \\[true]
+        \\4
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::DB raises for missing connections, records, attributes, and bad queries" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/db'
+        \\class User < Fola::DB::Model
+        \\end
+        \\begin
+        \\  User.count
+        \\rescue Fola::DB::ConnectionNotEstablished => e
+        \\  p [e.class.name, e.message]
+        \\end
+        \\Fola::DB.connect(":memory:")
+        \\Fola::DB.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+        \\class Ghost < Fola::DB::Model
+        \\end
+        \\User.create(name: "ann")
+        \\def check
+        \\  yield
+        \\  p :no_error
+        \\rescue Fola::DB::Error, ArgumentError, NotImplementedError, SQLite3::Exception => e
+        \\  p [e.class.name, e.message]
+        \\end
+        \\check { User.find(42) }
+        \\check { User.find(1, 42) }
+        \\check { User.find }
+        \\check { User.find_by!(name: "zed") }
+        \\check { User.new(nickname: "x") }
+        \\check { User.first[:nickname] = "x" }
+        \\check { Ghost.count }
+        \\check { Fola::DB::Model.all }
+        \\check { User.where("name = ? AND id = ?", "ann") }
+        \\check { User.where("name = :name", nom: "ann") }
+        \\check { User.order(name: :sideways) }
+        \\check { User.limit(-1) }
+        \\check { User.find(1).destroy.save }
+        \\check { User.find(2) }
+        \\check { User.where("nope = 1").to_a }
+        \\p Fola::DB::RecordNotFound.superclass.name
+        \\p Fola::DB::Error.superclass.name
+        \\Fola::DB.disconnect
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\["Fola::DB::ConnectionNotEstablished", "no database connection; call Fola::DB.connect first"]
+        \\["Fola::DB::RecordNotFound", "Couldn't find User with 'id'=42"]
+        \\["Fola::DB::RecordNotFound", "Couldn't find all User records with 'id': (1, 42) (found 1 of 2)"]
+        \\["Fola::DB::RecordNotFound", "Couldn't find User without an ID"]
+        \\["Fola::DB::RecordNotFound", "Couldn't find User"]
+        \\["Fola::DB::UnknownAttributeError", "unknown attribute 'nickname' for User"]
+        \\["Fola::DB::UnknownAttributeError", "unknown attribute 'nickname' for User"]
+        \\["SQLite3::SQLException", "no such table: ghosts"]
+        \\["NotImplementedError", "Fola::DB::Model is an abstract class; subclass it to make a model"]
+        \\["ArgumentError", "wrong number of bind variables (1 for 2) in: name = ? AND id = ?"]
+        \\["ArgumentError", "missing value for :name in: name = :name"]
+        \\["ArgumentError", "direction "sideways" is invalid; use :asc or :desc"]
+        \\["ArgumentError", "negative limit: -1"]
+        \\["Fola::DB::Error", "can't save a destroyed User"]
+        \\["Fola::DB::RecordNotFound", "Couldn't find User with 'id'=2"]
+        \\["SQLite3::SQLException", "no such column: nope"]
+        \\"Fola::DB::Error"
+        \\"StandardError"
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}

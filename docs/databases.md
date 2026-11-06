@@ -69,6 +69,94 @@ with SQLite's message. For example, `SQLite3::SQLException` reads
 `SQLite3::BusyException`, and the other classes work the same way. Each of
 them is a subclass of `SQLite3::Exception`.
 
+## Fola::DB
+
+`require 'fola/db'` loads `Fola::DB`, an ActiveRecord-style ORM over
+SQLite. Every model shares one connection, opened with
+`Fola::DB.connect(path)`. You can also hand it an open database with
+`Fola::DB.connection = SQLite3::Database.new(path)`.
+
+```ruby
+require 'fola/db'
+Fola::DB.connect("app.db")
+Fola::DB.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)")
+
+class User < Fola::DB::Model
+  def self.adults
+    where("age >= ?", 18)
+  end
+end
+
+ada = User.create(name: "ada", age: 36)
+User.where(name: "ada").order(age: :desc).limit(10).to_a
+User.find(ada.id).update(age: 37)
+```
+
+A model maps to the pluralized, snake_case form of its class name, so
+`BlogPost` uses `blog_posts`. Set `self.table_name = "..."` or
+`self.primary_key = "..."` in the class body to override either one. The
+primary key defaults to `id`. Columns are read from the table the first
+time they're needed, and `reset_column_information` reads them again.
+A column declared `BOOLEAN` reads back as `true` or `false`.
+
+Class methods:
+
+- **Building and saving records:** `new(attrs) { |record| }`, `create`
+- **Finding records:** `find(id)`, `find(id, ...)`, `find_by(attrs)`,
+  `find_by!`, and `all`
+- **Reading the table:** `table_name`, `primary_key`, `column_names`
+- **Everything a relation answers,** starting from `all`
+
+Records have these methods:
+
+- **Attributes:** a reader and writer for each column, `[]`, `[]=`,
+  `attributes`, and `assign_attributes`. Assigning `name:` calls the
+  model's own `name=` method when it defines one.
+- **Persistence:** `save`, `update(attrs)`, `destroy`, `reload`,
+  `new_record?`, `persisted?`, and `destroyed?`
+- **Dirty tracking:** `changed?`, `changed`, `changes`,
+  `<column>_changed?`, `<column>_was`, `<column>_change`,
+  `previous_changes`, and `restore_attributes`. Changes are measured against
+  the values last loaded or saved. `save` writes only the columns that
+  changed. A new record inserts only the columns it set, so the table's
+  defaults fill the rest.
+- **Equality:** two records are `==` when they're persisted rows of the
+  same table with the same primary key.
+
+A model's own methods take precedence over all of these.
+
+`Fola::DB::Relation` is an immutable, lazy query. Each refining method
+returns a new relation, and SQL runs only when you read results:
+
+- `where(name: "ada")`, `where(id: [1, 2])`, `where(age: 18..65)`, and
+  `where(city: nil)`
+- `where("age > ?", 18)`, `where("age > :min", min: 18)`, and
+  `where("id IN (?)", [1, 2])`
+- `where.not(...)`, which negates each condition
+- `order(:name)`, `order(age: :desc)`, `order("name DESC")`, and `reorder`
+- `limit(n)` and `offset(n)`, where `nil` removes either one
+- **Reading results:** `to_a`, `each`, `first`, `first(n)`, `last`,
+  `take`, `count`, `exists?`, `empty?`, `any?`, `pluck(:a, :b)`, `ids`,
+  and `to_sql`
+- **Bulk writes:** `update_all(attrs)`, `update_all("sql", *binds)`,
+  `delete_all`, and `destroy_all`. On a limited relation, these act only on
+  the rows that limit selects.
+- `new` and `create`, which start from the relation's `column: value`
+  conditions
+- Any other method, such as `map`, `select`, or `each_with_index`, runs
+  on the Array of loaded records.
+
+Values always go to SQLite as bound parameters and never into the SQL text.
+These are the errors you can hit:
+
+- `Fola::DB::ConnectionNotEstablished`: there is no connection.
+- `Fola::DB::RecordNotFound`: `find`, `find_by!`, or `reload` found no
+  record.
+- `Fola::DB::UnknownAttributeError`: the record has no column by that name.
+
+All three are subclasses of `Fola::DB::Error`. A database failure raises its
+`SQLite3::` exception.
+
 ## Redis
 
 `Redis` follows redis-rb and speaks RESP2 to the server.
