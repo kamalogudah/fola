@@ -9281,3 +9281,678 @@ test "e2e: Fola::DB raises for missing connections, records, attributes, and bad
         \\
     , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }
+
+//------------------------------------------------------------------------------
+// Fola::DB: associations, validations, scopes, migrations, and the pool
+// (skipped without libsqlite3)
+//------------------------------------------------------------------------------
+
+test "e2e: Fola::DB acceptance: has_many loads related records and validates enforces constraints" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/db'
+        \\Fola::DB.connect(":memory:")
+        \\Fola::DB.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT)")
+        \\Fola::DB.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT)")
+        \\class User < Fola::DB::Model
+        \\  has_many :posts
+        \\  validates :email, presence: true, format: /@/
+        \\end
+        \\class Post < Fola::DB::Model
+        \\  belongs_to :user
+        \\end
+        \\blank = User.new
+        \\p blank.save
+        \\p blank.errors.full_messages
+        \\bad = User.create(email: "nope")
+        \\p [bad.persisted?, bad.errors[:email]]
+        \\ada = User.create(email: "ada@example.com")
+        \\p ada.persisted?
+        \\ada.posts.create(title: "First")
+        \\ada.posts.create(title: "Second")
+        \\Post.create(title: "Orphan")
+        \\p ada.posts.map(&:title)
+        \\p ada.posts.count
+        \\p Post.find_by(title: "First").user == ada
+        \\p Post.count
+        \\p ada.posts
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\false
+        \\["Email can't be blank", "Email is invalid"]
+        \\[false, ["is invalid"]]
+        \\true
+        \\["First", "Second"]
+        \\2
+        \\true
+        \\2
+        \\#<Fola::DB::Relation SELECT * FROM "posts" WHERE ("user_id" = ?)>
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::DB associations: belongs_to, has_many, has_one, and has_and_belongs_to_many" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/db'
+        \\Fola::DB.connect(":memory:")
+        \\Fola::DB.execute("CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT)")
+        \\Fola::DB.execute("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, writer_id INTEGER)")
+        \\Fola::DB.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, author_id INTEGER)")
+        \\Fola::DB.execute("CREATE TABLE profiles (id INTEGER PRIMARY KEY, bio TEXT, author_id INTEGER)")
+        \\Fola::DB.execute("CREATE TABLE groups (id INTEGER PRIMARY KEY, name TEXT)")
+        \\Fola::DB.execute("CREATE TABLE authors_groups (author_id INTEGER, group_id INTEGER)")
+        \\class Author < Fola::DB::Model
+        \\  has_many :books, foreign_key: "writer_id", dependent: :nullify
+        \\  has_many :notes, dependent: :delete_all
+        \\  has_one :profile, dependent: :destroy
+        \\  has_and_belongs_to_many :groups
+        \\end
+        \\class Book < Fola::DB::Model
+        \\  belongs_to :writer, class_name: "Author", optional: true
+        \\end
+        \\class Note < Fola::DB::Model
+        \\  belongs_to :author
+        \\end
+        \\class Profile < Fola::DB::Model
+        \\  belongs_to :author
+        \\end
+        \\class Group < Fola::DB::Model
+        \\  has_and_belongs_to_many :authors
+        \\end
+        \\
+        \\ann = Author.create(name: "Ann")
+        \\bo = Author.create(name: "Bo")
+        \\p Author.new.books.to_a
+        \\p ann.books.to_sql
+        \\
+        \\# belongs_to: reader, writer, and assignment by record
+        \\loose = Book.create(title: "Loose")
+        \\p loose.writer
+        \\loose.writer = ann
+        \\loose.save
+        \\p [loose.writer_id, loose.writer.name]
+        \\Book.create(title: "Second", writer: ann)
+        \\p Book.where(writer: ann).pluck(:title)
+        \\
+        \\# has_many: reader, ids, <<, delete, build, create
+        \\p ann.books.map(&:title)
+        \\p ann.book_ids
+        \\third = Book.create(title: "Third")
+        \\ann.books << third
+        \\p ann.books.order(title: :desc).pluck(:title)
+        \\ann.books.delete(third)
+        \\p [Book.find(third.id).writer_id, ann.books.count]
+        \\ann.notes.create(body: "n1")
+        \\ann.notes.build(body: "n2").save
+        \\p ann.notes.pluck(:body)
+        \\p ann.notes.where(body: "n2").count
+        \\
+        \\# has_one: reader, create_, and its belongs_to back
+        \\p ann.profile
+        \\ann.create_profile(bio: "Writes things")
+        \\p ann.profile.bio
+        \\p ann.profile.author.name
+        \\
+        \\# has_and_belongs_to_many: <<, create, delete, both directions
+        \\poets = Group.create(name: "Poets")
+        \\ann.groups << poets
+        \\ann.groups.create(name: "Critics")
+        \\bo.groups << poets
+        \\p ann.groups.order(:name).pluck(:name)
+        \\p poets.authors.order(:name).pluck(:name)
+        \\p ann.group_ids
+        \\ann.groups.delete(poets)
+        \\p ann.groups.pluck(:name)
+        \\p poets.authors.pluck(:name)
+        \\
+        \\# a belongs_to is required unless optional: true
+        \\stray = Note.new(body: "stray")
+        \\p stray.save
+        \\p stray.errors.full_messages
+        \\stray.author = bo
+        \\p stray.save
+        \\
+        \\# destroy follows dependent:
+        \\ann.destroy
+        \\p Book.where(writer_id: nil).pluck(:title)
+        \\p Note.where(author_id: ann.id).count
+        \\p Profile.count
+        \\p Fola::DB.execute("SELECT author_id, group_id FROM authors_groups")
+        \\bo.groups.clear
+        \\p Group.count
+        \\p bo.groups.count
+        \\
+        \\begin
+        \\  Author.has_many :things, bogus: true
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\begin
+        \\  Book.new.writer = 5
+        \\rescue TypeError => e
+        \\  p e.message
+        \\end
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\[]
+        \\"SELECT * FROM "books" WHERE ("writer_id" = ?)"
+        \\nil
+        \\[1, "Ann"]
+        \\["Loose", "Second"]
+        \\["Loose", "Second"]
+        \\[1, 2]
+        \\["Third", "Second", "Loose"]
+        \\[nil, 2]
+        \\["n1", "n2"]
+        \\1
+        \\nil
+        \\"Writes things"
+        \\"Ann"
+        \\["Critics", "Poets"]
+        \\["Ann", "Bo"]
+        \\[1, 2]
+        \\["Critics"]
+        \\["Bo"]
+        \\false
+        \\["Author must exist"]
+        \\true
+        \\["Loose", "Second", "Third"]
+        \\0
+        \\0
+        \\[{"author_id"=>2, "group_id"=>1}]
+        \\2
+        \\0
+        \\"Unknown key: :bogus. Valid keys are: :class_name, :foreign_key, :primary_key, :join_table, :association_foreign_key, :dependent, :optional"
+        \\"writer expects a Author, got a Integer"
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::DB validations: presence, format, numericality, length, inclusion, uniqueness, and custom" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/db'
+        \\Fola::DB.connect(":memory:")
+        \\Fola::DB.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, handle TEXT, email TEXT, age INTEGER, plan TEXT, team TEXT, code TEXT)")
+        \\class Account < Fola::DB::Model
+        \\  validates :handle, presence: true, length: { minimum: 2, maximum: 8 }
+        \\  validates :email, format: { with: /@/, message: "needs an @" }, uniqueness: { scope: :team }
+        \\  validates :age, numericality: { only_integer: true, greater_than_or_equal_to: 18, less_than: 130 }, allow_nil: true
+        \\  validates :plan, inclusion: { in: ["free", "pro"] }, allow_blank: true
+        \\  validates :code, length: { is: 4 }, exclusion: { in: ["0000"] }, allow_nil: true
+        \\  validate :not_admin
+        \\  validate do |account|
+        \\    account.errors.add(:base, "teams of one are not allowed") if account.team == "solo"
+        \\  end
+        \\
+        \\  def not_admin
+        \\    errors.add(:handle, :invalid) if handle == "admin"
+        \\  end
+        \\end
+        \\
+        \\a = Account.new(handle: "x", email: "nope", age: 12.5, plan: "gold", code: "123")
+        \\p a.valid?
+        \\p a.invalid?
+        \\p a.errors.full_messages
+        \\p a.errors.messages
+        \\p a.errors[:handle]
+        \\p a.errors[:team]
+        \\p [a.errors.count, a.errors.any?, a.errors.empty?, a.errors.include?(:age), a.errors.include?(:team)]
+        \\p a.errors.attribute_names
+        \\p a.errors.full_messages_for(:email)
+        \\a.errors.each { |attr, message| p [attr, message] }
+        \\p a.errors
+        \\
+        \\a.assign_attributes(handle: "admin", age: "old", plan: "", code: "0000", team: "solo")
+        \\p a.valid?
+        \\p a.errors.full_messages
+        \\
+        \\a.assign_attributes(handle: "ada", email: "ada@example.com", age: "40", code: nil, team: "red")
+        \\p a.save
+        \\p a.errors.empty?
+        \\p a.persisted?
+        \\
+        \\twin = Account.new(handle: "twin", email: "ada@example.com", team: "red")
+        \\p twin.save
+        \\p twin.errors.full_messages
+        \\twin.team = "blue"
+        \\p twin.save
+        \\p a.update(age: 17)
+        \\p a.errors.full_messages
+        \\p Account.find(a.id).age
+        \\p a.update(age: 18)
+        \\
+        \\begin
+        \\  Account.create!(handle: "")
+        \\rescue Fola::DB::RecordInvalid => e
+        \\  p e.message
+        \\  p e.is_a?(Fola::DB::Error)
+        \\end
+        \\begin
+        \\  a.update!(age: 200)
+        \\rescue Fola::DB::RecordInvalid => e
+        \\  p e.message
+        \\end
+        \\begin
+        \\  Account.new(handle: "x").save!
+        \\rescue Fola::DB::RecordInvalid => e
+        \\  p e.message
+        \\end
+        \\skipped = Account.new(handle: "")
+        \\p skipped.save(validate: false)
+        \\p skipped.persisted?
+        \\p Account.count
+        \\
+        \\e = Account.new.errors
+        \\p e.add(:email, :taken)
+        \\p e.add(:base, "Something is off")
+        \\p e.add(:plan)
+        \\p e.full_messages
+        \\e.clear
+        \\p e.size
+        \\
+        \\begin
+        \\  Account.validates :handle, sparkly: true
+        \\rescue ArgumentError => err
+        \\  p err.message
+        \\end
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\false
+        \\true
+        \\["Handle is too short (minimum is 2 characters)", "Email needs an @", "Age must be an integer", "Plan is not included in the list", "Code is the wrong length (should be 4 characters)"]
+        \\{:handle=>["is too short (minimum is 2 characters)"], :email=>["needs an @"], :age=>["must be an integer"], :plan=>["is not included in the list"], :code=>["is the wrong length (should be 4 characters)"]}
+        \\["is too short (minimum is 2 characters)"]
+        \\[]
+        \\[5, true, false, true, false]
+        \\[:handle, :email, :age, :plan, :code]
+        \\["Email needs an @"]
+        \\[:handle, "is too short (minimum is 2 characters)"]
+        \\[:email, "needs an @"]
+        \\[:age, "must be an integer"]
+        \\[:plan, "is not included in the list"]
+        \\[:code, "is the wrong length (should be 4 characters)"]
+        \\#<Fola::DB::Errors ["Handle is too short (minimum is 2 characters)", "Email needs an @", "Age must be an integer", "Plan is not included in the list", "Code is the wrong length (should be 4 characters)"]>
+        \\false
+        \\["Email needs an @", "Age is not a number", "Code is reserved", "Handle is invalid", "teams of one are not allowed"]
+        \\true
+        \\true
+        \\true
+        \\false
+        \\["Email has already been taken"]
+        \\true
+        \\false
+        \\["Age must be greater than or equal to 18"]
+        \\40
+        \\true
+        \\"Validation failed: Handle can't be blank, Handle is too short (minimum is 2 characters), Email needs an @"
+        \\true
+        \\"Validation failed: Age must be less than 130"
+        \\"Validation failed: Handle is too short (minimum is 2 characters), Email needs an @"
+        \\true
+        \\true
+        \\3
+        \\"has already been taken"
+        \\"Something is off"
+        \\"is invalid"
+        \\["Email has already been taken", "Something is off", "Plan is invalid"]
+        \\0
+        \\"Unknown validator: 'sparkly'"
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::DB scopes refine relations, chain, and take arguments" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/db'
+        \\Fola::DB.connect(":memory:")
+        \\Fola::DB.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER, active BOOLEAN DEFAULT 1)")
+        \\Fola::DB.execute("CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT, published BOOLEAN DEFAULT 0)")
+        \\class User < Fola::DB::Model
+        \\  has_many :posts
+        \\  scope :active do
+        \\    where(active: true)
+        \\  end
+        \\  scope(:older_than) { |age| where("age > ?", age) }
+        \\  scope(:by_name) { order(:name) }
+        \\  scope(:nothing) { nil }
+        \\  def self.adults
+        \\    where("age >= ?", 18)
+        \\  end
+        \\end
+        \\class Post < Fola::DB::Model
+        \\  belongs_to :user
+        \\  scope(:published) { where(published: true) }
+        \\  scope(:titled) { |t| where(title: t) }
+        \\end
+        \\ada = User.create(name: "ada", age: 36)
+        \\User.create(name: "bob", age: 15)
+        \\User.create(name: "cy", age: 52, active: false)
+        \\User.create(name: "di", age: 20)
+        \\
+        \\p User.active.by_name.pluck(:name)
+        \\p User.older_than(18).by_name.pluck(:name)
+        \\p User.active.older_than(18).by_name.pluck(:name)
+        \\p User.where(name: ["ada", "cy"]).active.pluck(:name)
+        \\p User.active.adults.by_name.pluck(:name)
+        \\p User.by_name.limit(2).active.pluck(:name)
+        \\p User.nothing.count
+        \\p User.active.older_than(30).to_sql
+        \\p User.active.merge(User.older_than(30)).pluck(:name)
+        \\
+        \\ada.posts.create(title: "draft")
+        \\ada.posts.create(title: "live", published: true)
+        \\p ada.posts.published.pluck(:title)
+        \\p ada.posts.published.titled("live").count
+        \\p ada.posts.titled("draft").published.count
+        \\p Post.published.count
+        \\live = ada.posts.published.create(title: "new")
+        \\p [live.user_id, live.published]
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\["ada", "bob", "di"]
+        \\["ada", "cy", "di"]
+        \\["ada", "di"]
+        \\["ada"]
+        \\["ada", "di"]
+        \\["ada", "bob"]
+        \\4
+        \\"SELECT * FROM "users" WHERE ("active" = ?) AND (age > ?)"
+        \\["ada"]
+        \\["live"]
+        \\1
+        \\0
+        \\1
+        \\[1, true]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::DB migrations create, alter, and reverse the schema and record their versions" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/db'
+        \\Fola::DB.connect(":memory:")
+        \\
+        \\class CreateTeams < Fola::DB::Migration
+        \\  def change
+        \\    create_table :teams do |t|
+        \\      t.string :name, null: false, limit: 40
+        \\      t.timestamps
+        \\    end
+        \\  end
+        \\end
+        \\class CreatePlayers < Fola::DB::Migration
+        \\  def change
+        \\    create_table :players do |t|
+        \\      t.references :team, foreign_key: true
+        \\      t.string :name, :nickname
+        \\      t.integer :goals, default: 0
+        \\      t.decimal :rating, precision: 4, scale: 1
+        \\      t.boolean :captain, default: false
+        \\      t.text :bio, default: "it's me"
+        \\    end
+        \\    add_index :players, [:team_id, :name], unique: true
+        \\  end
+        \\end
+        \\class AddCountry < Fola::DB::Migration
+        \\  self.version = "2026_03"
+        \\  def change
+        \\    add_column :players, :country, :string, default: "KE"
+        \\    add_index :players, :country
+        \\    rename_column :players, :nickname, :alias
+        \\  end
+        \\end
+        \\class Backfill < Fola::DB::Migration
+        \\  def up
+        \\    execute("UPDATE players SET country = ?", "TZ")
+        \\  end
+        \\  def down
+        \\    execute("UPDATE players SET country = 'KE'")
+        \\  end
+        \\end
+        \\class Unsafe < Fola::DB::Migration
+        \\  def change
+        \\    execute("DELETE FROM players")
+        \\  end
+        \\end
+        \\
+        \\all = [CreateTeams, CreatePlayers, AddCountry, Backfill]
+        \\p Fola::DB.migrate(all)
+        \\p Fola::DB.migrate(all)
+        \\p Fola::DB.execute("SELECT version FROM schema_migrations ORDER BY version").map { |r| r["version"] }
+        \\p AddCountry.version
+        \\p CreateTeams.version
+        \\p Fola::DB.execute("SELECT sql FROM sqlite_master WHERE name = 'players'")[0]["sql"]
+        \\p Fola::DB.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'players' ORDER BY name").map { |r| r["name"] }
+        \\
+        \\class Team < Fola::DB::Model
+        \\  has_many :players
+        \\end
+        \\class Player < Fola::DB::Model
+        \\  belongs_to :team
+        \\end
+        \\p Player.column_names
+        \\reds = Team.create(name: "Reds")
+        \\p [reds.created_at.size, reds.created_at == reds.updated_at]
+        \\pele = reds.players.create(name: "Pele")
+        \\p [pele.goals, pele.captain, pele.bio, pele.country, pele.alias]
+        \\begin
+        \\  Team.create(name: nil)
+        \\rescue SQLite3::ConstraintException => e
+        \\  p e.message
+        \\end
+        \\
+        \\p Fola::DB.rollback(all, steps: 2)
+        \\Player.reset_column_information
+        \\p Player.column_names
+        \\p Fola::DB.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'players' ORDER BY name").map { |r| r["name"] }
+        \\p Fola::DB.migrate(all)
+        \\p Player.column_names
+        \\p Player.first.country
+        \\
+        \\begin
+        \\  Unsafe.migrate(:down)
+        \\rescue Fola::DB::IrreversibleMigration => e
+        \\  p e.message
+        \\end
+        \\p Player.count
+        \\class Broken < Fola::DB::Migration
+        \\  def change
+        \\    create_table :ghosts do |t|
+        \\      t.string :name
+        \\    end
+        \\    add_column :nowhere, :x, :integer
+        \\  end
+        \\end
+        \\begin
+        \\  Fola::DB.migrate(Broken)
+        \\rescue SQLite3::SQLException => e
+        \\  p e.message
+        \\end
+        \\p Fola::DB.execute("SELECT name FROM sqlite_master WHERE name = 'ghosts'")
+        \\p Fola::DB.execute("SELECT version FROM schema_migrations WHERE version = 'Broken'")
+        \\class Tweak < Fola::DB::Migration
+        \\  def change
+        \\    p reverting?
+        \\    p table_exists?(:players)
+        \\    p column_exists?(:players, :alias)
+        \\    p index_exists?(:players, :country)
+        \\  end
+        \\end
+        \\Tweak.migrate
+        \\Tweak.migrate(:down)
+        \\begin
+        \\  Fola::DB.migrate(Team)
+        \\rescue TypeError => e
+        \\  p e.message
+        \\end
+        \\p Fola::DB.rollback(all, steps: 10)
+        \\p Fola::DB.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").map { |r| r["name"] }
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\["CreateTeams", "CreatePlayers", "2026_03", "Backfill"]
+        \\[]
+        \\["2026_03", "Backfill", "CreatePlayers", "CreateTeams"]
+        \\"2026_03"
+        \\"CreateTeams"
+        \\"CREATE TABLE "players" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "team_id" INTEGER REFERENCES "teams" ("id"), "name" VARCHAR, "alias" VARCHAR, "goals" INTEGER DEFAULT 0, "rating" DECIMAL(4, 1), "captain" BOOLEAN DEFAULT 0, "bio" TEXT DEFAULT 'it''s me', "country" VARCHAR DEFAULT 'KE')"
+        \\["index_players_on_country", "index_players_on_team_id", "index_players_on_team_id_and_name"]
+        \\["id", "team_id", "name", "alias", "goals", "rating", "captain", "bio", "country"]
+        \\[19, true]
+        \\[0, false, "it's me", "KE", nil]
+        \\"NOT NULL constraint failed: teams.name"
+        \\["Backfill", "2026_03"]
+        \\["id", "team_id", "name", "nickname", "goals", "rating", "captain", "bio"]
+        \\["index_players_on_team_id", "index_players_on_team_id_and_name"]
+        \\["2026_03", "Backfill"]
+        \\["id", "team_id", "name", "alias", "goals", "rating", "captain", "bio", "country"]
+        \\"TZ"
+        \\"execute is irreversible; define up and down instead of change"
+        \\1
+        \\"no such table: nowhere"
+        \\[]
+        \\[]
+        \\false
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\"expected a Fola::DB::Migration subclass, got Team"
+        \\["Backfill", "2026_03", "CreatePlayers", "CreateTeams"]
+        \\["schema_migrations", "sqlite_sequence"]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::DB connection pool leases a connection per thread and times out when exhausted" {
+    try requireSqlite();
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = try FileTestDir.init(arena);
+    defer tmp.deinit();
+    const source = try tmp.script(arena,
+        \\path = dir + "/pool.db"
+        \\require 'fola/db'
+        \\memory = Fola::DB.connect(":memory:", pool: 4)
+        \\p memory.size
+        \\p Fola::DB.pool.equal?(memory)
+        \\Fola::DB.connect(path, pool: 2, checkout_timeout: 0.5)
+        \\p Fola::DB.pool
+        \\Fola::DB.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        \\class Item < Fola::DB::Model
+        \\end
+        \\Item.create(name: "main")
+        \\mine = Fola::DB.connection
+        \\p mine.equal?(Fola::DB.connection)
+        \\p Fola::DB.pool.stat
+        \\
+        \\# Each thread leases its own connection.
+        \\theirs = Thread.new do
+        \\  Item.create(name: "thread")
+        \\  Fola::DB.connection
+        \\end.value
+        \\p theirs.equal?(mine)
+        \\p Item.count
+        \\p Fola::DB.pool.stat
+        \\
+        \\# A finished thread's connection goes back to the pool when it runs short.
+        \\spare = Fola::DB.pool.checkout
+        \\p spare.equal?(theirs)
+        \\begin
+        \\  Fola::DB.pool.checkout
+        \\rescue Fola::DB::ConnectionTimeoutError => e
+        \\  p e.message
+        \\end
+        \\
+        \\# A checkout waits for another thread to check one in.
+        \\Thread.new do
+        \\  sleep 0.02
+        \\  Fola::DB.pool.checkin(spare)
+        \\end
+        \\p Thread.new { Fola::DB.with_connection { |c| Item.count } }.value
+        \\p Fola::DB.pool.stat
+        \\
+        \\# with_connection on a thread that has a connection yields that one.
+        \\Fola::DB.with_connection { |c| p c.equal?(mine) }
+        \\Fola::DB.release_connection
+        \\p Fola::DB.pool.stat
+        \\Fola::DB.with_connection { |c| p Item.where(name: "thread").count }
+        \\p Fola::DB.pool.stat
+        \\begin
+        \\  Fola::DB.pool.checkin(SQLite3::Database.new(":memory:"))
+        \\rescue Fola::DB::Error => e
+        \\  p e.message
+        \\end
+        \\
+        \\Fola::DB.disconnect
+        \\p Fola::DB.connected?
+        \\begin
+        \\  Item.count
+        \\rescue Fola::DB::ConnectionNotEstablished => e
+        \\  p e.message
+        \\end
+        \\db = SQLite3::Database.new(":memory:")
+        \\Fola::DB.connection = db
+        \\p Fola::DB.connection.equal?(db)
+        \\p Fola::DB.pool.size
+        \\
+    );
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\1
+        \\true
+        \\#<Fola::DB::ConnectionPool size: 2, connections: 1, busy: 0, idle: 1>
+        \\true
+        \\{:size=>2, :connections=>1, :busy=>1, :idle=>0, :checkout_timeout=>0.5}
+        \\false
+        \\2
+        \\{:size=>2, :connections=>2, :busy=>2, :idle=>0, :checkout_timeout=>0.5}
+        \\true
+        \\"could not obtain a connection from the pool within 0.5 seconds; all 2 connections are in use"
+        \\2
+        \\{:size=>2, :connections=>2, :busy=>1, :idle=>1, :checkout_timeout=>0.5}
+        \\true
+        \\{:size=>2, :connections=>2, :busy=>0, :idle=>2, :checkout_timeout=>0.5}
+        \\1
+        \\{:size=>2, :connections=>2, :busy=>0, :idle=>2, :checkout_timeout=>0.5}
+        \\"the connection does not belong to this pool"
+        \\false
+        \\"no database connection; call Fola::DB.connect first"
+        \\true
+        \\1
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}

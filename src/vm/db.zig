@@ -403,6 +403,311 @@ pub fn delete(allocator: Allocator, table: []const u8, wheres: []const []const u
 }
 
 //------------------------------------------------------------------------------
+// Inflections for associations and error messages
+//------------------------------------------------------------------------------
+
+/// The English singular of a lowercase plural, undoing `pluralize`:
+/// `"categories"` → `"category"`, `"people"` → `"person"`.
+pub fn singularize(allocator: Allocator, word: []const u8) Allocator.Error![]u8 {
+    for (uncountable) |w| if (std.mem.endsWith(u8, word, w) and wholeWordSuffix(word, w)) return allocator.dupe(u8, word);
+    for (irregular_plurals) |pair| {
+        if (std.mem.endsWith(u8, word, pair[1]) and wholeWordSuffix(word, pair[1])) {
+            return std.mem.concat(allocator, u8, &.{ word[0 .. word.len - pair[1].len], pair[0] });
+        }
+    }
+    const stem = struct {
+        fn cut(w: []const u8, n: usize) []const u8 {
+            return w[0 .. w.len - n];
+        }
+    }.cut;
+    if (word.len > 3 and std.mem.endsWith(u8, word, "ies")) return std.mem.concat(allocator, u8, &.{ stem(word, 3), "y" });
+    if (word.len > 3 and std.mem.endsWith(u8, word, "ves")) {
+        const before = word[word.len - 4];
+        // `halves` → `half`, `wives` → `wife`
+        return std.mem.concat(allocator, u8, &.{ stem(word, 3), if (before == 'l' or before == 'r') "f" else "fe" });
+    }
+    // `-ses` is ambiguous (`houses`, `statuses`); these few drop the `es`.
+    inline for (.{ "xes", "ches", "shes", "sses", "zes", "statuses", "aliases", "buses" }) |suffix| {
+        if (std.mem.endsWith(u8, word, suffix)) return allocator.dupe(u8, stem(word, 2));
+    }
+    if (std.mem.endsWith(u8, word, "ss") or std.mem.endsWith(u8, word, "us")) return allocator.dupe(u8, word);
+    if (word.len > 1 and word[word.len - 1] == 's') return allocator.dupe(u8, stem(word, 1));
+    return allocator.dupe(u8, word);
+}
+
+/// Whether `suffix` is all of `word` or its last snake_case part.
+fn wholeWordSuffix(word: []const u8, suffix: []const u8) bool {
+    const rest = word.len - suffix.len;
+    return rest == 0 or word[rest - 1] == '_';
+}
+
+/// `"blog_post"` → `"BlogPost"`.
+pub fn camelize(allocator: Allocator, snake: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var upper = true;
+    for (snake) |c| {
+        if (c == '_') {
+            upper = true;
+            continue;
+        }
+        try out.append(allocator, if (upper) std.ascii.toUpper(c) else c);
+        upper = false;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// The model class an association name points to by default:
+/// `:blog_posts` → `"BlogPost"`, `:author` → `"Author"`.
+pub fn classify(allocator: Allocator, name: []const u8) Allocator.Error![]u8 {
+    const single = try singularize(allocator, name);
+    defer allocator.free(single);
+    return camelize(allocator, single);
+}
+
+/// An attribute name for a person to read: `"first_name"` → `"First
+/// name"`, `"author_id"` → `"Author"`.
+pub fn humanize(allocator: Allocator, attribute: []const u8) Allocator.Error![]u8 {
+    const base = if (attribute.len > 3 and std.mem.endsWith(u8, attribute, "_id")) attribute[0 .. attribute.len - 3] else attribute;
+    const out = try allocator.alloc(u8, base.len);
+    for (base, out, 0..) |c, *o, i| o.* = if (c == '_') ' ' else if (i == 0) std.ascii.toUpper(c) else c;
+    return out;
+}
+
+/// The column a model's rows are referred to by from other tables:
+/// `"Admin::BlogPost"` → `"blog_post_id"`.
+pub fn foreignKey(allocator: Allocator, class_name: []const u8) Allocator.Error![]u8 {
+    const base = if (std.mem.lastIndexOf(u8, class_name, "::")) |i| class_name[i + 2 ..] else class_name;
+    const snake = try snakeCase(allocator, base);
+    defer allocator.free(snake);
+    return std.mem.concat(allocator, u8, &.{ snake, "_id" });
+}
+
+/// The join table of a many-to-many association between two tables:
+/// both names in alphabetical order, joined by `_` (`posts_tags`).
+pub fn joinTableName(allocator: Allocator, a: []const u8, b: []const u8) Allocator.Error![]u8 {
+    const first, const second = if (std.mem.order(u8, a, b) == .gt) .{ b, a } else .{ a, b };
+    return std.mem.concat(allocator, u8, &.{ first, "_", second });
+}
+
+/// `"pk" IN (SELECT "target_key" FROM "join" WHERE "owner_key" = ?)`: the
+/// rows of a many-to-many association for one owner.
+pub fn joinCondition(allocator: Allocator, pk: []const u8, join_table: []const u8, target_key: []const u8, owner_key: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try appendIdent(&out, allocator, pk);
+    try out.appendSlice(allocator, " IN (SELECT ");
+    try appendIdent(&out, allocator, target_key);
+    try out.appendSlice(allocator, " FROM ");
+    try appendIdent(&out, allocator, join_table);
+    try out.appendSlice(allocator, " WHERE ");
+    try appendIdent(&out, allocator, owner_key);
+    try out.appendSlice(allocator, " = ?)");
+    return out.toOwnedSlice(allocator);
+}
+
+//------------------------------------------------------------------------------
+// Schema statements for migrations
+//
+// DDL can't bind parameters, so a column's `DEFAULT` goes into the text as
+// a literal; `Literal` renders only numbers, booleans, NULL, and quoted
+// strings (with `'` doubled), never raw SQL.
+//------------------------------------------------------------------------------
+
+pub const Literal = union(enum) {
+    null,
+    integer: i64,
+    float: f64,
+    boolean: bool,
+    text: []const u8,
+};
+
+fn appendLiteral(out: *std.ArrayList(u8), allocator: Allocator, lit: Literal) Allocator.Error!void {
+    switch (lit) {
+        .null => try out.appendSlice(allocator, "NULL"),
+        .integer => |i| try out.print(allocator, "{d}", .{i}),
+        .float => |f| if (std.math.isFinite(f)) try out.print(allocator, "{d}", .{f}) else try out.appendSlice(allocator, "NULL"),
+        .boolean => |b| try out.append(allocator, if (b) '1' else '0'),
+        .text => |s| {
+            try out.append(allocator, '\'');
+            for (s) |c| {
+                if (c == '\'') try out.append(allocator, '\'');
+                try out.append(allocator, c);
+            }
+            try out.append(allocator, '\'');
+        },
+    }
+}
+
+/// The SQL type for a migration column type (`:string`, `:integer`, ...),
+/// or null for a type migrations don't know.
+pub fn columnType(allocator: Allocator, name: []const u8, limit: ?i64, precision: ?i64, scale: ?i64) Allocator.Error!?[]u8 {
+    const Simple = struct { []const u8, []const u8 };
+    const simple = [_]Simple{
+        .{ "text", "TEXT" },         .{ "integer", "INTEGER" },   .{ "bigint", "BIGINT" },
+        .{ "float", "FLOAT" },       .{ "boolean", "BOOLEAN" },   .{ "date", "DATE" },
+        .{ "datetime", "DATETIME" }, .{ "timestamp", "DATETIME" }, .{ "time", "TIME" },
+        .{ "binary", "BLOB" },       .{ "blob", "BLOB" },         .{ "json", "TEXT" },
+    };
+    for (simple) |entry| if (std.mem.eql(u8, name, entry[0])) return try allocator.dupe(u8, entry[1]);
+    if (std.mem.eql(u8, name, "string")) {
+        if (limit) |n| return try std.fmt.allocPrint(allocator, "VARCHAR({d})", .{n});
+        return try allocator.dupe(u8, "VARCHAR");
+    }
+    if (std.mem.eql(u8, name, "decimal") or std.mem.eql(u8, name, "numeric")) {
+        if (precision) |p| {
+            if (scale) |s| return try std.fmt.allocPrint(allocator, "DECIMAL({d}, {d})", .{ p, s });
+            return try std.fmt.allocPrint(allocator, "DECIMAL({d})", .{p});
+        }
+        return try allocator.dupe(u8, "DECIMAL");
+    }
+    return null;
+}
+
+pub const ColumnDef = struct {
+    name: []const u8,
+    /// From `columnType`.
+    sql_type: []const u8,
+    primary_key: bool = false,
+    autoincrement: bool = false,
+    nullable: bool = true,
+    default: ?Literal = null,
+    /// `REFERENCES "table" ("column")`
+    references: ?struct { table: []const u8, column: []const u8 } = null,
+};
+
+fn appendColumn(out: *std.ArrayList(u8), allocator: Allocator, c: ColumnDef) Allocator.Error!void {
+    try appendIdent(out, allocator, c.name);
+    try out.append(allocator, ' ');
+    try out.appendSlice(allocator, c.sql_type);
+    if (c.primary_key) {
+        try out.appendSlice(allocator, " PRIMARY KEY");
+        if (c.autoincrement) try out.appendSlice(allocator, " AUTOINCREMENT");
+    }
+    if (!c.nullable) try out.appendSlice(allocator, " NOT NULL");
+    if (c.default) |d| {
+        try out.appendSlice(allocator, " DEFAULT ");
+        try appendLiteral(out, allocator, d);
+    }
+    if (c.references) |r| {
+        try out.appendSlice(allocator, " REFERENCES ");
+        try appendIdent(out, allocator, r.table);
+        try out.appendSlice(allocator, " (");
+        try appendIdent(out, allocator, r.column);
+        try out.append(allocator, ')');
+    }
+}
+
+/// `CREATE TABLE [IF NOT EXISTS] "<table>" (<columns>)`.
+pub fn createTable(allocator: Allocator, table: []const u8, columns: []const ColumnDef, if_not_exists: bool) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, if (if_not_exists) "CREATE TABLE IF NOT EXISTS " else "CREATE TABLE ");
+    try appendIdent(&out, allocator, table);
+    try out.appendSlice(allocator, " (");
+    for (columns, 0..) |c, i| {
+        if (i > 0) try out.appendSlice(allocator, ", ");
+        try appendColumn(&out, allocator, c);
+    }
+    try out.append(allocator, ')');
+    return out.toOwnedSlice(allocator);
+}
+
+/// `DROP TABLE [IF EXISTS] "<table>"`.
+pub fn dropTable(allocator: Allocator, table: []const u8, if_exists: bool) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, if (if_exists) "DROP TABLE IF EXISTS " else "DROP TABLE ");
+    try appendIdent(&out, allocator, table);
+    return out.toOwnedSlice(allocator);
+}
+
+/// `ALTER TABLE "<table>" ADD COLUMN <column>`.
+pub fn addColumn(allocator: Allocator, table: []const u8, column: ColumnDef) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "ALTER TABLE ");
+    try appendIdent(&out, allocator, table);
+    try out.appendSlice(allocator, " ADD COLUMN ");
+    try appendColumn(&out, allocator, column);
+    return out.toOwnedSlice(allocator);
+}
+
+/// `ALTER TABLE "<table>" DROP COLUMN "<column>"`.
+pub fn removeColumn(allocator: Allocator, table: []const u8, column: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "ALTER TABLE ");
+    try appendIdent(&out, allocator, table);
+    try out.appendSlice(allocator, " DROP COLUMN ");
+    try appendIdent(&out, allocator, column);
+    return out.toOwnedSlice(allocator);
+}
+
+/// `ALTER TABLE "<table>" RENAME COLUMN "<from>" TO "<to>"`.
+pub fn renameColumn(allocator: Allocator, table: []const u8, from: []const u8, to: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "ALTER TABLE ");
+    try appendIdent(&out, allocator, table);
+    try out.appendSlice(allocator, " RENAME COLUMN ");
+    try appendIdent(&out, allocator, from);
+    try out.appendSlice(allocator, " TO ");
+    try appendIdent(&out, allocator, to);
+    return out.toOwnedSlice(allocator);
+}
+
+/// `ALTER TABLE "<from>" RENAME TO "<to>"`.
+pub fn renameTable(allocator: Allocator, from: []const u8, to: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "ALTER TABLE ");
+    try appendIdent(&out, allocator, from);
+    try out.appendSlice(allocator, " RENAME TO ");
+    try appendIdent(&out, allocator, to);
+    return out.toOwnedSlice(allocator);
+}
+
+/// The default name of an index: `index_users_on_email_and_name`.
+pub fn indexName(allocator: Allocator, table: []const u8, columns: []const []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "index_{s}_on_", .{table});
+    for (columns, 0..) |c, i| {
+        if (i > 0) try out.appendSlice(allocator, "_and_");
+        try out.appendSlice(allocator, c);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] "<name>" ON "<table>" ("a", "b")`.
+pub fn createIndex(allocator: Allocator, name: []const u8, table: []const u8, columns: []const []const u8, unique: bool, if_not_exists: bool) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, if (unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
+    if (if_not_exists) try out.appendSlice(allocator, "IF NOT EXISTS ");
+    try appendIdent(&out, allocator, name);
+    try out.appendSlice(allocator, " ON ");
+    try appendIdent(&out, allocator, table);
+    try out.appendSlice(allocator, " (");
+    for (columns, 0..) |c, i| {
+        if (i > 0) try out.appendSlice(allocator, ", ");
+        try appendIdent(&out, allocator, c);
+    }
+    try out.append(allocator, ')');
+    return out.toOwnedSlice(allocator);
+}
+
+/// `DROP INDEX [IF EXISTS] "<name>"`.
+pub fn dropIndex(allocator: Allocator, name: []const u8, if_exists: bool) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, if (if_exists) "DROP INDEX IF EXISTS " else "DROP INDEX ");
+    try appendIdent(&out, allocator, name);
+    return out.toOwnedSlice(allocator);
+}
+
+//------------------------------------------------------------------------------
 // Tests
 //------------------------------------------------------------------------------
 
@@ -501,4 +806,75 @@ test "insert, update, and delete statements" {
     try expectOwned("UPDATE \"users\" SET \"name\" = ?, \"age\" = ? WHERE (\"id\" = ?)", update(a, "users", &.{ "name", "age" }, &.{"\"id\" = ?"}));
     try expectOwned("DELETE FROM \"users\" WHERE (\"id\" = ?)", delete(a, "users", &.{"\"id\" = ?"}));
     try expectOwned("DELETE FROM \"users\"", delete(a, "users", &.{}));
+}
+
+test "singularize undoes pluralize" {
+    const a = testing.allocator;
+    for ([_][]const u8{ "user", "category", "day", "box", "address", "match", "wife", "half", "person", "sales_person", "news", "status", "blog_post", "tag", "child" }) |word| {
+        const plural = try pluralize(a, word);
+        defer a.free(plural);
+        try expectOwned(word, singularize(a, plural));
+    }
+}
+
+test "camelize, classify, humanize, and foreignKey" {
+    const a = testing.allocator;
+    try expectOwned("BlogPost", camelize(a, "blog_post"));
+    try expectOwned("BlogPost", classify(a, "blog_posts"));
+    try expectOwned("Author", classify(a, "author"));
+    try expectOwned("Person", classify(a, "people"));
+    try expectOwned("First name", humanize(a, "first_name"));
+    try expectOwned("Author", humanize(a, "author_id"));
+    try expectOwned("Email", humanize(a, "email"));
+    try expectOwned("blog_post_id", foreignKey(a, "Admin::BlogPost"));
+    try expectOwned("user_id", foreignKey(a, "User"));
+}
+
+test "joinTableName sorts the two tables and joinCondition selects through it" {
+    const a = testing.allocator;
+    try expectOwned("posts_tags", joinTableName(a, "tags", "posts"));
+    try expectOwned("posts_tags", joinTableName(a, "posts", "tags"));
+    try expectOwned("\"id\" IN (SELECT \"tag_id\" FROM \"posts_tags\" WHERE \"post_id\" = ?)", joinCondition(a, "id", "posts_tags", "tag_id", "post_id"));
+}
+
+test "columnType maps migration types to SQLite types" {
+    const a = testing.allocator;
+    try expectOwned("VARCHAR", (try columnType(a, "string", null, null, null)).?);
+    try expectOwned("VARCHAR(40)", (try columnType(a, "string", 40, null, null)).?);
+    try expectOwned("INTEGER", (try columnType(a, "integer", null, null, null)).?);
+    try expectOwned("BOOLEAN", (try columnType(a, "boolean", null, null, null)).?);
+    try expectOwned("DATETIME", (try columnType(a, "timestamp", null, null, null)).?);
+    try expectOwned("DECIMAL(10, 2)", (try columnType(a, "decimal", null, 10, 2)).?);
+    try testing.expect((try columnType(a, "nonsense", null, null, null)) == null);
+}
+
+test "createTable renders columns, defaults as literals, and references" {
+    const a = testing.allocator;
+    const columns = [_]ColumnDef{
+        .{ .name = "id", .sql_type = "INTEGER", .primary_key = true, .autoincrement = true, .nullable = false },
+        .{ .name = "name", .sql_type = "VARCHAR", .nullable = false },
+        .{ .name = "bio", .sql_type = "TEXT", .default = .{ .text = "it's me" } },
+        .{ .name = "admin", .sql_type = "BOOLEAN", .default = .{ .boolean = false } },
+        .{ .name = "score", .sql_type = "FLOAT", .default = .{ .float = 1.5 } },
+        .{ .name = "team_id", .sql_type = "INTEGER", .references = .{ .table = "teams", .column = "id" } },
+    };
+    try expectOwned(
+        "CREATE TABLE \"users\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, \"name\" VARCHAR NOT NULL, \"bio\" TEXT DEFAULT 'it''s me', \"admin\" BOOLEAN DEFAULT 0, \"score\" FLOAT DEFAULT 1.5, \"team_id\" INTEGER REFERENCES \"teams\" (\"id\"))",
+        createTable(a, "users", &columns, false),
+    );
+    try expectOwned("CREATE TABLE IF NOT EXISTS \"t\" (\"x\" INTEGER DEFAULT NULL)", createTable(a, "t", &.{.{ .name = "x", .sql_type = "INTEGER", .default = .null }}, true));
+}
+
+test "alter, drop, and index statements" {
+    const a = testing.allocator;
+    try expectOwned("ALTER TABLE \"users\" ADD COLUMN \"age\" INTEGER DEFAULT 0", addColumn(a, "users", .{ .name = "age", .sql_type = "INTEGER", .default = .{ .integer = 0 } }));
+    try expectOwned("ALTER TABLE \"users\" DROP COLUMN \"age\"", removeColumn(a, "users", "age"));
+    try expectOwned("ALTER TABLE \"users\" RENAME COLUMN \"a\" TO \"b\"", renameColumn(a, "users", "a", "b"));
+    try expectOwned("ALTER TABLE \"users\" RENAME TO \"people\"", renameTable(a, "users", "people"));
+    try expectOwned("DROP TABLE \"users\"", dropTable(a, "users", false));
+    try expectOwned("DROP TABLE IF EXISTS \"users\"", dropTable(a, "users", true));
+    try expectOwned("index_users_on_email_and_name", indexName(a, "users", &.{ "email", "name" }));
+    try expectOwned("CREATE UNIQUE INDEX \"i\" ON \"users\" (\"email\")", createIndex(a, "i", "users", &.{"email"}, true, false));
+    try expectOwned("CREATE INDEX IF NOT EXISTS \"i\" ON \"users\" (\"a\", \"b\")", createIndex(a, "i", "users", &.{ "a", "b" }, false, true));
+    try expectOwned("DROP INDEX IF EXISTS \"i\"", dropIndex(a, "i", true));
 }

@@ -339,6 +339,10 @@ noinline fn evalBinaryValues(n: *ast.BinaryNode, left: Value, right: Value, env:
             try dbSameRecord(left.object, right, env, allocator, writer);
         return .{ .boolean = same == (n.op == .eq) };
     }
+    // `user.posts << post` adds to an association.
+    if (left == .object and n.op == .lshift and isBuiltinClass(env, left.object.class, "Fola::DB::Relation")) {
+        if (try dbRelationAssociation(left.object)) |link| return evalDbCollectionMethod(left.object, link, .@"<<", &.{right}, env, allocator, writer);
+    }
 
     return switch (n.op) {
         .add => left.add(right, allocator) catch |err| mapOpError(err),
@@ -1255,7 +1259,7 @@ fn regexpPattern(arg: Value, env: *Environment) EvalError![]const u8 {
 }
 
 fn makeMatchData(data: regexp.MatchData, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
-    const object = try specialObject(env, allocator, "MatchData");
+    const object = try specialObject(env.root(), allocator, "MatchData");
     const ptr = allocator.create(regexp.MatchData) catch return error.OutOfMemory;
     ptr.* = data;
     object.native_match_data = ptr;
@@ -1332,7 +1336,7 @@ fn regexpClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment,
     if (!isBuiltinClass(env, class_obj, "Regexp") or !std.mem.eql(u8, n.method, "new")) return null;
     if (n.args.len != 1) return error.ArgumentError;
     const pattern = try evalStringArg(n.args[0], env, allocator, writer);
-    const object = try specialObject(env, allocator, "Regexp");
+    const object = try specialObject(env.root(), allocator, "Regexp");
     try specialIvar(object, allocator, "source", .{ .string = pattern });
     return .{ .object = object };
 }
@@ -18489,9 +18493,10 @@ fn evalWebSocketCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Clo
 //------------------------------------------------------------------------------
 // Fola::DB (`require 'fola/db'`): models and the query builder
 //
-// An ActiveRecord-like ORM over SQLite3. `Fola::DB.connect(path)` opens
-// the connection every model shares (kept in the `connection` ivar of the
-// `Fola::DB` module). A model is a user class under `Fola::DB::Model`:
+// An ActiveRecord-like ORM over SQLite3. `Fola::DB.connect(path)` makes
+// the connection pool every model shares (the `pool` ivar of the
+// `Fola::DB` module), from which each thread leases its own connection.
+// A model is a user class under `Fola::DB::Model`:
 //
 //     class User < Fola::DB::Model
 //     end
@@ -18522,13 +18527,22 @@ fn evalWebSocketCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Clo
 
 const orm = @import("db.zig");
 
-const db_constants = [_][]const u8{ "Fola::DB::Model", "Fola::DB::Relation", "Fola::DB::Error", "Fola::DB::ConnectionNotEstablished", "Fola::DB::RecordNotFound", "Fola::DB::UnknownAttributeError" };
+const db_constants = [_][]const u8{
+    "Fola::DB::Model",                  "Fola::DB::Relation",           "Fola::DB::Error",
+    "Fola::DB::ConnectionNotEstablished", "Fola::DB::RecordNotFound",   "Fola::DB::UnknownAttributeError",
+    "Fola::DB::RecordInvalid",          "Fola::DB::ConnectionTimeoutError", "Fola::DB::IrreversibleMigration",
+    "Fola::DB::Errors",                 "Fola::DB::Migration",          "Fola::DB::TableDefinition",
+    "Fola::DB::ConnectionPool",
+};
+
+/// The `Fola::DB` exceptions, all under `Fola::DB::Error`.
+const db_errors = [_][]const u8{ "Fola::DB::ConnectionNotEstablished", "Fola::DB::RecordNotFound", "Fola::DB::UnknownAttributeError", "Fola::DB::RecordInvalid", "Fola::DB::ConnectionTimeoutError", "Fola::DB::IrreversibleMigration" };
 
 /// The superclass of a `Fola::DB` builtin class that isn't `Object`'s
 /// (see `getBuiltinClass`).
 fn dbSuperclassName(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "Fola::DB::Error")) return "StandardError";
-    if (std.mem.eql(u8, name, "Fola::DB::ConnectionNotEstablished") or std.mem.eql(u8, name, "Fola::DB::RecordNotFound") or std.mem.eql(u8, name, "Fola::DB::UnknownAttributeError")) return "Fola::DB::Error";
+    for (db_errors) |e| if (std.mem.eql(u8, name, e)) return "Fola::DB::Error";
     return null;
 }
 
@@ -18548,13 +18562,248 @@ fn dbModule(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Cl
     return getBuiltinClass(env.root(), allocator, "Fola::DB");
 }
 
-/// The shared `SQLite3::Database`, or a `ConnectionNotEstablished` raise.
+/// The connection the calling thread uses (see `dbPoolConnection`), or a
+/// `ConnectionNotEstablished` raise.
 fn dbConnectionObject(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    return dbPoolConnection(try dbPool(env, allocator), env, allocator);
+}
+
+// --- connection pool ---------------------------------------------------------
+//
+// `Fola::DB.connect` makes a `Fola::DB::ConnectionPool` (the module's
+// `pool` ivar) of up to `size` `SQLite3::Database`s on one path, opened as
+// they're needed. Each thread leases its own: the first query a thread
+// runs checks a connection out for it, and it keeps that one until
+// `release_connection` (or the end of a `with_connection` block that
+// checked it out) returns it, or until it dies, when the pool takes it
+// back the next time it runs short. A checkout with every connection
+// leased waits, letting other threads run, for up to `checkout_timeout`
+// seconds, then raises `ConnectionTimeoutError`.
+//
+// Pool ivars: `open_args` (what `SQLite3::Database.new` takes; nil for an
+// adopted connection, which can't be reopened), `size`, `timeout`,
+// `connections` (every one opened), `idle`, and `leases` (`[thread,
+// connection]` pairs; the main thread is `nil`).
+// -----------------------------------------------------------------------------
+
+const db_default_pool_size = 5;
+const db_default_checkout_timeout = 5.0;
+
+fn dbPool(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
     const module = try dbModule(env, allocator);
-    if (module.ivars.get("connection")) |conn| {
-        if (conn == .object and pointerIvar(sqlite.RawDb, conn.object, "handle") != null) return conn.object;
-    }
+    if (module.ivars.get("pool")) |pool| if (pool == .object) return pool.object;
     return dbError(env, allocator, "Fola::DB::ConnectionNotEstablished", "no database connection; call Fola::DB.connect first", .{});
+}
+
+fn dbPoolList(pool: *value.Object, key: []const u8) *value.Array {
+    return pool.ivars.get(key).?.array;
+}
+
+/// The thread a lease belongs to: `nil` for the main thread, else its
+/// `Thread` object.
+fn dbThreadKey() Value {
+    const t = threads.current() orelse return .{ .nil = {} };
+    if (t == t.scheduler.main) return .{ .nil = {} };
+    return .{ .object = t.object };
+}
+
+fn dbSameOwner(a: Value, b: Value) bool {
+    return switch (a) {
+        .nil => b == .nil,
+        .object => |o| b == .object and b.object == o,
+        else => false,
+    };
+}
+
+fn dbPoolLeaseIndex(pool: *value.Object, owner: Value) ?usize {
+    for (dbPoolList(pool, "leases").items, 0..) |lease, i| {
+        if (dbSameOwner(lease.array.items[0], owner)) return i;
+    }
+    return null;
+}
+
+fn dbIndexOfObject(list: *value.Array, object: *value.Object) ?usize {
+    for (list.items, 0..) |item, i| if (item == .object and item.object == object) return i;
+    return null;
+}
+
+fn dbRemoveAt(list: *value.Array, index: usize) Value {
+    const item = list.items[index];
+    std.mem.copyForwards(Value, list.items[index .. list.items.len - 1], list.items[index + 1 ..]);
+    list.items.len -= 1;
+    return item;
+}
+
+/// Take back connections leased to threads that have finished.
+fn dbPoolReap(pool: *value.Object, allocator: std.mem.Allocator) EvalError!bool {
+    const leases = dbPoolList(pool, "leases");
+    var reaped = false;
+    var i: usize = 0;
+    while (i < leases.items.len) {
+        const owner = leases.items[i].array.items[0];
+        const dead = owner == .object and if (threadOf(owner.object)) |t| !t.alive() else false;
+        if (!dead) {
+            i += 1;
+            continue;
+        }
+        const conn = dbRemoveAt(leases, i).array.items[1];
+        dbPoolList(pool, "idle").append(allocator, conn) catch return error.OutOfMemory;
+        reaped = true;
+    }
+    return reaped;
+}
+
+/// An idle connection, or a new one while the pool is under its size,
+/// waiting for another thread to return one when every one is in use.
+fn dbPoolCheckout(pool: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    const idle = dbPoolList(pool, "idle");
+    const connections = dbPoolList(pool, "connections");
+    const size = pool.ivars.get("size").?.integer;
+    const timeout = pool.ivars.get("timeout").?.float;
+    const start = threads.monotonicNow();
+    while (true) {
+        if (idle.items.len > 0) return dbRemoveAt(idle, idle.items.len - 1).object;
+        const open_args = pool.ivars.get("open_args").?;
+        if (open_args == .array and connections.items.len < size) {
+            const conn = try openSqliteDatabase(open_args.array.items, env, allocator);
+            connections.append(allocator, .{ .object = conn }) catch return error.OutOfMemory;
+            return conn;
+        }
+        if (try dbPoolReap(pool, allocator)) continue;
+        // Without other threads, nothing will ever be checked back in.
+        if (threads.current() == null or threads.secondsSince(start) >= timeout) {
+            return dbError(env, allocator, "Fola::DB::ConnectionTimeoutError", "could not obtain a connection from the pool within {d} seconds; all {d} connections are in use", .{ timeout, size });
+        }
+        const scheduler = try schedulerOf(env, allocator);
+        if (scheduler.sleep(try currentThread(env, allocator), threads.deadlineAfter(0.005)) == .killed) return error.ThreadKilled;
+    }
+}
+
+/// Return `conn` to the pool (ending any lease on it).
+fn dbPoolCheckin(pool: *value.Object, conn: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if (dbIndexOfObject(dbPoolList(pool, "connections"), conn) == null)
+        return dbError(env, allocator, "Fola::DB::Error", "the connection does not belong to this pool", .{});
+    const leases = dbPoolList(pool, "leases");
+    var i: usize = 0;
+    while (i < leases.items.len) {
+        if (leases.items[i].array.items[1].object == conn) _ = dbRemoveAt(leases, i) else i += 1;
+    }
+    const idle = dbPoolList(pool, "idle");
+    if (dbIndexOfObject(idle, conn) == null) idle.append(allocator, .{ .object = conn }) catch return error.OutOfMemory;
+}
+
+/// The calling thread's connection, leasing one the first time.
+fn dbPoolConnection(pool: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    const owner = dbThreadKey();
+    if (dbPoolLeaseIndex(pool, owner)) |i| return dbPoolList(pool, "leases").items[i].array.items[1].object;
+    const conn = try dbPoolCheckout(pool, env, allocator);
+    const lease = array.copy(allocator, &.{ owner, .{ .object = conn } }) catch return error.OutOfMemory;
+    dbPoolList(pool, "leases").append(allocator, .{ .array = lease }) catch return error.OutOfMemory;
+    return conn;
+}
+
+/// End the calling thread's lease, if it has one.
+fn dbPoolRelease(pool: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const i = dbPoolLeaseIndex(pool, dbThreadKey()) orelse return;
+    try dbPoolCheckin(pool, dbPoolList(pool, "leases").items[i].array.items[1].object, env, allocator);
+}
+
+/// `with_connection { |conn| ... }`: the thread's own connection, or one
+/// leased for just the block.
+fn dbPoolWithConnection(pool: *value.Object, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const b = block orelse return error.NoBlockGiven;
+    const leased = dbPoolLeaseIndex(pool, dbThreadKey()) != null;
+    const conn = try dbPoolConnection(pool, env, allocator);
+    const result = invokeClosureValues(b, &.{.{ .object = conn }}, allocator, writer) catch |err| {
+        if (!leased) dbPoolRelease(pool, env, allocator) catch {};
+        return err;
+    };
+    if (!leased) try dbPoolRelease(pool, env, allocator);
+    return result;
+}
+
+fn dbPoolDisconnect(pool: *value.Object, allocator: std.mem.Allocator) EvalError!void {
+    for (dbPoolList(pool, "connections").items) |conn| try closeSqliteDatabase(conn.object, allocator);
+    inline for (.{ "connections", "idle", "leases" }) |key| dbPoolList(pool, key).items.len = 0;
+}
+
+/// A pool over `open_args` (`[path, options]`), with its first connection
+/// opened so a bad path fails here; or, with `adopted`, a pool of just
+/// that one connection.
+fn dbPoolCreate(open_args: []const Value, adopted: ?*value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    const pool = try specialObject(env.root(), allocator, "Fola::DB::ConnectionPool");
+    var size: i64 = db_default_pool_size;
+    var timeout: f64 = db_default_checkout_timeout;
+    if (open_args.len == 2) if (try jsonOptions(open_args[1])) |opts| {
+        if (try jsonOption(opts, allocator, "pool")) |v| {
+            size = try expectInteger(v);
+            if (size < 1) return dbError(env, allocator, "ArgumentError", "pool size must be at least 1, got {d}", .{size});
+        }
+        if (try jsonOption(opts, allocator, "checkout_timeout")) |v| timeout = (try secondsArg(env, allocator, v)) orelse 0;
+    };
+    // Each connection to `:memory:` is a database of its own.
+    if (open_args.len > 0 and open_args[0] == .string and (std.mem.eql(u8, open_args[0].string, ":memory:") or open_args[0].string.len == 0)) size = 1;
+    if (adopted != null) size = 1;
+    try specialIvar(pool, allocator, "open_args", if (adopted == null) .{ .array = array.copy(allocator, open_args) catch return error.OutOfMemory } else .{ .nil = {} });
+    try specialIvar(pool, allocator, "size", .{ .integer = size });
+    try specialIvar(pool, allocator, "timeout", .{ .float = timeout });
+    inline for (.{ "connections", "idle", "leases" }) |key| try specialIvar(pool, allocator, key, .{ .array = array.create(allocator) catch return error.OutOfMemory });
+    const first = adopted orelse try openSqliteDatabase(open_args, env, allocator);
+    dbPoolList(pool, "connections").append(allocator, .{ .object = first }) catch return error.OutOfMemory;
+    dbPoolList(pool, "idle").append(allocator, .{ .object = first }) catch return error.OutOfMemory;
+    return pool;
+}
+
+fn dbPoolStat(pool: *value.Object, allocator: std.mem.Allocator) EvalError!*value.Hash {
+    const out = hash.create(allocator) catch return error.OutOfMemory;
+    const opened: i64 = @intCast(dbPoolList(pool, "connections").items.len);
+    const idle: i64 = @intCast(dbPoolList(pool, "idle").items.len);
+    const pairs = [_]struct { []const u8, Value }{
+        .{ "size", pool.ivars.get("size").? },
+        .{ "connections", .{ .integer = opened } },
+        .{ "busy", .{ .integer = opened - idle } },
+        .{ "idle", .{ .integer = idle } },
+        .{ "checkout_timeout", pool.ivars.get("timeout").? },
+    };
+    for (pairs) |pair| _ = hash.set(out, allocator, .{ .symbol = pair[0] }, pair[1]) catch |err| return mapHashError(err);
+    return out;
+}
+
+const DbPoolMethod = enum { size, checkout_timeout, checkout, checkin, connection, with_connection, release_connection, @"connected?", disconnect, @"disconnect!", stat, inspect, to_s };
+
+fn evalDbPoolMethod(pool: *value.Object, method: DbPoolMethod, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    switch (method) {
+        .checkin => {
+            try expectArity(args, 1, 1);
+            if (args[0] != .object) return error.TypeMismatch;
+            try dbPoolCheckin(pool, args[0].object, env, allocator);
+            return .{ .nil = {} };
+        },
+        .with_connection => {
+            try expectArity(args, 0, 0);
+            return dbPoolWithConnection(pool, block, env, allocator, writer);
+        },
+        else => {},
+    }
+    try expectArity(args, 0, 0);
+    return switch (method) {
+        .size => pool.ivars.get("size").?,
+        .checkout_timeout => pool.ivars.get("timeout").?,
+        .checkout => .{ .object = try dbPoolCheckout(pool, env, allocator) },
+        .connection => .{ .object = try dbPoolConnection(pool, env, allocator) },
+        .release_connection => blk: {
+            try dbPoolRelease(pool, env, allocator);
+            break :blk .{ .nil = {} };
+        },
+        .@"connected?" => .{ .boolean = dbPoolList(pool, "connections").items.len > 0 },
+        .disconnect, .@"disconnect!" => blk: {
+            try dbPoolDisconnect(pool, allocator);
+            break :blk .{ .nil = {} };
+        },
+        .stat => .{ .hash = try dbPoolStat(pool, allocator) },
+        .inspect, .to_s => .{ .string = (try dbInspect(pool, allocator)).? },
+        .checkin, .with_connection => unreachable,
+    };
 }
 
 /// Run `sql` with positional `binds`, returning its rows as Hashes keyed
@@ -18638,11 +18887,30 @@ const DbColumn = struct { name: []const u8, boolean: bool, default: Value };
 /// The `ivars` key the column list of a table is cached under on a class.
 const db_columns_key = "fola_db_columns";
 
-/// `class_obj`'s columns, from `PRAGMA table_info` the first time. A
-/// missing table raises `Fola::DB::Error`. The cache is an Array of
-/// `[name, boolean?, default]` triples.
+/// How many times the schema may have changed under the models: bumped by
+/// each migration statement and each connect/disconnect, so cached
+/// column lists are read again.
+fn dbSchemaGeneration(env: *Environment, allocator: std.mem.Allocator) EvalError!i64 {
+    const module = try dbModule(env, allocator);
+    return if (module.ivars.get("schema_generation")) |g| g.integer else 0;
+}
+
+fn dbBumpSchema(env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const module = try dbModule(env, allocator);
+    module.ivars.put(allocator, "schema_generation", .{ .integer = (try dbSchemaGeneration(env, allocator)) + 1 }) catch return error.OutOfMemory;
+}
+
+/// `class_obj`'s columns, from `PRAGMA table_info` the first time (and
+/// again after the schema changes). A missing table raises
+/// `Fola::DB::Error`. The cache is `[generation, columns]`, the columns an
+/// Array of `[name, boolean?, default]` triples.
 fn dbColumns(class_obj: *value.Class, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]const DbColumn {
-    const cache = if (class_obj.ivars.get(db_columns_key)) |cached| cached.array else blk: {
+    const generation = try dbSchemaGeneration(env, allocator);
+    const fresh: ?*value.Array = if (class_obj.ivars.get(db_columns_key)) |cached|
+        (if (cached.array.items[0].integer == generation) cached.array.items[1].array else null)
+    else
+        null;
+    const cache = if (fresh) |cached| cached else blk: {
         const table = try dbTableName(class_obj, env, allocator);
         const quoted = orm.quoteIdent(allocator, table) catch return error.OutOfMemory;
         const sql = std.fmt.allocPrint(allocator, "PRAGMA table_info({s})", .{quoted}) catch return error.OutOfMemory;
@@ -18658,7 +18926,8 @@ fn dbColumns(class_obj: *value.Class, env: *Environment, allocator: std.mem.Allo
             const triple = array.copy(allocator, &.{ name, .{ .boolean = boolean }, dbParseDefault(default, boolean, allocator) }) catch return error.OutOfMemory;
             list.append(allocator, .{ .array = triple }) catch return error.OutOfMemory;
         }
-        class_obj.ivars.put(allocator, db_columns_key, .{ .array = list }) catch return error.OutOfMemory;
+        const entry = array.copy(allocator, &.{ .{ .integer = generation }, .{ .array = list } }) catch return error.OutOfMemory;
+        class_obj.ivars.put(allocator, db_columns_key, .{ .array = entry }) catch return error.OutOfMemory;
         break :blk list;
     };
     const columns = allocator.alloc(DbColumn, cache.items.len) catch return error.OutOfMemory;
@@ -18784,6 +19053,10 @@ fn dbAssign(object: *value.Object, attrs: Value, env: *Environment, allocator: s
         const setter = std.mem.concat(allocator, u8, &.{ name, "=" }) catch return error.OutOfMemory;
         if (findMethod(object.class, setter)) |func| {
             _ = try invokeFunctionValues(func, &.{entry.value_ptr.*}, null, .{ .object = object }, env, allocator, writer);
+        } else if (dbFindAssociation(env, object.class, name)) |assoc| {
+            // `Book.new(author: ann)` sets `author_id`.
+            if (!assoc.is("belongs_to")) return dbError(env, allocator, "NotImplementedError", "only a belongs_to association can be assigned; add to :{s} with <<", .{assoc.name});
+            try dbAssignBelongsTo(object, assoc, entry.value_ptr.*, env, allocator, writer);
         } else try dbWriteAttribute(object, name, entry.value_ptr.*, env, allocator, writer);
     }
 }
@@ -18838,13 +19111,39 @@ fn dbRecordKey(object: *value.Object, env: *Environment, allocator: std.mem.Allo
     return .{ .where = where, .bind = (try webGet(dbOriginal(object), allocator, pk)) orelse .{ .nil = {} } };
 }
 
-/// `save`: insert a new record or update a persisted one's changed
-/// columns, then refresh it from the database.
-fn dbSave(object: *value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+/// The current UTC time as SQLite's `CURRENT_TIMESTAMP` writes it.
+fn dbTimestamp(env: *Environment, allocator: std.mem.Allocator) EvalError![]const u8 {
+    const now = std.Io.Clock.real.now(fileIo(env));
+    const f = times.fieldsOf(@intCast(@divFloor(now.nanoseconds, std.time.ns_per_s)));
+    return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ @as(u64, @intCast(f.year)), f.month, f.day, f.hour, f.min, f.sec }) catch error.OutOfMemory;
+}
+
+/// Fill `created_at` (on insert) and `updated_at` (on any write), when the
+/// table has them and the program didn't set them itself.
+fn dbTouch(object: *value.Object, attributes: *value.Hash, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const columns = try dbColumns(object.class, env, allocator, writer);
+    const now = try dbTimestamp(env, allocator);
+    const original = dbOriginal(object);
+    inline for (.{ "created_at", "updated_at" }) |name| {
+        if (dbFindColumn(columns, name) != null and (dbIsNew(object) or comptime std.mem.eql(u8, name, "updated_at"))) {
+            const current = (try webGet(attributes, allocator, name)) orelse Value{ .nil = {} };
+            const before = (try webGet(original, allocator, name)) orelse Value{ .nil = {} };
+            // Left alone when the program assigned it.
+            if (current == .nil or (!dbIsNew(object) and current.equals(before))) try webSet(attributes, allocator, name, .{ .string = now });
+        }
+    }
+}
+
+/// `save`: validate (unless `validate` is false), then insert a new record
+/// or update a persisted one's changed columns, and refresh it from the
+/// database. False when the record is invalid.
+fn dbSave(object: *value.Object, validate: bool, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!bool {
     if (dbIsDestroyed(object)) return dbError(env, allocator, "Fola::DB::Error", "can't save a destroyed {s}", .{object.class.name});
+    if (validate and !try dbValid(object, env, allocator, writer)) return false;
     const class_obj = object.class;
     const table = try dbTableName(class_obj, env, allocator);
     const attributes = try dbAttributes(object, env, allocator, writer);
+    if (dbIsNew(object) or (try dbChangedNames(object, env, allocator, writer)).len > 0) try dbTouch(object, attributes, env, allocator, writer);
     const names = try dbChangedNames(object, env, allocator, writer);
     const binds = allocator.alloc(Value, names.len + 1) catch return error.OutOfMemory;
     for (names, 0..) |name, i| binds[i] = (try webGet(attributes, allocator, name)).?;
@@ -18869,10 +19168,25 @@ fn dbSave(object: *value.Object, env: *Environment, allocator: std.mem.Allocator
     const fresh = (try dbInstantiate(class_obj, row, env, allocator, writer)).object;
     try dbMarkClean(object, fresh.ivars.get("fola_db_attributes").?.hash, allocator);
     try specialIvar(object, allocator, "fola_db_previous", .{ .hash = previous });
+    return true;
+}
+
+/// `save!`/`create!`/`update!`: `save`, raising `RecordInvalid` when the
+/// record is invalid.
+fn dbSaveOrRaise(object: *value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    if (try dbSave(object, true, env, allocator, writer)) return;
+    const messages = try dbFullMessages(try dbErrorsObject(object, env, allocator), null, allocator);
+    var text: std.ArrayList(u8) = .empty;
+    for (messages.items, 0..) |m, i| {
+        if (i > 0) text.appendSlice(allocator, ", ") catch return error.OutOfMemory;
+        text.appendSlice(allocator, m.string) catch return error.OutOfMemory;
+    }
+    return dbError(env, allocator, "Fola::DB::RecordInvalid", "Validation failed: {s}", .{text.items});
 }
 
 fn dbDestroy(object: *value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
     if (!dbIsNew(object) and !dbIsDestroyed(object)) {
+        try dbDestroyDependents(object, env, allocator, writer);
         const key = try dbRecordKey(object, env, allocator);
         const sql = orm.delete(allocator, try dbTableName(object.class, env, allocator), &.{key.where}) catch return error.OutOfMemory;
         _ = try dbExec(sql, &.{key.bind}, env, allocator, writer);
@@ -18914,10 +19228,22 @@ fn dbInspect(object: *value.Object, allocator: std.mem.Allocator) error{OutOfMem
         w.writeAll(">") catch return error.OutOfMemory;
         return out.written();
     }
-    if (object.class.is_builtin and std.mem.eql(u8, object.class.name, "Fola::DB::Relation")) {
+    if (!object.class.is_builtin) return null;
+    if (std.mem.eql(u8, object.class.name, "Fola::DB::Relation")) {
         const table = (object.ivars.get("table") orelse return null).string;
         const sql = try orm.select(allocator, try dbRelationQuery(object, table, allocator), .all);
         return try std.fmt.allocPrint(allocator, "#<Fola::DB::Relation {s}>", .{sql});
+    }
+    if (std.mem.eql(u8, object.class.name, "Fola::DB::Errors")) {
+        const messages = dbFullMessages(object, null, allocator) catch return error.OutOfMemory;
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        writeInspectValue(&out.writer, .{ .array = messages }, allocator) catch return error.OutOfMemory;
+        return try std.fmt.allocPrint(allocator, "#<Fola::DB::Errors {s}>", .{out.written()});
+    }
+    if (std.mem.eql(u8, object.class.name, "Fola::DB::ConnectionPool")) {
+        const opened = dbPoolList(object, "connections").items.len;
+        const idle = dbPoolList(object, "idle").items.len;
+        return try std.fmt.allocPrint(allocator, "#<Fola::DB::ConnectionPool size: {d}, connections: {d}, busy: {d}, idle: {d}>", .{ object.ivars.get("size").?.integer, opened, opened - idle, idle });
     }
     return null;
 }
@@ -19001,7 +19327,12 @@ fn dbWhere(relation: *value.Object, args: []const Value, negate: bool, env: *Env
     const scope = out.ivars.get("scope").?.hash;
     var it = args[0].hash.entries.iterator();
     while (it.next()) |entry| {
-        const column = try dbColumnName(hash.decodeKey(entry.key_ptr.*));
+        const name = try dbColumnName(hash.decodeKey(entry.key_ptr.*));
+        // `where(author: ann)` means `where(author_id: ann.id)`.
+        const column = if (dbFindAssociation(env, dbRelationModel(out), name)) |assoc|
+            (if (assoc.is("belongs_to")) assoc.foreign_key else name)
+        else
+            name;
         const val = entry.value_ptr.*;
         switch (val) {
             .nil => try dbAddWhere(out, orm.condition(allocator, column, .null, negate) catch return error.OutOfMemory, &.{}, allocator),
@@ -19332,6 +19663,7 @@ const DbRelationMethod = enum {
     inspect,
     to_s,
     model,
+    merge,
 };
 
 fn evalDbRelationMethod(relation: *value.Object, method: DbRelationMethod, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -19411,8 +19743,24 @@ fn evalDbRelationMethod(relation: *value.Object, method: DbRelationMethod, args:
             try expectArity(args, 0, 1);
             const attrs = try dbScopedAttributes(relation, if (args.len == 1) args[0] else null, allocator);
             const record = try dbNewRecord(dbRelationModel(relation), attrs, block, env, allocator, writer);
-            if (method == .create or method == .@"create!") try dbSave(record, env, allocator, writer);
+            const saved = switch (method) {
+                .create => try dbSave(record, true, env, allocator, writer),
+                .@"create!" => blk: {
+                    try dbSaveOrRaise(record, env, allocator, writer);
+                    break :blk true;
+                },
+                else => false,
+            };
+            // A record created through a many-to-many association joins it.
+            if (saved) if (try dbRelationAssociation(relation)) |link| {
+                if (std.mem.eql(u8, link.kind, "has_and_belongs_to_many")) try dbJoinLink(link, record, env, allocator, writer);
+            };
             return .{ .object = record };
+        },
+        .merge => {
+            try expectArity(args, 1, 1);
+            if (args[0] != .object or !isBuiltinClass(env, args[0].object.class, "Fola::DB::Relation")) return error.TypeMismatch;
+            return .{ .object = try dbMerge(relation, args[0].object, env, allocator) };
         },
         .to_sql => {
             try expectArity(args, 0, 0);
@@ -19431,7 +19779,7 @@ fn evalDbRelationMethod(relation: *value.Object, method: DbRelationMethod, args:
 
 // --- dispatch ----------------------------------------------------------------
 
-const DbModuleMethod = enum { connect, connection, @"connection=", @"connected?", disconnect, execute, transaction };
+const DbModuleMethod = enum { connect, connection, @"connection=", pool, with_connection, release_connection, @"connected?", disconnect, execute, transaction, migrate, rollback };
 
 const DbModelClassMethod = enum {
     new,
@@ -19443,6 +19791,13 @@ const DbModelClassMethod = enum {
     reset_column_information,
     connection,
     transaction,
+    has_many,
+    has_one,
+    belongs_to,
+    has_and_belongs_to_many,
+    validates,
+    validate,
+    scope,
 };
 
 /// `Fola.DB`, the `Fola::DB` module's methods and constants, and the class
@@ -19467,6 +19822,7 @@ fn evalDbClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Clo
             return dbError(env, allocator, "NotImplementedError", "Fola::DB::Model is an abstract class; subclass it to make a model", .{});
         return null;
     }
+    if (isDbMigrationClass(env, class_obj)) return try evalDbMigrationClassCall(class_obj, n, env, allocator, writer);
     if (!isDbModelClass(env, class_obj)) return null;
     if (std.meta.stringToEnum(DbModelClassMethod, n.method)) |method| {
         const args = try evalArguments(n.args, env, allocator, writer);
@@ -19507,7 +19863,41 @@ fn evalDbClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Clo
                 return .{ .object = try dbConnectionObject(env, allocator) };
             },
             .transaction => return try evalDbModuleMethod(try dbModule(env, allocator), .transaction, args, block, env, allocator, writer),
+            .has_many, .has_one, .belongs_to, .has_and_belongs_to_many => {
+                try dbDeclareAssociation(class_obj, @tagName(method), args, env, allocator);
+                return .{ .nil = {} };
+            },
+            .validates => {
+                try dbDeclareValidations(class_obj, args, env, allocator);
+                return .{ .nil = {} };
+            },
+            .validate => {
+                // `validate :method_name, ...` or `validate { |record| ... }`.
+                if (block) |b| {
+                    try expectArity(args, 0, 0);
+                    try dbAddValidator(class_obj, "", "block", .{ .closure = try webKeepBlock(b, allocator) }, .{ .nil = {} }, allocator);
+                } else {
+                    try expectArity(args, 1, null);
+                    for (args) |a| try dbAddValidator(class_obj, "", "method", .{ .string = try dbColumnName(a) }, .{ .nil = {} }, allocator);
+                }
+                return .{ .nil = {} };
+            },
+            .scope => {
+                // `scope :name do |args| ... end`, or a Proc as the second argument.
+                try expectArity(args, 1, 2);
+                const name = try dbColumnName(args[0]);
+                const body: Value = if (args.len == 2) args[1] else if (block) |b| .{ .closure = try webKeepBlock(b, allocator) } else return dbError(env, allocator, "ArgumentError", "scope :{s} needs a block", .{name});
+                if (body != .closure) return dbError(env, allocator, "ArgumentError", "the body of scope :{s} must be a block", .{name});
+                const scopes = try dbClassList(class_obj, "fola_db_scopes", allocator);
+                scopes.append(allocator, .{ .array = array.copy(allocator, &.{ .{ .string = name }, body }) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+                return .{ .symbol = name };
+            },
         }
+    }
+    if (try dbFindScope(env, class_obj, n.method)) |body| {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        return try dbApplyScope(try dbAll(class_obj, env, allocator), body, args, env, allocator, writer);
     }
     // Everything else a relation answers starts from `all`.
     const method = std.meta.stringToEnum(DbRelationMethod, n.method) orelse return null;
@@ -19523,34 +19913,55 @@ fn evalDbClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Clo
 fn evalDbModuleMethod(module: *value.Class, method: DbModuleMethod, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     switch (method) {
         .connect, .@"connection=" => {
-            // `connect(path, readonly: false)` opens a database;
-            // `connection = db` adopts an open `SQLite3::Database`.
-            const conn = if (method == .connect) try openSqliteDatabase(args, env, allocator) else blk: {
+            // `connect(path, pool: 5, checkout_timeout: 5, readonly: false)`
+            // opens a pool; `connection = db` adopts an open
+            // `SQLite3::Database` as a pool of one.
+            const pool = if (method == .connect) blk: {
+                try expectArity(args, 1, 2);
+                break :blk try dbPoolCreate(args, null, env, allocator);
+            } else blk: {
                 try expectArity(args, 1, 1);
                 if (args[0] != .object or !isBuiltinClass(env, args[0].object.class, "SQLite3::Database")) return error.TypeMismatch;
-                break :blk args[0].object;
+                break :blk try dbPoolCreate(&.{}, args[0].object, env, allocator);
             };
-            if (module.ivars.get("connection")) |old| {
-                if (method == .connect and old == .object and old.object != conn) try closeSqliteDatabase(old.object, allocator);
+            if (module.ivars.get("pool")) |old| {
+                if (method == .connect and old == .object) try dbPoolDisconnect(old.object, allocator);
             }
-            module.ivars.put(allocator, "connection", .{ .object = conn }) catch return error.OutOfMemory;
-            return .{ .object = conn };
+            module.ivars.put(allocator, "pool", .{ .object = pool }) catch return error.OutOfMemory;
+            try dbBumpSchema(env, allocator);
+            return if (method == .connect) .{ .object = pool } else args[0];
         },
         .connection => {
             try expectArity(args, 0, 0);
             return .{ .object = try dbConnectionObject(env, allocator) };
         },
+        .pool => {
+            try expectArity(args, 0, 0);
+            return .{ .object = try dbPool(env, allocator) };
+        },
+        .with_connection => {
+            try expectArity(args, 0, 0);
+            return dbPoolWithConnection(try dbPool(env, allocator), block, env, allocator, writer);
+        },
+        .release_connection => {
+            try expectArity(args, 0, 0);
+            try dbPoolRelease(try dbPool(env, allocator), env, allocator);
+            return .{ .nil = {} };
+        },
         .@"connected?" => {
             try expectArity(args, 0, 0);
-            const conn = module.ivars.get("connection") orelse return .{ .boolean = false };
-            return .{ .boolean = conn == .object and pointerIvar(sqlite.RawDb, conn.object, "handle") != null };
+            const pool = module.ivars.get("pool") orelse return .{ .boolean = false };
+            return .{ .boolean = pool == .object and dbPoolList(pool.object, "connections").items.len > 0 };
         },
         .disconnect => {
             try expectArity(args, 0, 0);
-            if (module.ivars.get("connection")) |conn| if (conn == .object) try closeSqliteDatabase(conn.object, allocator);
-            _ = module.ivars.remove("connection");
+            if (module.ivars.get("pool")) |pool| if (pool == .object) try dbPoolDisconnect(pool.object, allocator);
+            _ = module.ivars.remove("pool");
+            try dbBumpSchema(env, allocator);
             return .{ .nil = {} };
         },
+        .migrate => return .{ .array = try dbMigrateAll(args, env, allocator, writer) },
+        .rollback => return .{ .array = try dbRollback(args, env, allocator, writer) },
         .execute => {
             // `execute(sql, *binds)`: rows as Hashes.
             try expectArity(args, 1, null);
@@ -19593,13 +20004,60 @@ const DbRecordMethod = enum {
     to_s,
     @"==",
     @"eql?",
+    @"valid?",
+    @"invalid?",
+    errors,
 };
 
 /// An instance method of a model record or a `Fola::DB::Relation`; `null`
 /// for any other object or method. Checked after the model's own methods.
 fn evalDbObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (object.class.is_builtin) {
+        if (isBuiltinClass(env, object.class, "Fola::DB::ConnectionPool")) {
+            const method = std.meta.stringToEnum(DbPoolMethod, n.method) orelse return null;
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            return try evalDbPoolMethod(object, method, args, block, env, allocator, writer);
+        }
+        if (isBuiltinClass(env, object.class, "Fola::DB::Errors")) {
+            const method = std.meta.stringToEnum(DbErrorsMethod, n.method) orelse return null;
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            return try evalDbErrorsMethod(object, method, args, block, env, allocator, writer);
+        }
+        if (isBuiltinClass(env, object.class, "Fola::DB::TableDefinition")) {
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            return try evalDbTableDefinitionCall(object, n.method, args, env, allocator);
+        }
+    }
+    if (isDbMigrationClass(env, object.class)) {
+        const method = std.meta.stringToEnum(DbMigrationMethod, n.method) orelse return null;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        return try evalDbMigrationMethod(object, method, args, block, env, allocator, writer);
+    }
     if (isBuiltinClass(env, object.class, "Fola::DB::Relation")) {
+        if (try dbRelationAssociation(object)) |link| {
+            if (std.meta.stringToEnum(DbCollectionMethod, n.method)) |method| {
+                const args = try evalArguments(n.args, env, allocator, writer);
+                defer allocator.free(args);
+                return try evalDbCollectionMethod(object, link, method, args, env, allocator, writer);
+            }
+        }
         const method = std.meta.stringToEnum(DbRelationMethod, n.method) orelse {
+            // A scope or class method of the model refines this relation.
+            const model = dbRelationModel(object);
+            if (try dbFindScope(env, model, n.method)) |body| {
+                const args = try evalArguments(n.args, env, allocator, writer);
+                defer allocator.free(args);
+                return try dbApplyScope(object, body, args, env, allocator, writer);
+            }
+            if (findSingletonMethod(model, n.method)) |func| {
+                const result = try invokeFunction(func, n.args, block, .{ .class = model }, env, allocator, writer);
+                if (result == .object and isBuiltinClass(env, result.object.class, "Fola::DB::Relation")) return .{ .object = try dbMerge(object, result.object, env, allocator) };
+                return result;
+            }
             // Anything else is a question for the records.
             return try evalReceiverCall(.{ .array = try dbRecords(object, env, allocator, writer) }, n, env, allocator, writer);
         };
@@ -19615,6 +20073,7 @@ fn evalDbObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Clos
         defer allocator.free(args);
         return try evalDbRecordMethod(object, method, args, env, allocator, writer);
     }
+    if (try evalDbAssociationCall(object, n, env, allocator, writer)) |result| return result;
     // Column readers and writers, `<col>_changed?`, and `<col>_was`.
     const attributes = try dbAttributes(object, env, allocator, writer);
     const name = n.method;
@@ -19690,15 +20149,31 @@ fn evalDbRecordMethod(object: *value.Object, method: DbRecordMethod, args: []con
             return args[1];
         },
         .save, .@"save!" => {
-            try expectArity(args, 0, 0);
-            try dbSave(object, env, allocator, writer);
+            // `save(validate: false)` skips the validations.
+            try expectArity(args, 0, 1);
+            var validate = true;
+            if (args.len == 1) if (try jsonOptions(args[0])) |opts| {
+                if (try jsonOption(opts, allocator, "validate")) |v| validate = v.isTruthy();
+            };
+            if (method == .save) return .{ .boolean = try dbSave(object, validate, env, allocator, writer) };
+            if (validate) try dbSaveOrRaise(object, env, allocator, writer) else _ = try dbSave(object, false, env, allocator, writer);
             return .{ .boolean = true };
         },
         .update, .@"update!" => {
             try expectArity(args, 1, 1);
             try dbAssign(object, args[0], env, allocator, writer);
-            try dbSave(object, env, allocator, writer);
+            if (method == .update) return .{ .boolean = try dbSave(object, true, env, allocator, writer) };
+            try dbSaveOrRaise(object, env, allocator, writer);
             return .{ .boolean = true };
+        },
+        .@"valid?", .@"invalid?" => {
+            try expectArity(args, 0, 0);
+            const valid = try dbValid(object, env, allocator, writer);
+            return .{ .boolean = valid == (method == .@"valid?") };
+        },
+        .errors => {
+            try expectArity(args, 0, 0);
+            return .{ .object = try dbErrorsObject(object, env, allocator) };
         },
         .destroy, .delete => {
             try expectArity(args, 0, 0);
@@ -19775,4 +20250,1474 @@ fn dbSameRecord(object: *value.Object, other_value: Value, env: *Environment, al
     const mine = try dbReadAttribute(object, dbPrimaryKey(object.class, env), env, allocator, writer);
     const theirs = try dbReadAttribute(other, dbPrimaryKey(other.class, env), env, allocator, writer);
     return mine != .nil and mine.equals(theirs);
+}
+
+// --- class-level declarations --------------------------------------------------
+//
+// Associations, validations, and scopes are lists on the class that
+// declares them (`fola_db_associations`, `fola_db_validations`,
+// `fola_db_scopes` ivars), so a subclass of a model adds to what it
+// inherits.
+
+/// The list stored under `key` on `class_obj`, made empty the first time.
+fn dbClassList(class_obj: *value.Class, key: []const u8, allocator: std.mem.Allocator) EvalError!*value.Array {
+    if (class_obj.ivars.get(key)) |v| return v.array;
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    class_obj.ivars.put(allocator, key, .{ .array = list }) catch return error.OutOfMemory;
+    return list;
+}
+
+/// `class_obj` and the model classes it inherits from, the topmost first.
+fn dbModelChain(env: *Environment, class_obj: *value.Class, allocator: std.mem.Allocator) EvalError![]const *value.Class {
+    var list: std.ArrayList(*value.Class) = .empty;
+    var current: ?*value.Class = class_obj;
+    while (current) |c| : (current = c.superclass) {
+        if (!isDbModelClass(env, c)) break;
+        list.append(allocator, c) catch return error.OutOfMemory;
+    }
+    std.mem.reverse(*value.Class, list.items);
+    return list.items;
+}
+
+// --- scopes ------------------------------------------------------------------
+
+/// The body of the scope `name` on `class_obj` or a model it inherits from.
+fn dbFindScope(env: *Environment, class_obj: *value.Class, name: []const u8) EvalError!?Value {
+    var current: ?*value.Class = class_obj;
+    while (current) |c| : (current = c.superclass) {
+        if (!isDbModelClass(env, c)) break;
+        const scopes = (c.ivars.get("fola_db_scopes") orelse continue).array;
+        var i = scopes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const pair = scopes.items[i].array.items;
+            if (std.mem.eql(u8, pair[0].string, name)) return pair[1];
+        }
+    }
+    return null;
+}
+
+/// Run a scope's body and refine `base` with the relation it returns. A
+/// body that returns nil or false leaves `base` as it is, as in Rails.
+fn dbApplyScope(base: *value.Object, body: Value, args: []const Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const result = try invokeClosureValues(body.closure, args, allocator, writer);
+    if (result == .object and isBuiltinClass(env, result.object.class, "Fola::DB::Relation")) return .{ .object = try dbMerge(base, result.object, env, allocator) };
+    if (!result.isTruthy()) return .{ .object = base };
+    return result;
+}
+
+/// `base` refined by `other`'s conditions, order, limit, and offset. A
+/// relation over another table replaces `base` instead.
+fn dbMerge(base: *value.Object, other: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    if (!std.mem.eql(u8, base.ivars.get("table").?.string, other.ivars.get("table").?.string)) return other;
+    const out = try dbSpawn(base, env, allocator);
+    inline for (.{ "wheres", "binds", "orders" }) |key| {
+        out.ivars.get(key).?.array.appendSlice(allocator, other.ivars.get(key).?.array.items) catch return error.OutOfMemory;
+    }
+    inline for (.{ "limit", "offset" }) |key| {
+        const v = other.ivars.get(key).?;
+        if (v != .nil) try specialIvar(out, allocator, key, v);
+    }
+    const scope = out.ivars.get("scope").?.hash;
+    var it = other.ivars.get("scope").?.hash.entries.iterator();
+    while (it.next()) |entry| _ = hash.set(scope, allocator, hash.decodeKey(entry.key_ptr.*), entry.value_ptr.*) catch |err| return mapHashError(err);
+    return out;
+}
+
+// --- associations --------------------------------------------------------------
+//
+// An association is stored as `[kind, name, class_name, foreign_key,
+// primary_key | nil, join_table | nil, association_foreign_key,
+// dependent | nil, optional]`. The target class is looked up by name when
+// the association is first used, so it may be defined later. A relation
+// read from a `has_many` or `has_and_belongs_to_many` association carries
+// its `owner` record and `association` (in ivars), which `<<`, `delete`,
+// `clear`, and `create` on it use.
+
+const DbAssociation = struct {
+    kind: []const u8,
+    name: []const u8,
+    class_name: []const u8,
+    /// The column on the target (`has_many`, `has_one`), on the owner
+    /// (`belongs_to`), or on the join table naming the owner (`habtm`).
+    foreign_key: []const u8,
+    /// The key the foreign key refers to; the referred-to model's own
+    /// primary key when unset.
+    primary_key: ?[]const u8,
+    join_table: ?[]const u8,
+    /// `habtm`: the join table's column naming the target.
+    association_foreign_key: []const u8,
+    dependent: ?[]const u8,
+    optional: bool,
+
+    fn decode(v: Value) DbAssociation {
+        const t = v.array.items;
+        const opt = struct {
+            fn s(x: Value) ?[]const u8 {
+                return if (x == .string) x.string else null;
+            }
+        }.s;
+        return .{
+            .kind = t[0].string,
+            .name = t[1].string,
+            .class_name = t[2].string,
+            .foreign_key = t[3].string,
+            .primary_key = opt(t[4]),
+            .join_table = opt(t[5]),
+            .association_foreign_key = t[6].string,
+            .dependent = opt(t[7]),
+            .optional = t[8].boolean,
+        };
+    }
+
+    fn many(self: DbAssociation) bool {
+        return std.mem.eql(u8, self.kind, "has_many") or std.mem.eql(u8, self.kind, "has_and_belongs_to_many");
+    }
+
+    fn is(self: DbAssociation, kind: []const u8) bool {
+        return std.mem.eql(u8, self.kind, kind);
+    }
+};
+
+/// An association as seen from one record.
+const DbLink = struct {
+    owner: *value.Object,
+    assoc: DbAssociation,
+    kind: []const u8,
+};
+
+const db_association_options = [_][]const u8{ "class_name", "foreign_key", "primary_key", "join_table", "association_foreign_key", "dependent", "optional" };
+
+/// `has_many :posts, class_name: "Post", foreign_key: "author_id",
+/// dependent: :destroy` and the rest, in a model's class body.
+fn dbDeclareAssociation(class_obj: *value.Class, kind: []const u8, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    try expectArity(args, 1, 2);
+    const name = try dbColumnName(args[0]);
+    const opts = if (args.len == 2) try jsonOptions(args[1]) else null;
+    if (opts) |table| {
+        var it = table.entries.iterator();
+        while (it.next()) |entry| {
+            const key = try dbColumnName(hash.decodeKey(entry.key_ptr.*));
+            for (db_association_options) |known| {
+                if (std.mem.eql(u8, key, known)) break;
+            } else return dbError(env, allocator, "ArgumentError", "Unknown key: :{s}. Valid keys are: :class_name, :foreign_key, :primary_key, :join_table, :association_foreign_key, :dependent, :optional", .{key});
+        }
+    }
+    const Opt = struct {
+        table: ?*value.Hash,
+        allocator: std.mem.Allocator,
+        fn get(self: @This(), key: []const u8) EvalError!?[]const u8 {
+            const t = self.table orelse return null;
+            const v = (try jsonOption(t, self.allocator, key)) orelse return null;
+            return if (v == .nil) null else try valueToS(v, self.allocator);
+        }
+    };
+    const opt: Opt = .{ .table = opts, .allocator = allocator };
+    const singular = std.mem.eql(u8, kind, "belongs_to") or std.mem.eql(u8, kind, "has_one");
+    const class_name = (try opt.get("class_name")) orelse blk: {
+        const derived = if (singular) orm.camelize(allocator, name) else orm.classify(allocator, name);
+        break :blk derived catch return error.OutOfMemory;
+    };
+    const foreign_key = (try opt.get("foreign_key")) orelse blk: {
+        const derived = if (std.mem.eql(u8, kind, "belongs_to")) std.mem.concat(allocator, u8, &.{ name, "_id" }) else orm.foreignKey(allocator, class_obj.name);
+        break :blk derived catch return error.OutOfMemory;
+    };
+    const association_foreign_key = (try opt.get("association_foreign_key")) orelse blk: {
+        const single = orm.singularize(allocator, name) catch return error.OutOfMemory;
+        break :blk std.mem.concat(allocator, u8, &.{ single, "_id" }) catch return error.OutOfMemory;
+    };
+    const dependent = try opt.get("dependent");
+    if (dependent) |d| {
+        const allowed = !singular or std.mem.eql(u8, kind, "has_one");
+        if (!allowed or !(std.mem.eql(u8, d, "destroy") or std.mem.eql(u8, d, "delete_all") or std.mem.eql(u8, d, "nullify")))
+            return dbError(env, allocator, "ArgumentError", "dependent: :{s} isn't supported on {s}; use :destroy, :delete_all, or :nullify on has_many or has_one", .{ d, kind });
+    }
+    const optional = if (opts) |t| ((try jsonOption(t, allocator, "optional")) orelse Value{ .boolean = false }).isTruthy() else false;
+    const str = struct {
+        fn v(s: ?[]const u8) Value {
+            return if (s) |x| .{ .string = x } else .{ .nil = {} };
+        }
+    }.v;
+    const entry = array.copy(allocator, &.{
+        .{ .string = kind },          .{ .string = name },                    .{ .string = class_name },
+        .{ .string = foreign_key },   str(try opt.get("primary_key")),       str(try opt.get("join_table")),
+        .{ .string = association_foreign_key }, str(dependent),               .{ .boolean = optional },
+    }) catch return error.OutOfMemory;
+    (try dbClassList(class_obj, "fola_db_associations", allocator)).append(allocator, .{ .array = entry }) catch return error.OutOfMemory;
+    // A `belongs_to` must point at a record unless it's `optional: true`.
+    if (std.mem.eql(u8, kind, "belongs_to") and !optional) try dbAddValidator(class_obj, name, "required", .{ .nil = {} }, .{ .nil = {} }, allocator);
+}
+
+fn dbFindAssociation(env: *Environment, class_obj: *value.Class, name: []const u8) ?DbAssociation {
+    var current: ?*value.Class = class_obj;
+    while (current) |c| : (current = c.superclass) {
+        if (!isDbModelClass(env, c)) break;
+        const list = (c.ivars.get("fola_db_associations") orelse continue).array;
+        var i = list.items.len;
+        while (i > 0) {
+            i -= 1;
+            const assoc = DbAssociation.decode(list.items[i]);
+            if (std.mem.eql(u8, assoc.name, name)) return assoc;
+        }
+    }
+    return null;
+}
+
+/// The model class an association names.
+fn dbAssociationClass(assoc: DbAssociation, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Class {
+    const name = assoc.class_name;
+    const found = env.getConstant(name) orelse env.root().getConstant(name) orelse blk: {
+        const base = if (std.mem.lastIndexOf(u8, name, "::")) |i| name[i + 2 ..] else name;
+        break :blk env.root().getConstant(base);
+    };
+    if (found) |v| if (v == .class and isDbModelClass(env, v.class)) return v.class;
+    return dbError(env, allocator, "Fola::DB::Error", "the {s} :{s} association names {s}, which isn't a Fola::DB::Model", .{ assoc.kind, assoc.name, name });
+}
+
+/// The owner's key value that a `has_*` association's rows point to.
+fn dbOwnerKey(owner: *value.Object, assoc: DbAssociation, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    return dbReadAttribute(owner, assoc.primary_key orelse dbPrimaryKey(owner.class, env), env, allocator, writer);
+}
+
+fn dbJoinTable(assoc: DbAssociation, owner_class: *value.Class, target: *value.Class, env: *Environment, allocator: std.mem.Allocator) EvalError![]const u8 {
+    if (assoc.join_table) |t| return t;
+    return orm.joinTableName(allocator, try dbTableName(owner_class, env, allocator), try dbTableName(target, env, allocator)) catch error.OutOfMemory;
+}
+
+/// The relation of the records a `has_many`, `has_one`, or
+/// `has_and_belongs_to_many` association holds for `owner`.
+fn dbAssociationRelation(owner: *value.Object, assoc: DbAssociation, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!*value.Object {
+    const target = try dbAssociationClass(assoc, env, allocator);
+    const key = try dbOwnerKey(owner, assoc, env, allocator, writer);
+    var relation = try dbAll(target, env, allocator);
+    if (assoc.is("has_and_belongs_to_many")) {
+        relation = try dbSpawn(relation, env, allocator);
+        const join = try dbJoinTable(assoc, owner.class, target, env, allocator);
+        const cond = orm.joinCondition(allocator, dbPrimaryKey(target, env), join, assoc.association_foreign_key, assoc.foreign_key) catch return error.OutOfMemory;
+        try dbAddWhere(relation, cond, &.{key}, allocator);
+    } else if (key == .nil) {
+        // An unsaved owner has none yet (rather than every orphan row).
+        relation = try dbSpawn(relation, env, allocator);
+        try dbAddWhere(relation, "1=0", &.{}, allocator);
+        try webSet(relation.ivars.get("scope").?.hash, allocator, assoc.foreign_key, .{ .nil = {} });
+    } else relation = try dbWhereColumn(relation, assoc.foreign_key, key, env, allocator);
+    try specialIvar(relation, allocator, "owner", .{ .object = owner });
+    try specialIvar(relation, allocator, "association", .{ .array = try dbEncodeAssociation(assoc, allocator) });
+    return relation;
+}
+
+fn dbEncodeAssociation(assoc: DbAssociation, allocator: std.mem.Allocator) EvalError!*value.Array {
+    const str = struct {
+        fn v(s: ?[]const u8) Value {
+            return if (s) |x| .{ .string = x } else .{ .nil = {} };
+        }
+    }.v;
+    return array.copy(allocator, &.{
+        .{ .string = assoc.kind },                    .{ .string = assoc.name },  .{ .string = assoc.class_name },
+        .{ .string = assoc.foreign_key },             str(assoc.primary_key),     str(assoc.join_table),
+        .{ .string = assoc.association_foreign_key }, str(assoc.dependent),       .{ .boolean = assoc.optional },
+    }) catch error.OutOfMemory;
+}
+
+fn dbRelationAssociation(relation: *value.Object) EvalError!?DbLink {
+    const encoded = relation.ivars.get("association") orelse return null;
+    const assoc = DbAssociation.decode(encoded);
+    return .{ .owner = relation.ivars.get("owner").?.object, .assoc = assoc, .kind = assoc.kind };
+}
+
+/// The record a `belongs_to` association points at, or nil.
+fn dbBelongsToTarget(owner: *value.Object, assoc: DbAssociation, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const key = try dbReadAttribute(owner, assoc.foreign_key, env, allocator, writer);
+    if (key == .nil) return .{ .nil = {} };
+    const target = try dbAssociationClass(assoc, env, allocator);
+    const relation = try dbWhereColumn(try dbAll(target, env, allocator), assoc.primary_key orelse dbPrimaryKey(target, env), key, env, allocator);
+    const records = try dbRecords(try dbSlice(relation, "limit", .{ .integer = 1 }, env, allocator), env, allocator, writer);
+    return if (records.items.len > 0) records.items[0] else .{ .nil = {} };
+}
+
+/// What reading the association `assoc` on `owner` gives: a record or nil
+/// for `belongs_to` and `has_one`, a relation for the others.
+fn dbReadAssociation(owner: *value.Object, assoc: DbAssociation, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (assoc.is("belongs_to")) return dbBelongsToTarget(owner, assoc, env, allocator, writer);
+    const relation = try dbAssociationRelation(owner, assoc, env, allocator, writer);
+    if (assoc.many()) return .{ .object = relation };
+    const records = try dbRecords(try dbSlice(relation, "limit", .{ .integer = 1 }, env, allocator), env, allocator, writer);
+    return if (records.items.len > 0) records.items[0] else .{ .nil = {} };
+}
+
+/// Point a `belongs_to` association of `owner` at `target` (or nil).
+fn dbAssignBelongsTo(owner: *value.Object, assoc: DbAssociation, target: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const key: Value = switch (target) {
+        .nil => .{ .nil = {} },
+        .object => |o| if (isDbModelClass(env, o.class))
+            try dbReadAttribute(o, assoc.primary_key orelse dbPrimaryKey(o.class, env), env, allocator, writer)
+        else
+            return dbError(env, allocator, "TypeError", "{s} expects a {s}, got a {s}", .{ assoc.name, assoc.class_name, o.class.name }),
+        else => return dbError(env, allocator, "TypeError", "{s} expects a {s}, got a {s}", .{ assoc.name, assoc.class_name, target.typeName() }),
+    };
+    try dbWriteAttribute(owner, assoc.foreign_key, key, env, allocator, writer);
+}
+
+/// A record's association methods: `author`, `author=`, `posts`,
+/// `post_ids`, and `build_author`/`create_author` (for `belongs_to` and
+/// `has_one`); `null` when `n` names none of them.
+fn evalDbAssociationCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const name = n.method;
+    if (dbFindAssociation(env, object.class, name)) |assoc| {
+        if (n.args.len != 0) return error.ArgumentError;
+        return try dbReadAssociation(object, assoc, env, allocator, writer);
+    }
+    if (name.len > 1 and name[name.len - 1] == '=') {
+        const assoc = dbFindAssociation(env, object.class, name[0 .. name.len - 1]) orelse return null;
+        if (!assoc.is("belongs_to")) return dbError(env, allocator, "NotImplementedError", "only a belongs_to association can be assigned; add to :{s} with <<", .{assoc.name});
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 1, 1);
+        try dbAssignBelongsTo(object, assoc, args[0], env, allocator, writer);
+        return args[0];
+    }
+    if (std.mem.endsWith(u8, name, "_ids")) {
+        const plural = std.mem.concat(allocator, u8, &.{ name[0 .. name.len - 4], "s" }) catch return error.OutOfMemory;
+        if (dbFindAssociation(env, object.class, plural)) |assoc| if (assoc.many()) {
+            if (n.args.len != 0) return error.ArgumentError;
+            const relation = try dbAssociationRelation(object, assoc, env, allocator, writer);
+            return try dbPluck(relation, &.{.{ .string = dbPrimaryKey(dbRelationModel(relation), env) }}, env, allocator, writer);
+        };
+    }
+    inline for (.{ "build_", "create_" }) |prefix| {
+        if (std.mem.startsWith(u8, name, prefix)) if (dbFindAssociation(env, object.class, name[prefix.len..])) |assoc| {
+            if (assoc.many()) return null;
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            try expectArity(args, 0, 1);
+            const create = comptime std.mem.eql(u8, prefix, "create_");
+            if (assoc.is("has_one")) {
+                const relation = try dbAssociationRelation(object, assoc, env, allocator, writer);
+                return try evalDbRelationMethod(relation, if (create) .create else .new, args, null, env, allocator, writer);
+            }
+            const target = try dbAssociationClass(assoc, env, allocator);
+            const record = try dbNewRecord(target, if (args.len == 1) args[0] else null, null, env, allocator, writer);
+            if (create) _ = try dbSave(record, true, env, allocator, writer);
+            try dbAssignBelongsTo(object, assoc, .{ .object = record }, env, allocator, writer);
+            return .{ .object = record };
+        };
+    }
+    return null;
+}
+
+/// The records given to `<<`/`delete` (one, several, or Arrays of them),
+/// each checked to be a record of the association's class.
+fn dbCollectionRecords(link: DbLink, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError![]const *value.Object {
+    const target = try dbAssociationClass(link.assoc, env, allocator);
+    var out: std.ArrayList(*value.Object) = .empty;
+    for (args) |arg| {
+        const items: []const Value = if (arg == .array) arg.array.items else &.{arg};
+        for (items) |item| {
+            if (item != .object or !classInherits(item.object.class, target))
+                return dbError(env, allocator, "TypeError", "{s} expects {s} records, got a {s}", .{ link.assoc.name, target.name, item.typeName() });
+            out.append(allocator, item.object) catch return error.OutOfMemory;
+        }
+    }
+    return out.items;
+}
+
+/// Add a join-table row linking `link.owner` to `record`.
+fn dbJoinLink(link: DbLink, record: *value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const target = try dbAssociationClass(link.assoc, env, allocator);
+    const join = try dbJoinTable(link.assoc, link.owner.class, target, env, allocator);
+    const sql = orm.insert(allocator, join, &.{ link.assoc.foreign_key, link.assoc.association_foreign_key }) catch return error.OutOfMemory;
+    const owner_key = try dbOwnerKey(link.owner, link.assoc, env, allocator, writer);
+    const record_key = try dbReadAttribute(record, dbPrimaryKey(target, env), env, allocator, writer);
+    _ = try dbExec(sql, &.{ owner_key, record_key }, env, allocator, writer);
+}
+
+/// Delete the join-table rows linking `owner` to the rows `relation`
+/// selects (or to every row, when `relation` is null).
+fn dbJoinUnlink(owner: *value.Object, assoc: DbAssociation, relation: ?*value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const target = try dbAssociationClass(assoc, env, allocator);
+    const join = try dbJoinTable(assoc, owner.class, target, env, allocator);
+    var binds: std.ArrayList(Value) = .empty;
+    binds.append(allocator, try dbOwnerKey(owner, assoc, env, allocator, writer)) catch return error.OutOfMemory;
+    var wheres: std.ArrayList([]const u8) = .empty;
+    wheres.append(allocator, orm.condition(allocator, assoc.foreign_key, .equal, false) catch return error.OutOfMemory) catch return error.OutOfMemory;
+    if (relation) |r| {
+        const sub = try dbRelationSql(r, .{ .column = dbPrimaryKey(target, env) }, allocator);
+        wheres.append(allocator, std.fmt.allocPrint(allocator, "{s} IN ({s})", .{ orm.quoteIdent(allocator, assoc.association_foreign_key) catch return error.OutOfMemory, sub }) catch return error.OutOfMemory) catch return error.OutOfMemory;
+        binds.appendSlice(allocator, dbBinds(r)) catch return error.OutOfMemory;
+    }
+    _ = try dbExec(orm.delete(allocator, join, wheres.items) catch return error.OutOfMemory, binds.items, env, allocator, writer);
+}
+
+/// A relation over just `records` of `relation`'s model.
+fn dbRelationOf(relation: *value.Object, records: []const *value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!*value.Object {
+    const model = dbRelationModel(relation);
+    const pk = dbPrimaryKey(model, env);
+    const keys = array.create(allocator) catch return error.OutOfMemory;
+    for (records) |rec| keys.append(allocator, try dbReadAttribute(rec, pk, env, allocator, writer)) catch return error.OutOfMemory;
+    return dbWhereColumn(try dbAll(model, env, allocator), pk, .{ .array = keys }, env, allocator);
+}
+
+/// Detach the rows `scoped` selects from a `has_many` owner, as its
+/// `dependent:` option says: destroy them, delete them, or (by default)
+/// set their foreign key to NULL.
+fn dbDetach(scoped: *value.Object, assoc: DbAssociation, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const dependent = assoc.dependent orelse "nullify";
+    if (std.mem.eql(u8, dependent, "destroy")) {
+        for ((try dbRecords(scoped, env, allocator, writer)).items) |rec| try dbDestroy(rec.object, env, allocator, writer);
+    } else if (std.mem.eql(u8, dependent, "delete_all")) {
+        _ = try dbDeleteAll(scoped, env, allocator, writer);
+    } else {
+        const set = hash.create(allocator) catch return error.OutOfMemory;
+        try webSet(set, allocator, assoc.foreign_key, .{ .nil = {} });
+        _ = try dbUpdateAll(scoped, &.{.{ .hash = set }}, env, allocator, writer);
+    }
+}
+
+const DbCollectionMethod = enum { @"<<", push, concat, delete, clear };
+
+/// `<<`/`push`/`concat`, `delete`, and `clear` on a relation read from a
+/// `has_many` or `has_and_belongs_to_many` association.
+fn evalDbCollectionMethod(relation: *value.Object, link: DbLink, method: DbCollectionMethod, args: []const Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const assoc = link.assoc;
+    const habtm = assoc.is("has_and_belongs_to_many");
+    switch (method) {
+        .@"<<", .push, .concat => {
+            const owner_key = try dbOwnerKey(link.owner, assoc, env, allocator, writer);
+            if (habtm and owner_key == .nil) return dbError(env, allocator, "Fola::DB::Error", "can't add to :{s} of an unsaved {s}; save it first", .{ assoc.name, link.owner.class.name });
+            for (try dbCollectionRecords(link, args, env, allocator)) |rec| {
+                if (habtm) {
+                    if (dbIsNew(rec) and !try dbSave(rec, true, env, allocator, writer)) continue;
+                    try dbJoinLink(link, rec, env, allocator, writer);
+                } else {
+                    try dbWriteAttribute(rec, assoc.foreign_key, owner_key, env, allocator, writer);
+                    if (owner_key != .nil) _ = try dbSave(rec, true, env, allocator, writer);
+                }
+            }
+            return .{ .object = relation };
+        },
+        .delete => {
+            const records = try dbCollectionRecords(link, args, env, allocator);
+            const scoped = try dbRelationOf(relation, records, env, allocator, writer);
+            if (habtm) try dbJoinUnlink(link.owner, assoc, scoped, env, allocator, writer) else try dbDetach(scoped, assoc, env, allocator, writer);
+            const out = array.create(allocator) catch return error.OutOfMemory;
+            for (records) |rec| out.append(allocator, .{ .object = rec }) catch return error.OutOfMemory;
+            return .{ .array = out };
+        },
+        .clear => {
+            try expectArity(args, 0, 0);
+            if (habtm) try dbJoinUnlink(link.owner, assoc, relation, env, allocator, writer) else try dbDetach(relation, assoc, env, allocator, writer);
+            return .{ .object = relation };
+        },
+    }
+}
+
+/// Before a record is destroyed: its `dependent:` associations' rows, and
+/// its many-to-many join rows.
+fn dbDestroyDependents(object: *value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    for (try dbModelChain(env, object.class, allocator)) |c| {
+        const list = (c.ivars.get("fola_db_associations") orelse continue).array;
+        for (list.items) |encoded| {
+            const assoc = DbAssociation.decode(encoded);
+            if (assoc.is("has_and_belongs_to_many")) {
+                try dbJoinUnlink(object, assoc, null, env, allocator, writer);
+            } else if (assoc.dependent != null and !assoc.is("belongs_to")) {
+                try dbDetach(try dbAssociationRelation(object, assoc, env, allocator, writer), assoc, env, allocator, writer);
+            }
+        }
+    }
+}
+
+// --- validations ---------------------------------------------------------------
+//
+// A validator is `[attribute, kind, options, common]`: `kind` is one of
+// `presence`, `absence`, `format`, `numericality`, `length`, `inclusion`,
+// `exclusion`, `uniqueness`, `required` (a `belongs_to`), `method`
+// (`validate :name`), or `block`; `options` is what the program gave for
+// that kind; `common` holds the `allow_nil:`, `allow_blank:`, and
+// `message:` given for every kind. `valid?` runs them all, the inherited
+// ones first, into the record's `Fola::DB::Errors` (its `fola_db_errors`
+// ivar), whose `messages` ivar is a Hash of attribute name => messages.
+
+const db_validator_kinds = [_][]const u8{ "presence", "absence", "format", "numericality", "length", "inclusion", "exclusion", "uniqueness" };
+
+fn dbAddValidator(class_obj: *value.Class, attr: []const u8, kind: []const u8, options: Value, common: Value, allocator: std.mem.Allocator) EvalError!void {
+    const entry = array.copy(allocator, &.{ .{ .string = attr }, .{ .string = kind }, options, common }) catch return error.OutOfMemory;
+    (try dbClassList(class_obj, "fola_db_validations", allocator)).append(allocator, .{ .array = entry }) catch return error.OutOfMemory;
+}
+
+/// `validates :email, :name, presence: true, format: /@/, allow_nil: true`.
+fn dbDeclareValidations(class_obj: *value.Class, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if (args.len < 2 or args[args.len - 1] != .hash) return dbError(env, allocator, "ArgumentError", "validates needs attribute names and a Hash of validations", .{});
+    const opts = args[args.len - 1].hash;
+    const common = hash.create(allocator) catch return error.OutOfMemory;
+    var kinds: std.ArrayList(struct { []const u8, Value }) = .empty;
+    var it = opts.entries.iterator();
+    while (it.next()) |entry| {
+        const key = try dbColumnName(hash.decodeKey(entry.key_ptr.*));
+        if (std.mem.eql(u8, key, "allow_nil") or std.mem.eql(u8, key, "allow_blank") or std.mem.eql(u8, key, "message")) {
+            try webSet(common, allocator, key, entry.value_ptr.*);
+            continue;
+        }
+        for (db_validator_kinds) |kind| {
+            if (std.mem.eql(u8, key, kind)) break;
+        } else return dbError(env, allocator, "ArgumentError", "Unknown validator: '{s}'", .{key});
+        // `presence: false` asks for nothing.
+        if (entry.value_ptr.isTruthy()) kinds.append(allocator, .{ key, entry.value_ptr.* }) catch return error.OutOfMemory;
+    }
+    if (kinds.items.len == 0) return dbError(env, allocator, "ArgumentError", "You need to supply at least one validation", .{});
+    for (args[0 .. args.len - 1]) |a| {
+        const attr = try dbColumnName(a);
+        for (kinds.items) |k| try dbAddValidator(class_obj, attr, k[0], k[1], .{ .hash = common }, allocator);
+    }
+}
+
+fn dbErrorsObject(record: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    if (record.ivars.get("fola_db_errors")) |e| return e.object;
+    const errors = try specialObject(env.root(), allocator, "Fola::DB::Errors");
+    try specialIvar(errors, allocator, "messages", .{ .hash = hash.create(allocator) catch return error.OutOfMemory });
+    try specialIvar(record, allocator, "fola_db_errors", .{ .object = errors });
+    return errors;
+}
+
+fn dbErrorMessages(errors: *value.Object) *value.Hash {
+    return errors.ivars.get("messages").?.hash;
+}
+
+fn dbAddError(errors: *value.Object, attr: []const u8, message: []const u8, allocator: std.mem.Allocator) EvalError!void {
+    const messages = dbErrorMessages(errors);
+    const list = if (try webGet(messages, allocator, attr)) |l| l.array else blk: {
+        const l = array.create(allocator) catch return error.OutOfMemory;
+        try webSet(messages, allocator, attr, .{ .array = l });
+        break :blk l;
+    };
+    list.append(allocator, .{ .string = message }) catch return error.OutOfMemory;
+}
+
+/// `"Email can't be blank"`, for every error or just `only`'s.
+fn dbFullMessages(errors: *value.Object, only: ?[]const u8, allocator: std.mem.Allocator) EvalError!*value.Array {
+    const out = array.create(allocator) catch return error.OutOfMemory;
+    var it = dbErrorMessages(errors).entries.iterator();
+    while (it.next()) |entry| {
+        const attr = hash.decodeKey(entry.key_ptr.*).string;
+        if (only) |o| if (!std.mem.eql(u8, o, attr)) continue;
+        const human = orm.humanize(allocator, attr) catch return error.OutOfMemory;
+        for (entry.value_ptr.array.items) |m| {
+            const full = if (std.mem.eql(u8, attr, "base")) m.string else std.fmt.allocPrint(allocator, "{s} {s}", .{ human, m.string }) catch return error.OutOfMemory;
+            out.append(allocator, .{ .string = full }) catch return error.OutOfMemory;
+        }
+    }
+    return out;
+}
+
+/// Run every validation on `record`; whether it found no errors.
+fn dbValid(record: *value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!bool {
+    _ = try dbAttributes(record, env, allocator, writer);
+    const errors = try dbErrorsObject(record, env, allocator);
+    try specialIvar(errors, allocator, "messages", .{ .hash = hash.create(allocator) catch return error.OutOfMemory });
+    for (try dbModelChain(env, record.class, allocator)) |c| {
+        const list = (c.ivars.get("fola_db_validations") orelse continue).array;
+        for (list.items) |entry| try dbRunValidator(record, entry.array.items, errors, env, allocator, writer);
+    }
+    return dbErrorMessages(errors).entries.count() == 0;
+}
+
+/// The value a validation checks: a column, an association's record(s),
+/// or what a method of the model returns.
+fn dbValidationValue(record: *value.Object, attr: []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (try webGet(try dbAttributes(record, env, allocator, writer), allocator, attr)) |v| return v;
+    if (dbFindAssociation(env, record.class, attr)) |assoc| {
+        const v = try dbReadAssociation(record, assoc, env, allocator, writer);
+        if (assoc.many()) return .{ .array = try dbRecords(v.object, env, allocator, writer) };
+        return v;
+    }
+    if (findMethod(record.class, attr)) |func| return invokeFunctionValues(func, &.{}, null, .{ .object = record }, env, allocator, writer);
+    return dbError(env, allocator, "Fola::DB::UnknownAttributeError", "unknown attribute '{s}' for {s}", .{ attr, record.class.name });
+}
+
+/// Rails' `blank?`: nil, false, an empty or all-whitespace String, or an
+/// empty Array or Hash.
+fn dbBlank(v: Value) bool {
+    return switch (v) {
+        .nil => true,
+        .boolean => |b| !b,
+        .string => |s| std.mem.trim(u8, s, " \t\r\n\x0b\x0c").len == 0,
+        .array => |a| a.items.len == 0,
+        .hash => |h| h.entries.count() == 0,
+        else => false,
+    };
+}
+
+/// An option of a validator's own Hash, else of the shared ones.
+fn dbValidatorOption(options: Value, common: Value, key: []const u8, allocator: std.mem.Allocator) EvalError!?Value {
+    if (options == .hash) if (try jsonOption(options.hash, allocator, key)) |v| return v;
+    if (common == .hash) if (try webGet(common.hash, allocator, key)) |v| return v;
+    return null;
+}
+
+fn dbRunValidator(record: *value.Object, entry: []const Value, errors: *value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const attr = entry[0].string;
+    const kind = entry[1].string;
+    const options = entry[2];
+    const common = entry[3];
+    if (std.mem.eql(u8, kind, "method")) {
+        const func = findMethod(record.class, options.string) orelse
+            return dbError(env, allocator, "NoMethodError", "undefined method '{s}' for {s}, named by validate", .{ options.string, record.class.name });
+        _ = try invokeFunctionValues(func, &.{}, null, .{ .object = record }, env, allocator, writer);
+        return;
+    }
+    if (std.mem.eql(u8, kind, "block")) {
+        _ = try invokeClosureScoped(options.closure, &.{.{ .object = record }}, .{ .object = record }, null, allocator, writer);
+        return;
+    }
+    const val = try dbValidationValue(record, attr, env, allocator, writer);
+    if (val == .nil and ((try dbValidatorOption(options, common, "allow_nil", allocator)) orelse Value{ .nil = {} }).isTruthy()) return;
+    if (dbBlank(val) and ((try dbValidatorOption(options, common, "allow_blank", allocator)) orelse Value{ .nil = {} }).isTruthy()) return;
+    const custom: ?[]const u8 = if (try dbValidatorOption(options, common, "message", allocator)) |m| try valueToS(m, allocator) else null;
+    const Check = struct {
+        errors: *value.Object,
+        attr: []const u8,
+        custom: ?[]const u8,
+        allocator: std.mem.Allocator,
+        fn fail(self: @This(), default: []const u8) EvalError!void {
+            try dbAddError(self.errors, self.attr, self.custom orelse default, self.allocator);
+        }
+    };
+    const check: Check = .{ .errors = errors, .attr = attr, .custom = custom, .allocator = allocator };
+
+    if (std.mem.eql(u8, kind, "presence")) {
+        if (dbBlank(val)) try check.fail("can't be blank");
+    } else if (std.mem.eql(u8, kind, "absence")) {
+        if (!dbBlank(val)) try check.fail("must be blank");
+    } else if (std.mem.eql(u8, kind, "required")) {
+        if (val == .nil) try check.fail("must exist");
+    } else if (std.mem.eql(u8, kind, "format")) {
+        try dbValidateFormat(val, options, check, env, allocator);
+    } else if (std.mem.eql(u8, kind, "numericality")) {
+        try dbValidateNumericality(val, options, check, env, allocator);
+    } else if (std.mem.eql(u8, kind, "length")) {
+        try dbValidateLength(val, options, check, env, allocator);
+    } else if (std.mem.eql(u8, kind, "inclusion") or std.mem.eql(u8, kind, "exclusion")) {
+        const set = if (options == .hash) ((try jsonOption(options.hash, allocator, "in")) orelse (try jsonOption(options.hash, allocator, "within")) orelse
+            return dbError(env, allocator, "ArgumentError", "{s} needs in: with an Array or Range", .{kind})) else options;
+        const member = try dbIncludes(set, val, env, allocator);
+        if (std.mem.eql(u8, kind, "inclusion") and !member) try check.fail("is not included in the list");
+        if (std.mem.eql(u8, kind, "exclusion") and member) try check.fail("is reserved");
+    } else if (std.mem.eql(u8, kind, "uniqueness")) {
+        if (try dbTaken(record, attr, val, options, env, allocator, writer)) try check.fail("has already been taken");
+    }
+}
+
+fn dbValidateFormat(val: Value, options: Value, check: anytype, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const text = if (val == .nil) "" else try valueToS(val, allocator);
+    var with: ?Value = null;
+    var without: ?Value = null;
+    if (options == .hash) {
+        with = try jsonOption(options.hash, allocator, "with");
+        without = try jsonOption(options.hash, allocator, "without");
+        if (with == null and without == null) return dbError(env, allocator, "ArgumentError", "format needs with: or without: a Regexp", .{});
+    } else with = options;
+    if (with) |re| if (!regexp.Regexp.init(try regexpPattern(re, env)).matches(text)) return check.fail("is invalid");
+    if (without) |re| if (regexp.Regexp.init(try regexpPattern(re, env)).matches(text)) return check.fail("is invalid");
+}
+
+const DbNumber = struct { value: f64, integer: bool };
+
+/// A value as a number, the way numericality reads it: Integers, Floats,
+/// and Strings that spell one.
+fn dbNumberOf(val: Value) ?DbNumber {
+    return switch (val) {
+        .integer => |i| .{ .value = @floatFromInt(i), .integer = true },
+        .float => |f| .{ .value = f, .integer = false },
+        .string => |raw| {
+            const s = std.mem.trim(u8, raw, " \t\r\n");
+            if (std.fmt.parseInt(i64, s, 10)) |i| return .{ .value = @floatFromInt(i), .integer = true } else |_| {}
+            const f = std.fmt.parseFloat(f64, s) catch return null;
+            // `parseFloat` also reads "inf" and "nan", which aren't numbers here.
+            if (!std.math.isFinite(f) or std.ascii.isAlphabetic(s[s.len - 1])) return null;
+            return .{ .value = f, .integer = false };
+        },
+        else => null,
+    };
+}
+
+fn dbValidateNumericality(val: Value, options: Value, check: anytype, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const number = dbNumberOf(val) orelse return check.fail("is not a number");
+    const opts = if (options == .hash) options.hash else return;
+    if (((try jsonOption(opts, allocator, "only_integer")) orelse Value{ .nil = {} }).isTruthy() and !number.integer) return check.fail("must be an integer");
+    const Bound = struct { []const u8, []const u8, std.math.CompareOperator };
+    const bounds = [_]Bound{
+        .{ "greater_than", "must be greater than", .gt },
+        .{ "greater_than_or_equal_to", "must be greater than or equal to", .gte },
+        .{ "equal_to", "must be equal to", .eq },
+        .{ "less_than", "must be less than", .lt },
+        .{ "less_than_or_equal_to", "must be less than or equal to", .lte },
+        .{ "other_than", "must be other than", .neq },
+    };
+    for (bounds) |b| {
+        const limit = (try jsonOption(opts, allocator, b[0])) orelse continue;
+        const bound = dbNumberOf(limit) orelse return dbError(env, allocator, "ArgumentError", "numericality {s}: needs a number", .{b[0]});
+        if (!std.math.compare(number.value, b[2], bound.value)) {
+            var text: std.Io.Writer.Allocating = .init(allocator);
+            writeInspectValue(&text.writer, limit, allocator) catch return error.OutOfMemory;
+            return check.fail(std.fmt.allocPrint(allocator, "{s} {s}", .{ b[1], text.written() }) catch return error.OutOfMemory);
+        }
+    }
+    inline for (.{ .{ "odd", "must be odd", 1 }, .{ "even", "must be even", 0 } }) |parity| {
+        if (((try jsonOption(opts, allocator, parity[0])) orelse Value{ .nil = {} }).isTruthy()) {
+            if (!number.integer or @mod(@as(i64, @intFromFloat(number.value)), 2) != parity[2]) return check.fail(parity[1]);
+        }
+    }
+}
+
+fn dbValidateLength(val: Value, options: Value, check: anytype, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const opts = if (options == .hash) options.hash else return dbError(env, allocator, "ArgumentError", "length needs minimum:, maximum:, is:, or in:", .{});
+    const len: i64 = switch (val) {
+        .nil => 0,
+        .string => |s| @intCast(std.unicode.utf8CountCodepoints(s) catch s.len),
+        .array => |a| @intCast(a.items.len),
+        else => @intCast((try valueToS(val, allocator)).len),
+    };
+    var min: ?i64 = if (try jsonOption(opts, allocator, "minimum")) |v| try expectInteger(v) else null;
+    var max: ?i64 = if (try jsonOption(opts, allocator, "maximum")) |v| try expectInteger(v) else null;
+    if ((try jsonOption(opts, allocator, "in")) orelse (try jsonOption(opts, allocator, "within"))) |r| {
+        const range = (if (r == .object) r.object.native_range else null) orelse return dbError(env, allocator, "ArgumentError", "length in: needs a Range", .{});
+        min = range.start;
+        if (range.end) |end| max = if (range.inclusive) end else end - 1;
+    }
+    const plural = struct {
+        fn s(n: i64) []const u8 {
+            return if (n == 1) "character" else "characters";
+        }
+    }.s;
+    if (try jsonOption(opts, allocator, "is")) |v| {
+        const want = try expectInteger(v);
+        if (len != want) return check.fail(std.fmt.allocPrint(allocator, "is the wrong length (should be {d} {s})", .{ want, plural(want) }) catch return error.OutOfMemory);
+    }
+    if (min) |m| if (len < m) return check.fail(std.fmt.allocPrint(allocator, "is too short (minimum is {d} {s})", .{ m, plural(m) }) catch return error.OutOfMemory);
+    if (max) |m| if (len > m) return check.fail(std.fmt.allocPrint(allocator, "is too long (maximum is {d} {s})", .{ m, plural(m) }) catch return error.OutOfMemory);
+}
+
+/// Whether `val` is in `set`, an Array or an Integer Range.
+fn dbIncludes(set: Value, val: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!bool {
+    if (set == .array) {
+        for (set.array.items) |item| if (item.equals(val)) return true;
+        return false;
+    }
+    if (set == .object) if (set.object.native_range) |r| {
+        const i = if (val == .integer) val.integer else return false;
+        if (i < r.start) return false;
+        const end = r.end orelse return true;
+        return if (r.inclusive) i <= end else i < end;
+    };
+    return dbError(env, allocator, "ArgumentError", "in: needs an Array or a Range, got a {s}", .{set.typeName()});
+}
+
+/// Whether another row already has `val` in `attr` (and the same values in
+/// the `scope:` columns).
+fn dbTaken(record: *value.Object, attr: []const u8, val: Value, options: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!bool {
+    var relation = try dbWhereColumn(try dbAll(record.class, env, allocator), attr, val, env, allocator);
+    if (options == .hash) if (try jsonOption(options.hash, allocator, "scope")) |scope| {
+        const columns: []const Value = if (scope == .array) scope.array.items else &.{scope};
+        for (columns) |c| {
+            const column = try dbColumnName(c);
+            relation = try dbWhereColumn(relation, column, try dbReadAttribute(record, column, env, allocator, writer), env, allocator);
+        }
+    };
+    if (!dbIsNew(record)) {
+        const pk = dbPrimaryKey(record.class, env);
+        const self_key = hash.create(allocator) catch return error.OutOfMemory;
+        try webSet(self_key, allocator, pk, (try webGet(dbOriginal(record), allocator, pk)) orelse .{ .nil = {} });
+        relation = try dbWhere(relation, &.{.{ .hash = self_key }}, true, env, allocator);
+    }
+    return dbExists(relation, env, allocator, writer);
+}
+
+// --- Fola::DB::Errors ----------------------------------------------------------
+
+const DbErrorsMethod = enum { @"[]", add, full_messages, full_messages_for, messages, to_hash, to_h, @"empty?", @"blank?", @"any?", @"present?", size, count, length, clear, @"include?", @"key?", @"has_key?", attribute_names, each, inspect, to_s };
+
+/// The message `errors.add(:name, :blank)` means.
+fn dbErrorMessageFor(kind: []const u8, allocator: std.mem.Allocator) EvalError![]const u8 {
+    const known = [_][2][]const u8{
+        .{ "blank", "can't be blank" },               .{ "present", "must be blank" },     .{ "invalid", "is invalid" },
+        .{ "taken", "has already been taken" },       .{ "inclusion", "is not included in the list" },
+        .{ "exclusion", "is reserved" },              .{ "not_a_number", "is not a number" }, .{ "required", "must exist" },
+        .{ "empty", "can't be empty" },               .{ "not_an_integer", "must be an integer" },
+    };
+    for (known) |pair| if (std.mem.eql(u8, kind, pair[0])) return pair[1];
+    return std.mem.replaceOwned(u8, allocator, kind, "_", " ") catch error.OutOfMemory;
+}
+
+fn evalDbErrorsMethod(errors: *value.Object, method: DbErrorsMethod, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const messages = dbErrorMessages(errors);
+    var total: i64 = 0;
+    for (messages.entries.values()) |list| total += @intCast(list.array.items.len);
+    switch (method) {
+        .@"[]" => {
+            try expectArity(args, 1, 1);
+            const list = (try webGet(messages, allocator, try dbColumnName(args[0]))) orelse return .{ .array = array.create(allocator) catch return error.OutOfMemory };
+            return .{ .array = array.copy(allocator, list.array.items) catch return error.OutOfMemory };
+        },
+        .add => {
+            // `add(:attr, "message")`, `add(:attr, :blank)`, or `add(:attr)`.
+            try expectArity(args, 1, 2);
+            const message: []const u8 = if (args.len == 1) "is invalid" else switch (args[1]) {
+                .symbol => |s| try dbErrorMessageFor(s, allocator),
+                else => try valueToS(args[1], allocator),
+            };
+            try dbAddError(errors, try dbColumnName(args[0]), message, allocator);
+            return .{ .string = message };
+        },
+        .full_messages => {
+            try expectArity(args, 0, 0);
+            return .{ .array = try dbFullMessages(errors, null, allocator) };
+        },
+        .full_messages_for => {
+            try expectArity(args, 1, 1);
+            return .{ .array = try dbFullMessages(errors, try dbColumnName(args[0]), allocator) };
+        },
+        .messages, .to_hash, .to_h => {
+            try expectArity(args, 0, 0);
+            const out = hash.create(allocator) catch return error.OutOfMemory;
+            var it = messages.entries.iterator();
+            while (it.next()) |entry| {
+                const copy = array.copy(allocator, entry.value_ptr.array.items) catch return error.OutOfMemory;
+                _ = hash.set(out, allocator, .{ .symbol = hash.decodeKey(entry.key_ptr.*).string }, .{ .array = copy }) catch |err| return mapHashError(err);
+            }
+            return .{ .hash = out };
+        },
+        .@"empty?", .@"blank?" => return .{ .boolean = total == 0 },
+        .@"any?", .@"present?" => return .{ .boolean = total > 0 },
+        .size, .count, .length => return .{ .integer = total },
+        .clear => {
+            try specialIvar(errors, allocator, "messages", .{ .hash = hash.create(allocator) catch return error.OutOfMemory });
+            return .{ .nil = {} };
+        },
+        .@"include?", .@"key?", .@"has_key?" => {
+            try expectArity(args, 1, 1);
+            const list = (try webGet(messages, allocator, try dbColumnName(args[0]))) orelse return .{ .boolean = false };
+            return .{ .boolean = list.array.items.len > 0 };
+        },
+        .attribute_names => {
+            const out = array.create(allocator) catch return error.OutOfMemory;
+            for (messages.entries.keys()) |key| out.append(allocator, .{ .symbol = hash.decodeKey(key).string }) catch return error.OutOfMemory;
+            return .{ .array = out };
+        },
+        .each => {
+            // `each { |attribute, message| ... }`
+            const b = block orelse return error.NoBlockGiven;
+            var it = messages.entries.iterator();
+            while (it.next()) |entry| {
+                const attr: Value = .{ .symbol = hash.decodeKey(entry.key_ptr.*).string };
+                for (entry.value_ptr.array.items) |m| _ = try invokeClosureValues(b, &.{ attr, m }, allocator, writer);
+            }
+            return .{ .object = errors };
+        },
+        .inspect, .to_s => {
+            _ = env;
+            return .{ .string = (try dbInspect(errors, allocator)).? };
+        },
+    }
+}
+
+// --- migrations ----------------------------------------------------------------
+//
+// A migration subclasses `Fola::DB::Migration` and defines `change` (or
+// `up` and `down`) using the schema statements below. `migrate(:up)` runs
+// `up` or `change`; `migrate(:down)` runs `down`, or `change` backwards: its
+// statements are recorded as their inverses (`create_table` as
+// `drop_table`, ...) in the `fola_db_reverting` ivar instead of run, then
+// run newest first. Each migration runs in a transaction, since SQLite's
+// DDL is transactional. `Fola::DB.migrate(*migrations)` runs those not yet
+// listed in the `schema_migrations` table (by `version`, the class name
+// unless `self.version =` sets one) and records them; `Fola::DB.rollback`
+// reverts the latest ones.
+
+fn isDbMigrationClass(env: *Environment, class_obj: *value.Class) bool {
+    const base = env.root().builtin_classes.get("Fola::DB::Migration") orelse return false;
+    return class_obj != base and classInherits(class_obj, base);
+}
+
+fn dbMigrationVersion(class_obj: *value.Class, allocator: std.mem.Allocator) EvalError![]const u8 {
+    if (class_obj.ivars.get("fola_db_version")) |v| return valueToS(v, allocator);
+    return class_obj.name;
+}
+
+fn evalDbMigrationClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const Method = enum { migrate, version, @"version=" };
+    const method = std.meta.stringToEnum(Method, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .migrate => {
+            try expectArity(args, 0, 1);
+            const migration = try allocateInstance(class_obj, env, allocator);
+            try dbMigrateOne(migration, try dbDirectionArg(args, env, allocator), env, allocator, writer);
+            return .{ .object = migration };
+        },
+        .version => {
+            try expectArity(args, 0, 0);
+            return .{ .string = try dbMigrationVersion(class_obj, allocator) };
+        },
+        .@"version=" => {
+            try expectArity(args, 1, 1);
+            class_obj.ivars.put(allocator, "fola_db_version", args[0]) catch return error.OutOfMemory;
+            return args[0];
+        },
+    }
+}
+
+/// `:up` (the default) or `:down`; true for up.
+fn dbDirectionArg(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!bool {
+    if (args.len == 0) return true;
+    const dir = try dbColumnName(args[0]);
+    if (std.mem.eql(u8, dir, "up")) return true;
+    if (std.mem.eql(u8, dir, "down")) return false;
+    return dbError(env, allocator, "ArgumentError", "unknown migration direction :{s}; use :up or :down", .{dir});
+}
+
+/// Run `migration` one way, in a transaction unless one is already open.
+fn dbMigrateOne(migration: *value.Object, up: bool, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const started = try dbBegin(env, allocator);
+    dbRunMigration(migration, up, env, allocator, writer) catch |err| {
+        if (started) dbRollbackQuietly(env, allocator);
+        return err;
+    };
+    if (started) try dbCommit(env, allocator);
+}
+
+fn dbBegin(env: *Environment, allocator: std.mem.Allocator) EvalError!bool {
+    const conn = try dbConnectionObject(env, allocator);
+    if ((try sqliteDatabase(conn, env, allocator)).inTransaction()) return false;
+    try sqliteExecBatch(conn, "BEGIN", env, allocator);
+    return true;
+}
+
+fn dbCommit(env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const conn = try dbConnectionObject(env, allocator);
+    if ((try sqliteDatabase(conn, env, allocator)).inTransaction()) try sqliteExecBatch(conn, "COMMIT", env, allocator);
+}
+
+fn dbRollbackQuietly(env: *Environment, allocator: std.mem.Allocator) void {
+    const conn = dbConnectionObject(env, allocator) catch return;
+    const db = sqliteDatabase(conn, env, allocator) catch return;
+    if (db.inTransaction()) db.execBatch("ROLLBACK") catch {};
+    // The schema may have changed before the failure, then been rolled back.
+    dbBumpSchema(env, allocator) catch {};
+}
+
+fn dbRunMigration(migration: *value.Object, up: bool, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const self_value: Value = .{ .object = migration };
+    const class_obj = migration.class;
+    if (findMethod(class_obj, if (up) "up" else "down")) |func| {
+        _ = try invokeFunctionValues(func, &.{}, null, self_value, env, allocator, writer);
+        return;
+    }
+    const change = findMethod(class_obj, "change") orelse
+        return dbError(env, allocator, "Fola::DB::Error", "{s} defines neither change nor {s}", .{ class_obj.name, if (up) "up" else "down" });
+    if (up) {
+        _ = try invokeFunctionValues(change, &.{}, null, self_value, env, allocator, writer);
+        return;
+    }
+    const recorded = array.create(allocator) catch return error.OutOfMemory;
+    try specialIvar(migration, allocator, "fola_db_reverting", .{ .array = recorded });
+    defer _ = migration.ivars.remove("fola_db_reverting");
+    _ = try invokeFunctionValues(change, &.{}, null, self_value, env, allocator, writer);
+    _ = migration.ivars.remove("fola_db_reverting");
+    var i = recorded.items.len;
+    while (i > 0) {
+        i -= 1;
+        const cmd = recorded.items[i].array.items;
+        const block: ?*value.Closure = if (cmd[2] == .closure) cmd[2].closure else null;
+        _ = try dbSchemaStatement(migration, std.meta.stringToEnum(DbMigrationMethod, cmd[0].string).?, cmd[1].array.items, block, env, allocator, writer);
+    }
+}
+
+fn dbEnsureSchemaMigrations(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    _ = try dbExec("CREATE TABLE IF NOT EXISTS \"schema_migrations\" (\"version\" VARCHAR PRIMARY KEY NOT NULL)", &.{}, env, allocator, writer);
+}
+
+fn dbMigrationApplied(version: []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!bool {
+    const rows = try dbQuery("SELECT 1 FROM \"schema_migrations\" WHERE \"version\" = ?", &.{.{ .string = version }}, env, allocator, writer);
+    return rows.items.len > 0;
+}
+
+/// The migration classes in `args` (flattening Arrays), in order.
+fn dbMigrationClasses(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError![]const *value.Class {
+    var out: std.ArrayList(*value.Class) = .empty;
+    for (args) |arg| {
+        const items: []const Value = if (arg == .array) arg.array.items else &.{arg};
+        for (items) |item| {
+            if (item != .class or !isDbMigrationClass(env, item.class))
+                return dbError(env, allocator, "TypeError", "expected a Fola::DB::Migration subclass, got {s}", .{if (item == .class) item.class.name else item.typeName()});
+            out.append(allocator, item.class) catch return error.OutOfMemory;
+        }
+    }
+    return out.items;
+}
+
+/// Run `class_obj` one way and record it in (or remove it from)
+/// `schema_migrations`, all in one transaction.
+fn dbApplyMigration(class_obj: *value.Class, version: []const u8, up: bool, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const started = try dbBegin(env, allocator);
+    dbRunAndRecord(class_obj, version, up, env, allocator, writer) catch |err| {
+        if (started) dbRollbackQuietly(env, allocator);
+        return err;
+    };
+    if (started) try dbCommit(env, allocator);
+}
+
+fn dbRunAndRecord(class_obj: *value.Class, version: []const u8, up: bool, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    try dbRunMigration(try allocateInstance(class_obj, env, allocator), up, env, allocator, writer);
+    const sql = if (up) "INSERT INTO \"schema_migrations\" (\"version\") VALUES (?)" else "DELETE FROM \"schema_migrations\" WHERE \"version\" = ?";
+    _ = try dbExec(sql, &.{.{ .string = version }}, env, allocator, writer);
+}
+
+/// `Fola::DB.migrate(*migrations)`: run each one not yet applied; the
+/// versions it ran.
+fn dbMigrateAll(args: []const Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!*value.Array {
+    const classes = try dbMigrationClasses(args, env, allocator);
+    try dbEnsureSchemaMigrations(env, allocator, writer);
+    const ran = array.create(allocator) catch return error.OutOfMemory;
+    for (classes) |class_obj| {
+        const version = try dbMigrationVersion(class_obj, allocator);
+        if (try dbMigrationApplied(version, env, allocator, writer)) continue;
+        try dbApplyMigration(class_obj, version, true, env, allocator, writer);
+        ran.append(allocator, .{ .string = version }) catch return error.OutOfMemory;
+    }
+    return ran;
+}
+
+/// `Fola::DB.rollback(*migrations, steps: 1)`: revert the latest `steps`
+/// applied migrations among them (the later in the list, the newer); the
+/// versions it reverted.
+fn dbRollback(all_args: []const Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!*value.Array {
+    var args = all_args;
+    var steps: i64 = 1;
+    if (args.len > 0 and args[args.len - 1] == .hash) {
+        if (try jsonOption(args[args.len - 1].hash, allocator, "steps")) |v| steps = try expectInteger(v);
+        args = args[0 .. args.len - 1];
+    }
+    const classes = try dbMigrationClasses(args, env, allocator);
+    try dbEnsureSchemaMigrations(env, allocator, writer);
+    const reverted = array.create(allocator) catch return error.OutOfMemory;
+    var i = classes.len;
+    while (i > 0 and reverted.items.len < steps) {
+        i -= 1;
+        const version = try dbMigrationVersion(classes[i], allocator);
+        if (!try dbMigrationApplied(version, env, allocator, writer)) continue;
+        try dbApplyMigration(classes[i], version, false, env, allocator, writer);
+        reverted.append(allocator, .{ .string = version }) catch return error.OutOfMemory;
+    }
+    return reverted;
+}
+
+const DbMigrationMethod = enum {
+    migrate,
+    create_table,
+    drop_table,
+    add_column,
+    remove_column,
+    rename_column,
+    rename_table,
+    add_index,
+    remove_index,
+    add_reference,
+    execute,
+    @"reverting?",
+    @"table_exists?",
+    @"column_exists?",
+    @"index_exists?",
+};
+
+fn evalDbMigrationMethod(migration: *value.Object, method: DbMigrationMethod, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    switch (method) {
+        .migrate => {
+            try expectArity(args, 0, 1);
+            try dbMigrateOne(migration, try dbDirectionArg(args, env, allocator), env, allocator, writer);
+            return .{ .object = migration };
+        },
+        .@"reverting?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = migration.ivars.get("fola_db_reverting") != null };
+        },
+        .@"table_exists?", .@"column_exists?", .@"index_exists?" => return dbSchemaStatement(migration, method, args, block, env, allocator, writer),
+        else => {},
+    }
+    const recorded = (migration.ivars.get("fola_db_reverting") orelse return dbSchemaStatement(migration, method, args, block, env, allocator, writer)).array;
+    // Reverting `change`: note the statement that undoes this one.
+    const inverse = try dbInverseStatement(method, args, block, env, allocator);
+    const cmd = array.copy(allocator, &.{
+        .{ .string = @tagName(inverse.method) },
+        .{ .array = array.copy(allocator, inverse.args) catch return error.OutOfMemory },
+        if (inverse.block) |b| Value{ .closure = try webKeepBlock(b, allocator) } else Value{ .nil = {} },
+    }) catch return error.OutOfMemory;
+    recorded.append(allocator, .{ .array = cmd }) catch return error.OutOfMemory;
+    return .{ .nil = {} };
+}
+
+const DbInverse = struct { method: DbMigrationMethod, args: []const Value, block: ?*value.Closure = null };
+
+fn dbIrreversible(env: *Environment, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) EvalError {
+    return dbError(env, allocator, "Fola::DB::IrreversibleMigration", fmt, args);
+}
+
+/// The statement that undoes `method(args)`, for running `change` down.
+fn dbInverseStatement(method: DbMigrationMethod, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator) EvalError!DbInverse {
+    switch (method) {
+        .create_table => {
+            try expectArity(args, 1, 2);
+            return .{ .method = .drop_table, .args = args[0..1] };
+        },
+        .drop_table => {
+            // Reversible only with the table's definition.
+            if (block == null) return dbIrreversible(env, allocator, "drop_table is only reversible when given a block that defines the table", .{});
+            return .{ .method = .create_table, .args = args, .block = block };
+        },
+        .add_column => {
+            try expectArity(args, 3, 4);
+            return .{ .method = .remove_column, .args = args };
+        },
+        .remove_column => {
+            if (args.len < 3) return dbIrreversible(env, allocator, "remove_column is only reversible when given a type", .{});
+            return .{ .method = .add_column, .args = args };
+        },
+        .rename_column => {
+            try expectArity(args, 3, 3);
+            const swapped = allocator.dupe(Value, &.{ args[0], args[2], args[1] }) catch return error.OutOfMemory;
+            return .{ .method = .rename_column, .args = swapped };
+        },
+        .rename_table => {
+            try expectArity(args, 2, 2);
+            const swapped = allocator.dupe(Value, &.{ args[1], args[0] }) catch return error.OutOfMemory;
+            return .{ .method = .rename_table, .args = swapped };
+        },
+        .add_index => {
+            try expectArity(args, 2, 3);
+            return .{ .method = .remove_index, .args = args };
+        },
+        .remove_index => {
+            try expectArity(args, 2, 3);
+            if (args[1] == .hash) {
+                const column = (try jsonOption(args[1].hash, allocator, "column")) orelse
+                    return dbIrreversible(env, allocator, "remove_index is only reversible when given the column", .{});
+                const swapped = allocator.dupe(Value, &.{ args[0], column, args[1] }) catch return error.OutOfMemory;
+                return .{ .method = .add_index, .args = swapped };
+            }
+            return .{ .method = .add_index, .args = args };
+        },
+        .add_reference => {
+            try expectArity(args, 2, 3);
+            const column = std.mem.concat(allocator, u8, &.{ try dbColumnName(args[1]), "_id" }) catch return error.OutOfMemory;
+            const remove = allocator.dupe(Value, &.{ args[0], .{ .string = column } }) catch return error.OutOfMemory;
+            return .{ .method = .remove_column, .args = remove };
+        },
+        .execute => return dbIrreversible(env, allocator, "execute is irreversible; define up and down instead of change", .{}),
+        .migrate, .@"reverting?", .@"table_exists?", .@"column_exists?", .@"index_exists?" => unreachable,
+    }
+}
+
+/// The column names of an index argument: a name or an Array of them.
+fn dbIndexColumns(arg: Value, allocator: std.mem.Allocator) EvalError![]const []const u8 {
+    const items: []const Value = if (arg == .array) arg.array.items else &.{arg};
+    const out = allocator.alloc([]const u8, items.len) catch return error.OutOfMemory;
+    for (items, out) |item, *name| name.* = try dbColumnName(item);
+    return out;
+}
+
+fn dbOptionsArg(args: []const Value, index: usize) EvalError!?*value.Hash {
+    return if (args.len > index) try jsonOptions(args[index]) else null;
+}
+
+fn dbFlag(opts: ?*value.Hash, key: []const u8, allocator: std.mem.Allocator) EvalError!bool {
+    const t = opts orelse return false;
+    return ((try jsonOption(t, allocator, key)) orelse Value{ .nil = {} }).isTruthy();
+}
+
+/// Run one schema statement against the database.
+fn dbSchemaStatement(migration: *value.Object, method: DbMigrationMethod, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    _ = migration;
+    var sql: []const u8 = undefined;
+    switch (method) {
+        .create_table => return dbCreateTable(args, block, env, allocator, writer),
+        .drop_table => {
+            try expectArity(args, 1, 2);
+            const opts = try dbOptionsArg(args, 1);
+            sql = orm.dropTable(allocator, try dbColumnName(args[0]), try dbFlag(opts, "if_exists", allocator)) catch return error.OutOfMemory;
+        },
+        .add_column => {
+            try expectArity(args, 3, 4);
+            const def = try dbColumnDef(try dbColumnName(args[1]), try dbColumnName(args[2]), try dbOptionsArg(args, 3), null, env, allocator);
+            sql = orm.addColumn(allocator, try dbColumnName(args[0]), def) catch return error.OutOfMemory;
+        },
+        .remove_column => {
+            try expectArity(args, 2, 4);
+            const table = try dbColumnName(args[0]);
+            const column = try dbColumnName(args[1]);
+            // SQLite won't drop an indexed column, so drop its indexes first.
+            try dbDropIndexesOn(table, column, env, allocator, writer);
+            sql = orm.removeColumn(allocator, table, column) catch return error.OutOfMemory;
+        },
+        .rename_column => {
+            try expectArity(args, 3, 3);
+            sql = orm.renameColumn(allocator, try dbColumnName(args[0]), try dbColumnName(args[1]), try dbColumnName(args[2])) catch return error.OutOfMemory;
+        },
+        .rename_table => {
+            try expectArity(args, 2, 2);
+            sql = orm.renameTable(allocator, try dbColumnName(args[0]), try dbColumnName(args[1])) catch return error.OutOfMemory;
+        },
+        .add_index => {
+            try expectArity(args, 2, 3);
+            const table = try dbColumnName(args[0]);
+            sql = try dbCreateIndexSql(table, try dbIndexColumns(args[1], allocator), try dbOptionsArg(args, 2), allocator);
+        },
+        .remove_index => {
+            // `remove_index(:t, :col)`, `(:t, [:a, :b])`, `(:t, column: ...)`, or `(:t, name: "...")`.
+            try expectArity(args, 2, 3);
+            const table = try dbColumnName(args[0]);
+            const opts = if (args[1] == .hash) args[1].hash else try dbOptionsArg(args, 2);
+            const name = if (opts) |t| if (try jsonOption(t, allocator, "name")) |n| try valueToS(n, allocator) else null else null;
+            const index_name = name orelse blk: {
+                const columns_arg = if (args[1] == .hash) (try jsonOption(args[1].hash, allocator, "column")) orelse
+                    return dbError(env, allocator, "ArgumentError", "remove_index needs the column or name: of the index", .{}) else args[1];
+                break :blk orm.indexName(allocator, table, try dbIndexColumns(columns_arg, allocator)) catch return error.OutOfMemory;
+            };
+            sql = orm.dropIndex(allocator, index_name, try dbFlag(opts, "if_exists", allocator)) catch return error.OutOfMemory;
+        },
+        .add_reference => {
+            try expectArity(args, 2, 3);
+            const table = try dbColumnName(args[0]);
+            const ref = try dbReference(try dbColumnName(args[1]), try dbOptionsArg(args, 2), env, allocator);
+            _ = try dbExec(orm.addColumn(allocator, table, ref.column) catch return error.OutOfMemory, &.{}, env, allocator, writer);
+            if (ref.index) sql = try dbCreateIndexSql(table, &.{ref.column.name}, null, allocator) else {
+                try dbBumpSchema(env, allocator);
+                return .{ .nil = {} };
+            }
+        },
+        .execute => {
+            try expectArity(args, 1, null);
+            const rows = try dbQuery(try stringArg(args[0]), args[1..], env, allocator, writer);
+            try dbBumpSchema(env, allocator);
+            return .{ .array = rows };
+        },
+        .@"table_exists?" => {
+            try expectArity(args, 1, 1);
+            const rows = try dbQuery("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", &.{.{ .string = try dbColumnName(args[0]) }}, env, allocator, writer);
+            return .{ .boolean = rows.items.len > 0 };
+        },
+        .@"column_exists?" => {
+            try expectArity(args, 2, 2);
+            const column = try dbColumnName(args[1]);
+            for ((try dbTableInfo(try dbColumnName(args[0]), env, allocator, writer)).items) |row| {
+                const name = (try webGet(row.hash, allocator, "name")).?;
+                if (std.mem.eql(u8, name.string, column)) return .{ .boolean = true };
+            }
+            return .{ .boolean = false };
+        },
+        .@"index_exists?" => {
+            try expectArity(args, 2, 3);
+            const table = try dbColumnName(args[0]);
+            const opts = try dbOptionsArg(args, 2);
+            const name = if (opts) |t| if (try jsonOption(t, allocator, "name")) |n| try valueToS(n, allocator) else null else null;
+            const index_name = name orelse (orm.indexName(allocator, table, try dbIndexColumns(args[1], allocator)) catch return error.OutOfMemory);
+            const rows = try dbQuery("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ? AND tbl_name = ?", &.{ .{ .string = index_name }, .{ .string = table } }, env, allocator, writer);
+            return .{ .boolean = rows.items.len > 0 };
+        },
+        .migrate, .@"reverting?" => unreachable,
+    }
+    _ = try dbExec(sql, &.{}, env, allocator, writer);
+    try dbBumpSchema(env, allocator);
+    return .{ .nil = {} };
+}
+
+fn dbTableInfo(table: []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!*value.Array {
+    const sql = std.fmt.allocPrint(allocator, "PRAGMA table_info({s})", .{orm.quoteIdent(allocator, table) catch return error.OutOfMemory}) catch return error.OutOfMemory;
+    return dbQuery(sql, &.{}, env, allocator, writer);
+}
+
+/// Drop the indexes (made by `CREATE INDEX`) that cover `column`.
+fn dbDropIndexesOn(table: []const u8, column: []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const list_sql = std.fmt.allocPrint(allocator, "PRAGMA index_list({s})", .{orm.quoteIdent(allocator, table) catch return error.OutOfMemory}) catch return error.OutOfMemory;
+    for ((try dbQuery(list_sql, &.{}, env, allocator, writer)).items) |row| {
+        const origin = (try webGet(row.hash, allocator, "origin")) orelse continue;
+        if (origin != .string or !std.mem.eql(u8, origin.string, "c")) continue;
+        const name = (try webGet(row.hash, allocator, "name")).?.string;
+        const info_sql = std.fmt.allocPrint(allocator, "PRAGMA index_info({s})", .{orm.quoteIdent(allocator, name) catch return error.OutOfMemory}) catch return error.OutOfMemory;
+        for ((try dbQuery(info_sql, &.{}, env, allocator, writer)).items) |col| {
+            const col_name = (try webGet(col.hash, allocator, "name")) orelse continue;
+            if (col_name == .string and std.mem.eql(u8, col_name.string, column)) {
+                _ = try dbExec(orm.dropIndex(allocator, name, false) catch return error.OutOfMemory, &.{}, env, allocator, writer);
+                break;
+            }
+        }
+    }
+}
+
+fn dbCreateIndexSql(table: []const u8, columns: []const []const u8, opts: ?*value.Hash, allocator: std.mem.Allocator) EvalError![]const u8 {
+    const name = if (opts) |t| if (try jsonOption(t, allocator, "name")) |n| try valueToS(n, allocator) else null else null;
+    const index_name = name orelse (orm.indexName(allocator, table, columns) catch return error.OutOfMemory);
+    return orm.createIndex(allocator, index_name, table, columns, try dbFlag(opts, "unique", allocator), try dbFlag(opts, "if_not_exists", allocator)) catch error.OutOfMemory;
+}
+
+/// A column default as an SQL literal.
+fn dbLiteral(val: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!orm.Literal {
+    return switch (val) {
+        .nil => .null,
+        .integer => |i| .{ .integer = i },
+        .float => |f| .{ .float = f },
+        .boolean => |b| .{ .boolean = b },
+        .string, .symbol => |s| .{ .text = s },
+        else => dbError(env, allocator, "TypeError", "can't use a {s} as a column default", .{val.typeName()}),
+    };
+}
+
+/// A column of type `type_name` (`"string"`, ..., or `"primary_key"`)
+/// with `null:`, `default:`, `limit:`, `precision:`, `scale:`, and
+/// `primary_key:` options.
+fn dbColumnDef(name: []const u8, type_name: []const u8, opts: ?*value.Hash, references: ?[]const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!orm.ColumnDef {
+    if (std.mem.eql(u8, type_name, "primary_key"))
+        return .{ .name = name, .sql_type = "INTEGER", .primary_key = true, .autoincrement = true, .nullable = false };
+    const int = struct {
+        fn get(t: ?*value.Hash, key: []const u8, a: std.mem.Allocator) EvalError!?i64 {
+            const table = t orelse return null;
+            const v = (try jsonOption(table, a, key)) orelse return null;
+            return if (v == .nil) null else try expectInteger(v);
+        }
+    }.get;
+    const sql_type = (orm.columnType(allocator, type_name, try int(opts, "limit", allocator), try int(opts, "precision", allocator), try int(opts, "scale", allocator)) catch return error.OutOfMemory) orelse
+        return dbError(env, allocator, "ArgumentError", "unknown column type :{s}", .{type_name});
+    var def: orm.ColumnDef = .{ .name = name, .sql_type = sql_type };
+    if (opts) |t| {
+        if (try jsonOption(t, allocator, "null")) |v| def.nullable = v.isTruthy();
+        if (try jsonOption(t, allocator, "default")) |v| def.default = try dbLiteral(v, env, allocator);
+        def.primary_key = try dbFlag(opts, "primary_key", allocator);
+        if (def.primary_key) def.nullable = false;
+    }
+    if (references) |table| def.references = .{ .table = table, .column = "id" };
+    return def;
+}
+
+/// `references :user, foreign_key: true, index: true, null: false,
+/// type: :integer`: the `user_id` column, and whether to index it.
+fn dbReference(name: []const u8, opts: ?*value.Hash, env: *Environment, allocator: std.mem.Allocator) EvalError!struct { column: orm.ColumnDef, index: bool } {
+    if (try dbFlag(opts, "polymorphic", allocator)) return dbError(env, allocator, "NotImplementedError", "polymorphic references aren't supported", .{});
+    const column = std.mem.concat(allocator, u8, &.{ name, "_id" }) catch return error.OutOfMemory;
+    const type_name = if (opts) |t| if (try jsonOption(t, allocator, "type")) |v| try dbColumnName(v) else "integer" else "integer";
+    var references: ?[]const u8 = null;
+    if (opts) |t| if (try jsonOption(t, allocator, "foreign_key")) |fk| {
+        if (fk == .hash) {
+            const to = (try jsonOption(fk.hash, allocator, "to_table")) orelse return dbError(env, allocator, "ArgumentError", "foreign_key: needs to_table:", .{});
+            references = try dbColumnName(to);
+        } else if (fk.isTruthy()) references = orm.pluralize(allocator, name) catch return error.OutOfMemory;
+    };
+    // Only `null:` and `default:` carry over to the column itself.
+    const column_opts = hash.create(allocator) catch return error.OutOfMemory;
+    if (opts) |t| inline for (.{ "null", "default" }) |key| {
+        if (try jsonOption(t, allocator, key)) |v| _ = hash.set(column_opts, allocator, .{ .symbol = key }, v) catch |err| return mapHashError(err);
+    };
+    const index = if (opts) |t| ((try jsonOption(t, allocator, "index")) orelse Value{ .boolean = true }).isTruthy() else true;
+    return .{ .column = try dbColumnDef(column, type_name, column_opts, references, env, allocator), .index = index };
+}
+
+/// `create_table :name, id: true, primary_key: :id, force: false,
+/// if_not_exists: false do |t| ... end`.
+fn dbCreateTable(args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    try expectArity(args, 1, 2);
+    const table = try dbColumnName(args[0]);
+    const opts = try dbOptionsArg(args, 1);
+    const definition = try specialObject(env.root(), allocator, "Fola::DB::TableDefinition");
+    try specialIvar(definition, allocator, "table", .{ .string = table });
+    inline for (.{ "columns", "indexes" }) |key| try specialIvar(definition, allocator, key, .{ .array = array.create(allocator) catch return error.OutOfMemory });
+    const columns = definition.ivars.get("columns").?.array;
+    const with_id = if (opts) |t| ((try jsonOption(t, allocator, "id")) orelse Value{ .boolean = true }).isTruthy() else true;
+    if (with_id) {
+        const pk = if (opts) |t| if (try jsonOption(t, allocator, "primary_key")) |v| try dbColumnName(v) else "id" else "id";
+        columns.append(allocator, .{ .array = array.copy(allocator, &.{ .{ .string = pk }, .{ .string = "primary_key" }, .{ .nil = {} }, .{ .nil = {} } }) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+    }
+    if (block) |b| _ = try invokeClosureValues(b, &.{.{ .object = definition }}, allocator, writer);
+
+    const defs = allocator.alloc(orm.ColumnDef, columns.items.len) catch return error.OutOfMemory;
+    for (columns.items, defs) |c, *def| {
+        const t = c.array.items;
+        def.* = try dbColumnDef(t[0].string, t[1].string, try jsonOptions(t[2]), if (t[3] == .string) t[3].string else null, env, allocator);
+    }
+    if (try dbFlag(opts, "force", allocator)) _ = try dbExec(orm.dropTable(allocator, table, true) catch return error.OutOfMemory, &.{}, env, allocator, writer);
+    _ = try dbExec(orm.createTable(allocator, table, defs, try dbFlag(opts, "if_not_exists", allocator)) catch return error.OutOfMemory, &.{}, env, allocator, writer);
+    for (definition.ivars.get("indexes").?.array.items) |index| {
+        const t = index.array.items;
+        _ = try dbExec(try dbCreateIndexSql(table, try dbIndexColumns(t[0], allocator), try jsonOptions(t[1]), allocator), &.{}, env, allocator, writer);
+    }
+    try dbBumpSchema(env, allocator);
+    return .{ .nil = {} };
+}
+
+const db_column_types = [_][]const u8{ "string", "text", "integer", "bigint", "float", "decimal", "numeric", "boolean", "date", "datetime", "timestamp", "time", "binary", "blob", "json" };
+
+/// The `t` in `create_table ... do |t|`: `t.string :name, null: false`,
+/// `t.column :name, :string`, `t.references :user`, `t.timestamps`, and
+/// `t.index :name`. Columns are `[name, type, options, references]`.
+fn evalDbTableDefinitionCall(definition: *value.Object, method: []const u8, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
+    const columns = definition.ivars.get("columns").?.array;
+    const indexes = definition.ivars.get("indexes").?.array;
+    const Add = struct {
+        fn column(list: *value.Array, a: std.mem.Allocator, name: []const u8, type_name: []const u8, opts: Value, references: Value) EvalError!void {
+            const entry = array.copy(a, &.{ .{ .string = name }, .{ .string = type_name }, opts, references }) catch return error.OutOfMemory;
+            list.append(a, .{ .array = entry }) catch return error.OutOfMemory;
+        }
+    };
+    // Trailing options, and the names before them.
+    const has_opts = args.len > 0 and args[args.len - 1] == .hash;
+    const opts: Value = if (has_opts) args[args.len - 1] else .{ .nil = {} };
+    const names = if (has_opts) args[0 .. args.len - 1] else args;
+    for (db_column_types) |type_name| {
+        if (!std.mem.eql(u8, method, type_name)) continue;
+        if (names.len == 0) return error.ArgumentError;
+        for (names) |n| try Add.column(columns, allocator, try dbColumnName(n), type_name, opts, .{ .nil = {} });
+        return .{ .nil = {} };
+    }
+    if (std.mem.eql(u8, method, "column")) {
+        if (names.len != 2) return error.ArgumentError;
+        try Add.column(columns, allocator, try dbColumnName(names[0]), try dbColumnName(names[1]), opts, .{ .nil = {} });
+        return .{ .nil = {} };
+    }
+    if (std.mem.eql(u8, method, "references") or std.mem.eql(u8, method, "belongs_to")) {
+        if (names.len == 0) return error.ArgumentError;
+        for (names) |n| {
+            const ref = try dbReference(try dbColumnName(n), try jsonOptions(opts), env, allocator);
+            const c = ref.column;
+            const column_opts = hash.create(allocator) catch return error.OutOfMemory;
+            _ = hash.set(column_opts, allocator, .{ .symbol = "null" }, .{ .boolean = c.nullable }) catch |err| return mapHashError(err);
+            if (c.default) |d| _ = hash.set(column_opts, allocator, .{ .symbol = "default" }, switch (d) {
+                .null => .{ .nil = {} },
+                .integer => |i| .{ .integer = i },
+                .float => |f| .{ .float = f },
+                .boolean => |b| .{ .boolean = b },
+                .text => |s| .{ .string = s },
+            }) catch |err| return mapHashError(err);
+            const type_name = if (try jsonOptions(opts)) |t| if (try jsonOption(t, allocator, "type")) |v| try dbColumnName(v) else "integer" else "integer";
+            try Add.column(columns, allocator, c.name, type_name, .{ .hash = column_opts }, if (c.references) |r| .{ .string = r.table } else .{ .nil = {} });
+            if (ref.index) {
+                const cols = array.copy(allocator, &.{.{ .string = c.name }}) catch return error.OutOfMemory;
+                indexes.append(allocator, .{ .array = array.copy(allocator, &.{ .{ .array = cols }, .{ .nil = {} } }) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+            }
+        }
+        return .{ .nil = {} };
+    }
+    if (std.mem.eql(u8, method, "timestamps")) {
+        if (names.len != 0) return error.ArgumentError;
+        // NOT NULL unless `null: true`; saving a model fills them in.
+        const column_opts = hash.create(allocator) catch return error.OutOfMemory;
+        const nullable = if (try jsonOptions(opts)) |t| ((try jsonOption(t, allocator, "null")) orelse Value{ .boolean = false }).isTruthy() else false;
+        _ = hash.set(column_opts, allocator, .{ .symbol = "null" }, .{ .boolean = nullable }) catch |err| return mapHashError(err);
+        for ([_][]const u8{ "created_at", "updated_at" }) |name| try Add.column(columns, allocator, name, "datetime", .{ .hash = column_opts }, .{ .nil = {} });
+        return .{ .nil = {} };
+    }
+    if (std.mem.eql(u8, method, "index")) {
+        if (names.len != 1) return error.ArgumentError;
+        const cols = array.create(allocator) catch return error.OutOfMemory;
+        for (try dbIndexColumns(names[0], allocator)) |c| cols.append(allocator, .{ .string = c }) catch return error.OutOfMemory;
+        indexes.append(allocator, .{ .array = array.copy(allocator, &.{ .{ .array = cols }, opts }) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+        return .{ .nil = {} };
+    }
+    return null;
 }

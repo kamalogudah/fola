@@ -8,6 +8,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Fola::DB` associations, validations, scopes, migrations, and connection
+  pooling. `has_many`, `belongs_to`, `has_one`, and
+  `has_and_belongs_to_many` read related records. Each takes
+  `class_name:`, `foreign_key:`, and `join_table:`. `has_many` and
+  `has_one` take `dependent:` (`:destroy`, `:delete_all`, `:nullify`). A
+  `has_many` relation adds `<<`, `delete`, `clear`, and `create`.
+  `belongs_to` adds a writer and is required unless `optional: true`.
+  `validates` checks `presence`, `absence`, `format`, `numericality`,
+  `length`, `inclusion`, `exclusion`, and `uniqueness`, with `message:`,
+  `allow_nil:`, and `allow_blank:`. `validate` takes a method name or a
+  block. `save`, `update`, and `create` don't write an invalid record, and
+  `save!`, `update!`, and `create!` raise `Fola::DB::RecordInvalid`.
+  `record.errors` has `full_messages`, `[]`, `add`, and the rest.
+  `scope :name do ... end` names a query that chains on models,
+  relations, and associations. `Fola::DB::Migration` subclasses define
+  `change` (reversed automatically) or `up` and `down` with
+  `create_table` (`t.string`, `t.references`, `t.timestamps`, ...),
+  `add_column`, `add_index`, `remove_column`, `rename_column`, and more.
+  `Fola::DB.migrate` and `Fola::DB.rollback` apply them in transactions
+  and record them in `schema_migrations`. Saving fills in `created_at` and
+  `updated_at`. `Fola::DB.connect(path, pool: 5, checkout_timeout: 5)`
+  now makes a `Fola::DB::ConnectionPool` that leases each thread its own
+  connection, with `with_connection`, `release_connection`, `checkout`,
+  `checkin`, and `stat`. It raises `Fola::DB::ConnectionTimeoutError`
+  when every connection stays busy.
 - `Fola::DB` models and query builder (`require 'fola/db'`), an
   ActiveRecord-style ORM over SQLite. `Fola::DB.connect(path)` opens the
   shared connection. A model subclasses `Fola::DB::Model` and maps to its
@@ -517,6 +542,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated translator.zig to use renamed node types
 - `fola run` writes stdout in streaming mode, so output redirected to a
   file interleaves correctly with what spawned or forked children write
+
+### Fixed
+- A Regexp literal (or `MatchData`) made inside a class or method body is a
+  `Regexp` everywhere. Before, it belonged to a copy of the class private to
+  that scope, so `=~`, `match`, and `format:` validations rejected it
+  elsewhere with a type mismatch.
 
 ## [0.0.1] - 2024-09-27
 
