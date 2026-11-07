@@ -21771,6 +21771,49 @@ fn jobsQueueKey(allocator: std.mem.Allocator, name: []const u8) EvalError![]cons
     return std.fmt.allocPrint(allocator, "fola:jobs:queue:{s}", .{name}) catch error.OutOfMemory;
 }
 
+fn jobsKey(allocator: std.mem.Allocator, kind: []const u8, queue: []const u8) EvalError![]const u8 {
+    _ = try jobsQueueKey(allocator, queue);
+    return std.fmt.allocPrint(allocator, "fola:jobs:{s}:{s}", .{ kind, queue }) catch error.OutOfMemory;
+}
+
+fn jobsNow(env: *Environment) i64 {
+    return @intCast(@divFloor(std.Io.Clock.real.now(fileIo(env)).nanoseconds, std.time.ns_per_ms));
+}
+
+fn jobsNumber(allocator: std.mem.Allocator, number: i64) EvalError![]const u8 {
+    return std.fmt.allocPrint(allocator, "{d}", .{number}) catch error.OutOfMemory;
+}
+
+fn jobsSet(payload: Value, allocator: std.mem.Allocator, key: []const u8, item: Value) EvalError!void {
+    _ = hash.set(payload.hash, allocator, .{ .string = key }, item) catch return error.OutOfMemory;
+}
+
+fn jobsGet(payload: Value, allocator: std.mem.Allocator, key: []const u8) EvalError!?Value {
+    return hash.get(payload.hash, allocator, .{ .string = key }) catch return error.OutOfMemory;
+}
+
+fn jobsDump(payload: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]const u8 {
+    return generateJson(payload, .{}, env, allocator, writer);
+}
+
+fn jobsStats(connection: *value.Object, queue: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const result = hash.create(allocator) catch return error.OutOfMemory;
+    const names = [_][]const u8{ "queued", "scheduled", "dead", "processed", "failed" };
+    for (names) |name| {
+        const response = if (std.mem.eql(u8, name, "queued"))
+            try redisCommand(connection, &.{ "LLEN", try jobsQueueKey(allocator, queue) }, env, allocator)
+        else if (std.mem.eql(u8, name, "dead"))
+            try redisCommand(connection, &.{ "LLEN", try jobsKey(allocator, "dead", queue) }, env, allocator)
+        else if (std.mem.eql(u8, name, "scheduled"))
+            try redisCommand(connection, &.{ "ZCARD", try jobsKey(allocator, "scheduled", queue) }, env, allocator)
+        else
+            try redisCommand(connection, &.{ "GET", try jobsKey(allocator, name, queue) }, env, allocator);
+        const count: i64 = if (response == .nil) 0 else if (response == .integer) response.integer else std.fmt.parseInt(i64, response.string, 10) catch 0;
+        _ = hash.set(result, allocator, .{ .string = name }, .{ .integer = count }) catch return error.OutOfMemory;
+    }
+    return .{ .hash = result };
+}
+
 fn jobsJsonValue(v: Value) bool {
     return switch (v) {
         .nil, .boolean, .integer, .float, .string => true,
@@ -21853,6 +21896,34 @@ fn evalJobsClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environmen
             class_obj.ivars.put(allocator, "redis", args[0]) catch return error.OutOfMemory;
             return args[0];
         }
+        if (std.mem.eql(u8, n.method, "stats") or std.mem.eql(u8, n.method, "dashboard")) {
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            try expectArity(args, 0, 1);
+            const queue = if (args.len == 0) "default" else switch (args[0]) {
+                .string, .symbol => |s| s,
+                else => return error.TypeMismatch,
+            };
+            const stats = try jobsStats(try jobsRedis(env, allocator), queue, env, allocator);
+            if (std.mem.eql(u8, n.method, "stats")) return stats;
+            const escaped_queue = web.escapeHtml(allocator, queue) catch return error.OutOfMemory;
+            const dead = try redisCommand(try jobsRedis(env, allocator), &.{ "LRANGE", try jobsKey(allocator, "dead", queue), "-20", "-1" }, env, allocator);
+            var entries: std.Io.Writer.Allocating = .init(allocator);
+            if (dead == .array) for (dead.array.items) |item| {
+                if (item != .string) continue;
+                const safe = web.escapeHtml(allocator, item.string) catch return error.OutOfMemory;
+                entries.writer.print("<li><code>{s}</code></li>", .{safe}) catch return error.OutOfMemory;
+            };
+            const html = std.fmt.allocPrint(allocator, "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"10\"><title>Fola Jobs</title>" ++
+                "<style>body{{font:16px system-ui;max-width:900px;margin:3rem auto;padding:0 1rem;color:#172033}}h1{{margin-bottom:0}}" ++
+                "dl{{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:1rem}}dl div{{background:#eef3f8;padding:1rem;border-radius:8px}}" ++
+                "dt{{font-size:.8rem;text-transform:uppercase}}dd{{font-size:2rem;margin:0}}code{{overflow-wrap:anywhere}}li{{margin:.8rem 0}}</style>" ++
+                "<h1>Fola Jobs</h1><p>Queue: {s} · refreshes every 10 seconds</p><dl>" ++
+                "<div><dt>Queued</dt><dd>{d}</dd></div><div><dt>Scheduled</dt><dd>{d}</dd></div>" ++
+                "<div><dt>Processed</dt><dd>{d}</dd></div><div><dt>Failed attempts</dt><dd>{d}</dd></div>" ++
+                "<div><dt>Dead</dt><dd>{d}</dd></div></dl><h2>Recent dead jobs</h2><ol>{s}</ol></html>", .{ escaped_queue, (try jobsField(stats, allocator, "queued")).integer, (try jobsField(stats, allocator, "scheduled")).integer, (try jobsField(stats, allocator, "processed")).integer, (try jobsField(stats, allocator, "failed")).integer, (try jobsField(stats, allocator, "dead")).integer, entries.written() }) catch return error.OutOfMemory;
+            return .{ .string = html };
+        }
         return null;
     }
     if (isBuiltinClass(env, class_obj, "Fola::Jobs::Serializer")) {
@@ -21915,13 +21986,53 @@ fn evalJobsClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environmen
         if (n.args.len != 0) return error.ArgumentError;
         return .{ .string = jobsQueue(class_obj, env) };
     }
-    if (std.mem.eql(u8, n.method, "perform_async") or std.mem.eql(u8, n.method, "perform_later")) {
+    if (std.mem.eql(u8, n.method, "retry_limit")) {
         const args = try evalArguments(n.args, env, allocator, writer);
         defer allocator.free(args);
+        try expectArity(args, 0, 1);
+        if (args.len == 1) {
+            if (args[0] != .integer or args[0].integer < 0 or args[0].integer > 100) return error.ArgumentError;
+            class_obj.ivars.put(allocator, "retry_limit", args[0]) catch return error.OutOfMemory;
+        }
+        return class_obj.ivars.get("retry_limit") orelse .{ .integer = 3 };
+    }
+    if (std.mem.eql(u8, n.method, "perform_async") or std.mem.eql(u8, n.method, "perform_later") or
+        std.mem.eql(u8, n.method, "perform_in") or std.mem.eql(u8, n.method, "perform_at"))
+    {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        const delayed = std.mem.eql(u8, n.method, "perform_in") or std.mem.eql(u8, n.method, "perform_at");
+        if (delayed and args.len == 0) return error.ArgumentError;
         if (findMethod(class_obj, "perform") == null) return raiseNamed(env, allocator, "Fola::Jobs::Error", "job class has no perform method", class_obj.name);
-        const payload = try jobsPayload(class_obj, args, env, allocator, writer);
-        const key = try jobsQueueKey(allocator, jobsQueue(class_obj, env));
-        _ = try redisCommand(try jobsRedis(env, allocator), &.{ "RPUSH", key, payload }, env, allocator);
+        const connection = try jobsRedis(env, allocator);
+        const payload_value = try jobsParsePayload(try jobsPayload(class_obj, args[@intFromBool(delayed)..], env, allocator, writer), env, allocator);
+        const id = try redisCommand(connection, &.{ "INCR", "fola:jobs:sequence" }, env, allocator);
+        try jobsSet(payload_value, allocator, "id", id);
+        try jobsSet(payload_value, allocator, "retry_count", .{ .integer = 0 });
+        const payload = try jobsDump(payload_value, env, allocator, writer);
+        const queue = jobsQueue(class_obj, env);
+        if (delayed) {
+            const when: i64 = if (std.mem.eql(u8, n.method, "perform_at")) switch (args[0]) {
+                .integer => |v| v * 1000,
+                .float => |v| @intFromFloat(v * 1000),
+                .object => |o| if (isTimeObject(env, o)) @intCast(@divFloor(timeNanos(timeOf(o).?), std.time.ns_per_ms)) else return error.TypeMismatch,
+                else => return error.TypeMismatch,
+            } else switch (args[0]) {
+                .integer => |v| jobsNow(env) + v * 1000,
+                .float => |v| jobsNow(env) + @as(i64, @intFromFloat(v * 1000)),
+                else => return error.TypeMismatch,
+            };
+            const negative_delay = std.mem.eql(u8, n.method, "perform_in") and switch (args[0]) {
+                .integer => |v| v < 0,
+                .float => |v| v < 0,
+                else => false,
+            };
+            if (negative_delay or (std.mem.eql(u8, n.method, "perform_at") and when < jobsNow(env)))
+                return raiseNamed(env, allocator, "ArgumentError", "scheduled time must not be in the past", null);
+            _ = try redisCommand(connection, &.{ "ZADD", try jobsKey(allocator, "scheduled", queue), try jobsNumber(allocator, when), payload }, env, allocator);
+        } else {
+            _ = try redisCommand(connection, &.{ "RPUSH", try jobsQueueKey(allocator, queue), payload }, env, allocator);
+        }
         return .{ .string = payload };
     }
     return null;
@@ -21941,19 +22052,50 @@ fn evalJobsObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment
     const queues = (try specialGet(object, "queues")).array;
     while (true) {
         for (queues.items) |item| {
-            const key = try jobsQueueKey(allocator, if (item == .string) item.string else item.symbol);
+            const queue = if (item == .string) item.string else item.symbol;
+            const key = try jobsQueueKey(allocator, queue);
+            const scheduled = try jobsKey(allocator, "scheduled", queue);
+            const due = try redisCommand(connection, &.{ "ZRANGEBYSCORE", scheduled, "-inf", try jobsNumber(allocator, jobsNow(env)), "LIMIT", "0", "100" }, env, allocator);
+            if (due == .array) for (due.array.items) |candidate| {
+                if (candidate != .string) continue;
+                const claimed = try redisCommand(connection, &.{ "ZREM", scheduled, candidate.string }, env, allocator);
+                if (claimed == .integer and claimed.integer == 1)
+                    _ = try redisCommand(connection, &.{ "RPUSH", key, candidate.string }, env, allocator);
+            };
             const raw = try redisCommand(connection, &.{ "LPOP", key }, env, allocator);
             if (raw == .nil) continue;
             if (raw != .string) return error.TypeMismatch;
-            // On failure put the payload back so a later worker can run it.
             const payload = jobsParsePayload(raw.string, env, allocator) catch |err| {
-                _ = redisCommand(connection, &.{ "LPUSH", key, raw.string }, env, allocator) catch {};
+                _ = redisCommand(connection, &.{ "RPUSH", try jobsKey(allocator, "dead", queue), raw.string }, env, allocator) catch {};
                 return err;
             };
             jobsPerform(payload, env, allocator, writer) catch |err| {
-                _ = redisCommand(connection, &.{ "LPUSH", key, raw.string }, env, allocator) catch {};
-                return err;
+                if (err == error.OutOfMemory or err == error.ThreadKilled) return err;
+                const exception = env.root().pending_exception;
+                const message = if (exception == .object) try valueToS(exception.object.ivars.get("@message") orelse .{ .nil = {} }, allocator) else @errorName(err);
+                try jobsSet(payload, allocator, "last_error", .{ .string = message });
+                const previous = (try jobsGet(payload, allocator, "retry_count")) orelse Value{ .integer = 0 };
+                const retries: i64 = if (previous == .integer) previous.integer + 1 else 1;
+                try jobsSet(payload, allocator, "retry_count", .{ .integer = retries });
+                _ = try redisCommand(connection, &.{ "INCR", try jobsKey(allocator, "failed", queue) }, env, allocator);
+                const job_class = env.root().getConstant((try jobsField(payload, allocator, "class")).string);
+                const limit: i64 = if (job_class != null and job_class.? == .class) blk: {
+                    const configured = job_class.?.class.ivars.get("retry_limit") orelse break :blk 3;
+                    break :blk if (configured == .integer) configured.integer else 3;
+                } else 3;
+                const updated = try jobsDump(payload, env, allocator, writer);
+                if (retries > limit) {
+                    _ = try redisCommand(connection, &.{ "RPUSH", try jobsKey(allocator, "dead", queue), updated }, env, allocator);
+                } else {
+                    const backoff_seconds: i64 = @as(i64, 1) << @intCast(@min(retries - 1, 20));
+                    _ = try redisCommand(connection, &.{ "ZADD", scheduled, try jobsNumber(allocator, jobsNow(env) + backoff_seconds * 1000), updated }, env, allocator);
+                }
+                env.root().pending_exception = .{ .nil = {} };
+                env.root().current_exception = .{ .nil = {} };
+                if (!continuous) return .{ .boolean = true };
+                break;
             };
+            _ = try redisCommand(connection, &.{ "INCR", try jobsKey(allocator, "processed", queue) }, env, allocator);
             if (!continuous) return .{ .boolean = true };
             break;
         } else {

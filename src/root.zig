@@ -6789,6 +6789,7 @@ test "e2e: SQLite3 failures raise the sqlite3 gem's exception classes" {
 /// sends, plus `DROP`, which closes the connection without a reply. It
 /// requires `AUTH secret` when started with `requirepass`.
 const MockRedisServer = struct {
+    const SortedItem = struct { score: i64, member: []const u8 };
     listener: std.Io.net.Socket,
     thread: std.Thread,
     requirepass: bool,
@@ -6799,6 +6800,7 @@ const MockRedisServer = struct {
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     strings: std.StringHashMapUnmanaged([]const u8) = .empty,
     lists: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
+    sorted: std.StringHashMapUnmanaged(std.ArrayList(SortedItem)) = .empty,
 
     fn start(requirepass: bool) !*MockRedisServer {
         const server = try std.testing.allocator.create(MockRedisServer);
@@ -6885,6 +6887,7 @@ const MockRedisServer = struct {
             if (eql(u8, name, "FLUSHDB")) {
                 server.strings.clearRetainingCapacity();
                 server.lists.clearRetainingCapacity();
+                server.sorted.clearRetainingCapacity();
             }
             try w.writeAll("+OK\r\n");
         } else if (eql(u8, name, "SET")) {
@@ -6903,7 +6906,7 @@ const MockRedisServer = struct {
         } else if (eql(u8, name, "DEL") or eql(u8, name, "EXISTS")) {
             var count: usize = 0;
             for (args) |key| {
-                const found = if (eql(u8, name, "DEL")) server.strings.remove(key) or server.lists.remove(key) else server.strings.contains(key) or server.lists.contains(key);
+                const found = if (eql(u8, name, "DEL")) server.strings.remove(key) or server.lists.remove(key) or server.sorted.remove(key) else server.strings.contains(key) or server.lists.contains(key) or server.sorted.contains(key);
                 if (found) count += 1;
             }
             try w.print(":{d}\r\n", .{count});
@@ -6938,6 +6941,40 @@ const MockRedisServer = struct {
             if (first > stop_at) return w.writeAll("*0\r\n");
             try w.print("*{d}\r\n", .{stop_at - first + 1});
             for (items[@intCast(first)..@intCast(stop_at + 1)]) |item| try bulk(w, item);
+        } else if (eql(u8, name, "ZADD")) {
+            const score = try std.fmt.parseInt(i64, args[1], 10);
+            const entry = try server.sorted.getOrPut(a, args[0]);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            for (entry.value_ptr.items) |*item| if (eql(u8, item.member, args[2])) {
+                item.score = score;
+                return w.writeAll(":0\r\n");
+            };
+            try entry.value_ptr.append(a, .{ .score = score, .member = args[2] });
+            try w.writeAll(":1\r\n");
+        } else if (eql(u8, name, "ZCARD")) {
+            try w.print(":{d}\r\n", .{if (server.sorted.get(args[0])) |items| items.items.len else 0});
+        } else if (eql(u8, name, "ZREM")) {
+            const entry = server.sorted.getPtr(args[0]) orelse return w.writeAll(":0\r\n");
+            for (entry.items, 0..) |item, index| if (eql(u8, item.member, args[1])) {
+                _ = entry.orderedRemove(index);
+                return w.writeAll(":1\r\n");
+            };
+            try w.writeAll(":0\r\n");
+        } else if (eql(u8, name, "ZRANGEBYSCORE")) {
+            const entry = server.sorted.get(args[0]) orelse return w.writeAll("*0\r\n");
+            const upper = try std.fmt.parseInt(i64, args[2], 10);
+            var matches: std.ArrayList(SortedItem) = .empty;
+            for (entry.items) |item| if (item.score <= upper) try matches.append(a, item);
+            std.mem.sort(SortedItem, matches.items, {}, struct {
+                fn less(_: void, left: SortedItem, right: SortedItem) bool {
+                    return left.score < right.score;
+                }
+            }.less);
+            const offset: usize = if (args.len >= 6) try std.fmt.parseInt(usize, args[4], 10) else 0;
+            const count: usize = if (args.len >= 6) try std.fmt.parseInt(usize, args[5], 10) else matches.items.len;
+            const selected = matches.items[@min(offset, matches.items.len)..@min(offset +| count, matches.items.len)];
+            try w.print("*{d}\r\n", .{selected.len});
+            for (selected) |item| try bulk(w, item.member);
         } else {
             try w.print("-ERR unknown command '{s}'\r\n", .{name});
         }
@@ -7060,6 +7097,101 @@ test "e2e: Fola::Jobs enqueues JSON jobs and a worker processes a selected Redis
         \\
     );
     try std.testing.expectEqualStrings("true\ntrue\nfalse\n[\"first1\", \"second2\"]\n0\n", try evalPrinted(gpa, arena, worker_source, &buf));
+}
+
+test "e2e: Fola::Jobs schedules jobs and reports queue statistics" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const server = try MockRedisServer.start(false);
+    defer server.stop();
+    const source = try withRedisPort(arena, server,
+        \\require "fola/jobs"
+        \\Fola::Jobs.redis = Redis.new(host: "127.0.0.1", port: port)
+        \\class ScheduledJob < Fola::Jobs::Base
+        \\  def perform(value)
+        \\    Fola::Jobs.redis.rpush("results", value)
+        \\  end
+        \\end
+        \\ScheduledJob.perform_in(0.05, "later")
+        \\ScheduledJob.perform_at(Time.now.to_f + 0.05, "at")
+        \\ScheduledJob.perform_at(Time.now + 0.05, "time")
+        \\p Fola::Jobs.stats["scheduled"]
+        \\p Fola::Jobs::Worker.new.work_once
+        \\sleep 0.1
+        \\worker = Fola::Jobs::Worker.new
+        \\p worker.work_once
+        \\p worker.work_once
+        \\p worker.work_once
+        \\p Fola::Jobs.stats["processed"]
+        \\p Fola::Jobs.stats["scheduled"]
+        \\p Fola::Jobs.redis.lrange("results", 0, -1).sort
+        \\
+    );
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("3\nfalse\ntrue\ntrue\ntrue\n3\n0\n[\"at\", \"later\", \"time\"]\n", try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Fola::Jobs sends exhausted failures to dead list and renders dashboard" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const server = try MockRedisServer.start(false);
+    defer server.stop();
+    const source = try withRedisPort(arena, server,
+        \\require "fola/jobs"
+        \\Fola::Jobs.redis = Redis.new(host: "127.0.0.1", port: port)
+        \\class FailingJob < Fola::Jobs::Base
+        \\  retry_limit 0
+        \\  def perform
+        \\    raise "bad <job>"
+        \\  end
+        \\end
+        \\FailingJob.perform_async
+        \\p Fola::Jobs::Worker.new.work_once
+        \\p Fola::Jobs.stats
+        \\p Fola::Jobs::Serializer.load(Fola::Jobs.redis.lrange("fola:jobs:dead:default", 0, -1)[0])["last_error"]
+        \\p Fola::Jobs.dashboard.include?("bad &lt;job&gt;")
+        \\
+    );
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n{\"queued\"=>0, \"scheduled\"=>0, \"dead\"=>1, \"processed\"=>0, \"failed\"=>1}\n\"bad <job>\"\ntrue\n", try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Fola::Jobs retries a failed job after backoff" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const server = try MockRedisServer.start(false);
+    defer server.stop();
+    const source = try withRedisPort(arena, server,
+        \\require "fola/jobs"
+        \\Fola::Jobs.redis = Redis.new(host: "127.0.0.1", port: port)
+        \\class RetryJob < Fola::Jobs::Base
+        \\  retry_limit 1
+        \\  def perform
+        \\    if Fola::Jobs.redis.incr("attempts") == 1
+        \\      raise "temporary"
+        \\    end
+        \\  end
+        \\end
+        \\RetryJob.perform_async
+        \\worker = Fola::Jobs::Worker.new
+        \\p worker.work_once
+        \\p Fola::Jobs.stats["scheduled"]
+        \\p worker.work_once
+        \\sleep 1.1
+        \\p worker.work_once
+        \\p Fola::Jobs.stats["processed"]
+        \\p Fola::Jobs.stats["failed"]
+        \\p Fola::Jobs.stats["dead"]
+        \\
+    );
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n1\nfalse\ntrue\n1\n1\n0\n", try evalPrinted(gpa, arena, source, &buf));
 }
 
 test "e2e: Redis authenticates from a redis:// URL and reconnects after a lost connection" {
