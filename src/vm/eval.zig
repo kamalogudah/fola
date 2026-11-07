@@ -552,6 +552,7 @@ fn evalDef(n: *ast.DefNode, env: *Environment, allocator: std.mem.Allocator) Eva
         func.owner = class_obj;
         const methods = if (n.kind == .singleton) &class_obj.singleton_methods else &class_obj.methods;
         methods.put(allocator, n.name, func) catch return error.OutOfMemory;
+        if (n.kind == .instance and isCliClass(env, class_obj)) try cliMethodAdded(class_obj, n.name, n.params, env, allocator);
     } else {
         env.setFunction(n.name, func) catch return error.OutOfMemory;
     }
@@ -7656,7 +7657,7 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 /// The standard libraries whose classes are builtin here, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "fola/web", "fola/db" };
+const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "fola/web", "fola/db", "fola/cli" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
 const source_extensions = [_][]const u8{ ".fola", ".rb", extension.suffix };
@@ -8063,6 +8064,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
             }
             if (try evalDbClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalCliClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (std.mem.eql(u8, n.method, "attr_reader") or
                 std.mem.eql(u8, n.method, "attr_writer") or
                 std.mem.eql(u8, n.method, "attr_accessor"))
@@ -8108,6 +8110,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
                 return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
             }
             if (try evalDbObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalCliObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalExtensionCall(receiver, n, env, allocator, writer)) |result| return result;
             if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
             return error.UnknownMethod;
@@ -10323,6 +10326,8 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, superclass);
     } else if (dbSuperclassName(name)) |superclass| {
         c.superclass = try getBuiltinClass(root, allocator, superclass);
+    } else if (cliSuperclassName(name)) |superclass| {
+        c.superclass = try getBuiltinClass(root, allocator, superclass);
     } else if (std.mem.eql(u8, name, "MinHeap") or std.mem.eql(u8, name, "MaxHeap")) {
         c.superclass = try getBuiltinClass(root, allocator, "Heap");
     } else if (std.mem.eql(u8, name, "SizedQueue")) {
@@ -10357,7 +10362,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB")) {
+    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -21717,6 +21722,915 @@ fn evalDbTableDefinitionCall(definition: *value.Object, method: []const u8, args
         const cols = array.create(allocator) catch return error.OutOfMemory;
         for (try dbIndexColumns(names[0], allocator)) |c| cols.append(allocator, .{ .string = c }) catch return error.OutOfMemory;
         indexes.append(allocator, .{ .array = array.copy(allocator, &.{ .{ .array = cols }, opts }) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+        return .{ .nil = {} };
+    }
+    return null;
+}
+
+//------------------------------------------------------------------------------
+// Fola::CLI (`require 'fola/cli'`): Thor-like command line apps
+//
+// A CLI is a user class under `Fola::CLI::Base`. `desc`, `long_desc`, and
+// `option` describe the next method the class body defines, which becomes
+// a command:
+//
+//     class App < Fola::CLI::Base
+//       desc "greet NAME", "Greet someone"
+//       option :formal, type: :boolean, default: false
+//       def greet(name)
+//         options[:formal] ? "Good day, #{name}" : "Hello, #{name}"
+//       end
+//     end
+//     App.start(ARGV)
+//
+// Every instance method a CLI class defines is a command (with a usage
+// made from its parameters when it has no `desc`), except `initialize`
+// and those defined in a `no_commands do ... end` block. `start(argv)`
+// picks the command named by the first argument (exactly, through `map`,
+// or by a unique prefix; `default_command`, else `help`, when there is
+// none), parses the rest into `options` and positional arguments, checks
+// them against the method's parameters, and calls the method on a new
+// instance, returning its result. `subcommand "name", OtherCLI` hands the
+// remaining arguments to another CLI class. Errors under `Fola::CLI::Error`
+// that escape `start` are printed instead of raised (and exit with status
+// 1 when the class's `exit_on_failure?` is true).
+//
+// Class state lives in ivars: `fola_cli_commands` (a Hash of name to
+// `Fola::CLI::Command`, this class's own), `fola_cli_class_options`,
+// `fola_cli_map`, `fola_cli_default`, `fola_cli_program`, and the
+// `fola_cli_pending_*` description the next `def` takes. A command's
+// `options` and a class's options are `Fola::CLI::Option`s. Switch names,
+// value parsing, and help layout are in `cli.zig`.
+//------------------------------------------------------------------------------
+
+const cli = @import("cli.zig");
+
+const cli_constants = [_][]const u8{
+    "Fola::CLI::Base",                       "Fola::CLI::Command",                "Fola::CLI::Option",
+    "Fola::CLI::Error",                      "Fola::CLI::UnknownCommandError",    "Fola::CLI::UnknownArgumentError",
+    "Fola::CLI::RequiredArgumentMissingError", "Fola::CLI::MalformattedArgumentError", "Fola::CLI::InvocationError",
+};
+
+/// The `Fola::CLI` exceptions, all under `Fola::CLI::Error`.
+const cli_errors = cli_constants[4..];
+
+/// The superclass of a `Fola::CLI` builtin class that isn't `Object`'s
+/// (see `getBuiltinClass`).
+fn cliSuperclassName(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "Fola::CLI::Error")) return "StandardError";
+    for (cli_errors) |e| if (std.mem.eql(u8, name, e)) return "Fola::CLI::Error";
+    return null;
+}
+
+fn cliError(env: *Environment, allocator: std.mem.Allocator, class_name: []const u8, comptime fmt: []const u8, args: anytype) EvalError {
+    return raiseNamed(env, allocator, class_name, std.fmt.allocPrint(allocator, fmt, args) catch return error.OutOfMemory, null);
+}
+
+/// Whether `class_obj` is a CLI: a class under (not) `Fola::CLI::Base`.
+fn isCliClass(env: *Environment, class_obj: *value.Class) bool {
+    const base = env.root().builtin_classes.get("Fola::CLI::Base") orelse return false;
+    return class_obj != base and classInherits(class_obj, base);
+}
+
+/// A setting made on `class_obj` or the CLI class it inherits from.
+fn cliSetting(env: *Environment, class_obj: *value.Class, key: []const u8) ?Value {
+    var current: ?*value.Class = class_obj;
+    while (current) |c| : (current = c.superclass) {
+        if (!isCliClass(env, c)) break;
+        if (c.ivars.get(key)) |v| return v;
+    }
+    return null;
+}
+
+/// `class_obj`'s own Hash ivar `key`, made on first use.
+fn cliOwnHash(class_obj: *value.Class, key: []const u8, allocator: std.mem.Allocator) EvalError!*value.Hash {
+    if (class_obj.ivars.get(key)) |v| if (v == .hash) return v.hash;
+    const table = hash.create(allocator) catch return error.OutOfMemory;
+    class_obj.ivars.put(allocator, key, .{ .hash = table }) catch return error.OutOfMemory;
+    return table;
+}
+
+/// `class_obj`'s own Array ivar `key`, made on first use.
+fn cliOwnArray(class_obj: *value.Class, key: []const u8, allocator: std.mem.Allocator) EvalError!*value.Array {
+    if (class_obj.ivars.get(key)) |v| if (v == .array) return v.array;
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    class_obj.ivars.put(allocator, key, .{ .array = list }) catch return error.OutOfMemory;
+    return list;
+}
+
+/// The CLI classes from the one just under `Fola::CLI::Base` down to
+/// `class_obj`, so a subclass's settings are applied last.
+fn cliLineage(class_obj: *value.Class, env: *Environment, allocator: std.mem.Allocator) EvalError![]*value.Class {
+    var list: std.ArrayListUnmanaged(*value.Class) = .empty;
+    var current: ?*value.Class = class_obj;
+    while (current) |c| : (current = c.superclass) {
+        if (!isCliClass(env, c)) break;
+        list.append(allocator, c) catch return error.OutOfMemory;
+    }
+    std.mem.reverse(*value.Class, list.items);
+    return list.items;
+}
+
+fn cliHashGet(table: *value.Hash, allocator: std.mem.Allocator, key: Value) EvalError!?Value {
+    return hash.get(table, allocator, key) catch |err| mapHashError(err);
+}
+
+fn cliHashSet(table: *value.Hash, allocator: std.mem.Allocator, key: Value, val: Value) EvalError!void {
+    _ = hash.set(table, allocator, key, val) catch |err| return mapHashError(err);
+}
+
+/// A keyword (`type:`) from a DSL call's options Hash, by Symbol or String.
+fn cliKeyword(table: ?*value.Hash, allocator: std.mem.Allocator, key: []const u8) EvalError!?Value {
+    const t = table orelse return null;
+    if (try cliHashGet(t, allocator, .{ .symbol = key })) |v| return v;
+    return cliHashGet(t, allocator, .{ .string = key });
+}
+
+/// A Symbol or String argument's text.
+fn cliName(val: Value) EvalError![]const u8 {
+    return switch (val) {
+        .symbol, .string => |s| s,
+        else => error.TypeMismatch,
+    };
+}
+
+fn cliIvarString(object: *value.Object, key: []const u8) []const u8 {
+    const v = object.ivars.get(key) orelse return "";
+    return if (v == .string) v.string else "";
+}
+
+fn cliOptionType(option: *value.Object) cli.OptionType {
+    return std.meta.stringToEnum(cli.OptionType, option.ivars.get("type").?.symbol).?;
+}
+
+// --- definitions -------------------------------------------------------------
+
+const cli_option_keys = [_][]const u8{ "type", "default", "aliases", "desc", "description", "required", "enum", "banner" };
+
+/// A `Fola::CLI::Option` from `option`'s arguments: a name, then
+/// `type:`, `default:`, `aliases:`, `desc:`, `required:`, `enum:`, and
+/// `banner:`. Without a `type:` it takes the type of its default, else
+/// `:string`.
+fn cliBuildOption(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    try expectArity(args, 1, 2);
+    const given = try cliName(args[0]);
+    const opts: ?*value.Hash = if (args.len == 2) switch (args[1]) {
+        .hash => |t| t,
+        .nil => null,
+        else => return error.TypeMismatch,
+    } else null;
+    if (opts) |t| for (t.entries.keys()) |stored| {
+        const k = hash.decodeKey(stored);
+        const text = cliName(k) catch "";
+        for (cli_option_keys) |allowed| {
+            if (std.mem.eql(u8, text, allowed)) break;
+        } else {
+            var shown: std.Io.Writer.Allocating = .init(allocator);
+            writeInspectValue(&shown.writer, k, allocator) catch return error.OutOfMemory;
+            return cliError(env, allocator, "ArgumentError", "unknown key {s} for option :{s}; use type:, default:, aliases:, desc:, required:, enum:, or banner:", .{ shown.written(), given });
+        }
+    };
+    const key = cli.optionKey(allocator, given) catch return error.OutOfMemory;
+    const default = (try cliKeyword(opts, allocator, "default")) orelse Value{ .nil = {} };
+
+    const kind: cli.OptionType = if (try cliKeyword(opts, allocator, "type")) |t| blk: {
+        const name = cliName(t) catch "";
+        break :blk std.meta.stringToEnum(cli.OptionType, name) orelse
+            return cliError(env, allocator, "ArgumentError", "option :{s} has an unknown type; use :boolean, :string, :numeric, :array, or :hash", .{key});
+    } else switch (default) {
+        .boolean => .boolean,
+        .integer, .float => .numeric,
+        .array => .array,
+        .hash => .hash,
+        else => .string,
+    };
+    const default_fits = switch (default) {
+        .nil => true,
+        .boolean => kind == .boolean,
+        .integer, .float => kind == .numeric,
+        .string => kind == .string,
+        .array => kind == .array,
+        .hash => kind == .hash,
+        else => false,
+    };
+    if (!default_fits) return cliError(env, allocator, "ArgumentError", "option :{s} is {s} but its default isn't", .{ key, @tagName(kind) });
+
+    const aliases = array.create(allocator) catch return error.OutOfMemory;
+    if (try cliKeyword(opts, allocator, "aliases")) |given_aliases| {
+        const items: []const Value = switch (given_aliases) {
+            .array => |list| list.items,
+            .nil => &.{},
+            else => &.{given_aliases},
+        };
+        for (items) |alias| {
+            const sw = cli.aliasSwitch(allocator, try cliName(alias)) catch return error.OutOfMemory;
+            aliases.append(allocator, .{ .string = sw }) catch return error.OutOfMemory;
+        }
+    }
+    const description = (try cliKeyword(opts, allocator, "desc")) orelse (try cliKeyword(opts, allocator, "description")) orelse Value{ .nil = {} };
+    if (description != .nil and description != .string) return error.TypeMismatch;
+    const enum_values = (try cliKeyword(opts, allocator, "enum")) orelse Value{ .nil = {} };
+    if (enum_values != .nil and enum_values != .array) return error.TypeMismatch;
+    const banner: []const u8 = if (try cliKeyword(opts, allocator, "banner")) |b|
+        try stringArg(b)
+    else
+        cli.defaultBanner(allocator, kind, key) catch return error.OutOfMemory;
+    const required = if (try cliKeyword(opts, allocator, "required")) |r| r.isTruthy() else false;
+
+    const option = try specialObject(env.root(), allocator, "Fola::CLI::Option");
+    try specialIvar(option, allocator, "name", .{ .string = key });
+    try specialIvar(option, allocator, "switch", .{ .string = cli.switchName(allocator, key) catch return error.OutOfMemory });
+    try specialIvar(option, allocator, "type", .{ .symbol = @tagName(kind) });
+    try specialIvar(option, allocator, "default", default);
+    try specialIvar(option, allocator, "aliases", .{ .array = aliases });
+    try specialIvar(option, allocator, "description", description);
+    try specialIvar(option, allocator, "enum", enum_values);
+    try specialIvar(option, allocator, "banner", .{ .string = banner });
+    try specialIvar(option, allocator, "required", .{ .boolean = required });
+    return option;
+}
+
+const cli_pending_keys = [_][]const u8{ "fola_cli_pending_usage", "fola_cli_pending_desc", "fola_cli_pending_long_desc", "fola_cli_pending_options" };
+
+fn cliClearPending(class_obj: *value.Class) void {
+    for (cli_pending_keys) |key| _ = class_obj.ivars.remove(key);
+}
+
+/// A `Fola::CLI::Command` named `name`, described by the pending `desc`,
+/// `long_desc`, and `option`s (which it takes), with `fallback_usage`
+/// when there was no `desc`.
+fn cliBuildCommand(class_obj: *value.Class, name: []const u8, fallback_usage: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    const command = try specialObject(env.root(), allocator, "Fola::CLI::Command");
+    try specialIvar(command, allocator, "name", .{ .string = name });
+    try specialIvar(command, allocator, "usage", class_obj.ivars.get("fola_cli_pending_usage") orelse Value{ .string = fallback_usage });
+    try specialIvar(command, allocator, "description", class_obj.ivars.get("fola_cli_pending_desc") orelse Value{ .nil = {} });
+    try specialIvar(command, allocator, "long_description", class_obj.ivars.get("fola_cli_pending_long_desc") orelse Value{ .nil = {} });
+    const options = class_obj.ivars.get("fola_cli_pending_options") orelse Value{ .array = array.create(allocator) catch return error.OutOfMemory };
+    try specialIvar(command, allocator, "options", options);
+    try specialIvar(command, allocator, "subcommand", .{ .nil = {} });
+    cliClearPending(class_obj);
+    try cliHashSet(try cliOwnHash(class_obj, "fola_cli_commands", allocator), allocator, .{ .string = name }, .{ .object = command });
+    return command;
+}
+
+/// `def name(params)` in a CLI class: make it a command unless it is
+/// `initialize` or inside `no_commands`.
+fn cliMethodAdded(class_obj: *value.Class, name: []const u8, params: []const ast.ParameterNode, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const hidden = if (class_obj.ivars.get("fola_cli_no_commands")) |v| v.isTruthy() else false;
+    if (hidden or std.mem.eql(u8, name, "initialize") or std.mem.eql(u8, name, "method_missing") or std.mem.eql(u8, name, "respond_to_missing?")) {
+        cliClearPending(class_obj);
+        return;
+    }
+    var usage: std.Io.Writer.Allocating = .init(allocator);
+    usage.writer.writeAll(name) catch return error.OutOfMemory;
+    for (params) |param| {
+        if (param.kind != .positional) continue;
+        const upper = cli.upcase(allocator, param.name) catch return error.OutOfMemory;
+        if (param.default_value == null)
+            usage.writer.print(" {s}", .{upper}) catch return error.OutOfMemory
+        else
+            usage.writer.print(" [{s}]", .{upper}) catch return error.OutOfMemory;
+    }
+    _ = try cliBuildCommand(class_obj, name, usage.toOwnedSlice() catch return error.OutOfMemory, env, allocator);
+}
+
+/// Every command `class_obj` answers, its own over those it inherits.
+fn cliAllCommands(class_obj: *value.Class, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Hash {
+    const all = hash.create(allocator) catch return error.OutOfMemory;
+    for (try cliLineage(class_obj, env, allocator)) |c| {
+        const own = c.ivars.get("fola_cli_commands") orelse continue;
+        for (own.hash.entries.keys(), own.hash.entries.values()) |k, v| try cliHashSet(all, allocator, hash.decodeKey(k), v);
+    }
+    return all;
+}
+
+/// Every class option of `class_obj`, inherited ones first.
+fn cliClassOptions(class_obj: *value.Class, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Array {
+    const all = array.create(allocator) catch return error.OutOfMemory;
+    for (try cliLineage(class_obj, env, allocator)) |c| {
+        const own = c.ivars.get("fola_cli_class_options") orelse continue;
+        for (own.array.items) |o| all.append(allocator, o) catch return error.OutOfMemory;
+    }
+    return all;
+}
+
+fn cliProgramName(class_obj: *value.Class, env: *Environment) []const u8 {
+    if (cliSetting(env, class_obj, "fola_cli_program")) |v| if (v == .string) return v.string;
+    if (env.root().script_path) |path| return file.basename(path, null);
+    return "fola";
+}
+
+// --- class methods -----------------------------------------------------------
+
+const CliClassMethod = enum {
+    desc,
+    long_desc,
+    option,
+    method_option,
+    class_option,
+    subcommand,
+    map,
+    default_command,
+    default_task,
+    no_commands,
+    commands,
+    all_commands,
+    class_options,
+    program_name,
+    start,
+};
+
+/// `Fola.CLI`, the `Fola::CLI` module's constants, and the class methods
+/// of `Fola::CLI::Base` subclasses; `null` for anything else.
+fn evalCliClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const root = env.root();
+    if (isBuiltinClass(env, class_obj, "Fola")) {
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "CLI")) return .{ .class = try getBuiltinClass(root, allocator, "Fola::CLI") };
+        return null;
+    }
+    if (isBuiltinClass(env, class_obj, "Fola::CLI")) {
+        if (n.args.len == 0) for (cli_constants) |name| {
+            if (std.mem.eql(u8, n.method, name["Fola::CLI::".len..])) return .{ .class = try getBuiltinClass(root, allocator, name) };
+        };
+        return null;
+    }
+    if (isBuiltinClass(env, class_obj, "Fola::CLI::Base")) {
+        if (std.meta.stringToEnum(CliClassMethod, n.method) != null)
+            return cliError(env, allocator, "NotImplementedError", "Fola::CLI::Base is an abstract class; subclass it to make a CLI", .{});
+        return null;
+    }
+    if (!isCliClass(env, class_obj)) return null;
+    const method = std.meta.stringToEnum(CliClassMethod, n.method) orelse return null;
+    if (method == .no_commands) {
+        // Methods defined in the block are helpers, not commands.
+        if (n.args.len != 0) return error.ArgumentError;
+        const body = block orelse return error.NoBlockGiven;
+        const saved = class_obj.ivars.get("fola_cli_no_commands");
+        class_obj.ivars.put(allocator, "fola_cli_no_commands", .{ .boolean = true }) catch return error.OutOfMemory;
+        defer if (saved) |v| {
+            class_obj.ivars.put(allocator, "fola_cli_no_commands", v) catch {};
+        } else {
+            _ = class_obj.ivars.remove("fola_cli_no_commands");
+        };
+        return try invokeClosureValues(body, &.{}, allocator, writer);
+    }
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const nil: Value = .{ .nil = {} };
+    switch (method) {
+        .desc => {
+            // `desc usage, description` (a trailing options Hash is ignored).
+            try expectArity(args, 2, 3);
+            if (args[0] != .string or args[1] != .string) return error.TypeMismatch;
+            class_obj.ivars.put(allocator, "fola_cli_pending_usage", args[0]) catch return error.OutOfMemory;
+            class_obj.ivars.put(allocator, "fola_cli_pending_desc", args[1]) catch return error.OutOfMemory;
+            return nil;
+        },
+        .long_desc => {
+            try expectArity(args, 1, 2);
+            if (args[0] != .string) return error.TypeMismatch;
+            class_obj.ivars.put(allocator, "fola_cli_pending_long_desc", args[0]) catch return error.OutOfMemory;
+            return nil;
+        },
+        .option, .method_option => {
+            const option = try cliBuildOption(args, env, allocator);
+            const pending = try cliOwnArray(class_obj, "fola_cli_pending_options", allocator);
+            pending.append(allocator, .{ .object = option }) catch return error.OutOfMemory;
+            return nil;
+        },
+        .class_option => {
+            const option = try cliBuildOption(args, env, allocator);
+            const own = try cliOwnArray(class_obj, "fola_cli_class_options", allocator);
+            own.append(allocator, .{ .object = option }) catch return error.OutOfMemory;
+            return nil;
+        },
+        .subcommand => {
+            try expectArity(args, 2, 2);
+            const name = try cliName(args[0]);
+            if (args[1] != .class or !isCliClass(env, args[1].class))
+                return cliError(env, allocator, "TypeError", "subcommand {s} must be a Fola::CLI::Base subclass", .{name});
+            const fallback = std.fmt.allocPrint(allocator, "{s} SUBCOMMAND", .{name}) catch return error.OutOfMemory;
+            const command = try cliBuildCommand(class_obj, name, fallback, env, allocator);
+            try specialIvar(command, allocator, "subcommand", args[1]);
+            return nil;
+        },
+        .map => {
+            // `map "-v" => :version, "ls" => :list`
+            try expectArity(args, 1, 1);
+            if (args[0] != .hash) return error.TypeMismatch;
+            const own = try cliOwnHash(class_obj, "fola_cli_map", allocator);
+            for (args[0].hash.entries.keys(), args[0].hash.entries.values()) |k, v| {
+                try cliHashSet(own, allocator, .{ .string = try cliName(hash.decodeKey(k)) }, .{ .string = try cliName(v) });
+            }
+            return nil;
+        },
+        .default_command, .default_task => {
+            try expectArity(args, 0, 1);
+            if (args.len == 1) {
+                class_obj.ivars.put(allocator, "fola_cli_default", .{ .string = try cliName(args[0]) }) catch return error.OutOfMemory;
+                return nil;
+            }
+            return cliSetting(env, class_obj, "fola_cli_default") orelse Value{ .string = "help" };
+        },
+        .program_name => {
+            try expectArity(args, 0, 1);
+            if (args.len == 1) {
+                class_obj.ivars.put(allocator, "fola_cli_program", .{ .string = try stringArg(args[0]) }) catch return error.OutOfMemory;
+                return nil;
+            }
+            return .{ .string = cliProgramName(class_obj, env) };
+        },
+        .commands => {
+            try expectArity(args, 0, 0);
+            const own = class_obj.ivars.get("fola_cli_commands") orelse return .{ .hash = hash.create(allocator) catch return error.OutOfMemory };
+            return .{ .hash = hash.copy(allocator, own.hash) catch return error.OutOfMemory };
+        },
+        .all_commands => {
+            try expectArity(args, 0, 0);
+            return .{ .hash = try cliAllCommands(class_obj, env, allocator) };
+        },
+        .class_options => {
+            try expectArity(args, 0, 0);
+            return .{ .array = try cliClassOptions(class_obj, env, allocator) };
+        },
+        .start => {
+            try expectArity(args, 0, 1);
+            const given = if (args.len == 1) args[0] else (try specialConstant(env, allocator, "ARGV")).?;
+            if (given != .array) return error.TypeMismatch;
+            const tokens = allocator.alloc([]const u8, given.array.items.len) catch return error.OutOfMemory;
+            for (given.array.items, 0..) |item, i| tokens[i] = try valueToS(item, allocator);
+            return try cliStart(class_obj, tokens, env, allocator, writer);
+        },
+        .no_commands => unreachable,
+    }
+}
+
+// --- dispatch ----------------------------------------------------------------
+
+/// `start`: run the command `tokens` name, printing (rather than raising)
+/// any `Fola::CLI::Error`.
+fn cliStart(class_obj: *value.Class, tokens: []const []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const root = env.root();
+    const prior = root.current_exception;
+    return cliDispatch(class_obj, tokens, cliProgramName(class_obj, env), env, allocator, writer) catch |err| {
+        if (err != error.RaisedException) return err;
+        const exception = root.pending_exception;
+        const base = try getBuiltinClass(root, allocator, "Fola::CLI::Error");
+        if (exception != .object or !classInherits(exception.object.class, base)) return err;
+        const message = try valueToS(exception.object.ivars.get("@message") orelse Value{ .nil = {} }, allocator);
+        writer.print("{s}\n", .{message}) catch return error.WriteFailed;
+        root.pending_exception = .{ .nil = {} };
+        root.current_exception = prior;
+        if (findSingletonMethod(class_obj, "exit_on_failure?")) |func| {
+            if ((try invokeFunctionValues(func, &.{}, null, .{ .class = class_obj }, env, allocator, writer)).isTruthy()) {
+                try runExitTrap(env, allocator, writer);
+                writer.flush() catch {};
+                std.process.exit(1);
+            }
+        }
+        return .{ .nil = {} };
+    };
+}
+
+/// The command `name` names in `class_obj`: exactly, else by a unique
+/// prefix; `null` when none does.
+fn cliFindCommand(class_obj: *value.Class, name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!?*value.Object {
+    const all = try cliAllCommands(class_obj, env, allocator);
+    if (try cliHashGet(all, allocator, .{ .string = name })) |found| return found.object;
+    // The builtin `help` beats a command it happens to prefix.
+    if (std.mem.eql(u8, name, "help")) return null;
+    const names = allocator.alloc([]const u8, all.entries.count()) catch return error.OutOfMemory;
+    for (all.entries.keys(), 0..) |k, i| names[i] = hash.decodeKey(k).string;
+    switch (cli.matchPrefix(names, name)) {
+        .none => return null,
+        .unique => |i| return all.entries.values()[i].object,
+        .ambiguous => {
+            var matches: std.Io.Writer.Allocating = .init(allocator);
+            var first = true;
+            for (names) |candidate| {
+                if (!std.mem.startsWith(u8, candidate, name)) continue;
+                matches.writer.print("{s}{s}", .{ if (first) "" else ", ", candidate }) catch return error.OutOfMemory;
+                first = false;
+            }
+            return cliError(env, allocator, "Fola::CLI::UnknownCommandError", "Ambiguous command {s} matches [{s}]", .{ name, matches.written() });
+        },
+    }
+}
+
+/// What `map` sends `token` to, if anything.
+fn cliMapped(class_obj: *value.Class, token: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!?[]const u8 {
+    const lineage = try cliLineage(class_obj, env, allocator);
+    var i = lineage.len;
+    while (i > 0) {
+        i -= 1;
+        const own = lineage[i].ivars.get("fola_cli_map") orelse continue;
+        if (try cliHashGet(own.hash, allocator, .{ .string = token })) |target| return target.string;
+    }
+    return null;
+}
+
+/// Run the command `tokens` names in `class_obj`, whose usage lines start
+/// with `prefix` (the program name, then any subcommands).
+fn cliDispatch(class_obj: *value.Class, tokens: []const []const u8, prefix: []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const default_name = if (cliSetting(env, class_obj, "fola_cli_default")) |v| v.string else "help";
+    var name: []const u8 = default_name;
+    var rest: []const []const u8 = tokens;
+    if (tokens.len > 0) {
+        const first = tokens[0];
+        if (try cliMapped(class_obj, first, env, allocator)) |target| {
+            name = target;
+            rest = tokens[1..];
+        } else if (std.mem.eql(u8, first, "-h") or std.mem.eql(u8, first, "--help")) {
+            name = "help";
+            rest = tokens[1..];
+        } else if (!cli.isSwitch(first)) {
+            name = first;
+            rest = tokens[1..];
+        }
+    }
+    const command = try cliFindCommand(class_obj, name, env, allocator) orelse {
+        if (std.mem.eql(u8, name, "help")) {
+            try cliHelp(class_obj, prefix, rest, env, allocator, writer);
+            return .{ .nil = {} };
+        }
+        return cliError(env, allocator, "Fola::CLI::UnknownCommandError", "Could not find command \"{s}\".", .{name});
+    };
+    const command_name = cliIvarString(command, "name");
+    if (command.ivars.get("subcommand")) |sub| if (sub == .class) {
+        const sub_prefix = std.fmt.allocPrint(allocator, "{s} {s}", .{ prefix, command_name }) catch return error.OutOfMemory;
+        return cliDispatch(sub.class, rest, sub_prefix, env, allocator, writer);
+    };
+
+    const specs = try cliCommandSpecs(class_obj, command, env, allocator);
+    if (cliFindSpec(specs, "--help") == null and cliFindSpec(specs, "-h") == null) {
+        for (rest) |token| {
+            if (std.mem.eql(u8, token, "--")) break;
+            if (std.mem.eql(u8, token, "--help") or std.mem.eql(u8, token, "-h")) {
+                try cliCommandHelp(class_obj, command, prefix, env, allocator, writer);
+                return .{ .nil = {} };
+            }
+        }
+    }
+    const parsed = try cliParse(specs, rest, env, allocator);
+
+    const func = findMethod(class_obj, command_name) orelse
+        return cliError(env, allocator, "Fola::CLI::UnknownCommandError", "Could not find command \"{s}\".", .{command_name});
+    var required: usize = 0;
+    var accepted: usize = 0;
+    for (func.params) |param| {
+        if (param.kind != .positional) continue;
+        accepted += 1;
+        if (param.default_value == null) required += 1;
+    }
+    const given = parsed.args.items;
+    if (given.len < required or given.len > accepted) {
+        var called: std.Io.Writer.Allocating = .init(allocator);
+        if (given.len == 0) {
+            called.writer.writeAll("no arguments") catch return error.OutOfMemory;
+        } else {
+            called.writer.writeAll("arguments ") catch return error.OutOfMemory;
+            writeInspectValue(&called.writer, .{ .array = parsed.args }, allocator) catch return error.OutOfMemory;
+        }
+        return cliError(env, allocator, "Fola::CLI::InvocationError", "ERROR: \"{s} {s}\" was called with {s}\nUsage: \"{s} {s}\"", .{ prefix, command_name, called.written(), prefix, cliIvarString(command, "usage") });
+    }
+
+    const instance = try allocateInstance(class_obj, env, allocator);
+    try specialIvar(instance, allocator, "fola_cli_options", .{ .hash = parsed.options });
+    try specialIvar(instance, allocator, "fola_cli_args", .{ .array = parsed.args });
+    try specialIvar(instance, allocator, "fola_cli_prefix", .{ .string = prefix });
+    if (findMethod(class_obj, "initialize")) |init| {
+        _ = try invokeFunctionValues(init, &.{}, null, .{ .object = instance }, env, allocator, writer);
+    }
+    return invokeFunctionValues(func, given, null, .{ .object = instance }, env, allocator, writer);
+}
+
+/// The options `command` takes: its own, then its class's.
+fn cliCommandSpecs(class_obj: *value.Class, command: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError![]const *value.Object {
+    var specs: std.ArrayListUnmanaged(*value.Object) = .empty;
+    for (command.ivars.get("options").?.array.items) |o| specs.append(allocator, o.object) catch return error.OutOfMemory;
+    for ((try cliClassOptions(class_obj, env, allocator)).items) |o| specs.append(allocator, o.object) catch return error.OutOfMemory;
+    return specs.items;
+}
+
+/// The option a switch (`--dry-run`, `--dry_run`, or an alias) names.
+fn cliFindSpec(specs: []const *value.Object, head: []const u8) ?*value.Object {
+    for (specs) |spec| {
+        const sw = cliIvarString(spec, "switch");
+        if (std.mem.startsWith(u8, head, "--") and head.len == sw.len) {
+            var same = true;
+            for (head[2..], sw[2..]) |a, b| {
+                if (a != b and !(a == '_' and b == '-')) same = false;
+            }
+            if (same) return spec;
+        }
+        for (spec.ivars.get("aliases").?.array.items) |alias| {
+            if (std.mem.eql(u8, alias.string, head)) return spec;
+        }
+    }
+    return null;
+}
+
+const CliParsed = struct { options: *value.Hash, args: *value.Array };
+
+/// Split `tokens` into options (by `specs`) and positional arguments.
+/// Options may come anywhere; everything after `--` is positional.
+fn cliParse(specs: []const *value.Object, tokens: []const []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!CliParsed {
+    const options = hash.create(allocator) catch return error.OutOfMemory;
+    const args = array.create(allocator) catch return error.OutOfMemory;
+    var unknown: std.ArrayListUnmanaged([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < tokens.len) {
+        const token = tokens[i];
+        i += 1;
+        if (std.mem.eql(u8, token, "--")) {
+            for (tokens[i..]) |t| args.append(allocator, .{ .string = t }) catch return error.OutOfMemory;
+            break;
+        }
+        if (!cli.isSwitch(token)) {
+            args.append(allocator, .{ .string = token }) catch return error.OutOfMemory;
+            continue;
+        }
+        const eq = std.mem.indexOfScalar(u8, token, '=');
+        const head = token[0 .. eq orelse token.len];
+        const inline_value: ?[]const u8 = if (eq) |e| token[e + 1 ..] else null;
+        var negated = false;
+        var spec = cliFindSpec(specs, head);
+        if (spec == null and inline_value == null) {
+            // `--no-color` / `--skip-color` turn a boolean off.
+            for ([_][]const u8{ "--no-", "--skip-" }) |negation| {
+                if (!std.mem.startsWith(u8, head, negation)) continue;
+                const positive = std.fmt.allocPrint(allocator, "--{s}", .{head[negation.len..]}) catch return error.OutOfMemory;
+                if (cliFindSpec(specs, positive)) |s| if (cliOptionType(s) == .boolean) {
+                    spec = s;
+                    negated = true;
+                };
+            }
+        }
+        const found = spec orelse {
+            unknown.append(allocator, head) catch return error.OutOfMemory;
+            continue;
+        };
+        const val = try cliTakeValue(found, negated, inline_value, tokens, &i, env, allocator);
+        try cliCheckEnum(found, val, env, allocator);
+        try cliHashSet(options, allocator, .{ .symbol = cliIvarString(found, "name") }, val);
+    }
+    if (unknown.items.len > 0) {
+        const joined = std.mem.join(allocator, ", ", unknown.items) catch return error.OutOfMemory;
+        return cliError(env, allocator, "Fola::CLI::UnknownArgumentError", "Unknown switches \"{s}\"", .{joined});
+    }
+    var missing: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (specs) |spec| {
+        const key: Value = .{ .symbol = cliIvarString(spec, "name") };
+        if (try cliHashGet(options, allocator, key) != null) continue;
+        const default = spec.ivars.get("default").?;
+        if (default != .nil) {
+            try cliHashSet(options, allocator, key, default);
+        } else if (spec.ivars.get("required").?.isTruthy()) {
+            missing.append(allocator, cliIvarString(spec, "switch")) catch return error.OutOfMemory;
+        }
+    }
+    if (missing.items.len > 0) {
+        const joined = std.mem.join(allocator, "', '", missing.items) catch return error.OutOfMemory;
+        return cliError(env, allocator, "Fola::CLI::RequiredArgumentMissingError", "No value provided for required options '{s}'", .{joined});
+    }
+    return .{ .options = options, .args = args };
+}
+
+/// The value of a switch for `spec`: its `=value`, else the arguments
+/// after it its type takes.
+fn cliTakeValue(spec: *value.Object, negated: bool, inline_value: ?[]const u8, tokens: []const []const u8, i: *usize, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const sw = cliIvarString(spec, "switch");
+    const kind = cliOptionType(spec);
+    switch (kind) {
+        .boolean => {
+            if (negated) return .{ .boolean = false };
+            if (inline_value) |text| return .{ .boolean = cli.parseBoolean(text) orelse
+                return cliError(env, allocator, "Fola::CLI::MalformattedArgumentError", "Expected boolean value for '{s}'; got \"{s}\"", .{ sw, text }) };
+            if (i.* < tokens.len and (std.mem.eql(u8, tokens[i.*], "true") or std.mem.eql(u8, tokens[i.*], "false"))) {
+                i.* += 1;
+                return .{ .boolean = tokens[i.* - 1][0] == 't' };
+            }
+            return .{ .boolean = true };
+        },
+        .numeric, .string => {
+            const raw = inline_value orelse blk: {
+                if (i.* < tokens.len and !cli.isSwitch(tokens[i.*])) {
+                    i.* += 1;
+                    break :blk tokens[i.* - 1];
+                }
+                return cliError(env, allocator, "Fola::CLI::RequiredArgumentMissingError", "No value provided for option '{s}'", .{sw});
+            };
+            if (kind == .string) return .{ .string = raw };
+            const number = cli.parseNumeric(raw) orelse
+                return cliError(env, allocator, "Fola::CLI::MalformattedArgumentError", "Expected numeric value for '{s}'; got \"{s}\"", .{ sw, raw });
+            return switch (number) {
+                .integer => |v| .{ .integer = v },
+                .float => |v| .{ .float = v },
+            };
+        },
+        .array, .hash => {
+            var items: std.ArrayListUnmanaged([]const u8) = .empty;
+            if (inline_value) |text| items.append(allocator, text) catch return error.OutOfMemory;
+            while (i.* < tokens.len and !cli.isSwitch(tokens[i.*]) and !std.mem.eql(u8, tokens[i.*], "--")) : (i.* += 1) {
+                items.append(allocator, tokens[i.*]) catch return error.OutOfMemory;
+            }
+            if (kind == .array) {
+                const list = array.create(allocator) catch return error.OutOfMemory;
+                for (items.items) |item| list.append(allocator, .{ .string = item }) catch return error.OutOfMemory;
+                return .{ .array = list };
+            }
+            const table = hash.create(allocator) catch return error.OutOfMemory;
+            for (items.items) |item| {
+                const colon = std.mem.indexOfScalar(u8, item, ':') orelse
+                    return cliError(env, allocator, "Fola::CLI::MalformattedArgumentError", "Expected key:value pairs for '{s}'; got \"{s}\"", .{ sw, item });
+                try cliHashSet(table, allocator, .{ .string = item[0..colon] }, .{ .string = item[colon + 1 ..] });
+            }
+            return .{ .hash = table };
+        },
+    }
+}
+
+/// Raise unless `val` is one of `spec`'s `enum:` values (when it has them).
+fn cliCheckEnum(spec: *value.Object, val: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const allowed = spec.ivars.get("enum").?;
+    if (allowed != .array) return;
+    const candidates: []const Value = if (val == .array) val.array.items else &.{val};
+    for (candidates) |candidate| {
+        if (array.includes(allowed.array.items, candidate)) continue;
+        var list: std.Io.Writer.Allocating = .init(allocator);
+        for (allowed.array.items, 0..) |item, i| {
+            list.writer.print("{s}{s}", .{ if (i == 0) "" else ", ", try valueToS(item, allocator) }) catch return error.OutOfMemory;
+        }
+        return cliError(env, allocator, "Fola::CLI::MalformattedArgumentError", "Expected '{s}' to be one of {s}; got {s}", .{ cliIvarString(spec, "switch"), list.written(), try valueToS(candidate, allocator) });
+    }
+}
+
+// --- help --------------------------------------------------------------------
+
+const cli_help_usage = "help [COMMAND]";
+const cli_help_description = "Describe available commands or one specific command";
+
+/// `help [COMMAND [SUBCOMMAND ...]]`: the command list, or one command's
+/// usage, options, and description.
+fn cliHelp(class_obj: *value.Class, prefix: []const u8, rest: []const []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    if (rest.len > 0) {
+        const command = try cliFindCommand(class_obj, rest[0], env, allocator) orelse {
+            if (std.mem.eql(u8, rest[0], "help")) {
+                writer.print("Usage:\n  {s} {s}\n\n{s}\n", .{ prefix, cli_help_usage, cli_help_description }) catch return error.WriteFailed;
+                return;
+            }
+            return cliError(env, allocator, "Fola::CLI::UnknownCommandError", "Could not find command \"{s}\".", .{rest[0]});
+        };
+        if (command.ivars.get("subcommand")) |sub| if (sub == .class) {
+            const sub_prefix = std.fmt.allocPrint(allocator, "{s} {s}", .{ prefix, cliIvarString(command, "name") }) catch return error.OutOfMemory;
+            return cliHelp(sub.class, sub_prefix, rest[1..], env, allocator, writer);
+        };
+        return cliCommandHelp(class_obj, command, prefix, env, allocator, writer);
+    }
+
+    const all = try cliAllCommands(class_obj, env, allocator);
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (all.entries.keys()) |k| names.append(allocator, hash.decodeKey(k).string) catch return error.OutOfMemory;
+    const has_help = try cliHashGet(all, allocator, .{ .string = "help" }) != null;
+    if (!has_help) names.append(allocator, "help") catch return error.OutOfMemory;
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+
+    var rows: std.ArrayListUnmanaged(cli.Row) = .empty;
+    for (names.items) |name| {
+        const command = (try cliHashGet(all, allocator, .{ .string = name })) orelse {
+            const left = std.fmt.allocPrint(allocator, "{s} {s}", .{ prefix, cli_help_usage }) catch return error.OutOfMemory;
+            rows.append(allocator, .{ .left = left, .notes = try cliNotes(allocator, &.{cli_help_description}) }) catch return error.OutOfMemory;
+            continue;
+        };
+        const left = std.fmt.allocPrint(allocator, "{s} {s}", .{ prefix, cliIvarString(command.object, "usage") }) catch return error.OutOfMemory;
+        const description = cliIvarString(command.object, "description");
+        const notes: []const []const u8 = if (description.len > 0) try cliNotes(allocator, &.{description}) else &.{};
+        rows.append(allocator, .{ .left = left, .notes = notes }) catch return error.OutOfMemory;
+    }
+    writer.writeAll("Commands:\n") catch return error.WriteFailed;
+    cli.writeTable(writer, rows.items) catch return error.WriteFailed;
+    writer.writeAll("\n") catch return error.WriteFailed;
+
+    const class_options = try cliClassOptions(class_obj, env, allocator);
+    if (class_options.items.len > 0) {
+        var specs: std.ArrayListUnmanaged(*value.Object) = .empty;
+        for (class_options.items) |o| specs.append(allocator, o.object) catch return error.OutOfMemory;
+        writer.writeAll("Options:\n") catch return error.WriteFailed;
+        try cliWriteOptions(specs.items, allocator, writer);
+        writer.writeAll("\n") catch return error.WriteFailed;
+    }
+}
+
+fn cliNotes(allocator: std.mem.Allocator, notes: []const []const u8) EvalError![]const []const u8 {
+    return allocator.dupe([]const u8, notes) catch error.OutOfMemory;
+}
+
+/// One command's usage, options, and description.
+fn cliCommandHelp(class_obj: *value.Class, command: *value.Object, prefix: []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    writer.print("Usage:\n  {s} {s}\n\n", .{ prefix, cliIvarString(command, "usage") }) catch return error.WriteFailed;
+    const specs = try cliCommandSpecs(class_obj, command, env, allocator);
+    if (specs.len > 0) {
+        writer.writeAll("Options:\n") catch return error.WriteFailed;
+        try cliWriteOptions(specs, allocator, writer);
+        writer.writeAll("\n") catch return error.WriteFailed;
+    }
+    const long = cliIvarString(command, "long_description");
+    const text = if (long.len > 0) long else cliIvarString(command, "description");
+    if (text.len > 0) writer.print("{s}\n", .{std.mem.trimEnd(u8, text, "\n")}) catch return error.WriteFailed;
+}
+
+/// An option's left help column: `-t, [--times=N]`, `--name=NAME` when
+/// required, `[--formal], [--no-formal]` for a boolean.
+fn cliOptionUsage(spec: *value.Object, allocator: std.mem.Allocator) EvalError![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    const w = &out.writer;
+    for (spec.ivars.get("aliases").?.array.items) |alias| w.print("{s}, ", .{alias.string}) catch return error.OutOfMemory;
+    const sw = cliIvarString(spec, "switch");
+    const required = spec.ivars.get("required").?.isTruthy();
+    if (cliOptionType(spec) == .boolean) {
+        if (required)
+            w.writeAll(sw) catch return error.OutOfMemory
+        else
+            w.print("[{s}], [--no-{s}]", .{ sw, sw[2..] }) catch return error.OutOfMemory;
+    } else {
+        const banner = cliIvarString(spec, "banner");
+        if (required)
+            w.print("{s}={s}", .{ sw, banner }) catch return error.OutOfMemory
+        else
+            w.print("[{s}={s}]", .{ sw, banner }) catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
+fn cliWriteOptions(specs: []const *value.Object, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    var rows: std.ArrayListUnmanaged(cli.Row) = .empty;
+    for (specs) |spec| {
+        var notes: std.ArrayListUnmanaged([]const u8) = .empty;
+        const description = cliIvarString(spec, "description");
+        if (description.len > 0) notes.append(allocator, description) catch return error.OutOfMemory;
+        const default = spec.ivars.get("default").?;
+        if (default != .nil) {
+            const shown = if (default == .string) default.string else try valueToS(default, allocator);
+            notes.append(allocator, std.fmt.allocPrint(allocator, "Default: {s}", .{shown}) catch return error.OutOfMemory) catch return error.OutOfMemory;
+        }
+        const allowed = spec.ivars.get("enum").?;
+        if (allowed == .array) {
+            var list: std.Io.Writer.Allocating = .init(allocator);
+            list.writer.writeAll("Possible values: ") catch return error.OutOfMemory;
+            for (allowed.array.items, 0..) |item, i| {
+                list.writer.print("{s}{s}", .{ if (i == 0) "" else ", ", try valueToS(item, allocator) }) catch return error.OutOfMemory;
+            }
+            notes.append(allocator, list.toOwnedSlice() catch return error.OutOfMemory) catch return error.OutOfMemory;
+        }
+        rows.append(allocator, .{ .left = try cliOptionUsage(spec, allocator), .notes = notes.items }) catch return error.OutOfMemory;
+    }
+    cli.writeTable(writer, rows.items) catch return error.WriteFailed;
+}
+
+// --- objects -----------------------------------------------------------------
+
+/// The readers of `Fola::CLI::Command` and `Fola::CLI::Option`, and a
+/// command instance's `options`, `args`, and `help`; `null` otherwise.
+fn evalCliObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const m = n.method;
+    if (isBuiltinClass(env, object.class, "Fola::CLI::Command")) {
+        const readers = [_][]const u8{ "name", "usage", "description", "long_description", "options", "subcommand" };
+        for (readers) |reader| if (std.mem.eql(u8, m, reader)) {
+            if (n.args.len != 0) return error.ArgumentError;
+            return object.ivars.get(reader).?;
+        };
+        return null;
+    }
+    if (isBuiltinClass(env, object.class, "Fola::CLI::Option")) {
+        if (n.args.len != 0) return null;
+        if (std.mem.eql(u8, m, "name")) return .{ .symbol = cliIvarString(object, "name") };
+        if (std.mem.eql(u8, m, "switch_name")) return object.ivars.get("switch").?;
+        if (std.mem.eql(u8, m, "required?")) return object.ivars.get("required").?;
+        if (std.mem.eql(u8, m, "usage")) return .{ .string = try cliOptionUsage(object, allocator) };
+        const readers = [_][]const u8{ "type", "default", "aliases", "description", "enum", "banner" };
+        for (readers) |reader| if (std.mem.eql(u8, m, reader)) return object.ivars.get(reader).?;
+        return null;
+    }
+    if (!isCliClass(env, object.class)) return null;
+    if (std.mem.eql(u8, m, "options") or std.mem.eql(u8, m, "args")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        const key = if (m[0] == 'o') "fola_cli_options" else "fola_cli_args";
+        if (object.ivars.get(key)) |v| return v;
+        return if (m[0] == 'o') Value{ .hash = hash.create(allocator) catch return error.OutOfMemory } else Value{ .array = array.create(allocator) catch return error.OutOfMemory };
+    }
+    if (std.mem.eql(u8, m, "help")) {
+        // `help` or `help "command"` from inside a command.
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 0, 1);
+        const prefix = if (object.ivars.get("fola_cli_prefix")) |p| p.string else cliProgramName(object.class, env);
+        var named: [1][]const u8 = undefined;
+        if (args.len == 1) named[0] = try cliName(args[0]);
+        try cliHelp(object.class, prefix, named[0..args.len], env, allocator, writer);
         return .{ .nil = {} };
     }
     return null;

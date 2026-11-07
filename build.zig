@@ -594,6 +594,13 @@ pub fn build(b: *std.Build) void {
     const db_tests = b.addTest(.{ .root_module = db_test_mod });
     const run_db_tests = b.addRunArtifact(db_tests);
 
+    const cli_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/cli.zig"),
+        .target = target,
+    });
+    const cli_tests = b.addTest(.{ .root_module = cli_test_mod });
+    const run_cli_tests = b.addRunArtifact(cli_tests);
+
     const instructions_test_mod = b.createModule(.{
         .root_source_file = b.path("src/vm/instructions.zig"),
         .target = target,
@@ -840,6 +847,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_http_tests.step);
     test_step.dependOn(&run_web_server_tests.step);
     test_step.dependOn(&run_db_tests.step);
+    test_step.dependOn(&run_cli_tests.step);
     test_step.dependOn(&run_time_tests.step);
     test_step.dependOn(&run_collections_tests.step);
     test_step.dependOn(&run_json_tests.step);

@@ -9956,3 +9956,324 @@ test "e2e: Fola::DB connection pool leases a connection per thread and times out
         \\
     , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }
+
+test "e2e: Fola::CLI parses commands, options, and arguments" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/cli'
+        \\class MyCLI < Fola::CLI::Base
+        \\  program_name "app"
+        \\  class_option :verbose, type: :boolean, aliases: "-v", desc: "Print more"
+        \\
+        \\  desc "greet NAME", "Greet someone"
+        \\  option :formal, type: :boolean, default: false
+        \\  option :times, type: :numeric, default: 1, aliases: "-t"
+        \\  def greet(name)
+        \\    greeting = options[:formal] ? "Good day" : "Hello"
+        \\    (greeting).to_s + ", " + (name).to_s + "! x" + (options[:times]).to_s + " v=" + (options.key?(:verbose) ? (options[:verbose] ? "on" : "off") : "unset")
+        \\  end
+        \\
+        \\  desc "tag FIRST [SECOND]", "Tag things"
+        \\  option :tags, type: :array
+        \\  option :env, type: :hash
+        \\  option :level, enum: ["low", "high"], default: "low"
+        \\  option :ratio, type: :numeric
+        \\  option :dry_run, type: :boolean
+        \\  def tag(first, second = "none")
+        \\    [first, second, options, args]
+        \\  end
+        \\
+        \\  def tail
+        \\    "tailing"
+        \\  end
+        \\
+        \\  no_commands do
+        \\    def helper
+        \\      "not a command"
+        \\    end
+        \\  end
+        \\end
+        \\p MyCLI.start(["greet", "Ada"])
+        \\p MyCLI.start(["greet", "--formal", "Ada"])
+        \\p MyCLI.start(["greet", "Ada", "--no-formal", "-t", "3"])
+        \\p MyCLI.start(["greet", "--times=2.5", "Ada", "--formal=false"])
+        \\p MyCLI.start(["gr", "Ada", "-v"])
+        \\p MyCLI.start(["tag", "a", "--tags", "x", "y", "--env", "k:v", "--level", "high", "--ratio", "-0.5", "--dry-run"])
+        \\p MyCLI.start(["tag", "--", "--a", "-b"])
+        \\p MyCLI.start(["tail"])
+        \\p MyCLI.start(["greet"])
+        \\p MyCLI.start(["greet", "a", "b"])
+        \\p MyCLI.start(["greet", "Ada", "--times", "many"])
+        \\p MyCLI.start(["greet", "Ada", "--bogus", "-x"])
+        \\p MyCLI.start(["tag", "a", "--level", "mid"])
+        \\p MyCLI.start(["tag", "a", "--env", "oops"])
+        \\p MyCLI.start(["nope"])
+        \\p MyCLI.start(["ta"])
+        \\p MyCLI.start(["helper"])
+        \\p MyCLI.all_commands.keys
+        \\p MyCLI.commands["greet"].usage, MyCLI.commands["greet"].description
+        \\o = MyCLI.commands["greet"].options[1]
+        \\p o.name, o.type, o.default, o.aliases, o.switch_name, o.usage, o.required?
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\"Hello, Ada! x1 v=unset"
+        \\"Good day, Ada! x1 v=unset"
+        \\"Hello, Ada! x3 v=unset"
+        \\"Hello, Ada! x2.5 v=unset"
+        \\"Hello, Ada! x1 v=on"
+        \\["a", "none", {:tags=>["x", "y"], :env=>{"k"=>"v"}, :level=>"high", :ratio=>-0.5, :dry_run=>true}, ["a"]]
+        \\["--a", "-b", {:level=>"low"}, ["--a", "-b"]]
+        \\"tailing"
+        \\ERROR: "app greet" was called with no arguments
+        \\Usage: "app greet NAME"
+        \\nil
+        \\ERROR: "app greet" was called with arguments ["a", "b"]
+        \\Usage: "app greet NAME"
+        \\nil
+        \\Expected numeric value for '--times'; got "many"
+        \\nil
+        \\Unknown switches "--bogus, -x"
+        \\nil
+        \\Expected '--level' to be one of low, high; got mid
+        \\nil
+        \\Expected key:value pairs for '--env'; got "oops"
+        \\nil
+        \\Could not find command "nope".
+        \\nil
+        \\Ambiguous command ta matches [tag, tail]
+        \\nil
+        \\Could not find command "helper".
+        \\nil
+        \\["greet", "tag", "tail"]
+        \\"greet NAME"
+        \\"Greet someone"
+        \\:times
+        \\:numeric
+        \\1
+        \\["-t"]
+        \\"--times"
+        \\"-t, [--times=N]"
+        \\false
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::CLI help, subcommands, map, default_command, and errors" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/cli'
+        \\class Remote < Fola::CLI::Base
+        \\  desc "add NAME URL", "Add a remote"
+        \\  option :fetch, type: :boolean, aliases: "-f", desc: "Fetch after adding"
+        \\  def add(name, url)
+        \\    "added " + (name).to_s + " " + (url).to_s + " fetch=" + (options.key?(:fetch) ? (options[:fetch] ? "on" : "off") : "unset")
+        \\  end
+        \\
+        \\  desc "list", "List remotes"
+        \\  def list
+        \\    "origin"
+        \\  end
+        \\end
+        \\
+        \\class Git < Fola::CLI::Base
+        \\  program_name "git"
+        \\  class_option :quiet, type: :boolean, aliases: "-q", desc: "Say less"
+        \\  map "-V" => :version, "st" => :status
+        \\  default_command :status
+        \\
+        \\  desc "status", "Show the working tree status"
+        \\  def status
+        \\    "clean"
+        \\  end
+        \\
+        \\  desc "version", "Print the version"
+        \\  def version
+        \\    "1.0"
+        \\  end
+        \\
+        \\  desc "commit", "Record changes"
+        \\  long_desc "Record changes to the repository.\nWith a message.\n"
+        \\  option :message, type: :string, required: true, aliases: "-m", desc: "The message"
+        \\  option :author, banner: "WHO"
+        \\  option :level, type: :numeric, enum: [1, 2], default: 1
+        \\  def commit
+        \\    "committed: " + (options[:message]).to_s
+        \\  end
+        \\
+        \\  desc "remote SUBCOMMAND", "Manage remotes"
+        \\  subcommand "remote", Remote
+        \\end
+        \\
+        \\class Git2 < Git
+        \\  desc "extra", "Inherited CLI extra"
+        \\  def extra
+        \\    "extra " + (options.key?(:quiet) ? (options[:quiet] ? "on" : "off") : "unset")
+        \\  end
+        \\end
+        \\
+        \\p Git.start([])
+        \\p Git.start(["-V"])
+        \\p Git.start(["st"])
+        \\p Git.start(["commit", "-m", "hi"])
+        \\p Git.start(["commit"])
+        \\p Git.start(["commit", "--message"])
+        \\p Git.start(["remote", "add", "origin", "http://x", "-f"])
+        \\p Git.start(["remote", "list"])
+        \\p Git.start(["remote", "add", "x"])
+        \\Git.start(["help"])
+        \\Git.start(["help", "commit"])
+        \\Git.start(["commit", "--help"])
+        \\Git.start(["help", "remote"])
+        \\Git.start(["help", "remote", "add"])
+        \\Git.start(["help", "help"])
+        \\Git.start(["remote"])
+        \\p Git2.start(["extra", "-q"])
+        \\p Git2.start(["version"])
+        \\p Git2.commands.keys
+        \\begin
+        \\  Fola::CLI::Base.start([])
+        \\rescue NotImplementedError => e
+        \\  p e.message
+        \\end
+        \\class Bad < Fola::CLI::Base
+        \\  begin
+        \\    option :x, type: :weird
+        \\  rescue ArgumentError => e
+        \\    p e.message
+        \\  end
+        \\  begin
+        \\    option :x, colour: 1
+        \\  rescue ArgumentError => e
+        \\    p e.message
+        \\  end
+        \\  begin
+        \\    option :x, type: :numeric, default: "a"
+        \\  rescue ArgumentError => e
+        \\    p e.message
+        \\  end
+        \\end
+        \\p Fola::CLI::UnknownCommandError.ancestors.include?(Fola::CLI::Error)
+        \\class Boom < Fola::CLI::Base
+        \\  def go
+        \\    raise Fola::CLI::Error, "custom failure"
+        \\  end
+        \\end
+        \\p Boom.start(["go"])
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\"clean"
+        \\"1.0"
+        \\"clean"
+        \\"committed: hi"
+        \\No value provided for required options '--message'
+        \\nil
+        \\No value provided for option '--message'
+        \\nil
+        \\"added origin http://x fetch=on"
+        \\"origin"
+        \\ERROR: "git remote add" was called with arguments ["x"]
+        \\Usage: "git remote add NAME URL"
+        \\nil
+        \\Commands:
+        \\  git commit             # Record changes
+        \\  git help [COMMAND]     # Describe available commands or one specific command
+        \\  git remote SUBCOMMAND  # Manage remotes
+        \\  git status             # Show the working tree status
+        \\  git version            # Print the version
+        \\
+        \\Options:
+        \\  -q, [--quiet], [--no-quiet]  # Say less
+        \\
+        \\Usage:
+        \\  git commit
+        \\
+        \\Options:
+        \\  -m, --message=MESSAGE        # The message
+        \\  [--author=WHO]
+        \\  [--level=N]                  # Default: 1
+        \\                               # Possible values: 1, 2
+        \\  -q, [--quiet], [--no-quiet]  # Say less
+        \\
+        \\Record changes to the repository.
+        \\With a message.
+        \\Usage:
+        \\  git commit
+        \\
+        \\Options:
+        \\  -m, --message=MESSAGE        # The message
+        \\  [--author=WHO]
+        \\  [--level=N]                  # Default: 1
+        \\                               # Possible values: 1, 2
+        \\  -q, [--quiet], [--no-quiet]  # Say less
+        \\
+        \\Record changes to the repository.
+        \\With a message.
+        \\Commands:
+        \\  git remote add NAME URL    # Add a remote
+        \\  git remote help [COMMAND]  # Describe available commands or one specific command
+        \\  git remote list            # List remotes
+        \\
+        \\Usage:
+        \\  git remote add NAME URL
+        \\
+        \\Options:
+        \\  -f, [--fetch], [--no-fetch]  # Fetch after adding
+        \\
+        \\Add a remote
+        \\Usage:
+        \\  git help [COMMAND]
+        \\
+        \\Describe available commands or one specific command
+        \\Commands:
+        \\  git remote add NAME URL    # Add a remote
+        \\  git remote help [COMMAND]  # Describe available commands or one specific command
+        \\  git remote list            # List remotes
+        \\
+        \\"extra on"
+        \\"1.0"
+        \\["extra"]
+        \\"Fola::CLI::Base is an abstract class; subclass it to make a CLI"
+        \\"option :x has an unknown type; use :boolean, :string, :numeric, :array, or :hash"
+        \\"unknown key :colour for option :x; use type:, default:, aliases:, desc:, required:, enum:, or banner:"
+        \\"option :x is numeric but its default isn't"
+        \\true
+        \\custom failure
+        \\nil
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::CLI acceptance example" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/cli'
+        \\class MyCLI < Fola::CLI::Base
+        \\  desc "greet NAME", "Greet someone"
+        \\  option :formal, type: :boolean, default: false
+        \\  def greet(name)
+        \\    options[:formal] ? "Good day" : "Hello"
+        \\  end
+        \\end
+        \\p MyCLI.start(["greet", "Ada"])
+        \\p MyCLI.start(["greet", "Ada", "--formal"])
+        \\p MyCLI.start(["greet", "--no-formal", "Ada"])
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\"Hello"
+        \\"Good day"
+        \\"Hello"
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}

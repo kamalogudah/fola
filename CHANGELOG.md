@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Fola::CLI` (`require 'fola/cli'`), a Thor-like framework for command
+  line apps. A CLI subclasses `Fola::CLI::Base`; `desc`, `long_desc`, and
+  `option` (or `method_option`) describe the next method defined, which
+  becomes a command, and `class_option` adds options every command takes.
+  Options are `:boolean`, `:string`, `:numeric`, `:array`, or `:hash`, with
+  `default:`, `aliases:`, `desc:`, `required:`, `enum:`, and `banner:`; a
+  boolean also takes `--no-NAME`. `Class.start(argv = ARGV)` finds the
+  command (exactly, through `map`, or by a unique prefix, falling back to
+  `default_command`, else `help`), parses switches anywhere in the
+  arguments (`--name=value`, `--name value`, aliases, `--` to stop),
+  checks the positional arguments against the method's parameters, and
+  returns the command's result. Commands read `options` (Symbol keys) and
+  `args`. `subcommand "name", OtherCLI` nests a CLI; `no_commands` defines
+  helpers. A builtin `help [COMMAND]`, `--help`, and `-h` print usage and
+  option tables. Errors under `Fola::CLI::Error` (`UnknownCommandError`,
+  `UnknownArgumentError`, `RequiredArgumentMissingError`,
+  `MalformattedArgumentError`, `InvocationError`) are printed by `start`,
+  which exits 1 when `self.exit_on_failure?` is true. `commands`,
+  `all_commands`, and `class_options` expose `Fola::CLI::Command` and
+  `Fola::CLI::Option` objects.
 - `Fola::DB` associations, validations, scopes, migrations, and connection
   pooling. `has_many`, `belongs_to`, `has_one`, and
   `has_and_belongs_to_many` read related records. Each takes
