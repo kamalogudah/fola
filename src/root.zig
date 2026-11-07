@@ -6920,6 +6920,11 @@ const MockRedisServer = struct {
                 if (eql(u8, name, "LPUSH")) try entry.value_ptr.insert(a, 0, item) else try entry.value_ptr.append(a, item);
             }
             try w.print(":{d}\r\n", .{entry.value_ptr.items.len});
+        } else if (eql(u8, name, "LPOP") or eql(u8, name, "RPOP")) {
+            const entry = server.lists.getPtr(args[0]) orelse return w.writeAll("$-1\r\n");
+            if (entry.items.len == 0) return w.writeAll("$-1\r\n");
+            const item = if (eql(u8, name, "LPOP")) entry.orderedRemove(0) else entry.pop().?;
+            try bulk(w, item);
         } else if (eql(u8, name, "LLEN")) {
             try w.print(":{d}\r\n", .{if (server.lists.get(args[0])) |l| l.items.len else 0});
         } else if (eql(u8, name, "LRANGE")) {
@@ -7009,6 +7014,52 @@ test "e2e: Redis get, set, del, lpush, and lrange against a RESP server" {
         \\nil
         \\
     , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Fola::Jobs enqueues JSON jobs and a worker processes a selected Redis queue" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const server = try MockRedisServer.start(false);
+    defer server.stop();
+    const enqueue = try withRedisPort(arena, server,
+        \\require "fola/jobs"
+        \\Fola::Jobs.redis = Redis.new(host: "127.0.0.1", port: port)
+        \\class RecordJob < Fola::Jobs::Base
+        \\  queue_as :critical
+        \\  def perform(name, count)
+        \\    Fola::Jobs.redis.rpush("results", name + count.to_s)
+        \\  end
+        \\end
+        \\p RecordJob.queue_name
+        \\payload = RecordJob.perform_async("first", 1)
+        \\p Fola::Jobs::Serializer.load(payload)["args"]
+        \\RecordJob.perform_async("second", 2)
+        \\p Fola::Jobs.redis.llen("fola:jobs:queue:critical")
+        \\Fola::Jobs.redis.close
+        \\
+    );
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings("\"critical\"\n[\"first\", 1]\n2\n", try evalPrinted(gpa, arena, enqueue, &buf));
+    const worker_source = try withRedisPort(arena, server,
+        \\require "fola/jobs"
+        \\Fola::Jobs.redis = Redis.new(host: "127.0.0.1", port: port)
+        \\class RecordJob < Fola::Jobs::Base
+        \\  queue_as :critical
+        \\  def perform(name, count)
+        \\    Fola::Jobs.redis.rpush("results", name + count.to_s)
+        \\  end
+        \\end
+        \\worker = Fola::Jobs::Worker.new(queues: [:critical])
+        \\p worker.work_once
+        \\p worker.work_once
+        \\p worker.work_once
+        \\p Fola::Jobs.redis.lrange("results", 0, -1)
+        \\p Fola::Jobs.redis.llen("fola:jobs:queue:critical")
+        \\
+    );
+    try std.testing.expectEqualStrings("true\ntrue\nfalse\n[\"first1\", \"second2\"]\n0\n", try evalPrinted(gpa, arena, worker_source, &buf));
 }
 
 test "e2e: Redis authenticates from a redis:// URL and reconnects after a lost connection" {

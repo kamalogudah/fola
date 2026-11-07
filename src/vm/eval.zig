@@ -7662,7 +7662,7 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 /// The standard libraries whose classes are builtin here, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "fola/web", "fola/db", "fola/cli" };
+const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "fola/web", "fola/db", "fola/cli", "fola/jobs" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
 const source_extensions = [_][]const u8{ ".fola", ".rb", extension.suffix };
@@ -8070,6 +8070,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             }
             if (try evalDbClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalCliClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalJobsClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (std.mem.eql(u8, n.method, "attr_reader") or
                 std.mem.eql(u8, n.method, "attr_writer") or
                 std.mem.eql(u8, n.method, "attr_accessor"))
@@ -8116,6 +8117,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             }
             if (try evalDbObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalCliObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalJobsObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalExtensionCall(receiver, n, env, allocator, writer)) |result| return result;
             if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
             return error.UnknownMethod;
@@ -10333,6 +10335,8 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, superclass);
     } else if (cliSuperclassName(name)) |superclass| {
         c.superclass = try getBuiltinClass(root, allocator, superclass);
+    } else if (std.mem.eql(u8, name, "Fola::Jobs::Error")) {
+        c.superclass = try getBuiltinClass(root, allocator, "StandardError");
     } else if (std.mem.eql(u8, name, "MinHeap") or std.mem.eql(u8, name, "MaxHeap")) {
         c.superclass = try getBuiltinClass(root, allocator, "Heap");
     } else if (std.mem.eql(u8, name, "SizedQueue")) {
@@ -10367,7 +10371,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::CLI::Color")) {
+    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::Jobs") or std.mem.eql(u8, name, "Fola::CLI::Color")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -18540,10 +18544,10 @@ fn evalWebSocketCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Clo
 const orm = @import("db.zig");
 
 const db_constants = [_][]const u8{
-    "Fola::DB::Model",                  "Fola::DB::Relation",           "Fola::DB::Error",
-    "Fola::DB::ConnectionNotEstablished", "Fola::DB::RecordNotFound",   "Fola::DB::UnknownAttributeError",
-    "Fola::DB::RecordInvalid",          "Fola::DB::ConnectionTimeoutError", "Fola::DB::IrreversibleMigration",
-    "Fola::DB::Errors",                 "Fola::DB::Migration",          "Fola::DB::TableDefinition",
+    "Fola::DB::Model",                    "Fola::DB::Relation",               "Fola::DB::Error",
+    "Fola::DB::ConnectionNotEstablished", "Fola::DB::RecordNotFound",         "Fola::DB::UnknownAttributeError",
+    "Fola::DB::RecordInvalid",            "Fola::DB::ConnectionTimeoutError", "Fola::DB::IrreversibleMigration",
+    "Fola::DB::Errors",                   "Fola::DB::Migration",              "Fola::DB::TableDefinition",
     "Fola::DB::ConnectionPool",
 };
 
@@ -20451,9 +20455,9 @@ fn dbDeclareAssociation(class_obj: *value.Class, kind: []const u8, args: []const
         }
     }.v;
     const entry = array.copy(allocator, &.{
-        .{ .string = kind },          .{ .string = name },                    .{ .string = class_name },
-        .{ .string = foreign_key },   str(try opt.get("primary_key")),       str(try opt.get("join_table")),
-        .{ .string = association_foreign_key }, str(dependent),               .{ .boolean = optional },
+        .{ .string = kind },                    .{ .string = name },             .{ .string = class_name },
+        .{ .string = foreign_key },             str(try opt.get("primary_key")), str(try opt.get("join_table")),
+        .{ .string = association_foreign_key }, str(dependent),                  .{ .boolean = optional },
     }) catch return error.OutOfMemory;
     (try dbClassList(class_obj, "fola_db_associations", allocator)).append(allocator, .{ .array = entry }) catch return error.OutOfMemory;
     // A `belongs_to` must point at a record unless it's `optional: true`.
@@ -20525,9 +20529,9 @@ fn dbEncodeAssociation(assoc: DbAssociation, allocator: std.mem.Allocator) EvalE
         }
     }.v;
     return array.copy(allocator, &.{
-        .{ .string = assoc.kind },                    .{ .string = assoc.name },  .{ .string = assoc.class_name },
-        .{ .string = assoc.foreign_key },             str(assoc.primary_key),     str(assoc.join_table),
-        .{ .string = assoc.association_foreign_key }, str(assoc.dependent),       .{ .boolean = assoc.optional },
+        .{ .string = assoc.kind },                    .{ .string = assoc.name }, .{ .string = assoc.class_name },
+        .{ .string = assoc.foreign_key },             str(assoc.primary_key),    str(assoc.join_table),
+        .{ .string = assoc.association_foreign_key }, str(assoc.dependent),      .{ .boolean = assoc.optional },
     }) catch error.OutOfMemory;
 }
 
@@ -21051,10 +21055,10 @@ const DbErrorsMethod = enum { @"[]", add, full_messages, full_messages_for, mess
 /// The message `errors.add(:name, :blank)` means.
 fn dbErrorMessageFor(kind: []const u8, allocator: std.mem.Allocator) EvalError![]const u8 {
     const known = [_][2][]const u8{
-        .{ "blank", "can't be blank" },               .{ "present", "must be blank" },     .{ "invalid", "is invalid" },
-        .{ "taken", "has already been taken" },       .{ "inclusion", "is not included in the list" },
-        .{ "exclusion", "is reserved" },              .{ "not_a_number", "is not a number" }, .{ "required", "must exist" },
-        .{ "empty", "can't be empty" },               .{ "not_an_integer", "must be an integer" },
+        .{ "blank", "can't be blank" },              .{ "present", "must be blank" },                 .{ "invalid", "is invalid" },
+        .{ "taken", "has already been taken" },      .{ "inclusion", "is not included in the list" }, .{ "exclusion", "is reserved" },
+        .{ "not_a_number", "is not a number" },      .{ "required", "must exist" },                   .{ "empty", "can't be empty" },
+        .{ "not_an_integer", "must be an integer" },
     };
     for (known) |pair| if (std.mem.eql(u8, kind, pair[0])) return pair[1];
     return std.mem.replaceOwned(u8, allocator, kind, "_", " ") catch error.OutOfMemory;
@@ -21735,6 +21739,232 @@ fn evalDbTableDefinitionCall(definition: *value.Object, method: []const u8, args
 }
 
 //------------------------------------------------------------------------------
+// Fola::Jobs (`require 'fola/jobs'`): Redis-backed background jobs
+//------------------------------------------------------------------------------
+
+fn jobsModule(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Class {
+    return getBuiltinClass(env.root(), allocator, "Fola::Jobs");
+}
+
+fn jobsRedis(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    const module = try jobsModule(env, allocator);
+    if (module.ivars.get("redis")) |configured| {
+        if (configured == .object and isBuiltinClass(env, configured.object.class, "Redis")) return configured.object;
+    }
+    const connection = try newRedis(.{ .nil = {} }, env, allocator);
+    module.ivars.put(allocator, "redis", .{ .object = connection }) catch return error.OutOfMemory;
+    return connection;
+}
+
+fn jobsQueue(class_obj: *value.Class, env: *Environment) []const u8 {
+    const base = env.root().builtin_classes.get("Fola::Jobs::Base") orelse return "default";
+    var current: ?*value.Class = class_obj;
+    while (current) |c| : (current = c.superclass) {
+        if (c.ivars.get("queue")) |v| if (v == .string) return v.string;
+        if (c == base) break;
+    }
+    return "default";
+}
+
+fn jobsQueueKey(allocator: std.mem.Allocator, name: []const u8) EvalError![]const u8 {
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, ':') != null) return error.ArgumentError;
+    return std.fmt.allocPrint(allocator, "fola:jobs:queue:{s}", .{name}) catch error.OutOfMemory;
+}
+
+fn jobsJsonValue(v: Value) bool {
+    return switch (v) {
+        .nil, .boolean, .integer, .float, .string => true,
+        .array => |items| blk: {
+            for (items.items) |item| if (!jobsJsonValue(item)) break :blk false;
+            break :blk true;
+        },
+        .hash => |table| blk: {
+            var it = table.entries.iterator();
+            while (it.next()) |entry| {
+                const key = hash.decodeKey(entry.key_ptr.*);
+                if (key != .string or !jobsJsonValue(entry.value_ptr.*)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+fn jobsPayload(class_obj: *value.Class, args: []const Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]const u8 {
+    const list = array.copy(allocator, args) catch return error.OutOfMemory;
+    if (!jobsJsonValue(.{ .array = list })) return raiseNamed(env, allocator, "ArgumentError", "job arguments must be JSON values with string hash keys", null);
+    const table = hash.create(allocator) catch return error.OutOfMemory;
+    _ = hash.set(table, allocator, .{ .string = "class" }, .{ .string = class_obj.name }) catch return error.OutOfMemory;
+    _ = hash.set(table, allocator, .{ .string = "queue" }, .{ .string = jobsQueue(class_obj, env) }) catch return error.OutOfMemory;
+    _ = hash.set(table, allocator, .{ .string = "args" }, .{ .array = list }) catch return error.OutOfMemory;
+    return generateJson(.{ .hash = table }, .{}, env, allocator, writer);
+}
+
+fn jobsParsePayload(source: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    var failure: json.Failure = .{};
+    const parsed = json.parse(allocator, source, .{ .symbolize_names = false }, &failure) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return raiseNamed(env, allocator, "Fola::Jobs::Error", "invalid job payload", null),
+    };
+    if (parsed != .hash) return raiseNamed(env, allocator, "Fola::Jobs::Error", "invalid job payload", null);
+    const name = (hash.get(parsed.hash, allocator, .{ .string = "class" }) catch return error.OutOfMemory) orelse return raiseNamed(env, allocator, "Fola::Jobs::Error", "job payload has no class", null);
+    const queue = (hash.get(parsed.hash, allocator, .{ .string = "queue" }) catch return error.OutOfMemory) orelse return raiseNamed(env, allocator, "Fola::Jobs::Error", "job payload has no queue", null);
+    const args = (hash.get(parsed.hash, allocator, .{ .string = "args" }) catch return error.OutOfMemory) orelse return raiseNamed(env, allocator, "Fola::Jobs::Error", "job payload has no args", null);
+    if (name != .string or queue != .string or args != .array or !jobsJsonValue(args))
+        return raiseNamed(env, allocator, "Fola::Jobs::Error", "invalid job payload", null);
+    _ = jobsQueueKey(allocator, queue.string) catch return raiseNamed(env, allocator, "Fola::Jobs::Error", "invalid job queue", null);
+    return parsed;
+}
+
+fn jobsField(payload: Value, allocator: std.mem.Allocator, name: []const u8) EvalError!Value {
+    return (hash.get(payload.hash, allocator, .{ .string = name }) catch return error.OutOfMemory).?;
+}
+
+fn jobsPerform(payload: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const name = (try jobsField(payload, allocator, "class")).string;
+    const candidate = env.root().getConstant(name) orelse return raiseNamed(env, allocator, "Fola::Jobs::Error", "job class is not loaded", name);
+    if (candidate != .class or !classInherits(candidate.class, try getBuiltinClass(env.root(), allocator, "Fola::Jobs::Base")))
+        return raiseNamed(env, allocator, "Fola::Jobs::Error", "job class is not a Fola::Jobs::Base subclass", name);
+    const method = findMethod(candidate.class, "perform") orelse return raiseNamed(env, allocator, "Fola::Jobs::Error", "job class has no perform method", name);
+    const instance = try allocateInstance(candidate.class, env, allocator);
+    const args = (try jobsField(payload, allocator, "args")).array.items;
+    _ = try invokeFunctionValues(method, args, null, .{ .object = instance }, env, allocator, writer);
+}
+
+fn evalJobsClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const root = env.root();
+    if (isBuiltinClass(env, class_obj, "Fola")) {
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "Jobs")) return .{ .class = try jobsModule(env, allocator) };
+        return null;
+    }
+    if (isBuiltinClass(env, class_obj, "Fola::Jobs")) {
+        if (n.args.len == 0) for ([_][]const u8{ "Base", "Worker", "Serializer", "Error" }) |name| {
+            if (std.mem.eql(u8, n.method, name)) return .{ .class = try getBuiltinClass(root, allocator, std.fmt.allocPrint(allocator, "Fola::Jobs::{s}", .{name}) catch return error.OutOfMemory) };
+        };
+        if (std.mem.eql(u8, n.method, "redis")) {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .object = try jobsRedis(env, allocator) };
+        }
+        if (std.mem.eql(u8, n.method, "redis=")) {
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            try expectArity(args, 1, 1);
+            if (args[0] != .object or !isBuiltinClass(env, args[0].object.class, "Redis")) return error.TypeMismatch;
+            class_obj.ivars.put(allocator, "redis", args[0]) catch return error.OutOfMemory;
+            return args[0];
+        }
+        return null;
+    }
+    if (isBuiltinClass(env, class_obj, "Fola::Jobs::Serializer")) {
+        if (!std.mem.eql(u8, n.method, "load") and !std.mem.eql(u8, n.method, "dump")) return null;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        if (std.mem.eql(u8, n.method, "load")) {
+            try expectArity(args, 1, 1);
+            return try jobsParsePayload(try stringArg(args[0]), env, allocator);
+        }
+        try expectArity(args, 1, null);
+        const base = try getBuiltinClass(root, allocator, "Fola::Jobs::Base");
+        if (args[0] != .class or args[0].class == base or !classInherits(args[0].class, base)) return error.TypeMismatch;
+        return .{ .string = try jobsPayload(args[0].class, args[1..], env, allocator, writer) };
+    }
+    if (isBuiltinClass(env, class_obj, "Fola::Jobs::Worker")) {
+        if (!std.mem.eql(u8, n.method, "new")) return null;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 0, 1);
+        const object = try specialObject(root, allocator, "Fola::Jobs::Worker");
+        var queues = array.create(allocator) catch return error.OutOfMemory;
+        queues.append(allocator, .{ .string = "default" }) catch return error.OutOfMemory;
+        var connection = try jobsRedis(env, allocator);
+        if (args.len == 1) if (try jsonOptions(args[0])) |opts| {
+            if (try jsonOption(opts, allocator, "queues")) |v| {
+                if (v != .array or v.array.items.len == 0) return error.ArgumentError;
+                queues = v.array;
+            }
+            if (try jsonOption(opts, allocator, "redis")) |v| {
+                if (v != .object or !isBuiltinClass(env, v.object.class, "Redis")) return error.TypeMismatch;
+                connection = v.object;
+            }
+        };
+        for (queues.items) |item| {
+            if (item != .string and item != .symbol) return error.TypeMismatch;
+            _ = try jobsQueueKey(allocator, if (item == .string) item.string else item.symbol);
+        }
+        try specialIvar(object, allocator, "queues", .{ .array = queues });
+        try specialIvar(object, allocator, "redis", .{ .object = connection });
+        try specialIvar(object, allocator, "running", .{ .boolean = true });
+        return .{ .object = object };
+    }
+    const base = try getBuiltinClass(root, allocator, "Fola::Jobs::Base");
+    if (!classInherits(class_obj, base)) return null;
+    if (class_obj == base) return null;
+    if (std.mem.eql(u8, n.method, "queue_as")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 1, 1);
+        const name = switch (args[0]) {
+            .string, .symbol => |s| s,
+            else => return error.TypeMismatch,
+        };
+        _ = try jobsQueueKey(allocator, name);
+        class_obj.ivars.put(allocator, "queue", .{ .string = name }) catch return error.OutOfMemory;
+        return .{ .symbol = name };
+    }
+    if (std.mem.eql(u8, n.method, "queue_name")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return .{ .string = jobsQueue(class_obj, env) };
+    }
+    if (std.mem.eql(u8, n.method, "perform_async") or std.mem.eql(u8, n.method, "perform_later")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        if (findMethod(class_obj, "perform") == null) return raiseNamed(env, allocator, "Fola::Jobs::Error", "job class has no perform method", class_obj.name);
+        const payload = try jobsPayload(class_obj, args, env, allocator, writer);
+        const key = try jobsQueueKey(allocator, jobsQueue(class_obj, env));
+        _ = try redisCommand(try jobsRedis(env, allocator), &.{ "RPUSH", key, payload }, env, allocator);
+        return .{ .string = payload };
+    }
+    return null;
+}
+
+fn evalJobsObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, object.class, "Fola::Jobs::Worker")) return null;
+    if (std.mem.eql(u8, n.method, "stop")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        try specialIvar(object, allocator, "running", .{ .boolean = false });
+        return .{ .nil = {} };
+    }
+    if (!std.mem.eql(u8, n.method, "work_once") and !std.mem.eql(u8, n.method, "start")) return null;
+    if (n.args.len != 0) return error.ArgumentError;
+    const continuous = std.mem.eql(u8, n.method, "start");
+    const connection = (try specialGet(object, "redis")).object;
+    const queues = (try specialGet(object, "queues")).array;
+    while (true) {
+        for (queues.items) |item| {
+            const key = try jobsQueueKey(allocator, if (item == .string) item.string else item.symbol);
+            const raw = try redisCommand(connection, &.{ "LPOP", key }, env, allocator);
+            if (raw == .nil) continue;
+            if (raw != .string) return error.TypeMismatch;
+            // On failure put the payload back so a later worker can run it.
+            const payload = jobsParsePayload(raw.string, env, allocator) catch |err| {
+                _ = redisCommand(connection, &.{ "LPUSH", key, raw.string }, env, allocator) catch {};
+                return err;
+            };
+            jobsPerform(payload, env, allocator, writer) catch |err| {
+                _ = redisCommand(connection, &.{ "LPUSH", key, raw.string }, env, allocator) catch {};
+                return err;
+            };
+            if (!continuous) return .{ .boolean = true };
+            break;
+        } else {
+            if (!continuous or !(try specialGet(object, "running")).isTruthy()) return .{ .boolean = false };
+            const scheduler = try schedulerOf(env, allocator);
+            if (scheduler.sleep(try currentThread(env, allocator), threads.deadlineAfter(0.1)) == .killed) return error.ThreadKilled;
+        }
+    }
+}
+
+//------------------------------------------------------------------------------
 // Fola::CLI (`require 'fola/cli'`): Thor-like command line apps
 //
 // A CLI is a user class under `Fola::CLI::Base`. `desc`, `long_desc`, and
@@ -21773,8 +22003,8 @@ fn evalDbTableDefinitionCall(definition: *value.Object, method: []const u8, args
 const cli = @import("cli.zig");
 
 const cli_constants = [_][]const u8{
-    "Fola::CLI::Base",                       "Fola::CLI::Command",                "Fola::CLI::Option",
-    "Fola::CLI::Error",                      "Fola::CLI::UnknownCommandError",    "Fola::CLI::UnknownArgumentError",
+    "Fola::CLI::Base",                         "Fola::CLI::Command",                   "Fola::CLI::Option",
+    "Fola::CLI::Error",                        "Fola::CLI::UnknownCommandError",       "Fola::CLI::UnknownArgumentError",
     "Fola::CLI::RequiredArgumentMissingError", "Fola::CLI::MalformattedArgumentError", "Fola::CLI::InvocationError",
 };
 
