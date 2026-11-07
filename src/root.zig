@@ -10277,3 +10277,271 @@ test "e2e: Fola::CLI acceptance example" {
         \\
     , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }
+
+test "e2e: Fola::CLI colors, say, set_color, and tables" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/cli'
+        \\color = Fola::CLI::Color
+        \\p color.enabled?
+        \\p color.colorize("plain", :red)
+        \\color.enabled = true
+        \\p color.enabled?
+        \\puts color.colorize("x", :bold, :red)
+        \\puts color.green("ok")
+        \\puts color.colorize("none")
+        \\p color.strip(color.colorize("x", :blue, :on_white))
+        \\p color.width(color.red("日本"))
+        \\begin
+        \\  color.colorize("x", :purple)
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\
+        \\class App < Fola::CLI::Base
+        \\  desc "show", "Show things"
+        \\  def show
+        \\    say "Status: ", :yellow
+        \\    say set_color("ready", :green, true)
+        \\    say
+        \\    print_table([["ada", 36], ["grace", 112, "x"]], indent: 2)
+        \\  end
+        \\end
+        \\App.start(["show"])
+        \\color.enabled = nil
+        \\p color.enabled?
+        \\
+        \\t = Fola::CLI::Table.new([["Ada", 36], ["Grace", 112]], headers: ["Name", "Age"], style: :ascii)
+        \\t << ["Linus", nil]
+        \\t.add_row(["Kay", 2.5])
+        \\puts t
+        \\p t.size, t.headers
+        \\puts Fola::CLI::Table.new([["a", "b"], ["ccc", "d"]], style: :unicode, align: [:center, :right]).to_s
+        \\puts Fola::CLI::Table.new([[1, "x"]], headers: ["N", "Word"], style: :markdown, align: {"Word" => :right, 0 => :center})
+        \\begin
+        \\  Fola::CLI::Table.new([], style: :fancy)
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\false
+        \\"plain"
+        \\true
+        \\
+    ++ "\x1b[1;31mx\x1b[0m\n\x1b[32mok\x1b[0m\n" ++
+        \\none
+        \\"x"
+        \\4
+        \\"unknown color or style :purple"
+        \\
+    ++ "\x1b[33mStatus: \x1b[0m\x1b[32;1mready\x1b[0m\n\n" ++
+        \\  ada     36
+        \\  grace  112  x
+        \\false
+        \\+-------+-----+
+        \\| Name  | Age |
+        \\+-------+-----+
+        \\| Ada   |  36 |
+        \\| Grace | 112 |
+        \\| Linus |     |
+        \\| Kay   | 2.5 |
+        \\+-------+-----+
+        \\4
+        \\["Name", "Age"]
+        \\┌─────┬───┐
+        \\│  a  │ b │
+        \\│ ccc │ d │
+        \\└─────┴───┘
+        \\|  N  | Word |
+        \\|:---:|-----:|
+        \\|  1  |    x |
+        \\"unknown table style :fancy; use :plain, :ascii, :unicode, or :markdown"
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::CLI progress bars and spinners redraw their line" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/cli'
+        \\bar = Fola::CLI::ProgressBar.new(total: 4, title: "Copy", width: 8)
+        \\p bar.to_s, bar.percent, bar.finished?
+        \\bar.advance
+        \\bar.advance(2)
+        \\print "|"
+        \\bar.log("halfway")
+        \\bar.progress = 4
+        \\p bar.finished?, bar.progress, bar.percent
+        \\bar.advance
+        \\
+        \\items = Fola::CLI::ProgressBar.new(width: 4, format: ":current/:total :bar :percent")
+        \\seen = []
+        \\items.iterate(1..2) { |i| seen << i }
+        \\p seen, items.total
+        \\
+        \\s = Fola::CLI::Spinner.new("Load", style: :line)
+        \\s.spin
+        \\s.spin
+        \\s.update("Loading more")
+        \\p s.frame, s.done?
+        \\s.success("Loaded")
+        \\p s.done?
+        \\s.spin
+        \\print "|\n"
+        \\
+        \\r = Fola::CLI::Spinner.new("Work", frames: ["a", "b"]).run { |sp| sp.spin; 42 }
+        \\p r
+        \\begin
+        \\  Fola::CLI::Spinner.new("Risky").run("nope") { raise "boom" }
+        \\rescue => e
+        \\  p e.message
+        \\end
+        \\Fola::CLI::Spinner.new("Quiet").spin.stop
+        \\print "|\n"
+        \\begin
+        \\  Fola::CLI::Spinner.new("x", style: :wobble)
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\begin
+        \\  Fola::CLI::ProgressBar.new(total: -1)
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\"Copy [        ]   0% (0/4)"
+        \\0
+        \\false
+        \\
+    ++ "\rCopy [=>      ]  25% (1/4)" ++
+        "\rCopy [=====>  ]  75% (3/4)|" ++
+        "\rhalfway                   \n" ++
+        "\rCopy [=====>  ]  75% (3/4)" ++
+        "\rCopy [========] 100% (4/4)\n" ++
+        \\true
+        \\4
+        \\100
+        \\
+    ++ "\r0/2        0%" ++
+        "\r1/2 =>    50%" ++
+        "\r2/2 ==== 100%\n" ++
+        \\[1, 2]
+        \\2
+        \\
+    ++ "\r| Load\r/ Load\r/ Loading more" ++
+        \\"-"
+        \\false
+        \\
+    ++ "\r✔ Loaded      \n" ++
+        \\true
+        \\|
+        \\
+    ++ "\ra Work\rb Work\r✔ Work\n" ++
+        \\42
+        \\
+    ++ "\r| Risky\r✖ nope \n" ++
+        \\"boom"
+        \\
+    ++ "\r| Quiet\r       \r|\n" ++
+        \\"unknown spinner style :wobble; use :line, :dots, :arrow, :bounce, or :circle"
+        \\"total must not be negative (got -1)"
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Fola::CLI generates shell completion" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\require 'fola/cli'
+        \\class Remote < Fola::CLI::Base
+        \\  desc "add NAME", "Add a remote"
+        \\  def add(name)
+        \\  end
+        \\end
+        \\class App < Fola::CLI::Base
+        \\  program_name "app"
+        \\  class_option :verbose, type: :boolean, aliases: "-v"
+        \\  desc "greet NAME", "Greet someone"
+        \\  option :level, enum: ["low", "high"]
+        \\  def greet(name)
+        \\  end
+        \\  desc "remote SUBCOMMAND", "Manage remotes"
+        \\  subcommand "remote", Remote
+        \\end
+        \\class Tool < App
+        \\  program_name "tool"
+        \\  completion_command "completions"
+        \\end
+        \\script = App.completion(:bash)
+        \\p script.include?("\"greet\") words=\"--level --verbose --no-verbose -v --help\" ;;")
+        \\p script.include?("\"remote|add\") cmdpath=\"remote add\" ;;")
+        \\p script.include?("complete -o default -F _fola_app app")
+        \\p App.completion("zsh").start_with?("#compdef app")
+        \\p App.completion("fish").include?("complete -c app -n '__fola_app_at \\'greet\\'' -l level -x -a 'low high'")
+        \\p App.completion(:bash).include?("\"|completion\")")
+        \\begin
+        \\  App.completion(:tcsh)
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\Tool.start(["help"])
+        \\Tool.start(["completions", "fish"])
+        \\Tool.start(["completions"])
+        \\Tool.start(["completions", "ksh"])
+        \\Tool.start(["completions", "--help"])
+        \\Tool.start(["help", "completions"])
+        \\
+    ;
+    var buf: [16384]u8 = undefined;
+    const out = try evalPrinted(gpa, runtime_arena.allocator(), source, &buf);
+    const expected_head =
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\false
+        \\"Unknown shell "tcsh"; use bash, zsh, or fish"
+        \\Commands:
+        \\  tool completions SHELL  # Print a shell completion script (bash, zsh, or fish)
+        \\  tool greet NAME         # Greet someone
+        \\  tool help [COMMAND]     # Describe available commands or one specific command
+        \\  tool remote SUBCOMMAND  # Manage remotes
+        \\
+        \\Options:
+        \\  -v, [--verbose], [--no-verbose]
+        \\
+        \\# fish completion for tool
+        \\
+    ;
+    try std.testing.expectStringStartsWith(out, expected_head);
+    try std.testing.expect(std.mem.indexOf(u8, out, "complete -c tool -n '__fola_tool_at \\'\\'' -a completions -d 'Print a shell completion script (bash, zsh, or fish)'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "complete -c tool -n '__fola_tool_at \\'completions\\'' -a bash\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "complete -c tool -n '__fola_tool_at \\'remote\\'' -a add -d 'Add a remote'\n") != null);
+    try std.testing.expectStringEndsWith(out,
+        \\ERROR: "tool completions" was called with no arguments
+        \\Usage: "tool completions SHELL"
+        \\Unknown shell "ksh"; use bash, zsh, or fish
+        \\Usage:
+        \\  tool completions SHELL
+        \\
+        \\Print a shell completion script (bash, zsh, or fish)
+        \\Usage:
+        \\  tool completions SHELL
+        \\
+        \\Print a shell completion script (bash, zsh, or fish)
+        \\
+    );
+}

@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Shell completion and terminal UI for `Fola::CLI`. `completion(shell)`
+  returns a static bash, zsh, or fish completion script listing a CLI's
+  commands, subcommands, switches, and `enum:` values, and
+  `completion_command` adds a builtin `completion SHELL` command that
+  prints it. `Fola::CLI::Color` colors text (`colorize`, `Color.red`, ...,
+  `strip`, `width`), on when stdout is a terminal and `NO_COLOR` is unset
+  (`FORCE_COLOR` and `Color.enabled =` override). `Fola::CLI::Table` lays
+  out aligned columns in `:plain`, `:ascii`, `:unicode`, or `:markdown`
+  style, right-aligning numbers. `Fola::CLI::ProgressBar` (`advance`,
+  `progress=`, `finish`, `log`, `iterate`, custom `format:`) and
+  `Fola::CLI::Spinner` (`spin`, `update`, `success`, `error`, `stop`, `run`)
+  redraw their line in place. Commands get Thor's `say`, `set_color`, and
+  `print_table`.
 - `Fola::CLI` (`require 'fola/cli'`), a Thor-like framework for command
   line apps. A CLI subclasses `Fola::CLI::Base`; `desc`, `long_desc`, and
   `option` (or `method_option`) describe the next method defined, which

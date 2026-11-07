@@ -154,6 +154,143 @@ Problems with the command line raise subclasses of `Fola::CLI::Error`:
 command raises) and returns `nil`. If the class defines
 `self.exit_on_failure?` returning `true`, it exits with status 1 instead.
 
+## Shell completion
+
+`completion(shell)` returns a completion script for `:bash`, `:zsh`, or
+`:fish` that lists the class's commands, subcommands, and switches (with
+descriptions in zsh and fish, and `enum:` values in fish). `completion_command`
+adds a builtin `completion SHELL` command that prints it, so users can load
+completions straight from the app:
+
+```ruby
+class App < Fola::CLI::Base
+  program_name "app"
+  completion_command          # or completion_command "completions"
+  # ...
+end
+```
+
+```
+$ source <(app completion bash)       # bash, in ~/.bashrc
+$ source <(app completion zsh)        # zsh, in ~/.zshrc
+$ app completion fish | source        # fish, in config.fish
+```
+
+For zsh you can also save the script as `_app` in a directory on `$fpath`.
+The scripts are static: regenerate them when the commands change. An
+unknown shell raises `ArgumentError` from `completion`, and is a
+`MalformattedArgumentError` from the command.
+
+## Terminal output
+
+### Colors
+
+`Fola::CLI::Color.colorize(text, *styles)` wraps text in ANSI escapes, and
+`Color.red(text)` (any style name) is shorthand for it. Styles are `bold`,
+`dim`, `italic`, `underline`, `blink`, `reverse`, the colors `black`, `red`,
+`green`, `yellow`, `blue`, `magenta`, `cyan`, and `white`, their `bright_`
+forms, and `on_` backgrounds. `Color.styles` lists them; an unknown one
+raises `ArgumentError`.
+
+Color is on when stdout is a terminal and `NO_COLOR` is unset, or when
+`FORCE_COLOR` or `CLICOLOR_FORCE` is set; with color off, `colorize`
+returns the text unchanged. `Color.enabled = true` or `false` overrides
+that, and `nil` restores it. `Color.enabled?` reports it, `Color.strip(text)`
+removes escapes, and `Color.width(text)` counts the columns text fills
+(ignoring escapes, counting wide characters as two).
+
+Inside a command, Thor's helpers work too:
+
+```ruby
+say "Saved", :green                 # puts, colored
+say "Name: "                        # ends in a space: stays on the line
+say set_color("warning", :yellow, :bold)
+```
+
+### Tables
+
+```ruby
+table = Fola::CLI::Table.new([["Ada", 36], ["Grace", 112]],
+                             headers: ["Name", "Age"], style: :ascii)
+table << ["Linus", 54]
+puts table
+```
+
+```
++-------+-----+
+| Name  | Age |
++-------+-----+
+| Ada   |  36 |
+| Grace | 112 |
+| Linus |  54 |
++-------+-----+
+```
+
+`style:` is `:plain` (the default: columns separated by two spaces),
+`:ascii`, `:unicode` (box-drawing lines), or `:markdown`. Columns of numbers
+are right-aligned; `align:` takes an Array (`[:left, :right, :center]`) or a
+Hash by column index or header (`{"Age" => :center}`). `indent:` indents
+every line. A table has `<<` (and `add_row`), `rows`, `headers`, `size`, and
+`to_s`. Cells are shown with `to_s`; colored and wide text lines up.
+
+`print_table(rows, indent: 0)` in a command prints a plain table, as in
+Thor.
+
+### Progress bars
+
+```ruby
+bar = Fola::CLI::ProgressBar.new(total: files.size, title: "Copying")
+files.each do |f|
+  copy(f)
+  bar.advance
+end
+```
+
+```
+Copying [===============>              ]  50% (5/10)
+```
+
+The bar redraws its line (with a carriage return) on each change and moves
+to a new line once it reaches its total. `new` takes `total:` (or a first
+argument), `title:`, `width:` (30), `complete:` (`"="`), `incomplete:`
+(`" "`), `head:` (`">"`), and `format:`, a String with `:title`, `:bar`,
+`:percent`, `:current`, and `:total` in it.
+
+| Method               | Does                                                   |
+|----------------------|--------------------------------------------------------|
+| `advance(step = 1)`  | moves forward and redraws                              |
+| `progress = n`       | sets the position and redraws                          |
+| `start`              | draws the bar where it is                              |
+| `finish`             | jumps to the total and ends the line                   |
+| `log(message)`       | prints a line above the bar                            |
+| `iterate(items) { }` | runs the block per item of an Array or Range, a step each, with the total set to the item count |
+
+`current` (or `progress`), `total`, `total=`, `title`, `title=`, `percent`,
+`finished?`, and `to_s` (the line) read it.
+
+### Spinners
+
+```ruby
+spinner = Fola::CLI::Spinner.new("Fetching", style: :dots)
+spinner.run("Fetched") do |s|
+  pages.each { |page| fetch(page); s.spin }
+end
+```
+
+`spin` draws the next frame. `update(message)` changes the message.
+`success(message = nil)` ends with `✔` (green), `error(message = nil)` with
+`✖` (red), and `stop(message = nil)` with just the message, or clears the
+line without one. `run(message = nil) { |spinner| }` draws a frame, runs
+the block, and ends with `success`, or with `error` if the block raises
+(the exception still propagates); it returns the block's value. Styles are
+`:line` (the default), `:dots`, `:arrow`, `:bounce`, and `:circle`;
+`frames: [...]` gives your own. `frame`, `frames`, `message`, `done?`, and
+`to_s` read it. Spinners don't animate on their own: call `spin` as work
+progresses.
+
+Progress bars and spinners write to stdout and redraw whether or not it is
+a terminal.
+
 ## Introspection
 
 `commands` returns a Hash of the class's own `Fola::CLI::Command`s by name.

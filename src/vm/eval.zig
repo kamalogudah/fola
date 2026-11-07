@@ -343,6 +343,11 @@ noinline fn evalBinaryValues(n: *ast.BinaryNode, left: Value, right: Value, env:
     if (left == .object and n.op == .lshift and isBuiltinClass(env, left.object.class, "Fola::DB::Relation")) {
         if (try dbRelationAssociation(left.object)) |link| return evalDbCollectionMethod(left.object, link, .@"<<", &.{right}, env, allocator, writer);
     }
+    // `table << row` adds a row to a `Fola::CLI::Table`.
+    if (left == .object and n.op == .lshift and isBuiltinClass(env, left.object.class, "Fola::CLI::Table")) {
+        left.object.ivars.get("rows").?.array.append(allocator, right) catch return error.OutOfMemory;
+        return left;
+    }
 
     return switch (n.op) {
         .add => left.add(right, allocator) catch |err| mapOpError(err),
@@ -8110,7 +8115,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
                 return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
             }
             if (try evalDbObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
-            if (try evalCliObjectCall(obj, n, env, allocator, writer)) |result| return result;
+            if (try evalCliObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalExtensionCall(receiver, n, env, allocator, writer)) |result| return result;
             if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
             return error.UnknownMethod;
@@ -10362,7 +10367,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI")) {
+    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::CLI::Color")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -12996,6 +13001,8 @@ fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) 
             try writer.writeAll(status.describe(&status_buf))
         else if (envTableOf(o) != null)
             try writer.writeAll("ENV")
+        else if (try cliUiText(o, allocator)) |text|
+            try writer.writeAll(text)
         else if (try writeCollection(writer, o, allocator)) {} else try writer.print("#<{s}>", .{val.typeName()}),
         else => try writer.print("#<{s}>", .{val.typeName()}),
     }
@@ -22038,6 +22045,8 @@ const CliClassMethod = enum {
     class_options,
     program_name,
     start,
+    completion,
+    completion_command,
 };
 
 /// `Fola.CLI`, the `Fola::CLI` module's constants, and the class methods
@@ -22049,11 +22058,12 @@ fn evalCliClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Cl
         return null;
     }
     if (isBuiltinClass(env, class_obj, "Fola::CLI")) {
-        if (n.args.len == 0) for (cli_constants) |name| {
+        if (n.args.len == 0) for (cli_constants ++ cli_ui_constants) |name| {
             if (std.mem.eql(u8, n.method, name["Fola::CLI::".len..])) return .{ .class = try getBuiltinClass(root, allocator, name) };
         };
         return null;
     }
+    if (try evalCliUiClassCall(class_obj, n, env, allocator, writer)) |result| return result;
     if (isBuiltinClass(env, class_obj, "Fola::CLI::Base")) {
         if (std.meta.stringToEnum(CliClassMethod, n.method) != null)
             return cliError(env, allocator, "NotImplementedError", "Fola::CLI::Base is an abstract class; subclass it to make a CLI", .{});
@@ -22161,6 +22171,18 @@ fn evalCliClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Cl
             for (given.array.items, 0..) |item, i| tokens[i] = try valueToS(item, allocator);
             return try cliStart(class_obj, tokens, env, allocator, writer);
         },
+        .completion => {
+            // `completion(:bash)`: the script as a String.
+            try expectArity(args, 1, 1);
+            return .{ .string = try cliCompletionScript(class_obj, try cliName(args[0]), "ArgumentError", env, allocator) };
+        },
+        .completion_command => {
+            // Adds a builtin `completion SHELL` command (or by another name).
+            try expectArity(args, 0, 1);
+            const name: []const u8 = if (args.len == 1) try cliName(args[0]) else "completion";
+            class_obj.ivars.put(allocator, "fola_cli_completion", .{ .string = name }) catch return error.OutOfMemory;
+            return nil;
+        },
         .no_commands => unreachable,
     }
 }
@@ -22197,8 +22219,10 @@ fn cliStart(class_obj: *value.Class, tokens: []const []const u8, env: *Environme
 fn cliFindCommand(class_obj: *value.Class, name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!?*value.Object {
     const all = try cliAllCommands(class_obj, env, allocator);
     if (try cliHashGet(all, allocator, .{ .string = name })) |found| return found.object;
-    // The builtin `help` beats a command it happens to prefix.
+    // The builtin `help` (and completion command) beat a command they
+    // happen to prefix.
     if (std.mem.eql(u8, name, "help")) return null;
+    if (cliCompletionName(class_obj, env)) |completion| if (std.mem.eql(u8, name, completion)) return null;
     const names = allocator.alloc([]const u8, all.entries.count()) catch return error.OutOfMemory;
     for (all.entries.keys(), 0..) |k, i| names[i] = hash.decodeKey(k).string;
     switch (cli.matchPrefix(names, name)) {
@@ -22253,6 +22277,10 @@ fn cliDispatch(class_obj: *value.Class, tokens: []const []const u8, prefix: []co
             try cliHelp(class_obj, prefix, rest, env, allocator, writer);
             return .{ .nil = {} };
         }
+        if (cliCompletionName(class_obj, env)) |completion| if (std.mem.eql(u8, name, completion)) {
+            try cliRunCompletion(class_obj, completion, prefix, rest, env, allocator, writer);
+            return .{ .nil = {} };
+        };
         return cliError(env, allocator, "Fola::CLI::UnknownCommandError", "Could not find command \"{s}\".", .{name});
     };
     const command_name = cliIvarString(command, "name");
@@ -22479,6 +22507,10 @@ fn cliHelp(class_obj: *value.Class, prefix: []const u8, rest: []const []const u8
                 writer.print("Usage:\n  {s} {s}\n\n{s}\n", .{ prefix, cli_help_usage, cli_help_description }) catch return error.WriteFailed;
                 return;
             }
+            if (cliCompletionName(class_obj, env)) |completion| if (std.mem.eql(u8, rest[0], completion)) {
+                writer.print("Usage:\n  {s} {s} SHELL\n\n{s}\n", .{ prefix, completion, cli_completion_description }) catch return error.WriteFailed;
+                return;
+            };
             return cliError(env, allocator, "Fola::CLI::UnknownCommandError", "Could not find command \"{s}\".", .{rest[0]});
         };
         if (command.ivars.get("subcommand")) |sub| if (sub == .class) {
@@ -22489,21 +22521,18 @@ fn cliHelp(class_obj: *value.Class, prefix: []const u8, rest: []const []const u8
     }
 
     const all = try cliAllCommands(class_obj, env, allocator);
-    var names: std.ArrayListUnmanaged([]const u8) = .empty;
-    for (all.entries.keys()) |k| names.append(allocator, hash.decodeKey(k).string) catch return error.OutOfMemory;
-    const has_help = try cliHashGet(all, allocator, .{ .string = "help" }) != null;
-    if (!has_help) names.append(allocator, "help") catch return error.OutOfMemory;
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
+    const names = try cliListedNames(class_obj, all, env, allocator);
 
     var rows: std.ArrayListUnmanaged(cli.Row) = .empty;
-    for (names.items) |name| {
+    for (names) |name| {
         const command = (try cliHashGet(all, allocator, .{ .string = name })) orelse {
-            const left = std.fmt.allocPrint(allocator, "{s} {s}", .{ prefix, cli_help_usage }) catch return error.OutOfMemory;
-            rows.append(allocator, .{ .left = left, .notes = try cliNotes(allocator, &.{cli_help_description}) }) catch return error.OutOfMemory;
+            const is_help = std.mem.eql(u8, name, "help");
+            const left = if (is_help)
+                std.fmt.allocPrint(allocator, "{s} {s}", .{ prefix, cli_help_usage }) catch return error.OutOfMemory
+            else
+                std.fmt.allocPrint(allocator, "{s} {s} SHELL", .{ prefix, name }) catch return error.OutOfMemory;
+            const note = if (is_help) cli_help_description else cli_completion_description;
+            rows.append(allocator, .{ .left = left, .notes = try cliNotes(allocator, &.{note}) }) catch return error.OutOfMemory;
             continue;
         };
         const left = std.fmt.allocPrint(allocator, "{s} {s}", .{ prefix, cliIvarString(command.object, "usage") }) catch return error.OutOfMemory;
@@ -22595,8 +22624,9 @@ fn cliWriteOptions(specs: []const *value.Object, allocator: std.mem.Allocator, w
 
 /// The readers of `Fola::CLI::Command` and `Fola::CLI::Option`, and a
 /// command instance's `options`, `args`, and `help`; `null` otherwise.
-fn evalCliObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+fn evalCliObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const m = n.method;
+    if (try evalCliUiObjectCall(object, n, block, env, allocator, writer)) |result| return result;
     if (isBuiltinClass(env, object.class, "Fola::CLI::Command")) {
         const readers = [_][]const u8{ "name", "usage", "description", "long_description", "options", "subcommand" };
         for (readers) |reader| if (std.mem.eql(u8, m, reader)) {
@@ -22616,6 +22646,7 @@ fn evalCliObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment,
         return null;
     }
     if (!isCliClass(env, object.class)) return null;
+    if (try evalCliOutputHelper(n, env, allocator, writer)) |result| return result;
     if (std.mem.eql(u8, m, "options") or std.mem.eql(u8, m, "args")) {
         if (n.args.len != 0) return error.ArgumentError;
         const key = if (m[0] == 'o') "fola_cli_options" else "fola_cli_args";
@@ -22634,4 +22665,782 @@ fn evalCliObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment,
         return .{ .nil = {} };
     }
     return null;
+}
+
+//------------------------------------------------------------------------------
+// Fola::CLI terminal UI: colors, tables, progress bars, spinners, and shell
+// completion
+//
+// `Fola::CLI::Color` colors text with ANSI escapes when color is on: by
+// default when `NO_COLOR` is unset and stdout is a terminal (or
+// `FORCE_COLOR`/`CLICOLOR_FORCE` is set), else as `Color.enabled = bool`
+// says. `Fola::CLI::Table`, `ProgressBar`, and `Spinner` are special objects
+// whose state lives in ivars; progress bars and spinners redraw their line
+// in place on the evaluator's writer. A CLI instance also has Thor's
+// `say`, `set_color`, and `print_table`. `completion(shell)` (and the
+// opt-in `completion_command`) write a static bash, zsh, or fish script
+// from the command tree. Layout is in `terminal.zig`; script generation in
+// `cli.zig`.
+//------------------------------------------------------------------------------
+
+const terminal = @import("terminal.zig");
+
+const cli_ui_constants = [_][]const u8{ "Fola::CLI::Color", "Fola::CLI::Table", "Fola::CLI::ProgressBar", "Fola::CLI::Spinner" };
+
+const cli_shell_names = "bash, zsh, or fish";
+
+/// A call's arguments split into the positional ones and a trailing
+/// keyword Hash.
+const CliCallArgs = struct { positional: []const Value, keywords: ?*value.Hash };
+
+fn cliSplitKeywords(args: []const Value) CliCallArgs {
+    if (args.len > 0 and args[args.len - 1] == .hash) return .{ .positional = args[0 .. args.len - 1], .keywords = args[args.len - 1].hash };
+    return .{ .positional = args, .keywords = null };
+}
+
+/// Raise ArgumentError for a key of `table` not in `allowed`.
+fn cliCheckKeywords(table: ?*value.Hash, allowed: []const []const u8, what: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const t = table orelse return;
+    for (t.entries.keys()) |stored| {
+        const text = cliName(hash.decodeKey(stored)) catch "";
+        for (allowed) |name| {
+            if (std.mem.eql(u8, text, name)) break;
+        } else {
+            const list = std.mem.join(allocator, ", ", allowed) catch return error.OutOfMemory;
+            return cliError(env, allocator, "ArgumentError", "unknown keyword {s} for {s}; use {s}", .{ text, what, list });
+        }
+    }
+}
+
+fn cliNonNegative(val: Value, what: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!u64 {
+    const i = try expectInteger(val);
+    if (i < 0) return cliError(env, allocator, "ArgumentError", "{s} must not be negative (got {d})", .{ what, i });
+    return @intCast(i);
+}
+
+fn cliIvarInt(object: *value.Object, key: []const u8) usize {
+    const v = object.ivars.get(key) orelse return 0;
+    if (v != .integer) return 0;
+    return std.math.cast(usize, v.integer) orelse if (v.integer < 0) 0 else std.math.maxInt(usize);
+}
+
+fn cliIvarBool(object: *value.Object, key: []const u8) bool {
+    return if (object.ivars.get(key)) |v| v.isTruthy() else false;
+}
+
+// --- color -------------------------------------------------------------------
+
+/// Whether `Color` writes escapes: as set with `Color.enabled =`, else
+/// from the environment and whether stdout is a terminal.
+fn cliColorEnabled(env: *Environment, allocator: std.mem.Allocator) EvalError!bool {
+    const root = env.root();
+    const color = try getBuiltinClass(root, allocator, "Fola::CLI::Color");
+    if (color.ivars.get("enabled")) |v| return v.isTruthy();
+    const vars = try envTable(env, allocator);
+    const lookup = struct {
+        fn get(table: *value.Hash, a: std.mem.Allocator, name: []const u8) ?[]const u8 {
+            const v = (hash.get(table, a, .{ .string = name }) catch return null) orelse return null;
+            return if (v == .string and v.string.len > 0) v.string else null;
+        }
+    }.get;
+    if (lookup(vars, allocator, "NO_COLOR") != null) return false;
+    for ([_][]const u8{ "FORCE_COLOR", "CLICOLOR_FORCE" }) |name| {
+        if (lookup(vars, allocator, name)) |setting| if (!std.mem.eql(u8, setting, "0")) return true;
+    }
+    if (lookup(vars, allocator, "TERM")) |term| if (std.mem.eql(u8, term, "dumb")) return false;
+    const io = root.io orelse return false;
+    return std.Io.File.stdout().isTty(io) catch false;
+}
+
+/// The SGR codes of style arguments (`:red`, `"bold"`; `true` means bold,
+/// `nil`/`false` nothing); unknown names raise ArgumentError.
+fn cliStyleCodes(styles: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError![]const u8 {
+    var codes: std.ArrayListUnmanaged(u8) = .empty;
+    for (styles) |style| {
+        const items: []const Value = if (style == .array) style.array.items else &.{style};
+        for (items) |item| {
+            switch (item) {
+                .nil => continue,
+                .boolean => |b| {
+                    if (b) codes.append(allocator, 1) catch return error.OutOfMemory;
+                    continue;
+                },
+                else => {},
+            }
+            const name = cliName(item) catch return error.TypeMismatch;
+            const code = terminal.styleCode(name) orelse
+                return cliError(env, allocator, "ArgumentError", "unknown color or style :{s}", .{name});
+            codes.append(allocator, code) catch return error.OutOfMemory;
+        }
+    }
+    return codes.items;
+}
+
+/// `text` in `styles` when color is on, else `text` as is.
+fn cliColorize(text: []const u8, styles: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError![]const u8 {
+    const codes = try cliStyleCodes(styles, env, allocator);
+    if (codes.len == 0 or !try cliColorEnabled(env, allocator)) return text;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    terminal.writeStyled(&out.writer, text, codes) catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
+const CliColorMethod = enum { colorize, strip, @"enabled?", @"enabled=", styles, width };
+
+fn evalCliColorCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    // `Color.red("text")` is `Color.colorize("text", :red)`.
+    const style_shorthand = terminal.styleCode(n.method) != null;
+    const method = std.meta.stringToEnum(CliColorMethod, n.method);
+    if (method == null and !style_shorthand) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    if (style_shorthand) {
+        try expectArity(args, 1, null);
+        const styles = allocator.alloc(Value, args.len) catch return error.OutOfMemory;
+        styles[0] = .{ .symbol = n.method };
+        @memcpy(styles[1..], args[1..]);
+        return .{ .string = try cliColorize(try valueToS(args[0], allocator), styles, env, allocator) };
+    }
+    switch (method.?) {
+        .colorize => {
+            try expectArity(args, 1, null);
+            return .{ .string = try cliColorize(try valueToS(args[0], allocator), args[1..], env, allocator) };
+        },
+        .strip => {
+            try expectArity(args, 1, 1);
+            return .{ .string = terminal.strip(allocator, try valueToS(args[0], allocator)) catch return error.OutOfMemory };
+        },
+        .width => {
+            try expectArity(args, 1, 1);
+            return .{ .integer = @intCast(terminal.displayWidth(try valueToS(args[0], allocator))) };
+        },
+        .@"enabled?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = try cliColorEnabled(env, allocator) };
+        },
+        .@"enabled=" => {
+            try expectArity(args, 1, 1);
+            if (args[0] == .nil) {
+                _ = class_obj.ivars.remove("enabled");
+            } else {
+                class_obj.ivars.put(allocator, "enabled", .{ .boolean = args[0].isTruthy() }) catch return error.OutOfMemory;
+            }
+            return args[0];
+        },
+        .styles => {
+            try expectArity(args, 0, 0);
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for (terminal.styles) |s| list.append(allocator, .{ .symbol = s.name }) catch return error.OutOfMemory;
+            return .{ .array = list };
+        },
+    }
+}
+
+// --- tables ------------------------------------------------------------------
+
+/// The `Fola::CLI` UI object `o` is, by class name, without an
+/// environment (for `writeValue`).
+fn cliUiKind(o: *value.Object) ?enum { table, progress_bar, spinner } {
+    if (!o.class.is_builtin) return null;
+    if (std.mem.eql(u8, o.class.name, "Fola::CLI::Table")) return .table;
+    if (std.mem.eql(u8, o.class.name, "Fola::CLI::ProgressBar")) return .progress_bar;
+    if (std.mem.eql(u8, o.class.name, "Fola::CLI::Spinner")) return .spinner;
+    return null;
+}
+
+/// The text `puts` shows for a table, progress bar, or spinner.
+fn cliUiText(o: *value.Object, allocator: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+    const kind = cliUiKind(o) orelse return null;
+    return switch (kind) {
+        .table => cliTableText(o, allocator) catch return error.OutOfMemory,
+        .progress_bar => cliBarLine(o, allocator) catch return error.OutOfMemory,
+        .spinner => cliSpinnerLine(o, allocator) catch return error.OutOfMemory,
+    };
+}
+
+fn cliCells(row: Value, allocator: std.mem.Allocator) EvalError![]const []const u8 {
+    const items: []const Value = if (row == .array) row.array.items else &.{row};
+    const cells = allocator.alloc([]const u8, items.len) catch return error.OutOfMemory;
+    for (items, 0..) |item, i| cells[i] = try valueToS(item, allocator);
+    return cells;
+}
+
+fn cliAlignOf(val: Value) ?terminal.Align {
+    const name = cliName(val) catch return null;
+    return std.meta.stringToEnum(terminal.Align, name);
+}
+
+/// A table's column alignments: those given (an Array, or a Hash by column
+/// index or header), and right for a column of numbers otherwise.
+fn cliTableAligns(object: *value.Object, rows: []const Value, columns: usize, allocator: std.mem.Allocator) EvalError![]const terminal.Align {
+    const aligns = allocator.alloc(terminal.Align, columns) catch return error.OutOfMemory;
+    for (aligns, 0..) |*a, column| {
+        var numeric = false;
+        for (rows) |row| {
+            const items: []const Value = if (row == .array) row.array.items else &.{row};
+            if (column >= items.len or items[column] == .nil) continue;
+            numeric = items[column] == .integer or items[column] == .float or items[column] == .big_integer;
+            if (!numeric) break;
+        }
+        a.* = if (numeric) .right else .left;
+    }
+    const given = object.ivars.get("align") orelse return aligns;
+    switch (given) {
+        .array => |list| for (list.items, 0..) |item, i| {
+            if (i < columns) if (cliAlignOf(item)) |a| {
+                aligns[i] = a;
+            };
+        },
+        .hash => |table| for (table.entries.keys(), table.entries.values()) |stored, item| {
+            const a = cliAlignOf(item) orelse continue;
+            const key = hash.decodeKey(stored);
+            if (key == .integer and key.integer >= 0 and key.integer < columns) aligns[@intCast(key.integer)] = a;
+            const headers = object.ivars.get("headers") orelse continue;
+            if (headers != .array or (key != .string and key != .symbol)) continue;
+            const name = cliName(key) catch continue;
+            for (headers.array.items, 0..) |header, i| {
+                if (header == .string and std.mem.eql(u8, header.string, name) and i < columns) aligns[i] = a;
+            }
+        },
+        else => {},
+    }
+    return aligns;
+}
+
+fn cliTableText(object: *value.Object, allocator: std.mem.Allocator) EvalError![]const u8 {
+    const rows_value = object.ivars.get("rows").?;
+    const rows = rows_value.array.items;
+    const cells = allocator.alloc([]const []const u8, rows.len) catch return error.OutOfMemory;
+    var columns: usize = 0;
+    for (rows, 0..) |row, i| {
+        cells[i] = try cliCells(row, allocator);
+        columns = @max(columns, cells[i].len);
+    }
+    const headers_value = object.ivars.get("headers") orelse Value{ .nil = {} };
+    const headers: ?[]const []const u8 = if (headers_value == .nil) null else try cliCells(headers_value, allocator);
+    if (headers) |h| columns = @max(columns, h.len);
+    const style = std.meta.stringToEnum(terminal.TableStyle, object.ivars.get("style").?.symbol).?;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    terminal.writeTable(&out.writer, allocator, .{
+        .headers = headers,
+        .rows = cells,
+        .aligns = try cliTableAligns(object, rows, columns, allocator),
+        .style = style,
+        .indent = cliIvarInt(object, "indent"),
+    }) catch return error.OutOfMemory;
+    // Like `to_s` elsewhere, no trailing newline: `puts table` adds one.
+    return std.mem.trimEnd(u8, out.toOwnedSlice() catch return error.OutOfMemory, "\n");
+}
+
+/// `Table.new(rows = [], headers:, style:, align:, indent:)`.
+fn cliNewTable(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const split = cliSplitKeywords(args);
+    try expectArity(split.positional, 0, 1);
+    try cliCheckKeywords(split.keywords, &.{ "headers", "style", "align", "indent" }, "Fola::CLI::Table.new", env, allocator);
+    const rows = array.create(allocator) catch return error.OutOfMemory;
+    if (split.positional.len == 1) {
+        if (split.positional[0] != .array) return error.TypeMismatch;
+        for (split.positional[0].array.items) |row| rows.append(allocator, row) catch return error.OutOfMemory;
+    }
+    const headers = (try cliKeyword(split.keywords, allocator, "headers")) orelse Value{ .nil = {} };
+    if (headers != .nil and headers != .array) return error.TypeMismatch;
+    const style_value = (try cliKeyword(split.keywords, allocator, "style")) orelse Value{ .symbol = "plain" };
+    const style_name = cliName(style_value) catch "";
+    if (std.meta.stringToEnum(terminal.TableStyle, style_name) == null)
+        return cliError(env, allocator, "ArgumentError", "unknown table style :{s}; use :plain, :ascii, :unicode, or :markdown", .{style_name});
+    const indent = if (try cliKeyword(split.keywords, allocator, "indent")) |i| try cliNonNegative(i, "indent", env, allocator) else 0;
+
+    const table = try specialObject(env.root(), allocator, "Fola::CLI::Table");
+    try specialIvar(table, allocator, "rows", .{ .array = rows });
+    try specialIvar(table, allocator, "headers", headers);
+    try specialIvar(table, allocator, "style", .{ .symbol = style_name });
+    try specialIvar(table, allocator, "align", (try cliKeyword(split.keywords, allocator, "align")) orelse Value{ .nil = {} });
+    try specialIvar(table, allocator, "indent", .{ .integer = @intCast(indent) });
+    return .{ .object = table };
+}
+
+fn evalCliTableCall(object: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const m = n.method;
+    const known = [_][]const u8{ "<<", "add_row", "rows", "headers", "to_s", "render", "size" };
+    for (known) |name| {
+        if (std.mem.eql(u8, m, name)) break;
+    } else return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const rows = object.ivars.get("rows").?.array;
+    if (std.mem.eql(u8, m, "<<") or std.mem.eql(u8, m, "add_row")) {
+        try expectArity(args, 1, 1);
+        rows.append(allocator, args[0]) catch return error.OutOfMemory;
+        return .{ .object = object };
+    }
+    try expectArity(args, 0, 0);
+    if (std.mem.eql(u8, m, "rows")) return .{ .array = rows };
+    if (std.mem.eql(u8, m, "headers")) return object.ivars.get("headers").?;
+    if (std.mem.eql(u8, m, "size")) return .{ .integer = @intCast(rows.items.len) };
+    return .{ .string = try cliTableText(object, allocator) };
+}
+
+// --- progress bars -----------------------------------------------------------
+
+fn cliBarOf(object: *value.Object) terminal.Bar {
+    const format = object.ivars.get("format").?;
+    return .{
+        .current = cliIvarInt(object, "current"),
+        .total = cliIvarInt(object, "total"),
+        .width = cliIvarInt(object, "width"),
+        .title = cliIvarString(object, "title"),
+        .format = if (format == .string) format.string else null,
+        .complete = cliIvarString(object, "complete"),
+        .incomplete = cliIvarString(object, "incomplete"),
+        .head = cliIvarString(object, "head"),
+    };
+}
+
+fn cliBarLine(object: *value.Object, allocator: std.mem.Allocator) EvalError![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    terminal.writeBar(&out.writer, cliBarOf(object)) catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
+/// Redraw `object`'s line (a progress bar or spinner) as `line`.
+fn cliRedraw(object: *value.Object, line: []const u8, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const width = terminal.writeRedraw(writer, line, cliIvarInt(object, "drawn")) catch return error.WriteFailed;
+    try specialIvar(object, allocator, "drawn", .{ .integer = @intCast(width) });
+    writer.flush() catch {};
+}
+
+/// End `object`'s line so later output starts below it.
+fn cliEndLine(object: *value.Object, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    writer.writeAll("\n") catch return error.WriteFailed;
+    try specialIvar(object, allocator, "drawn", .{ .integer = 0 });
+    writer.flush() catch {};
+}
+
+/// Draw the bar at `current`, finishing it (once) when it reaches its total.
+fn cliBarSet(object: *value.Object, current: u64, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    if (cliIvarBool(object, "finished")) return;
+    try specialIvar(object, allocator, "current", .{ .integer = @intCast(current) });
+    try cliRedraw(object, try cliBarLine(object, allocator), allocator, writer);
+    if (current >= cliIvarInt(object, "total")) {
+        try specialIvar(object, allocator, "finished", .{ .boolean = true });
+        try cliEndLine(object, allocator, writer);
+    }
+}
+
+/// `ProgressBar.new(total = nil, total:, title:, width:, format:,
+/// complete:, incomplete:, head:)`.
+fn cliNewProgressBar(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const split = cliSplitKeywords(args);
+    try expectArity(split.positional, 0, 1);
+    const kw = split.keywords;
+    try cliCheckKeywords(kw, &.{ "total", "title", "width", "format", "complete", "incomplete", "head" }, "Fola::CLI::ProgressBar.new", env, allocator);
+    const total_value: Value = if (split.positional.len == 1) split.positional[0] else (try cliKeyword(kw, allocator, "total")) orelse Value{ .integer = 0 };
+    const total = try cliNonNegative(total_value, "total", env, allocator);
+    const width = if (try cliKeyword(kw, allocator, "width")) |w| try cliNonNegative(w, "width", env, allocator) else 30;
+    const format = (try cliKeyword(kw, allocator, "format")) orelse Value{ .nil = {} };
+    if (format != .nil and format != .string) return error.TypeMismatch;
+    const bar = try specialObject(env.root(), allocator, "Fola::CLI::ProgressBar");
+    try specialIvar(bar, allocator, "current", .{ .integer = 0 });
+    try specialIvar(bar, allocator, "total", .{ .integer = @intCast(total) });
+    try specialIvar(bar, allocator, "width", .{ .integer = @intCast(width) });
+    try specialIvar(bar, allocator, "format", format);
+    const strings = [_]struct { []const u8, []const u8 }{ .{ "title", "" }, .{ "complete", "=" }, .{ "incomplete", " " }, .{ "head", ">" } };
+    for (strings) |entry| {
+        const given = (try cliKeyword(kw, allocator, entry[0])) orelse Value{ .nil = {} };
+        try specialIvar(bar, allocator, entry[0], .{ .string = if (given == .nil) entry[1] else try valueToS(given, allocator) });
+    }
+    try specialIvar(bar, allocator, "drawn", .{ .integer = 0 });
+    try specialIvar(bar, allocator, "finished", .{ .boolean = false });
+    return .{ .object = bar };
+}
+
+/// An Array's items, or a finite Integer Range's.
+fn cliItems(val: Value, allocator: std.mem.Allocator) EvalError![]const Value {
+    switch (val) {
+        .array => |list| return list.items,
+        .object => |o| if (o.native_range) |r| {
+            const end = r.end orelse return error.TypeMismatch;
+            const last = if (r.inclusive) end else end - 1;
+            if (last < r.start) return &.{};
+            const items = allocator.alloc(Value, @intCast(last - r.start + 1)) catch return error.OutOfMemory;
+            for (items, 0..) |*item, i| item.* = .{ .integer = r.start + @as(i64, @intCast(i)) };
+            return items;
+        },
+        else => {},
+    }
+    return error.TypeMismatch;
+}
+
+const CliBarMethod = enum { advance, start, finish, log, iterate, current, progress, @"progress=", total, @"total=", percent, @"finished?", title, @"title=", to_s };
+
+fn evalCliProgressBarCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(CliBarMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const self: Value = .{ .object = object };
+    const current = cliIvarInt(object, "current");
+    switch (method) {
+        .advance => {
+            try expectArity(args, 0, 1);
+            const step = if (args.len == 1) try expectInteger(args[0]) else 1;
+            const next: i64 = @as(i64, @intCast(current)) + step;
+            try cliBarSet(object, @intCast(@max(next, 0)), allocator, writer);
+            return self;
+        },
+        .@"progress=" => {
+            try expectArity(args, 1, 1);
+            try cliBarSet(object, try cliNonNegative(args[0], "progress", env, allocator), allocator, writer);
+            return args[0];
+        },
+        .start => {
+            try expectArity(args, 0, 0);
+            try cliBarSet(object, current, allocator, writer);
+            return self;
+        },
+        .finish => {
+            try expectArity(args, 0, 0);
+            try cliBarSet(object, @max(current, cliIvarInt(object, "total")), allocator, writer);
+            return self;
+        },
+        .log => {
+            // A line above the bar, which is drawn again under it.
+            try expectArity(args, 1, 1);
+            const message = try valueToS(args[0], allocator);
+            if (cliIvarInt(object, "drawn") > 0) {
+                _ = try cliRedraw(object, message, allocator, writer);
+                try cliEndLine(object, allocator, writer);
+                try cliRedraw(object, try cliBarLine(object, allocator), allocator, writer);
+            } else {
+                writer.print("{s}\n", .{message}) catch return error.WriteFailed;
+            }
+            return .{ .nil = {} };
+        },
+        .iterate => {
+            // `bar.iterate(items) { |item| ... }`: one step per item; the
+            // total becomes the item count.
+            try expectArity(args, 1, 1);
+            const body = block orelse return error.NoBlockGiven;
+            const items = try cliItems(args[0], allocator);
+            try specialIvar(object, allocator, "total", .{ .integer = @intCast(current + items.len) });
+            try cliBarSet(object, current, allocator, writer);
+            for (items, 0..) |item, i| {
+                _ = try invokeClosureValues(body, &.{item}, allocator, writer);
+                try cliBarSet(object, current + i + 1, allocator, writer);
+            }
+            return args[0];
+        },
+        .@"total=" => {
+            try expectArity(args, 1, 1);
+            try specialIvar(object, allocator, "total", .{ .integer = @intCast(try cliNonNegative(args[0], "total", env, allocator)) });
+            return args[0];
+        },
+        .@"title=" => {
+            try expectArity(args, 1, 1);
+            try specialIvar(object, allocator, "title", .{ .string = try valueToS(args[0], allocator) });
+            return args[0];
+        },
+        else => {},
+    }
+    try expectArity(args, 0, 0);
+    return switch (method) {
+        .current, .progress => .{ .integer = @intCast(current) },
+        .total => .{ .integer = @intCast(cliIvarInt(object, "total")) },
+        .percent => .{ .integer = @intCast(cliBarOf(object).percent()) },
+        .@"finished?" => .{ .boolean = cliIvarBool(object, "finished") },
+        .title => .{ .string = cliIvarString(object, "title") },
+        .to_s => .{ .string = try cliBarLine(object, allocator) },
+        else => unreachable,
+    };
+}
+
+// --- spinners ----------------------------------------------------------------
+
+fn cliSpinnerFrame(object: *value.Object) []const u8 {
+    const frames = object.ivars.get("frames").?.array.items;
+    if (frames.len == 0) return "";
+    const frame = frames[cliIvarInt(object, "index") % frames.len];
+    return if (frame == .string) frame.string else "";
+}
+
+fn cliJoinMark(allocator: std.mem.Allocator, mark: []const u8, message: []const u8) EvalError![]const u8 {
+    if (message.len == 0) return mark;
+    if (mark.len == 0) return message;
+    return std.fmt.allocPrint(allocator, "{s} {s}", .{ mark, message }) catch error.OutOfMemory;
+}
+
+fn cliSpinnerLine(object: *value.Object, allocator: std.mem.Allocator) EvalError![]const u8 {
+    return cliJoinMark(allocator, cliSpinnerFrame(object), cliIvarString(object, "message"));
+}
+
+/// `Spinner.new(message = "", style: :line, frames: [...])`.
+fn cliNewSpinner(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const split = cliSplitKeywords(args);
+    try expectArity(split.positional, 0, 1);
+    try cliCheckKeywords(split.keywords, &.{ "style", "frames" }, "Fola::CLI::Spinner.new", env, allocator);
+    const frames = array.create(allocator) catch return error.OutOfMemory;
+    if (try cliKeyword(split.keywords, allocator, "frames")) |given| {
+        if (given != .array or given.array.items.len == 0) return cliError(env, allocator, "ArgumentError", "frames: must be a non-empty Array of Strings", .{});
+        for (given.array.items) |frame| frames.append(allocator, .{ .string = try valueToS(frame, allocator) }) catch return error.OutOfMemory;
+    } else {
+        const style_value = (try cliKeyword(split.keywords, allocator, "style")) orelse Value{ .symbol = "line" };
+        const name = cliName(style_value) catch "";
+        const style = std.meta.stringToEnum(terminal.SpinnerStyle, name) orelse
+            return cliError(env, allocator, "ArgumentError", "unknown spinner style :{s}; use :line, :dots, :arrow, :bounce, or :circle", .{name});
+        for (terminal.spinnerFrames(style)) |frame| frames.append(allocator, .{ .string = frame }) catch return error.OutOfMemory;
+    }
+    const message: []const u8 = if (split.positional.len == 1) try valueToS(split.positional[0], allocator) else "";
+    const spinner = try specialObject(env.root(), allocator, "Fola::CLI::Spinner");
+    try specialIvar(spinner, allocator, "message", .{ .string = message });
+    try specialIvar(spinner, allocator, "frames", .{ .array = frames });
+    try specialIvar(spinner, allocator, "index", .{ .integer = 0 });
+    try specialIvar(spinner, allocator, "drawn", .{ .integer = 0 });
+    try specialIvar(spinner, allocator, "done", .{ .boolean = false });
+    return .{ .object = spinner };
+}
+
+/// Stop the spinner with `mark` (colored `color`) and `message` (else its
+/// own) on its line; with neither, clear the line.
+fn cliSpinnerStop(object: *value.Object, mark: []const u8, color: []const u8, message: ?Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    if (cliIvarBool(object, "done")) return;
+    try specialIvar(object, allocator, "done", .{ .boolean = true });
+    const text = if (message) |m| (if (m == .nil) cliIvarString(object, "message") else try valueToS(m, allocator)) else cliIvarString(object, "message");
+    const shown_mark = if (mark.len == 0) mark else try cliColorize(mark, &.{.{ .symbol = color }}, env, allocator);
+    const line = try cliJoinMark(allocator, shown_mark, text);
+    try cliRedraw(object, line, allocator, writer);
+    if (line.len == 0) {
+        writer.writeAll("\r") catch return error.WriteFailed;
+        try specialIvar(object, allocator, "drawn", .{ .integer = 0 });
+        writer.flush() catch {};
+    } else {
+        try cliEndLine(object, allocator, writer);
+    }
+}
+
+const CliSpinnerMethod = enum { spin, update, @"message=", message, success, @"error", stop, run, frame, frames, @"done?", to_s };
+
+fn evalCliSpinnerCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(CliSpinnerMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const self: Value = .{ .object = object };
+    switch (method) {
+        .spin => {
+            // Draw the current frame, then move to the next.
+            try expectArity(args, 0, 0);
+            if (cliIvarBool(object, "done")) return self;
+            try cliRedraw(object, try cliSpinnerLine(object, allocator), allocator, writer);
+            try specialIvar(object, allocator, "index", .{ .integer = @intCast(cliIvarInt(object, "index") + 1) });
+            return self;
+        },
+        .update, .@"message=" => {
+            try expectArity(args, 1, 1);
+            try specialIvar(object, allocator, "message", .{ .string = try valueToS(args[0], allocator) });
+            if (cliIvarInt(object, "drawn") > 0 and !cliIvarBool(object, "done")) {
+                // Redraw the frame last shown.
+                const index = cliIvarInt(object, "index");
+                try specialIvar(object, allocator, "index", .{ .integer = @intCast(index -| 1) });
+                try cliRedraw(object, try cliSpinnerLine(object, allocator), allocator, writer);
+                try specialIvar(object, allocator, "index", .{ .integer = @intCast(index) });
+            }
+            return if (method == .update) self else args[0];
+        },
+        .success, .@"error", .stop => {
+            try expectArity(args, 0, 1);
+            const message: ?Value = if (args.len == 1) args[0] else null;
+            switch (method) {
+                .success => try cliSpinnerStop(object, terminal.success_mark, "green", message, env, allocator, writer),
+                .@"error" => try cliSpinnerStop(object, terminal.failure_mark, "red", message, env, allocator, writer),
+                else => try cliSpinnerStop(object, "", "", message orelse Value{ .string = "" }, env, allocator, writer),
+            }
+            return self;
+        },
+        .run => {
+            // `spinner.run(done_message = nil) { |spinner| ... }`: success
+            // when the block returns, error (and re-raise) when it raises.
+            try expectArity(args, 0, 1);
+            const body = block orelse return error.NoBlockGiven;
+            const message: ?Value = if (args.len == 1) args[0] else null;
+            try cliRedraw(object, try cliSpinnerLine(object, allocator), allocator, writer);
+            try specialIvar(object, allocator, "index", .{ .integer = @intCast(cliIvarInt(object, "index") + 1) });
+            const result = invokeClosureValues(body, &.{self}, allocator, writer) catch |err| {
+                if (err == error.RaisedException) cliSpinnerStop(object, terminal.failure_mark, "red", message, env, allocator, writer) catch {};
+                return err;
+            };
+            try cliSpinnerStop(object, terminal.success_mark, "green", message, env, allocator, writer);
+            return result;
+        },
+        else => {},
+    }
+    try expectArity(args, 0, 0);
+    return switch (method) {
+        .message => .{ .string = cliIvarString(object, "message") },
+        .frame => .{ .string = cliSpinnerFrame(object) },
+        .frames => object.ivars.get("frames").?,
+        .@"done?" => .{ .boolean = cliIvarBool(object, "done") },
+        .to_s => .{ .string = try cliSpinnerLine(object, allocator) },
+        else => unreachable,
+    };
+}
+
+// --- dispatch ----------------------------------------------------------------
+
+/// `Fola::CLI::Color`'s methods and the UI classes' `new`; `null` for any
+/// other class.
+fn evalCliUiClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (isBuiltinClass(env, class_obj, "Fola::CLI::Color")) return evalCliColorCall(class_obj, n, env, allocator, writer);
+    const Constructor = *const fn ([]const Value, *Environment, std.mem.Allocator) EvalError!Value;
+    const constructors = [_]struct { []const u8, Constructor }{
+        .{ "Fola::CLI::Table", cliNewTable },
+        .{ "Fola::CLI::ProgressBar", cliNewProgressBar },
+        .{ "Fola::CLI::Spinner", cliNewSpinner },
+    };
+    for (constructors) |entry| {
+        if (!isBuiltinClass(env, class_obj, entry[0])) continue;
+        if (!std.mem.eql(u8, n.method, "new")) return null;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        return try entry[1](args, env, allocator);
+    }
+    return null;
+}
+
+/// The UI objects' methods; `null` for any other object.
+fn evalCliUiObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (isBuiltinClass(env, object.class, "Fola::CLI::Table")) return evalCliTableCall(object, n, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Fola::CLI::ProgressBar")) return evalCliProgressBarCall(object, n, block, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Fola::CLI::Spinner")) return evalCliSpinnerCall(object, n, block, env, allocator, writer);
+    return null;
+}
+
+/// Thor's output helpers on a CLI instance: `say(message = "", *styles)`,
+/// `set_color(text, *styles)`, and `print_table(rows, indent: 0)`.
+fn evalCliOutputHelper(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const m = n.method;
+    const is_say = std.mem.eql(u8, m, "say");
+    const is_color = std.mem.eql(u8, m, "set_color");
+    const is_table = std.mem.eql(u8, m, "print_table");
+    if (!is_say and !is_color and !is_table) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    if (is_table) {
+        const split = cliSplitKeywords(args);
+        try expectArity(split.positional, 1, 1);
+        try cliCheckKeywords(split.keywords, &.{"indent"}, "print_table", env, allocator);
+        const indent: Value = (try cliKeyword(split.keywords, allocator, "indent")) orelse Value{ .integer = 0 };
+        const options = hash.create(allocator) catch return error.OutOfMemory;
+        try cliHashSet(options, allocator, .{ .symbol = "indent" }, indent);
+        const table = try cliNewTable(&.{ split.positional[0], .{ .hash = options } }, env, allocator);
+        const text = try cliTableText(table.object, allocator);
+        if (text.len > 0) writer.print("{s}\n", .{text}) catch return error.WriteFailed;
+        return .{ .nil = {} };
+    }
+    if (is_color) {
+        try expectArity(args, 1, null);
+        return .{ .string = try cliColorize(try valueToS(args[0], allocator), args[1..], env, allocator) };
+    }
+    const text = if (args.len > 0) try cliColorize(try valueToS(args[0], allocator), args[1..], env, allocator) else "";
+    // Like Thor, a message ending in a space or tab stays on its line.
+    const plain_end = if (args.len > 0) try valueToS(args[0], allocator) else "";
+    const keep_line = plain_end.len > 0 and (plain_end[plain_end.len - 1] == ' ' or plain_end[plain_end.len - 1] == '\t');
+    writer.print("{s}{s}", .{ text, if (keep_line) "" else "\n" }) catch return error.WriteFailed;
+    return .{ .nil = {} };
+}
+
+// --- completion --------------------------------------------------------------
+
+const cli_completion_description = "Print a shell completion script (bash, zsh, or fish)";
+
+/// The name of `class_obj`'s builtin completion command, if
+/// `completion_command` turned it on.
+fn cliCompletionName(class_obj: *value.Class, env: *Environment) ?[]const u8 {
+    const v = cliSetting(env, class_obj, "fola_cli_completion") orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+/// The command names `help` lists: every command, `help`, and the
+/// completion command, sorted.
+fn cliListedNames(class_obj: *value.Class, all: *value.Hash, env: *Environment, allocator: std.mem.Allocator) EvalError![]const []const u8 {
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (all.entries.keys()) |k| names.append(allocator, hash.decodeKey(k).string) catch return error.OutOfMemory;
+    const builtins = [_]?[]const u8{ "help", cliCompletionName(class_obj, env) };
+    for (builtins) |maybe| {
+        const name = maybe orelse continue;
+        if (try cliHashGet(all, allocator, .{ .string = name }) == null) names.append(allocator, name) catch return error.OutOfMemory;
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    return names.items;
+}
+
+fn cliCompletionOptions(specs: []const *value.Object, allocator: std.mem.Allocator) EvalError![]const cli.CompletionOption {
+    const out = allocator.alloc(cli.CompletionOption, specs.len) catch return error.OutOfMemory;
+    for (specs, out) |spec, *option| {
+        var switches: std.ArrayListUnmanaged([]const u8) = .empty;
+        const sw = cliIvarString(spec, "switch");
+        const boolean = cliOptionType(spec) == .boolean;
+        switches.append(allocator, sw) catch return error.OutOfMemory;
+        if (boolean) switches.append(allocator, std.fmt.allocPrint(allocator, "--no-{s}", .{sw[2..]}) catch return error.OutOfMemory) catch return error.OutOfMemory;
+        for (spec.ivars.get("aliases").?.array.items) |alias| switches.append(allocator, alias.string) catch return error.OutOfMemory;
+        var values: std.ArrayListUnmanaged([]const u8) = .empty;
+        const allowed = spec.ivars.get("enum").?;
+        if (allowed == .array) for (allowed.array.items) |item| values.append(allocator, try valueToS(item, allocator)) catch return error.OutOfMemory;
+        option.* = .{ .switches = switches.items, .description = cliIvarString(spec, "description"), .takes_value = !boolean, .values = values.items };
+    }
+    return out;
+}
+
+/// `class_obj`'s command tree for `cli.writeCompletion`.
+fn cliCompletionTree(class_obj: *value.Class, env: *Environment, allocator: std.mem.Allocator) EvalError!*cli.CompletionNode {
+    const all = try cliAllCommands(class_obj, env, allocator);
+    const names = try cliListedNames(class_obj, all, env, allocator);
+    const commands = allocator.alloc(cli.CompletionCommand, names.len) catch return error.OutOfMemory;
+    for (names, commands) |name, *command| {
+        const found = (try cliHashGet(all, allocator, .{ .string = name })) orelse {
+            const is_help = std.mem.eql(u8, name, "help");
+            command.* = .{
+                .name = name,
+                .description = if (is_help) cli_help_description else cli_completion_description,
+                .arguments = if (is_help) names else &.{ "bash", "zsh", "fish" },
+            };
+            continue;
+        };
+        const object = found.object;
+        command.* = .{ .name = name, .description = cliIvarString(object, "description") };
+        if (object.ivars.get("subcommand")) |sub| if (sub == .class) {
+            command.sub = try cliCompletionTree(sub.class, env, allocator);
+            continue;
+        };
+        command.options = try cliCompletionOptions(try cliCommandSpecs(class_obj, object, env, allocator), allocator);
+    }
+    var class_specs: std.ArrayListUnmanaged(*value.Object) = .empty;
+    for ((try cliClassOptions(class_obj, env, allocator)).items) |o| class_specs.append(allocator, o.object) catch return error.OutOfMemory;
+    const node = allocator.create(cli.CompletionNode) catch return error.OutOfMemory;
+    node.* = .{ .commands = commands, .options = try cliCompletionOptions(class_specs.items, allocator) };
+    return node;
+}
+
+/// `class_obj`'s completion script for the shell `name`; an unknown shell
+/// raises `error_class`.
+fn cliCompletionScript(class_obj: *value.Class, name: []const u8, error_class: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError![]const u8 {
+    const shell = std.meta.stringToEnum(cli.Shell, name) orelse
+        return cliError(env, allocator, error_class, "Unknown shell \"{s}\"; use " ++ cli_shell_names, .{name});
+    const tree = try cliCompletionTree(class_obj, env, allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    cli.writeCompletion(&out.writer, allocator, shell, cliProgramName(class_obj, env), tree) catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
+/// The builtin `completion SHELL` command.
+fn cliRunCompletion(class_obj: *value.Class, name: []const u8, prefix: []const u8, rest: []const []const u8, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    for (rest) |token| if (std.mem.eql(u8, token, "--help") or std.mem.eql(u8, token, "-h")) {
+        writer.print("Usage:\n  {s} {s} SHELL\n\n{s}\n", .{ prefix, name, cli_completion_description }) catch return error.WriteFailed;
+        return;
+    };
+    if (rest.len != 1) {
+        return cliError(env, allocator, "Fola::CLI::InvocationError", "ERROR: \"{s} {s}\" was called with {s}\nUsage: \"{s} {s} SHELL\"", .{ prefix, name, if (rest.len == 0) "no arguments" else "too many arguments", prefix, name });
+    }
+    writer.writeAll(try cliCompletionScript(class_obj, rest[0], "Fola::CLI::MalformattedArgumentError", env, allocator)) catch return error.WriteFailed;
 }
