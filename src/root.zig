@@ -22,6 +22,7 @@ test {
     _ = doc_parser;
     _ = doc_generator;
     _ = security;
+    _ = i18n;
 }
 
 /// Parser for the type expressions used by optional annotations.
@@ -53,6 +54,9 @@ pub const hash = @import("vm/hash.zig");
 
 /// Cryptographic hashes, HMAC, Argon2 password derivation, and secure random.
 pub const crypto = @import("vm/crypto.zig");
+
+/// CLDR plural rules, locale tags and negotiation behind `I18n`.
+pub const i18n = @import("vm/i18n.zig");
 
 /// Pure String operations backing the String builtin methods.
 pub const string = @import("vm/string.zig");
@@ -12034,4 +12038,348 @@ test "e2e: global variables can be assigned and read back" {
     ;
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("3\n\"fola\"\n", try evalPrinted(gpa, arena, source, &buf));
+}
+
+/// Write translation files into a fresh test directory, returning its path
+/// relative to the working directory.
+fn writeLocaleFiles(arena: std.mem.Allocator, tmp: *std.testing.TmpDir, files: []const struct { []const u8, []const u8 }) ![]const u8 {
+    const io = file.defaultIo();
+    const base = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    for (files) |f| {
+        if (std.fs.path.dirname(f[0])) |sub| try tmp.dir.createDirPath(io, sub);
+        _ = try file.writeFile(io, try file.join(arena, &.{ base, f[0] }), f[1], false);
+    }
+    return base;
+}
+
+test "e2e: I18n acceptance: German translations and pluralization from a YAML file" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const locales_dir = try writeLocaleFiles(arena, &tmp, &.{.{
+        "locales/de.yml",
+        \\de:
+        \\  hello: Hallo
+        \\  messages:
+        \\    count:
+        \\      one: "%{count} Nachricht"
+        \\      other: "%{count} Nachrichten"
+        \\
+    }});
+    const script =
+        \\require 'fola/i18n'
+        \\I18n.locale = :de
+        \\I18n.load_path << dir + "/locales/de.yml"
+        \\p I18n.t("hello") == "Hallo"
+        \\p I18n.t("messages.count", count: 5) == "5 Nachrichten"
+        \\p I18n.t("messages.count", count: 1)
+        \\
+    ;
+    const source = try std.mem.concat(arena, u8, &.{ "dir = \"", locales_dir, "\"\n", script });
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("true\ntrue\n\"1 Nachricht\"\n", try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: I18n pluralizes by each locale's CLDR rules" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/i18n'
+        \\I18n.store_translations(:en, { "inbox" => { "zero" => "No messages", "one" => "%{count} message", "other" => "%{count} messages" } })
+        \\I18n.store_translations(:ru, { inbox: { one: "%{count} сообщение", few: "%{count} сообщения", many: "%{count} сообщений", other: "%{count} сообщения" } })
+        \\I18n.store_translations(:pl, { inbox: { one: "%{count} wiadomość", few: "%{count} wiadomości", many: "%{count} wiadomości!", other: "%{count} wiadomości?" } })
+        \\I18n.store_translations(:ar, { inbox: { zero: "z", one: "o", two: "t", few: "f%{count}", many: "m%{count}", other: "x%{count}" } })
+        \\I18n.store_translations(:ja, { inbox: { other: "%{count}件のメッセージ" } })
+        \\I18n.store_translations(:fr, { inbox: { one: "%{count} message", other: "%{count} messages" } })
+        \\puts [0, 1, 2].map { |n| I18n.t(:inbox, count: n) }.join(" | ")
+        \\puts [1, 3, 5, 11, 21, 1.5].map { |n| I18n.t(:inbox, count: n, locale: :ru) }.join(" | ")
+        \\puts [1, 2, 5, 22, 1.5].map { |n| I18n.t(:inbox, count: n, locale: :pl) }.join(" | ")
+        \\puts [0, 1, 2, 3, 11, 100].map { |n| I18n.t(:inbox, count: n, locale: :ar) }.join(" | ")
+        \\puts [1, 7].map { |n| I18n.t(:inbox, count: n, locale: :ja) }.join(" | ")
+        \\# French 0 is singular; a million is :many, which falls back to :other.
+        \\puts [0, 1.5, 2, 1_000_000].map { |n| I18n.t(:inbox, count: n, locale: :fr) }.join(" | ")
+        \\p I18n.plural_category(1.0), I18n.plural_category(22, locale: :ru), I18n.plural_category(2, locale: :sl)
+        \\p I18n.plural_categories(:ru), I18n.plural_categories("ja")
+        \\I18n.store_translations(:en, { broken: { one: "just one" } })
+        \\begin
+        \\  I18n.t(:broken, count: 2)
+        \\rescue I18n::InvalidPluralizationData => e
+        \\  p e.message
+        \\end
+        \\begin
+        \\  I18n.t(:inbox, count: "many")
+        \\rescue TypeError => e
+        \\  puts e.message
+        \\end
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\No messages | 1 message | 2 messages
+        \\1 сообщение | 3 сообщения | 5 сообщений | 11 сообщений | 21 сообщение | 1.5 сообщения
+        \\1 wiadomość | 2 wiadomości | 5 wiadomości! | 22 wiadomości | 1.5 wiadomości?
+        \\z | o | t | f3 | m11 | x100
+        \\1件のメッセージ | 7件のメッセージ
+        \\0 message | 1.5 message | 2 messages | 1000000 messages
+        \\:other
+        \\:few
+        \\:two
+        \\[:one, :few, :many, :other]
+        \\[:other]
+        \\"translation data can not be used with :count => 2. key 'other' is missing."
+        \\"many" is not a valid count
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: I18n.locale, default_locale, with_locale and locale fallbacks" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'i18n'
+        \\p I18n.locale, I18n.default_locale
+        \\I18n.store_translations(:en, { hello: "Hello" })
+        \\I18n.store_translations(:de, { hello: "Hallo", color: "Farbe" })
+        \\I18n.store_translations("de-CH", { hello: "Grüezi" })
+        \\I18n.default_locale = :de
+        \\p I18n.locale, I18n.t(:hello)
+        \\I18n.locale = "de-CH"
+        \\p I18n.locale, I18n.t(:hello), I18n.t(:color)
+        \\p I18n.with_locale(:en) { [I18n.locale, I18n.t(:hello)] }, I18n.locale
+        \\begin
+        \\  I18n.with_locale(:en) { raise "boom" }
+        \\rescue
+        \\  p I18n.locale
+        \\end
+        \\I18n.locale = nil
+        \\p I18n.locale
+        \\p I18n.available_locales, I18n.locale_available?(:"de-CH"), I18n.locale_available?(:fr)
+        \\begin
+        \\  I18n.locale = "../../etc/passwd"
+        \\rescue I18n::InvalidLocale => e
+        \\  puts e.message
+        \\  p e.is_a?(I18n::ArgumentError), e.is_a?(ArgumentError)
+        \\end
+        \\I18n.enforce_available_locales = true
+        \\begin
+        \\  I18n.locale = :fr
+        \\rescue I18n::InvalidLocale => e
+        \\  p e.message
+        \\end
+        \\I18n.locale = :en
+        \\I18n.available_locales = [:en, :fr]
+        \\I18n.locale = :fr
+        \\p I18n.locale, I18n.available_locales, Fola::I18n.locale
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\:en
+        \\:en
+        \\:de
+        \\"Hallo"
+        \\:de-CH
+        \\"Grüezi"
+        \\"Farbe"
+        \\[:en, "Hello"]
+        \\:de-CH
+        \\:de-CH
+        \\:de
+        \\[:en, :de, :de-CH]
+        \\true
+        \\false
+        \\"../../etc/passwd" is not a valid locale
+        \\true
+        \\true
+        \\":fr is not a valid locale"
+        \\:fr
+        \\[:en, :fr]
+        \\:fr
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: I18n detects the locale from the environment and user preferences" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var environ: std.process.Environ.Map = .init(arena);
+    try environ.put("LANG", "pt_BR.UTF-8");
+    try environ.put("LC_MESSAGES", "");
+    const source =
+        \\require 'fola/i18n'
+        \\p I18n.system_locale
+        \\# Nothing loaded: any well-formed preference is taken as given.
+        \\p I18n.detect_locale, I18n.detect_locale("es-MX,es;q=0.9")
+        \\I18n.store_translations(:en, { hi: "Hi" })
+        \\I18n.store_translations(:de, { hi: "Hallo" })
+        \\I18n.store_translations(:pt, { hi: "Olá" })
+        \\p I18n.detect_locale("fr-CH, de;q=0.8, en;q=0.9")
+        \\p I18n.detect_locale(["ja", "de-AT"]), I18n.detect_locale(:ko)
+        \\p I18n.negotiate("de-DE"), I18n.negotiate("fr"), I18n.negotiate("fr, *;q=0.1")
+        \\p I18n.negotiate("en-US", ["de", "en-GB"]), I18n.negotiate([:pt_br], [:"pt-BR"])
+        \\I18n.locale = I18n.detect_locale(ENV["HTTP_ACCEPT_LANGUAGE"])
+        \\p I18n.t(:hi)
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\:pt-BR
+        \\:pt-BR
+        \\:es-MX
+        \\:en
+        \\:de
+        \\:pt
+        \\:de
+        \\nil
+        \\:en
+        \\:en-GB
+        \\:pt-BR
+        \\"Olá"
+        \\
+    , try evalPrintedWithProcess(gpa, arena, source, &buf, &environ, &.{}));
+}
+
+test "e2e: I18n loads YAML and JSON files and directories from load_path" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const locales_dir = try writeLocaleFiles(arena, &tmp, &.{
+        .{
+            "config/en.yml",
+            \\# English
+            \\en:
+            \\  app:
+            \\    title: My App
+            \\    welcome: "Welcome, %{name}!"
+            \\  days:
+            \\    - Sunday
+            \\    - Monday
+            \\
+        },
+        .{ "config/fr.json", "{\"fr\": {\"app\": {\"title\": \"Mon appli\"}}}" },
+        .{ "config/zz.json", "{\"en\": {\"app\": {\"title\": \"Overridden\"}}}" },
+        .{ "config/README.txt", "not translations" },
+        .{ "extra.yaml", "en:\n  app:\n    subtitle: Extra\n" },
+        .{ "bad.yml", "- just\n- a list\n" },
+        .{ "notes.txt", "en: nope\n" },
+    });
+    const script =
+        \\require 'fola/i18n'
+        \\I18n.load_path = [dir + "/config"]
+        \\p I18n.t("app.title"), I18n.t("app.title", locale: :fr), I18n.available_locales
+        \\I18n.load_path << dir + "/extra.yaml"
+        \\p I18n.t("app.subtitle"), I18n.t(:welcome, scope: :app, name: "Ada"), I18n.t(:days)
+        \\# Data stored in code wins over files, and survives a reload.
+        \\I18n.store_translations(:en, { app: { title: "Stored" } })
+        \\p I18n.t("app.title")
+        \\I18n.reload!
+        \\p I18n.t("app.title"), I18n.t("app.subtitle")
+        \\p I18n.translations[:fr]
+        \\begin
+        \\  I18n.load_path << dir + "/bad.yml"
+        \\  I18n.t(:anything)
+        \\rescue I18n::InvalidLocaleData => e
+        \\  p e.message.include?("bad.yml")
+        \\end
+        \\I18n.load_path.pop
+        \\begin
+        \\  I18n.load_path << dir + "/notes.txt"
+        \\  I18n.t(:anything)
+        \\rescue I18n::UnknownFileType => e
+        \\  p e.class == I18n::UnknownFileType
+        \\end
+        \\I18n.load_path.pop
+        \\p I18n.t("app.title")
+        \\
+    ;
+    const source = try std.mem.concat(arena, u8, &.{ "dir = \"", locales_dir, "\"\n", script });
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\"Overridden"
+        \\"Mon appli"
+        \\[:en, :fr]
+        \\"Extra"
+        \\"Welcome, Ada!"
+        \\["Sunday", "Monday"]
+        \\"Stored"
+        \\"Stored"
+        \\"Extra"
+        \\{:app=>{:title=>"Mon appli"}}
+        \\true
+        \\true
+        \\"Stored"
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: I18n.t options: scope, default, interpolation, raising and subtrees" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/i18n'
+        \\I18n.store_translations(:en, { greet: "Hi %{name}, 100%% sure", plain: "50%% off", nav: { home: "Home", about: "About" }, admin: { users: { title: "Users" } } })
+        \\p I18n.t(:greet, name: "Ada"), I18n.t(:plain), I18n.t(:plain, extra: 1)
+        \\p I18n.t(:title, scope: [:admin, :users]), I18n.t("users.title", scope: "admin"), I18n.t("admin/users/title", separator: "/")
+        \\p I18n.t([:"nav.home", :"nav.about"])
+        \\p I18n.t(:nope), I18n.t(:nope, scope: :nav, locale: :de)
+        \\p I18n.t(:nope, default: "Fallback %{x}", x: 1), I18n.t(:nope, default: [:missing, :"nav.home"]), I18n.t(:nope, default: [:missing])
+        \\h = I18n.t(:nav)
+        \\h[:home] = "changed"
+        \\p I18n.t(:nav)
+        \\p I18n.exists?("nav.home"), I18n.exists?(:home, scope: :nav), I18n.exists?("nav.nope"), I18n.exists?("nav.home", :de)
+        \\begin
+        \\  I18n.t!(:nope, scope: :nav)
+        \\rescue I18n::MissingTranslationData => e
+        \\  p e.message
+        \\end
+        \\begin
+        \\  I18n.translate(:nope, raise: true)
+        \\rescue I18n::ArgumentError => e
+        \\  p e.class == I18n::MissingTranslationData
+        \\end
+        \\begin
+        \\  I18n.t(:greet, nickname: "A")
+        \\rescue I18n::MissingInterpolationArgument => e
+        \\  puts e.message
+        \\end
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\"Hi Ada, 100% sure"
+        \\"50%% off"
+        \\"50% off"
+        \\"Users"
+        \\"Users"
+        \\"Users"
+        \\["Home", "About"]
+        \\"Translation missing: en.nope"
+        \\"Translation missing: de.nav.nope"
+        \\"Fallback 1"
+        \\"Home"
+        \\"Translation missing: en.nope"
+        \\{:home=>"Home", :about=>"About"}
+        \\true
+        \\true
+        \\false
+        \\false
+        \\"Translation missing: en.nav.nope"
+        \\true
+        \\missing interpolation argument :name in "Hi %{name}, 100%% sure"
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
 }

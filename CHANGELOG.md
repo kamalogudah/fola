@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Internationalization core (`require 'fola/i18n'`, also `Fola::I18n`).
+  `I18n.locale`, `default_locale`, and `with_locale` set the current
+  locale. Locale tags are validated, and a missing key falls back to the
+  parent locale (`de-CH` → `de`). `I18n.t`/`translate` look up dotted keys.
+  They take `scope:`, `default:`, `locale:`, `separator:`, and `raise:`, and
+  `%{name}` interpolation. `t!` raises `I18n::MissingTranslationData` for a
+  missing key. `count:` picks the plural form by CLDR cardinal rules for
+  about 120 languages, including Slavic, Baltic, Arabic, Celtic, and the
+  French/Spanish/Portuguese/Italian "many". Float counts use their visible
+  decimals, and missing forms fall back to `other`. `I18n.load_path` loads
+  YAML and JSON files and directories lazily, and loads them again when
+  the path changes. `store_translations` adds translations from code.
+  Locale detection: `I18n.system_locale` (from `LC_ALL`/`LC_MESSAGES`/`LANG`/
+  `LANGUAGE`), `I18n.negotiate` (`Accept-Language` headers or locale lists
+  against the available locales), and `I18n.detect_locale`. Also added:
+  `available_locales`, `enforce_available_locales`, `exists?`,
+  `plural_category`, `plural_categories`, `reload!`, and the `I18n::*Error`
+  hierarchy under `I18n::ArgumentError`. The locale logic is exported to Zig
+  as `fola.i18n`. See `docs/i18n.md`.
 - Cryptographic primitives and secure random. `Fola::Crypto::SHA256` and
   `SHA512` provide `digest`, `hexdigest`, and `base64digest`.
   `Fola::Crypto::HMAC.digest`, `hexdigest`, and `base64digest(algorithm, key,

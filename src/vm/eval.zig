@@ -7919,7 +7919,7 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 /// The standard libraries whose classes are builtin here, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "fola/web", "fola/db", "fola/cli", "fola/jobs", "fola/logger", "fola/telemetry", "fola/metrics", "fola/health", "fola/sandbox", "fola/crypto", "securerandom" };
+const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "fola/web", "fola/db", "fola/cli", "fola/jobs", "fola/logger", "fola/telemetry", "fola/metrics", "fola/health", "fola/sandbox", "fola/crypto", "securerandom", "fola/i18n", "i18n" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
 const source_extensions = [_][]const u8{ ".fola", ".rb", extension.suffix };
@@ -8368,6 +8368,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             if (try evalObservabilityClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSandboxClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalCryptoClassCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try evalI18nClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (std.mem.eql(u8, n.method, "attr_reader") or
                 std.mem.eql(u8, n.method, "attr_writer") or
                 std.mem.eql(u8, n.method, "attr_accessor"))
@@ -10763,6 +10764,8 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, superclass);
     } else if (std.mem.eql(u8, name, "Fola::Jobs::Error") or std.mem.eql(u8, name, "Fola::Telemetry::ExportError") or std.mem.eql(u8, name, "Fola::Crypto::Error")) {
         c.superclass = try getBuiltinClass(root, allocator, "StandardError");
+    } else if (i18nErrorSuperclass(name)) |superclass| {
+        c.superclass = try getBuiltinClass(root, allocator, superclass);
     } else if (std.mem.eql(u8, name, "MinHeap") or std.mem.eql(u8, name, "MaxHeap")) {
         c.superclass = try getBuiltinClass(root, allocator, "Heap");
     } else if (std.mem.eql(u8, name, "SizedQueue")) {
@@ -10797,7 +10800,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::Jobs") or std.mem.eql(u8, name, "Fola::Telemetry") or std.mem.eql(u8, name, "Fola::Metrics") or std.mem.eql(u8, name, "Fola::Health") or std.mem.eql(u8, name, "Fola::Sandbox") or std.mem.eql(u8, name, "Fola::CLI::Color") or isCryptoModuleName(name)) {
+    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::Jobs") or std.mem.eql(u8, name, "Fola::Telemetry") or std.mem.eql(u8, name, "Fola::Metrics") or std.mem.eql(u8, name, "Fola::Health") or std.mem.eql(u8, name, "Fola::Sandbox") or std.mem.eql(u8, name, "Fola::CLI::Color") or isCryptoModuleName(name) or std.mem.eql(u8, name, "I18n")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -10832,7 +10835,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "LoadError",        "EOFError",           "SystemCallError", "ScriptError",   "SyntaxError",      "NotImplementedError", "SystemExit",
         "NoMemoryError",    "SignalException",    "StopIteration",   "SecurityError", "SystemStackError", "EncodingError",       "FrozenError",
         "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",           "WASI",             "JS",                  "Profile",
-        "Fola",
+        "Fola",             "I18n",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -26189,4 +26192,689 @@ fn evalSecureRandomCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.
         return error.TypeMismatch;
     }
     return null;
+}
+
+//------------------------------------------------------------------------------
+// I18n (`require 'fola/i18n'`, also `Fola::I18n`): the current and default
+// locale, locale detection and negotiation, translation lookup with CLDR
+// pluralization and `%{name}` interpolation, and translations loaded from the
+// YAML/JSON files on `I18n.load_path`. The locale logic is in `i18n.zig`.
+//
+// State lives in the module's own ivars (names without `@`, so programs
+// can't reach them): `locale`, `default_locale`, `load_path` (an Array the
+// program appends to), `stored` (from `store_translations`), `translations`
+// (files merged with `stored`, built on first lookup) and `loaded_from` (the
+// `load_path` the translations were built from, to notice changes).
+//------------------------------------------------------------------------------
+
+const i18n = @import("i18n.zig");
+
+/// `t` options that steer the lookup rather than fill in `%{...}`.
+const i18n_reserved_options = [_][]const u8{ "scope", "default", "locale", "raise", "separator", "throw", "fallback", "exception_handler", "cascade", "deep_interpolation", "format", "object", "rescue_format" };
+
+fn i18nErrorSuperclass(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "I18n::ArgumentError")) return "ArgumentError";
+    const subclasses = [_][]const u8{ "I18n::MissingTranslationData", "I18n::InvalidLocale", "I18n::InvalidLocaleData", "I18n::InvalidPluralizationData", "I18n::MissingInterpolationArgument", "I18n::UnknownFileType" };
+    for (subclasses) |candidate| if (std.mem.eql(u8, name, candidate)) return "I18n::ArgumentError";
+    return null;
+}
+
+fn i18nModule(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Class {
+    const module = try getBuiltinClass(env.root(), allocator, "I18n");
+    if (module.ivars.get("load_path") == null) {
+        const list = array.create(allocator) catch return error.OutOfMemory;
+        module.ivars.put(allocator, "load_path", .{ .array = list }) catch return error.OutOfMemory;
+        module.ivars.put(allocator, "default_locale", .{ .symbol = "en" }) catch return error.OutOfMemory;
+        module.ivars.put(allocator, "stored", .{ .hash = hash.create(allocator) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+    }
+    return module;
+}
+
+fn i18nGet(module: *value.Class, name: []const u8) Value {
+    return module.ivars.get(name) orelse .{ .nil = {} };
+}
+
+fn i18nPut(module: *value.Class, allocator: std.mem.Allocator, name: []const u8, v: Value) EvalError!void {
+    module.ivars.put(allocator, name, v) catch return error.OutOfMemory;
+}
+
+/// A locale argument (Symbol or String) as a Symbol, raising
+/// `I18n::InvalidLocale` for anything that isn't a well-formed tag.
+fn i18nLocaleArg(env: *Environment, allocator: std.mem.Allocator, v: Value) EvalError![]const u8 {
+    const text = switch (v) {
+        .symbol, .string => |s| s,
+        else => return raiseNamed(env, allocator, "I18n::InvalidLocale", try i18nInspect(allocator, v, "is not a valid locale"), null),
+    };
+    if (!i18n.isValidLocale(text)) return raiseNamed(env, allocator, "I18n::InvalidLocale", try i18nInspect(allocator, v, "is not a valid locale"), null);
+    return text;
+}
+
+/// `"<v.inspect> <suffix>"`.
+fn i18nInspect(allocator: std.mem.Allocator, v: Value, suffix: []const u8) EvalError![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    writeInspectValue(&out.writer, v, allocator) catch return error.OutOfMemory;
+    out.writer.print(" {s}", .{suffix}) catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
+fn i18nCurrentLocale(module: *value.Class) []const u8 {
+    const current = i18nGet(module, "locale");
+    return if (current == .symbol) current.symbol else i18nGet(module, "default_locale").symbol;
+}
+
+/// Raise `I18n::InvalidLocale` when `enforce_available_locales` is on and
+/// `locale` isn't available.
+fn i18nEnforce(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, locale: []const u8) EvalError!void {
+    if (!i18nGet(module, "enforce_available_locales").isTruthy()) return;
+    for ((try i18nAvailable(module, env, allocator)).items) |have| {
+        if (std.mem.eql(u8, have.symbol, locale)) return;
+    }
+    return raiseNamed(env, allocator, "I18n::InvalidLocale", try i18nInspect(allocator, .{ .symbol = locale }, "is not a valid locale"), null);
+}
+
+/// The available locales: those set with `available_locales=`, else every
+/// locale with translations.
+fn i18nAvailable(module: *value.Class, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Array {
+    const explicit = i18nGet(module, "available_locales");
+    if (explicit == .array) return explicit.array;
+    const translations = try i18nTranslations(module, env, allocator);
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    var it = translations.entries.iterator();
+    while (it.next()) |entry| list.append(allocator, hash.decodeKey(entry.key_ptr.*)) catch return error.OutOfMemory;
+    return list;
+}
+
+/// A deep copy of translation data with every Hash key made a Symbol, as
+/// I18n stores it.
+fn i18nSymbolize(allocator: std.mem.Allocator, v: Value, depth: usize) EvalError!Value {
+    if (depth > 100) return error.ArgumentError;
+    switch (v) {
+        .hash => |table| {
+            const out = hash.create(allocator) catch return error.OutOfMemory;
+            var it = table.entries.iterator();
+            while (it.next()) |entry| {
+                const key: Value = switch (hash.decodeKey(entry.key_ptr.*)) {
+                    .symbol => |s| .{ .symbol = s },
+                    .string => |s| .{ .symbol = s },
+                    else => |other| .{ .symbol = try valueToS(other, allocator) },
+                };
+                _ = hash.set(out, allocator, key, try i18nSymbolize(allocator, entry.value_ptr.*, depth + 1)) catch |err| return mapHashError(err);
+            }
+            return .{ .hash = out };
+        },
+        else => return v,
+    }
+}
+
+/// Merge `src` into `dst` (both symbolized), nested Hashes key by key.
+fn i18nDeepMerge(allocator: std.mem.Allocator, dst: *value.Hash, src: *const value.Hash) EvalError!void {
+    var it = src.entries.iterator();
+    while (it.next()) |entry| {
+        const key = hash.decodeKey(entry.key_ptr.*);
+        const incoming = entry.value_ptr.*;
+        if (incoming == .hash) {
+            if (hash.get(dst, allocator, key) catch |err| return mapHashError(err)) |existing| if (existing == .hash) {
+                try i18nDeepMerge(allocator, existing.hash, incoming.hash);
+                continue;
+            };
+        }
+        _ = hash.set(dst, allocator, key, try i18nSymbolize(allocator, incoming, 0)) catch |err| return mapHashError(err);
+    }
+}
+
+/// Merge `{locale => data, ...}` (a whole translation file) into `dst`.
+fn i18nMergeLocales(env: *Environment, allocator: std.mem.Allocator, dst: *value.Hash, data: Value, path: []const u8) EvalError!void {
+    const table = switch (data) {
+        .hash => |t| t,
+        .nil => return,
+        else => return raiseNamed(env, allocator, "I18n::InvalidLocaleData", "translation file must hold a Hash of locales", path),
+    };
+    const wrapper = hash.create(allocator) catch return error.OutOfMemory;
+    var it = table.entries.iterator();
+    while (it.next()) |entry| {
+        const locale = switch (hash.decodeKey(entry.key_ptr.*)) {
+            .string, .symbol => |s| s,
+            else => return raiseNamed(env, allocator, "I18n::InvalidLocaleData", "translation file keys must be locales", path),
+        };
+        if (!i18n.isValidLocale(locale)) return raiseNamed(env, allocator, "I18n::InvalidLocaleData", try i18nInspect(allocator, .{ .string = locale }, "is not a valid locale"), path);
+        const translations = entry.value_ptr.*;
+        const holder = hash.create(allocator) catch return error.OutOfMemory;
+        if (translations == .hash) {
+            _ = hash.set(holder, allocator, .{ .symbol = locale }, translations) catch |err| return mapHashError(err);
+        } else if (translations != .nil) {
+            return raiseNamed(env, allocator, "I18n::InvalidLocaleData", "a locale's translations must be a Hash", path);
+        }
+        try i18nDeepMerge(allocator, wrapper, holder);
+    }
+    try i18nDeepMerge(allocator, dst, wrapper);
+}
+
+fn i18nLoadFile(env: *Environment, allocator: std.mem.Allocator, dst: *value.Hash, path: []const u8) EvalError!void {
+    const ext = file.extname(path);
+    const yaml = std.ascii.eqlIgnoreCase(ext, ".yml") or std.ascii.eqlIgnoreCase(ext, ".yaml");
+    if (!yaml and !std.ascii.eqlIgnoreCase(ext, ".json")) return raiseNamed(env, allocator, "I18n::UnknownFileType", "can only load translations from .yml, .yaml or .json files", path);
+    const source = file.readFile(fileIo(env), allocator, path) catch |err| return fileError(env, allocator, err, path);
+    const data = if (yaml)
+        formats.parseYaml(allocator, source) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return raiseNamed(env, allocator, "I18n::InvalidLocaleData", "can not load translations: invalid YAML", path),
+        }
+    else blk: {
+        var failure: json.Failure = .{};
+        break :blk json.parse(allocator, source, .{}, &failure) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return raiseNamed(env, allocator, "I18n::InvalidLocaleData", "can not load translations: invalid JSON", path),
+        };
+    };
+    try i18nMergeLocales(env, allocator, dst, data, path);
+}
+
+/// Load one `load_path` entry: a translation file, or a directory, whose
+/// `.yml`/`.yaml`/`.json` files load in name order.
+fn i18nLoadEntry(env: *Environment, allocator: std.mem.Allocator, dst: *value.Hash, entry: Value) EvalError!void {
+    const path = try filePathArg(entry, env);
+    const io = fileIo(env);
+    if (file.kindOf(io, path, true) != .directory) return i18nLoadFile(env, allocator, dst, path);
+    const names = dirs.children(io, allocator, path) catch |err| return fileError(env, allocator, err, path);
+    const sorted = allocator.dupe([]const u8, names) catch return error.OutOfMemory;
+    std.mem.sort([]const u8, sorted, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    for (sorted) |name| {
+        const ext = file.extname(name);
+        if (!(std.ascii.eqlIgnoreCase(ext, ".yml") or std.ascii.eqlIgnoreCase(ext, ".yaml") or std.ascii.eqlIgnoreCase(ext, ".json"))) continue;
+        const child = file.join(allocator, &.{ path, name }) catch return error.OutOfMemory;
+        if (file.kindOf(io, child, true) == .directory) continue;
+        try i18nLoadFile(env, allocator, dst, child);
+    }
+}
+
+/// Whether `load_path` still lists exactly the files `snapshot` was taken
+/// from.
+fn i18nSameLoadPath(load_path: *value.Array, snapshot: Value) bool {
+    if (snapshot != .array) return false;
+    const was = snapshot.array.items;
+    if (was.len != load_path.items.len) return false;
+    for (was, load_path.items) |a, b| {
+        if (a != .string or b != .string or !std.mem.eql(u8, a.string, b.string)) return false;
+    }
+    return true;
+}
+
+/// Every translation, by locale: the `load_path` files in order, then
+/// `store_translations` data on top. Rebuilt when `load_path` changes or
+/// after `reload!`.
+fn i18nTranslations(module: *value.Class, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Hash {
+    const load_path_value = i18nGet(module, "load_path");
+    if (load_path_value != .array) return raiseNamed(env, allocator, "TypeError", "I18n.load_path must be an Array", null);
+    const load_path = load_path_value.array;
+    const current = i18nGet(module, "translations");
+    if (current == .hash and i18nSameLoadPath(load_path, i18nGet(module, "loaded_from"))) return current.hash;
+
+    const translations = hash.create(allocator) catch return error.OutOfMemory;
+    const snapshot = array.create(allocator) catch return error.OutOfMemory;
+    for (load_path.items) |entry| {
+        try i18nLoadEntry(env, allocator, translations, entry);
+        const text: Value = if (entry == .string) entry else .{ .string = try filePathArg(entry, env) };
+        snapshot.append(allocator, text) catch return error.OutOfMemory;
+    }
+    try i18nDeepMerge(allocator, translations, i18nGet(module, "stored").hash);
+    try i18nPut(module, allocator, "translations", .{ .hash = translations });
+    try i18nPut(module, allocator, "loaded_from", .{ .array = snapshot });
+    return translations;
+}
+
+/// The dotted key a lookup names, as its parts: `scope` (a String, Symbol
+/// or Array of them) followed by `key`, each split on `separator`.
+fn i18nKeyParts(allocator: std.mem.Allocator, scope: ?Value, key: []const u8, separator: []const u8) EvalError![]const []const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    if (scope) |s| {
+        const items: []const Value = switch (s) {
+            .array => |list| list.items,
+            else => (&s)[0..1],
+        };
+        for (items) |item| {
+            const text = switch (item) {
+                .string, .symbol => |t| t,
+                else => return error.TypeMismatch,
+            };
+            var it = std.mem.tokenizeSequence(u8, text, separator);
+            while (it.next()) |part| parts.append(allocator, part) catch return error.OutOfMemory;
+        }
+    }
+    var it = std.mem.tokenizeSequence(u8, key, separator);
+    while (it.next()) |part| parts.append(allocator, part) catch return error.OutOfMemory;
+    return parts.toOwnedSlice(allocator) catch error.OutOfMemory;
+}
+
+/// The entry at `parts` under `locale`, or `null`.
+fn i18nLookupIn(translations: *value.Hash, allocator: std.mem.Allocator, locale: []const u8, parts: []const []const u8) EvalError!?Value {
+    var node = (hash.get(translations, allocator, .{ .symbol = locale }) catch |err| return mapHashError(err)) orelse return null;
+    for (parts) |part| {
+        if (node != .hash) return null;
+        node = (hash.get(node.hash, allocator, .{ .symbol = part }) catch |err| return mapHashError(err)) orelse return null;
+    }
+    return if (node == .nil) null else node;
+}
+
+const I18nFound = struct { entry: Value, locale: []const u8 };
+
+/// The entry at `parts` in `locale` or, failing that, in its parent locales
+/// (`de-AT` → `de`).
+fn i18nLookup(translations: *value.Hash, allocator: std.mem.Allocator, locale: []const u8, parts: []const []const u8) EvalError!?I18nFound {
+    var candidate: ?[]const u8 = locale;
+    while (candidate) |c| : (candidate = i18n.parent(c)) {
+        if (try i18nLookupIn(translations, allocator, c, parts)) |entry| return .{ .entry = entry, .locale = c };
+    }
+    return null;
+}
+
+/// The plural operands of a `count:`, or a `TypeError` for a non-number.
+fn i18nOperands(env: *Environment, allocator: std.mem.Allocator, count: Value) EvalError!i18n.Operands {
+    return switch (count) {
+        .integer => |n| .fromInt(n),
+        .float => |x| .fromFloat(x),
+        else => raiseNamed(env, allocator, "TypeError", try i18nInspect(allocator, count, "is not a valid count"), null),
+    };
+}
+
+/// The form of a pluralized entry (`{one: ..., other: ...}`) for `count` in
+/// `locale`: `:zero` when the count is 0 and the entry has one (I18n's
+/// convention), else the CLDR category, else `:other`.
+fn i18nPluralize(env: *Environment, allocator: std.mem.Allocator, locale: []const u8, entry: *value.Hash, count: Value) EvalError!Value {
+    const is_zero = switch (count) {
+        .integer => |n| n == 0,
+        .float => |x| x == 0,
+        else => false,
+    };
+    if (is_zero) if (hash.get(entry, allocator, .{ .symbol = "zero" }) catch |err| return mapHashError(err)) |form| return form;
+    const category = i18n.category(locale, try i18nOperands(env, allocator, count));
+    if (hash.get(entry, allocator, .{ .symbol = @tagName(category) }) catch |err| return mapHashError(err)) |form| return form;
+    if (hash.get(entry, allocator, .{ .symbol = "other" }) catch |err| return mapHashError(err)) |form| return form;
+    const message = std.fmt.allocPrint(allocator, "translation data can not be used with :count => {s}. key '{s}' is missing.", .{ try valueToS(count, allocator), @tagName(category) }) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "I18n::InvalidPluralizationData", message, null);
+}
+
+/// `template` with each `%{name}` replaced by `values[:name].to_s`, raising
+/// `I18n::MissingInterpolationArgument` for a name `values` lacks.
+fn i18nInterpolate(env: *Environment, allocator: std.mem.Allocator, template: []const u8, values: *value.Hash) EvalError![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    var it: i18n.Template = .{ .source = template };
+    while (it.next()) |segment| switch (segment) {
+        .text => |text| out.writer.writeAll(text) catch return error.OutOfMemory,
+        .placeholder => |name| {
+            const v = (hash.get(values, allocator, .{ .symbol = name }) catch |err| return mapHashError(err)) orelse {
+                const message = std.fmt.allocPrint(allocator, "missing interpolation argument :{s} in \"{s}\"", .{ name, template }) catch return error.OutOfMemory;
+                return raiseNamed(env, allocator, "I18n::MissingInterpolationArgument", message, null);
+            };
+            out.writer.writeAll(try valueToS(v, allocator)) catch return error.OutOfMemory;
+        },
+    };
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
+/// The options of a `t` call that fill in `%{...}`: all but the reserved
+/// ones.
+fn i18nInterpolationValues(allocator: std.mem.Allocator, options: ?*value.Hash) EvalError!?*value.Hash {
+    const table = options orelse return null;
+    const values = hash.create(allocator) catch return error.OutOfMemory;
+    var it = table.entries.iterator();
+    outer: while (it.next()) |entry| {
+        const key = hash.decodeKey(entry.key_ptr.*);
+        for (i18n_reserved_options) |name| if (std.mem.eql(u8, key.symbol, name)) continue :outer;
+        _ = hash.set(values, allocator, key, entry.value_ptr.*) catch |err| return mapHashError(err);
+    }
+    return if (hash.length(values) == 0) null else values;
+}
+
+const I18nTranslateOptions = struct {
+    locale: []const u8,
+    scope: ?Value,
+    default: ?Value,
+    count: ?Value,
+    separator: []const u8,
+    raise: bool,
+    values: ?*value.Hash,
+};
+
+/// `I18n.t(key, **options)` for one key (a String or Symbol).
+fn i18nTranslateKey(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, key: Value, o: I18nTranslateOptions) EvalError!Value {
+    const key_text = switch (key) {
+        .string, .symbol => |s| s,
+        else => return raiseNamed(env, allocator, "ArgumentError", try i18nInspect(allocator, key, "is not a valid translation key"), null),
+    };
+    const translations = try i18nTranslations(module, env, allocator);
+    const parts = try i18nKeyParts(allocator, o.scope, key_text, o.separator);
+    var found = try i18nLookup(translations, allocator, o.locale, parts);
+
+    // `default:` is a String (used as is), a Symbol (another key), or an
+    // Array of them tried in order.
+    if (found == null) if (o.default) |d| {
+        const choices: []const Value = if (d == .array) d.array.items else (&d)[0..1];
+        for (choices) |choice| {
+            if (choice == .symbol) {
+                const alt = try i18nKeyParts(allocator, o.scope, choice.symbol, o.separator);
+                if (try i18nLookup(translations, allocator, o.locale, alt)) |hit| {
+                    found = hit;
+                    break;
+                }
+                continue;
+            }
+            found = .{ .entry = choice, .locale = o.locale };
+            break;
+        }
+    };
+
+    const hit = found orelse {
+        const full = std.mem.join(allocator, o.separator, parts) catch return error.OutOfMemory;
+        const missing = std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ o.locale, o.separator, full }) catch return error.OutOfMemory;
+        if (o.raise) return raiseNamed(env, allocator, "I18n::MissingTranslationData", std.fmt.allocPrint(allocator, "Translation missing: {s}", .{missing}) catch return error.OutOfMemory, null);
+        return .{ .string = std.fmt.allocPrint(allocator, "Translation missing: {s}", .{missing}) catch return error.OutOfMemory };
+    };
+
+    var entry = hit.entry;
+    if (o.count) |count| if (entry == .hash) {
+        entry = try i18nPluralize(env, allocator, hit.locale, entry.hash, count);
+    };
+    switch (entry) {
+        .string => |s| return .{ .string = if (o.values) |values| try i18nInterpolate(env, allocator, s, values) else allocator.dupe(u8, s) catch return error.OutOfMemory },
+        // A subtree: a copy, so changing it can't change the translations.
+        .hash => return i18nSymbolize(allocator, entry, 0),
+        .array => |list| return .{ .array = array.copy(allocator, list.items) catch return error.OutOfMemory },
+        else => return entry,
+    }
+}
+
+/// `I18n.t`/`translate` and `t!`/`translate!` (which raise on a missing
+/// key): one key, or an Array of keys translated alike.
+fn i18nTranslate(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, args: []const Value, always_raise: bool) EvalError!Value {
+    const parsed = obsArgs(args);
+    if (parsed.positional.len != 1) return error.ArgumentError;
+    const locale = if (try parsed.get(allocator, "locale")) |v| try i18nLocaleArg(env, allocator, v) else i18nCurrentLocale(module);
+    const separator = if (try parsed.get(allocator, "separator")) |v| try obsName(v) else ".";
+    if (separator.len == 0) return raiseNamed(env, allocator, "ArgumentError", "separator: must not be empty", null);
+    const options: I18nTranslateOptions = .{
+        .locale = locale,
+        .scope = try parsed.get(allocator, "scope"),
+        .default = try parsed.get(allocator, "default"),
+        .count = try parsed.get(allocator, "count"),
+        .separator = separator,
+        .raise = always_raise or if (try parsed.get(allocator, "raise")) |v| v.isTruthy() else false,
+        .values = try i18nInterpolationValues(allocator, parsed.options),
+    };
+    const key = parsed.positional[0];
+    if (key != .array) return i18nTranslateKey(module, env, allocator, key, options);
+    const out = array.create(allocator) catch return error.OutOfMemory;
+    for (key.array.items) |item| out.append(allocator, try i18nTranslateKey(module, env, allocator, item, options)) catch return error.OutOfMemory;
+    return .{ .array = out };
+}
+
+/// The environment's message locale (see `i18n.systemLocale`), as a Symbol.
+fn i18nSystemLocale(env: *Environment, allocator: std.mem.Allocator) EvalError!?[]const u8 {
+    const map = env.root().environ orelse return null;
+    var buf: [64]u8 = undefined;
+    const tag = i18n.systemLocale(map.get("LC_ALL"), map.get("LC_MESSAGES"), map.get("LANG"), map.get("LANGUAGE"), &buf) orelse return null;
+    return allocator.dupe(u8, tag) catch error.OutOfMemory;
+}
+
+/// The preferences a `negotiate`/`detect_locale` argument lists, most
+/// preferred first: an `Accept-Language` String, a Symbol, or an Array.
+fn i18nPreferences(allocator: std.mem.Allocator, v: Value) EvalError![]const []const u8 {
+    switch (v) {
+        .symbol => |s| return allocator.dupe([]const u8, &.{s}) catch error.OutOfMemory,
+        .string => |s| {
+            const prefs = i18n.parseAcceptLanguage(allocator, s) catch return error.OutOfMemory;
+            const tags = allocator.alloc([]const u8, prefs.len) catch return error.OutOfMemory;
+            for (prefs, tags) |p, *t| t.* = p.tag;
+            return tags;
+        },
+        .array => |list| {
+            const tags = allocator.alloc([]const u8, list.items.len) catch return error.OutOfMemory;
+            for (list.items, tags) |item, *t| t.* = switch (item) {
+                .string, .symbol => |s| s,
+                else => return error.TypeMismatch,
+            };
+            return tags;
+        },
+        .nil => return &.{},
+        else => return error.TypeMismatch,
+    }
+}
+
+/// The available locale (a Symbol) that best fits `preferences`, or `nil`.
+/// With no locales available, any well-formed preference fits as given.
+fn i18nNegotiate(allocator: std.mem.Allocator, preferences: []const []const u8, available: *value.Array) EvalError!Value {
+    if (available.items.len == 0) {
+        for (preferences) |p| if (i18n.isValidLocale(p)) return .{ .symbol = p };
+        return .{ .nil = {} };
+    }
+    const tags = allocator.alloc([]const u8, available.items.len) catch return error.OutOfMemory;
+    for (available.items, tags) |item, *t| t.* = switch (item) {
+        .string, .symbol => |s| s,
+        else => return error.TypeMismatch,
+    };
+    const idx = i18n.negotiate(preferences, tags) orelse return .{ .nil = {} };
+    return .{ .symbol = tags[idx] };
+}
+
+const I18nMethod = enum {
+    locale,
+    @"locale=",
+    default_locale,
+    @"default_locale=",
+    with_locale,
+    available_locales,
+    @"available_locales=",
+    @"locale_available?",
+    enforce_available_locales,
+    @"enforce_available_locales=",
+    system_locale,
+    detect_locale,
+    negotiate,
+    load_path,
+    @"load_path=",
+    @"reload!",
+    store_translations,
+    translations,
+    t,
+    translate,
+    @"t!",
+    @"translate!",
+    @"exists?",
+    plural_category,
+    plural_categories,
+    ArgumentError,
+    MissingTranslationData,
+    InvalidLocale,
+    InvalidLocaleData,
+    InvalidPluralizationData,
+    MissingInterpolationArgument,
+    UnknownFileType,
+};
+
+fn evalI18nClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const root = env.root();
+    if (isBuiltinClass(env, class_obj, "Fola")) {
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "I18n")) return .{ .class = try i18nModule(env, allocator) };
+        return null;
+    }
+    if (!isBuiltinClass(env, class_obj, "I18n")) return null;
+    const method = std.meta.stringToEnum(I18nMethod, n.method) orelse return null;
+    const module = try i18nModule(env, allocator);
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+
+    switch (method) {
+        .ArgumentError, .MissingTranslationData, .InvalidLocale, .InvalidLocaleData, .InvalidPluralizationData, .MissingInterpolationArgument, .UnknownFileType => {
+            try expectArity(args, 0, 0);
+            const name = std.fmt.allocPrint(allocator, "I18n::{s}", .{@tagName(method)}) catch return error.OutOfMemory;
+            return .{ .class = try getBuiltinClass(root, allocator, name) };
+        },
+        .locale => {
+            try expectArity(args, 0, 0);
+            return .{ .symbol = i18nCurrentLocale(module) };
+        },
+        .@"locale=" => {
+            try expectArity(args, 1, 1);
+            if (args[0] == .nil) {
+                try i18nPut(module, allocator, "locale", .{ .nil = {} });
+                return args[0];
+            }
+            const locale = try i18nLocaleArg(env, allocator, args[0]);
+            try i18nEnforce(module, env, allocator, locale);
+            try i18nPut(module, allocator, "locale", .{ .symbol = locale });
+            return args[0];
+        },
+        .default_locale => {
+            try expectArity(args, 0, 0);
+            return i18nGet(module, "default_locale");
+        },
+        .@"default_locale=" => {
+            try expectArity(args, 1, 1);
+            const locale = if (args[0] == .nil) "en" else try i18nLocaleArg(env, allocator, args[0]);
+            try i18nEnforce(module, env, allocator, locale);
+            try i18nPut(module, allocator, "default_locale", .{ .symbol = locale });
+            return args[0];
+        },
+        .with_locale => {
+            try expectArity(args, 1, 1);
+            const b = block orelse return error.NoBlockGiven;
+            const previous = i18nGet(module, "locale");
+            if (args[0] != .nil) {
+                const locale = try i18nLocaleArg(env, allocator, args[0]);
+                try i18nEnforce(module, env, allocator, locale);
+                try i18nPut(module, allocator, "locale", .{ .symbol = locale });
+            } else try i18nPut(module, allocator, "locale", .{ .nil = {} });
+            defer module.ivars.put(allocator, "locale", previous) catch {};
+            return try invokeClosureValues(b, &.{}, allocator, writer);
+        },
+        .available_locales => {
+            try expectArity(args, 0, 0);
+            return .{ .array = array.copy(allocator, (try i18nAvailable(module, env, allocator)).items) catch return error.OutOfMemory };
+        },
+        .@"available_locales=" => {
+            try expectArity(args, 1, 1);
+            if (args[0] == .nil) {
+                try i18nPut(module, allocator, "available_locales", .{ .nil = {} });
+                return args[0];
+            }
+            const items: []const Value = if (args[0] == .array) args[0].array.items else args[0..1];
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for (items) |item| list.append(allocator, .{ .symbol = try i18nLocaleArg(env, allocator, item) }) catch return error.OutOfMemory;
+            try i18nPut(module, allocator, "available_locales", .{ .array = list });
+            return args[0];
+        },
+        .@"locale_available?" => {
+            try expectArity(args, 1, 1);
+            const text = switch (args[0]) {
+                .symbol, .string => |s| s,
+                else => return .{ .boolean = false },
+            };
+            for ((try i18nAvailable(module, env, allocator)).items) |have| {
+                if (std.mem.eql(u8, have.symbol, text)) return .{ .boolean = true };
+            }
+            return .{ .boolean = false };
+        },
+        .enforce_available_locales => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = i18nGet(module, "enforce_available_locales").isTruthy() };
+        },
+        .@"enforce_available_locales=" => {
+            try expectArity(args, 1, 1);
+            try i18nPut(module, allocator, "enforce_available_locales", .{ .boolean = args[0].isTruthy() });
+            return args[0];
+        },
+        .system_locale => {
+            try expectArity(args, 0, 0);
+            return if (try i18nSystemLocale(env, allocator)) |tag| .{ .symbol = tag } else .{ .nil = {} };
+        },
+        .negotiate => {
+            try expectArity(args, 1, 2);
+            const available = if (args.len == 2) blk: {
+                const list = array.create(allocator) catch return error.OutOfMemory;
+                const items: []const Value = if (args[1] == .array) args[1].array.items else args[1..2];
+                for (items) |item| list.append(allocator, .{ .symbol = try i18nLocaleArg(env, allocator, item) }) catch return error.OutOfMemory;
+                break :blk list;
+            } else try i18nAvailable(module, env, allocator);
+            return try i18nNegotiate(allocator, try i18nPreferences(allocator, args[0]), available);
+        },
+        .detect_locale => {
+            // The user's preference (an `Accept-Language` header, a locale,
+            // or a list of them), then the system locale, each matched
+            // against the available locales; else the default locale.
+            try expectArity(args, 0, 1);
+            const available = try i18nAvailable(module, env, allocator);
+            if (args.len == 1) {
+                const chosen = try i18nNegotiate(allocator, try i18nPreferences(allocator, args[0]), available);
+                if (chosen != .nil) return chosen;
+            }
+            if (try i18nSystemLocale(env, allocator)) |tag| {
+                const chosen = try i18nNegotiate(allocator, &.{tag}, available);
+                if (chosen != .nil) return chosen;
+            }
+            return i18nGet(module, "default_locale");
+        },
+        .load_path => {
+            try expectArity(args, 0, 0);
+            return i18nGet(module, "load_path");
+        },
+        .@"load_path=" => {
+            try expectArity(args, 1, 1);
+            if (args[0] != .array) return raiseNamed(env, allocator, "TypeError", "I18n.load_path must be an Array", null);
+            try i18nPut(module, allocator, "load_path", args[0]);
+            return args[0];
+        },
+        .@"reload!" => {
+            try expectArity(args, 0, 0);
+            try i18nPut(module, allocator, "translations", .{ .nil = {} });
+            try i18nPut(module, allocator, "loaded_from", .{ .nil = {} });
+            return .{ .nil = {} };
+        },
+        .store_translations => {
+            try expectArity(args, 2, 2);
+            const locale = try i18nLocaleArg(env, allocator, args[0]);
+            if (args[1] != .hash) return raiseNamed(env, allocator, "I18n::InvalidLocaleData", "translations must be a Hash", null);
+            const holder = hash.create(allocator) catch return error.OutOfMemory;
+            _ = hash.set(holder, allocator, .{ .symbol = locale }, args[1]) catch |err| return mapHashError(err);
+            try i18nDeepMerge(allocator, i18nGet(module, "stored").hash, holder);
+            const current = i18nGet(module, "translations");
+            if (current == .hash) try i18nDeepMerge(allocator, current.hash, holder);
+            return .{ .nil = {} };
+        },
+        .translations => {
+            try expectArity(args, 0, 0);
+            return try i18nSymbolize(allocator, .{ .hash = try i18nTranslations(module, env, allocator) }, 0);
+        },
+        .t, .translate => return try i18nTranslate(module, env, allocator, args, false),
+        .@"t!", .@"translate!" => return try i18nTranslate(module, env, allocator, args, true),
+        .@"exists?" => {
+            const parsed = obsArgs(args);
+            if (parsed.positional.len < 1 or parsed.positional.len > 2) return error.ArgumentError;
+            const locale = if (parsed.positional.len == 2)
+                try i18nLocaleArg(env, allocator, parsed.positional[1])
+            else if (try parsed.get(allocator, "locale")) |v|
+                try i18nLocaleArg(env, allocator, v)
+            else
+                i18nCurrentLocale(module);
+            const key = try obsName(parsed.positional[0]);
+            const parts = try i18nKeyParts(allocator, try parsed.get(allocator, "scope"), key, ".");
+            return .{ .boolean = try i18nLookup(try i18nTranslations(module, env, allocator), allocator, locale, parts) != null };
+        },
+        .plural_category => {
+            const parsed = obsArgs(args);
+            if (parsed.positional.len != 1) return error.ArgumentError;
+            try obsCheckOptions(parsed, &.{"locale"}, env, allocator);
+            const locale = if (try parsed.get(allocator, "locale")) |v| try i18nLocaleArg(env, allocator, v) else i18nCurrentLocale(module);
+            return .{ .symbol = @tagName(i18n.category(locale, try i18nOperands(env, allocator, parsed.positional[0]))) };
+        },
+        .plural_categories => {
+            try expectArity(args, 0, 1);
+            const locale = if (args.len == 1) try i18nLocaleArg(env, allocator, args[0]) else i18nCurrentLocale(module);
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            for (i18n.categories(locale)) |c| list.append(allocator, .{ .symbol = @tagName(c) }) catch return error.OutOfMemory;
+            return .{ .array = list };
+        },
+    }
 }

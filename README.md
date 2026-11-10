@@ -226,6 +226,24 @@ Random::Secure.uuid
 
 See [Cryptography and secure random](docs/crypto.md).
 
+### Translate and pluralize
+
+```ruby
+require 'fola/i18n'
+
+I18n.locale = :de
+I18n.load_path << "locales/de.yml"     # or .json, or a directory
+
+I18n.t("hello")                        # => "Hallo"
+I18n.t("messages.count", count: 5)     # => "5 Nachrichten" (CLDR plural rules)
+I18n.t(:greeting, name: "Ada")         # => "Hallo, Ada!"  ("Hallo, %{name}!")
+
+I18n.locale = I18n.detect_locale(env["HTTP_ACCEPT_LANGUAGE"])
+```
+
+See [Internationalization](docs/i18n.md) for locale detection, fallbacks,
+plural rules, and loading translations.
+
 ### Compile to a standalone executable
 
 `folac` compiles a script into a single native executable that runs without
