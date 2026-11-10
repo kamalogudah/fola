@@ -163,6 +163,26 @@ allocation tables. `--profile=app.folded` writes collapsed stacks for
 See [Profiling](docs/profiling.md) for the report, `Profile.result`'s raw
 data, and what is measured.
 
+### Logging and observability
+
+`require 'fola/logger'` adds structured JSON logging, OpenTelemetry tracing,
+Prometheus metrics, and health checks:
+
+```ruby
+require 'fola/logger'
+
+logger = Fola::Logger.new("myapp")
+logger.info "Starting up", version: "1.0.0", env: "production"
+# {"timestamp":"2024-01-15T10:30:00Z","level":"INFO","message":"Starting up","version":"1.0.0","env":"production"}
+
+Fola::Telemetry.tracer("myapp").in_span("boot") { logger.info "traced" } # adds trace_id/span_id
+Fola::Metrics.counter(:boots_total).increment
+Fola::Health.check(:database) { DB.connection.execute("SELECT 1") }
+```
+
+See [Logging and observability](docs/observability.md) for levels,
+rotation, exporters, and the `/metrics` and health endpoints.
+
 ### Compile to a standalone executable
 
 `folac` compiles a script into a single native executable that runs without

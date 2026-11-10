@@ -5063,6 +5063,10 @@ const MockHttpServer = struct {
     listener: std.Io.net.Socket,
     thread: std.Thread,
 
+    /// The body of the last request to `/v1/traces`.
+    var otlp_body: [8192]u8 = undefined;
+    var otlp_body_len: std.atomic.Value(usize) = .init(0);
+
     fn start() !*MockHttpServer {
         const server = try std.testing.allocator.create(MockHttpServer);
         errdefer std.testing.allocator.destroy(server);
@@ -5154,6 +5158,14 @@ const MockHttpServer = struct {
             try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /hello\r\nContent-Length: 0\r\n\r\n");
         } else if (std.mem.eql(u8, target, "/error")) {
             try w.writeAll("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nboom");
+        } else if (std.mem.eql(u8, target, "/v1/traces")) {
+            // An OTLP/HTTP collector: keep the export for the test to read.
+            const n = @min(request.body.len, otlp_body.len);
+            @memcpy(otlp_body[0..n], request.body[0..n]);
+            otlp_body_len.store(n, .release);
+            try w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+        } else if (std.mem.eql(u8, target, "/v1/fail/v1/traces")) {
+            try w.writeAll("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
         } else if (std.mem.eql(u8, target, "/__quit")) {
             try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         } else {
@@ -10730,4 +10742,637 @@ test "e2e: Fola::CLI generates shell completion" {
         \\Print a shell completion script (bash, zsh, or fish)
         \\
     );
+}
+
+//------------------------------------------------------------------------------
+// Logging & observability (`require 'fola/logger'`)
+//------------------------------------------------------------------------------
+
+/// `output` with each `"timestamp":"..."` value replaced by `T`, so
+/// entries compare equal whenever they were written.
+fn maskTimestamps(arena: std.mem.Allocator, output: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const marker = "\"timestamp\":\"";
+    var rest = output;
+    while (std.mem.indexOf(u8, rest, marker)) |i| {
+        const start = i + marker.len;
+        const end = std.mem.indexOfScalarPos(u8, rest, start, '"') orelse break;
+        try out.appendSlice(arena, rest[0..start]);
+        try out.append(arena, 'T');
+        rest = rest[end..];
+    }
+    try out.appendSlice(arena, rest);
+    return out.items;
+}
+
+test "e2e: Fola::Logger writes structured JSON entries with levels, fields, and child loggers" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/logger'
+        \\logger = Fola::Logger.new("myapp")
+        \\logger.info "Starting up", version: "1.0.0", env: "production"
+        \\p logger.level, logger.info?, logger.debug?
+        \\p logger.debug("hidden") { raise "not evaluated" }
+        \\logger.level = :debug
+        \\logger.debug { "built lazily" }
+        \\logger.warn(event: "no message", count: 2, ratio: 0.5, tags: ["a", "b"], ok: true, gone: nil)
+        \\logger.log(:fatal, "by name")
+        \\logger.add(3, "by number")
+        \\logger.info "reserved keys stay", level: "x", message: "y", timestamp: "z"
+        \\child = logger.with(request_id: "r-1")
+        \\child.error "failed", code: 500
+        \\p child.fields, logger.fields
+        \\begin
+        \\  raise ArgumentError, "bad input"
+        \\rescue => e
+        \\  logger.error e, user: 7
+        \\  logger.warn "wrapped", error: e
+        \\end
+        \\scoped = Fola::Logger.new("svc", fields: {service: "billing"}, precision: 3)
+        \\scoped.info "fields first"
+        \\p Fola::Logger.levels
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\{"timestamp":"T","level":"INFO","message":"Starting up","version":"1.0.0","env":"production"}
+        \\:info
+        \\true
+        \\false
+        \\false
+        \\{"timestamp":"T","level":"DEBUG","message":"built lazily"}
+        \\{"timestamp":"T","level":"WARN","message":null,"event":"no message","count":2,"ratio":0.5,"tags":["a","b"],"ok":true,"gone":null}
+        \\{"timestamp":"T","level":"FATAL","message":"by name"}
+        \\{"timestamp":"T","level":"ERROR","message":"by number"}
+        \\{"timestamp":"T","level":"INFO","message":"reserved keys stay"}
+        \\{"timestamp":"T","level":"ERROR","message":"failed","request_id":"r-1","code":500}
+        \\{"request_id"=>"r-1"}
+        \\{}
+        \\{"timestamp":"T","level":"ERROR","message":"bad input","error":{"class":"ArgumentError","message":"bad input"},"user":7}
+        \\{"timestamp":"T","level":"WARN","message":"wrapped","error":{"class":"ArgumentError","message":"bad input"}}
+        \\{"timestamp":"T","level":"INFO","message":"fields first","service":"billing"}
+        \\[:debug, :info, :warn, :error, :fatal]
+        \\
+    , try maskTimestamps(arena, try evalPrinted(gpa, arena, source, &buf)));
+}
+
+test "e2e: Fola::Logger timestamps are UTC ISO 8601 with optional fractions" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/logger'
+        \\Fola::Logger.new("a").info "seconds"
+        \\Fola::Logger.new("a", precision: 3).info "millis"
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    const out = try evalPrinted(gpa, arena, source, &buf);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out, "\n"), '\n');
+    const expected_lens = [_]usize{ "2024-01-15T10:30:00Z".len, "2024-01-15T10:30:00.000Z".len };
+    for (expected_lens) |len| {
+        const line = lines.next().?;
+        const prefix = "{\"timestamp\":\"";
+        try std.testing.expect(std.mem.startsWith(u8, line, prefix));
+        const stamp = line[prefix.len .. prefix.len + len];
+        try std.testing.expectEqual(@as(u8, 'T'), stamp[10]);
+        try std.testing.expectEqual(@as(u8, 'Z'), stamp[len - 1]);
+        try std.testing.expectEqual(@as(u8, '"'), line[prefix.len + len]);
+    }
+}
+
+test "e2e: Fola::Logger text format, global level, and argument errors" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/logger'
+        \\text = Fola::Logger.new("myapp", format: :text, fields: {region: "eu"})
+        \\text.warn "Disk low", free: "1 GB", pct: 3, path: "/var"
+        \\Fola::Logger.new(nil, format: :text).info "anonymous"
+        \\p Fola::Logger.level
+        \\follower = Fola::Logger.new("f")
+        \\pinned = Fola::Logger.new("p", level: :debug, format: :text)
+        \\Fola::Logger.level = :error
+        \\p follower.warn("dropped")
+        \\p pinned.warn("kept")
+        \\pinned.level = nil
+        \\p pinned.level
+        \\def rejects
+        \\  yield
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\rejects { Fola::Logger.new("x", level: :loud) }
+        \\rejects { Fola::Logger.new("x", level: 9) }
+        \\rejects { Fola::Logger.new("x", colour: true) }
+        \\rejects { Fola::Logger.new("x", format: :xml) }
+        \\rejects { Fola::Logger.new("x", max_size: 10) }
+        \\rejects { Fola::Logger.new("x", output: :stderr) }
+        \\
+    ;
+    var buf: [2048]u8 = undefined;
+    const out = try evalPrinted(gpa, arena, source, &buf);
+    // Text lines start with the timestamp; drop it.
+    var masked: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        if (line.len > 21 and line[4] == '-' and line[19] == 'Z') {
+            try masked.appendSlice(arena, "T");
+            try masked.appendSlice(arena, line[20..]);
+        } else try masked.appendSlice(arena, line);
+        try masked.append(arena, '\n');
+    }
+    try std.testing.expectEqualStrings(
+        \\T WARN myapp: Disk low region=eu free="1 GB" pct=3 path=/var
+        \\T INFO anonymous
+        \\:info
+        \\false
+        \\T WARN p: kept
+        \\true
+        \\:error
+        \\"invalid log level: loud"
+        \\"invalid log level: 9"
+        \\"unknown keyword: :colour"
+        \\"format must be :json or :text"
+        \\"max_size needs a file output"
+        \\"output must be :stdout or a file path"
+        \\
+        \\
+    , masked.items);
+}
+
+test "e2e: Fola::Logger takes its default level from FOLA_LOG_LEVEL" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var environ: std.process.Environ.Map = .init(arena);
+    try environ.put("FOLA_LOG_LEVEL", "WARNING");
+    const source =
+        \\require 'fola/logger'
+        \\p Fola::Logger.level
+        \\log = Fola::Logger.new("app")
+        \\p log.info("quiet"), log.info?, log.warn?
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(":warn\nfalse\nfalse\ntrue\n", try evalPrintedWithProcess(gpa, arena, source, &buf, &environ, &.{}));
+}
+
+test "e2e: Fola::Logger appends to a file and rotates it by size" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const log_dir = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const script =
+        \\require 'fola/logger'
+        \\path = dir + "/app.log"
+        \\log = Fola::Logger.new("app", output: path, max_size: 120, max_files: 2)
+        \\p log.output == path
+        \\# Each entry is about 75 bytes, so every write after the first rotates.
+        \\4.times { |i| log.info "entry", n: i }
+        \\p File.exist?(path), File.exist?(path + ".1"), File.exist?(path + ".2"), File.exist?(path + ".3")
+        \\p File.read(path).include?("\"n\":3"), File.read(path + ".1").include?("\"n\":2"), File.read(path + ".2").include?("\"n\":1")
+        \\p log.rotate, File.exist?(path), File.read(path + ".1").include?("\"n\":3")
+        \\plain = Fola::Logger.new("plain", output: dir + "/plain.log")
+        \\3.times { plain.info "kept" }
+        \\p File.read(dir + "/plain.log").split("\n").size
+        \\p Fola::Logger.new("std").rotate
+        \\
+    ;
+    const source = try std.mem.concat(arena, u8, &.{ "dir = \"", log_dir, "\"\n", script });
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\true
+        \\true
+        \\true
+        \\false
+        \\true
+        \\true
+        \\true
+        \\true
+        \\false
+        \\true
+        \\3
+        \\false
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Fola::Telemetry nests spans, records exceptions, and correlates log entries" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/logger'
+        \\Fola::Telemetry.configure(service_name: "shop")
+        \\p Fola::Telemetry.exporter, Fola::Telemetry.service_name, Fola::Telemetry.current_span
+        \\logger = Fola::Logger.new("shop")
+        \\tracer = Fola::Telemetry.tracer("checkout", version: "1.2")
+        \\p tracer.name, tracer.version
+        \\outer_id = nil
+        \\result = tracer.in_span("order", attributes: {"order.id" => 42, tier: :gold}, kind: :server) do |span|
+        \\  outer_id = span.span_id
+        \\  p span.recording?, span.kind, Fola::Telemetry.current_span.span_id == span.span_id
+        \\  p span.trace_id.size, span.span_id.size, span.parent_span_id
+        \\  p Fola::Telemetry.traceparent == "00-" + span.trace_id + "-" + span.span_id + "-01"
+        \\  tracer.in_span("charge") do |inner|
+        \\    inner.set_attribute("amount", 9.5).add_event("charged", attributes: {card: "visa"})
+        \\    inner["retries"] = [1, 2]
+        \\    p inner.parent_span_id == span.span_id, inner.trace_id == span.trace_id
+        \\  end
+        \\  :done
+        \\end
+        \\p result, Fola::Telemetry.current_span
+        \\begin
+        \\  Fola::Telemetry.in_span("failing") { raise ArgumentError, "nope" }
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\spans = Fola::Telemetry.finished_spans
+        \\p spans.map(&:name)
+        \\charge = spans[0]
+        \\order = spans[1]
+        \\failing = spans[2]
+        \\p order.span_id == outer_id, order.finished?, order.duration >= 0, order.status
+        \\p order.attributes, charge.attributes
+        \\p charge.events.map { |e| [e["name"], e["attributes"]] }
+        \\p failing.status, failing.status_message, failing.events[0]["attributes"]
+        \\p failing.parent_span_id, failing.trace_id == order.trace_id
+        \\# Logs inside a span carry its ids.
+        \\Fola::Telemetry.in_span("logged") do |s|
+        \\  logger.info "inside"
+        \\end
+        \\# A manual span, a remote parent, and status and changes after the end.
+        \\manual = Fola::Telemetry.start_span("manual", parent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        \\p manual.trace_id, manual.parent_span_id, Fola::Telemetry.current_span
+        \\manual.set_status(:ok, "fine").finish
+        \\manual.set_attribute(:late, 1).finish
+        \\p manual.status, manual.status_message, manual.attributes, Fola::Telemetry.finished_spans.size
+        \\p manual.to_h.keys
+        \\begin
+        \\  Fola::Telemetry.start_span("bad", parent: "00-zz-01")
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\Fola::Telemetry.reset
+        \\p Fola::Telemetry.finished_spans, Fola::Telemetry.service_name
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    const out = try evalPrinted(gpa, arena, source, &buf);
+    // The log entry's ids are random; check them against the span's, then
+    // compare the rest.
+    const log_start = std.mem.indexOf(u8, out, "{\"timestamp\"").?;
+    const log_end = std.mem.indexOfScalarPos(u8, out, log_start, '\n').?;
+    const entry = out[log_start..log_end];
+    try std.testing.expect(std.mem.indexOf(u8, entry, "\"message\":\"inside\",\"trace_id\":\"") != null);
+    const rest = try std.mem.concat(arena, u8, &.{ out[0..log_start], out[log_end + 1 ..] });
+    try std.testing.expectEqualStrings(
+        \\:memory
+        \\"shop"
+        \\nil
+        \\"checkout"
+        \\"1.2"
+        \\true
+        \\:server
+        \\true
+        \\32
+        \\16
+        \\nil
+        \\true
+        \\true
+        \\true
+        \\:done
+        \\nil
+        \\"nope"
+        \\["charge", "order", "failing"]
+        \\true
+        \\true
+        \\true
+        \\:unset
+        \\{"order.id"=>42, "tier"=>"gold"}
+        \\{"amount"=>9.5, "retries"=>[1, 2]}
+        \\[["charged", {"card"=>"visa"}]]
+        \\:error
+        \\"nope"
+        \\{"exception.type"=>"ArgumentError", "exception.message"=>"nope"}
+        \\nil
+        \\false
+        \\"4bf92f3577b34da6a3ce929d0e0e4736"
+        \\"00f067aa0ba902b7"
+        \\nil
+        \\:ok
+        \\"fine"
+        \\{}
+        \\5
+        \\["name", "trace_id", "span_id", "parent_span_id", "kind", "start_time_unix_nano", "end_time_unix_nano", "attributes", "events", "status"]
+        \\"invalid traceparent - 00-zz-01"
+        \\[]
+        \\"fola"
+        \\
+    , rest);
+}
+
+test "e2e: Fola::Telemetry exports spans to an OTLP/HTTP collector" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const server = try MockHttpServer.start();
+    defer server.stop();
+    MockHttpServer.otlp_body_len.store(0, .release);
+    const script =
+        \\require 'fola/logger'
+        \\Fola::Telemetry.configure(service_name: "api", endpoint: "http://127.0.0.1:" + port.to_s, headers: {"x-api-key" => "k"})
+        \\p Fola::Telemetry.exporter
+        \\web = Fola::Telemetry.tracer("web")
+        \\web.in_span("GET /", kind: :server, attributes: {"http.status_code" => 200}) do
+        \\  web.in_span("db") { |s| s.add_event("query") }
+        \\  # Nothing is sent until the root span ends.
+        \\  p Fola::Telemetry.finished_spans.size
+        \\end
+        \\p Fola::Telemetry.finished_spans.size, Fola::Telemetry.last_export_error
+        \\p Fola::Telemetry.flush
+        \\# A failed export keeps the spans and raises from an explicit flush.
+        \\Fola::Telemetry.configure(endpoint: "http://127.0.0.1:" + port.to_s + "/v1/fail")
+        \\Fola::Telemetry.in_span("kept") { }
+        \\p Fola::Telemetry.finished_spans.size, Fola::Telemetry.last_export_error
+        \\begin
+        \\  Fola::Telemetry.flush
+        \\rescue Fola::Telemetry::ExportError => e
+        \\  p e.message
+        \\end
+        \\p Fola::Telemetry.to_otlp.start_with?("{\"resourceSpans\":")
+        \\
+    ;
+    const source = try std.fmt.allocPrint(arena, "port = {d}\n{s}", .{ server.port(), script });
+    var buf: [1024]u8 = undefined;
+    const fail_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/v1/fail/v1/traces", .{server.port()});
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena,
+        \\:otlp
+        \\1
+        \\0
+        \\nil
+        \\0
+        \\1
+        \\"HTTP 503 from {s}"
+        \\"HTTP 503 from {s}"
+        \\true
+        \\
+    , .{ fail_url, fail_url }), try evalPrinted(gpa, arena, source, &buf));
+
+    // The collector got both spans of the first trace as OTLP/JSON.
+    const body = MockHttpServer.otlp_body[0..MockHttpServer.otlp_body_len.load(.acquire)];
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, body, .{});
+    const resource = parsed.value.object.get("resourceSpans").?.array.items[0].object;
+    const service = resource.get("resource").?.object.get("attributes").?.array.items[0].object;
+    try std.testing.expectEqualStrings("service.name", service.get("key").?.string);
+    try std.testing.expectEqualStrings("api", service.get("value").?.object.get("stringValue").?.string);
+    const scope = resource.get("scopeSpans").?.array.items[0].object;
+    try std.testing.expectEqualStrings("web", scope.get("scope").?.object.get("name").?.string);
+    const spans = scope.get("spans").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), spans.len);
+    const db = spans[0].object;
+    const root_span = spans[1].object;
+    try std.testing.expectEqualStrings("db", db.get("name").?.string);
+    try std.testing.expectEqualStrings(root_span.get("spanId").?.string, db.get("parentSpanId").?.string);
+    try std.testing.expectEqualStrings(root_span.get("traceId").?.string, db.get("traceId").?.string);
+    try std.testing.expect(root_span.get("parentSpanId") == null);
+    try std.testing.expectEqual(@as(i64, 2), root_span.get("kind").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), db.get("kind").?.integer);
+    const attr = root_span.get("attributes").?.array.items[0].object;
+    try std.testing.expectEqualStrings("http.status_code", attr.get("key").?.string);
+    try std.testing.expectEqualStrings("200", attr.get("value").?.object.get("intValue").?.string);
+    try std.testing.expectEqualStrings("query", db.get("events").?.array.items[0].object.get("name").?.string);
+    const start = try std.fmt.parseInt(u64, root_span.get("startTimeUnixNano").?.string, 10);
+    const end = try std.fmt.parseInt(u64, root_span.get("endTimeUnixNano").?.string, 10);
+    try std.testing.expect(end >= start and start > 0);
+}
+
+test "e2e: Fola::Telemetry's stdout exporter prints each finished span" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/logger'
+        \\Fola::Telemetry.configure(exporter: :stdout)
+        \\Fola::Telemetry.in_span("job", attributes: {queue: "mail"}) { }
+        \\p Fola::Telemetry.finished_spans
+        \\Fola::Telemetry.configure(exporter: :none)
+        \\Fola::Telemetry.in_span("quiet") { }
+        \\begin
+        \\  Fola::Telemetry.configure(exporter: :zipkin)
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    const out = try evalPrinted(gpa, arena, source, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, out, "{\"name\":\"job\",\"trace_id\":\""));
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"attributes\":{\"queue\":\"mail\"},\"events\":[],\"status\":{\"code\":\"unset\",\"message\":null}}\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, out, "\n[]\n\"exporter must be :memory, :otlp, :stdout, or :none\"\n"));
+}
+
+test "e2e: Fola::Metrics renders counters, gauges, and histograms in Prometheus format" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/metrics'
+        \\requests = Fola::Metrics.counter(:http_requests_total, "Requests served")
+        \\p requests.increment(labels: {method: "GET", code: 200})
+        \\p requests.increment(2, labels: {code: 200, method: "GET"})
+        \\requests.inc(labels: {method: "POST", code: 201})
+        \\p requests.value(labels: {method: "GET", code: 200}), requests.value(labels: {method: "PUT"})
+        \\p Fola::Metrics.counter(:http_requests_total).equal?(requests), Fola::Metrics[:http_requests_total].type
+        \\depth = Fola::Metrics.gauge("queue_depth", help: "Jobs waiting")
+        \\depth.set 7
+        \\depth.decrement
+        \\depth.increment(0.5)
+        \\p depth.value
+        \\Fola::Metrics.gauge(:temperature, "Line one\nline \\ two").set(-3, labels: {room: "a\"b"})
+        \\latency = Fola::Metrics.histogram(:latency_seconds, "Latency", buckets: [0.1, 1, Float::INFINITY])
+        \\[0.05, 0.1, 0.5, 3].each { |v| latency.observe(v, labels: {route: "/"}) }
+        \\p latency.count(labels: {route: "/"}), latency.sum(labels: {route: "/"}), latency.buckets
+        \\p latency.time { :timed }, latency.count
+        \\Fola::Metrics.histogram(:unused_seconds, buckets: [1])
+        \\Fola::Metrics.counter(:empty_total)
+        \\p Fola::Metrics.names
+        \\puts Fola::Metrics.to_prometheus
+        \\def rejects
+        \\  yield
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\rejects { requests.increment(-1) }
+        \\rejects { Fola::Metrics.gauge(:http_requests_total) }
+        \\rejects { Fola::Metrics.counter("bad-name") }
+        \\rejects { requests.increment(labels: {"bad-label" => 1}) }
+        \\rejects { latency.observe(1, labels: {le: "1"}) }
+        \\rejects { Fola::Metrics.histogram(:h, buckets: [2, 1]) }
+        \\rejects { requests.increment(lables: {}) }
+        \\response = Fola::Metrics.response
+        \\p response[0], response[1], response[2][0] == Fola::Metrics.to_prometheus
+        \\Fola::Metrics.reset
+        \\p Fola::Metrics.names
+        \\
+    ;
+    var buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\1
+        \\3
+        \\3
+        \\0
+        \\true
+        \\:counter
+        \\6.5
+        \\4
+        \\3.65
+        \\[0.1, 1]
+        \\:timed
+        \\1
+        \\["http_requests_total", "queue_depth", "temperature", "latency_seconds", "unused_seconds", "empty_total"]
+        \\# HELP http_requests_total Requests served
+        \\# TYPE http_requests_total counter
+        \\http_requests_total{code="200",method="GET"} 3
+        \\http_requests_total{code="201",method="POST"} 1
+        \\# HELP queue_depth Jobs waiting
+        \\# TYPE queue_depth gauge
+        \\queue_depth 6.5
+        \\# HELP temperature Line one\nline \\ two
+        \\# TYPE temperature gauge
+        \\temperature{room="a\"b"} -3
+        \\# HELP latency_seconds Latency
+        \\# TYPE latency_seconds histogram
+        \\latency_seconds_bucket{route="/",le="0.1"} 2
+        \\latency_seconds_bucket{route="/",le="1"} 3
+        \\latency_seconds_bucket{route="/",le="+Inf"} 4
+        \\latency_seconds_sum{route="/"} 3.65
+        \\latency_seconds_count{route="/"} 4
+        \\
+    ++ "latency_seconds_bucket{le=\"0.1\"} 1\nlatency_seconds_bucket{le=\"1\"} 1\nlatency_seconds_bucket{le=\"+Inf\"} 1\n" ++
+        \\# TYPE unused_seconds histogram
+        \\unused_seconds_bucket{le="1"} 0
+        \\unused_seconds_bucket{le="+Inf"} 0
+        \\unused_seconds_sum 0
+        \\unused_seconds_count 0
+        \\# TYPE empty_total counter
+        \\empty_total 0
+        \\
+        \\"counters can only increase"
+        \\"metric http_requests_total is already registered as a counter"
+        \\"invalid metric name - bad-name"
+        \\"invalid label name - bad-label"
+        \\"histograms reserve the label name - le"
+        \\"buckets must be in increasing order"
+        \\"unknown keyword: :lables"
+        \\200
+        \\{"content-type"=>"text/plain; version=0.0.4; charset=utf-8"}
+        \\true
+        \\[]
+        \\
+    , try maskHistogramTiming(arena, try evalPrinted(gpa, arena, source, &buf)));
+}
+
+/// The timed histogram's unlabeled `_sum` varies; drop that one line.
+fn maskHistogramTiming(arena: std.mem.Allocator, output: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "latency_seconds_sum ") or std.mem.startsWith(u8, line, "latency_seconds_count ")) continue;
+        if (!first) try out.append(arena, '\n');
+        first = false;
+        try out.appendSlice(arena, line);
+    }
+    return out.items;
+}
+
+test "e2e: Fola::Health runs checks and serves liveness through Fola::Web" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/web'
+        \\require 'fola/health'
+        \\p Fola::Health.status, Fola::Health.healthy?
+        \\p Fola::Health.check(:database) { 1 + 1 == 2 }
+        \\Fola::Health.check(:cache, critical: false) { raise "cache down" }
+        \\p Fola::Health.checks
+        \\report = Fola::Health.status
+        \\p report["status"], report["checks"].keys
+        \\p report["checks"]["database"]["status"], report["checks"]["database"]["duration_ms"] >= 0
+        \\cache = report["checks"]["cache"]
+        \\p cache["status"], cache["error"], cache["critical"]
+        \\app = Fola::Web::Router.new do
+        \\  get("/health") { Fola::Health.response }
+        \\  get("/metrics") { Fola::Metrics.response }
+        \\end
+        \\response = Fola::Web.call(app, Fola::Web.env_for("/health"))
+        \\p response[0], response[1]["content-type"], JSON.parse(response[2][0])[:status]
+        \\Fola::Health.check(:disk) { false }
+        \\response = Fola::Web.call(app, Fola::Web.env_for("/health"))
+        \\p response[0], JSON.parse(response[2][0])[:checks][:disk][:error], Fola::Health.healthy?
+        \\# The module itself is a Rack app.
+        \\p Fola::Web.call(Fola::Health, Fola::Web.env_for("/"))[0]
+        \\p Fola::Web.call(Fola::Metrics, Fola::Web.env_for("/"))[0]
+        \\# Redefining a check replaces it.
+        \\Fola::Health.check(:disk) { true }
+        \\p Fola::Health.checks, Fola::Health.healthy?, Fola::Health.remove(:cache), Fola::Health.remove(:cache)
+        \\p JSON.parse(Fola::Health.to_json)[:status]
+        \\Fola::Health.reset
+        \\p Fola::Health.checks
+        \\begin
+        \\  Fola::Health.check(:no_block)
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\
+    ;
+    var buf: [2048]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\{"status"=>"ok", "checks"=>{}}
+        \\true
+        \\:database
+        \\[:database, :cache]
+        \\"degraded"
+        \\["database", "cache"]
+        \\"ok"
+        \\true
+        \\"error"
+        \\"RuntimeError: cache down"
+        \\false
+        \\200
+        \\"application/json"
+        \\"degraded"
+        \\503
+        \\"check failed"
+        \\false
+        \\503
+        \\200
+        \\[:database, :cache, :disk]
+        \\true
+        \\true
+        \\false
+        \\"ok"
+        \\[]
+        \\"Fola::Health.check needs a block"
+        \\
+    , (try evalPrinted(gpa, arena, source, &buf))[0..]);
 }

@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Logging and observability (`require 'fola/logger'`). `Fola::Logger` writes
+  one-line JSON entries (`timestamp`, `level`, `message`, then fields) or
+  `format: :text` lines to stdout or a file. Each logger has a level, and a
+  global default comes from `FOLA_LOG_LEVEL`. It also supports lazy block
+  messages, child loggers with `with(**fields)`, and size-based rotation with
+  `max_size:` and `max_files:`. `Fola::Telemetry` records OpenTelemetry
+  spans with `in_span` and `start_span`, including attributes, events,
+  exceptions, status, and W3C `traceparent` propagation. It exports to
+  memory, stdout, or an OTLP/HTTP collector configured by `configure` or the
+  `OTEL_*` variables. Log entries written inside a span carry its `trace_id`
+  and `span_id`. `Fola::Metrics` provides counters, gauges, and histograms
+  with labels in the Prometheus text format. `Fola::Health` runs critical and
+  non-critical checks and reports `ok`, `degraded`, or `error`. Both
+  `Fola::Health` and `Fola::Metrics` serve Rack endpoints. See
+  `docs/observability.md`.
 - `folac`, which compiles a Fola program into a single standalone
   executable (`folac --target x86_64-linux --release --static -o myapp
   myapp.fola`). It copies a prebuilt runtime for the target and appends the

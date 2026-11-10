@@ -7663,7 +7663,7 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 /// The standard libraries whose classes are builtin here, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "fola/web", "fola/db", "fola/cli", "fola/jobs" };
+const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "fola/web", "fola/db", "fola/cli", "fola/jobs", "fola/logger", "fola/telemetry", "fola/metrics", "fola/health" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
 const source_extensions = [_][]const u8{ ".fola", ".rb", extension.suffix };
@@ -8101,6 +8101,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             if (try evalDbClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalCliClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalJobsClassCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try evalObservabilityClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (std.mem.eql(u8, n.method, "attr_reader") or
                 std.mem.eql(u8, n.method, "attr_writer") or
                 std.mem.eql(u8, n.method, "attr_accessor"))
@@ -8148,6 +8149,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             if (try evalDbObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalCliObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalJobsObjectCall(obj, n, env, allocator, writer)) |result| return result;
+            if (try evalObservabilityObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalExtensionCall(receiver, n, env, allocator, writer)) |result| return result;
             if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
             return error.UnknownMethod;
@@ -10365,7 +10367,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, superclass);
     } else if (cliSuperclassName(name)) |superclass| {
         c.superclass = try getBuiltinClass(root, allocator, superclass);
-    } else if (std.mem.eql(u8, name, "Fola::Jobs::Error")) {
+    } else if (std.mem.eql(u8, name, "Fola::Jobs::Error") or std.mem.eql(u8, name, "Fola::Telemetry::ExportError")) {
         c.superclass = try getBuiltinClass(root, allocator, "StandardError");
     } else if (std.mem.eql(u8, name, "MinHeap") or std.mem.eql(u8, name, "MaxHeap")) {
         c.superclass = try getBuiltinClass(root, allocator, "Heap");
@@ -10401,7 +10403,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::Jobs") or std.mem.eql(u8, name, "Fola::CLI::Color")) {
+    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::Jobs") or std.mem.eql(u8, name, "Fola::Telemetry") or std.mem.eql(u8, name, "Fola::Metrics") or std.mem.eql(u8, name, "Fola::Health") or std.mem.eql(u8, name, "Fola::CLI::Color")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -16340,7 +16342,12 @@ fn webCallApp(app: Value, rack_env: Value, env: *Environment, allocator: std.mem
             if (isBuiltinClass(env, o.class, "Fola::Web::Endpoint")) return webRouterDispatch((try specialGet(o, "router")).object, rack_env, env, allocator, writer);
             if (findMethod(o.class, "call")) |func| return invokeFunctionValues(func, &args, null, app, env, allocator, writer);
         },
-        .class => |c| if (findSingletonMethod(c, "call")) |func| return invokeFunctionValues(func, &args, null, app, env, allocator, writer),
+        .class => |c| {
+            // `run Fola::Health` or `run Fola::Metrics` serves the endpoint.
+            if (isBuiltinClass(env, c, "Fola::Health")) return healthResponse(env, allocator, writer);
+            if (isBuiltinClass(env, c, "Fola::Metrics")) return obsRackResponse(allocator, 200, "text/plain; version=0.0.4; charset=utf-8", try metricsPrometheus(try metricsRegistry(env, allocator), allocator));
+            if (findSingletonMethod(c, "call")) |func| return invokeFunctionValues(func, &args, null, app, env, allocator, writer);
+        },
         else => {},
     }
     return raiseNamed(env, allocator, "TypeError", std.fmt.allocPrint(allocator, "app must respond to call (got {s})", .{app.typeName()}) catch return error.OutOfMemory, null);
@@ -23845,4 +23852,1491 @@ fn cliRunCompletion(class_obj: *value.Class, name: []const u8, prefix: []const u
         return cliError(env, allocator, "Fola::CLI::InvocationError", "ERROR: \"{s} {s}\" was called with {s}\nUsage: \"{s} {s} SHELL\"", .{ prefix, name, if (rest.len == 0) "no arguments" else "too many arguments", prefix, name });
     }
     writer.writeAll(try cliCompletionScript(class_obj, rest[0], "Fola::CLI::MalformattedArgumentError", env, allocator)) catch return error.WriteFailed;
+}
+
+//------------------------------------------------------------------------------
+// Logging & observability (`require 'fola/logger'`): `Fola::Logger`,
+// `Fola::Telemetry` (OpenTelemetry tracing), `Fola::Metrics`, and
+// `Fola::Health`. The value-independent helpers are in observability.zig.
+//------------------------------------------------------------------------------
+
+const obs = @import("observability.zig");
+
+test {
+    _ = obs;
+}
+
+const obs_roots = [_][]const u8{ "Fola::Logger", "Fola::Telemetry", "Fola::Metrics", "Fola::Health" };
+const obs_telemetry_constants = [_][]const u8{ "Tracer", "Span", "ExportError" };
+const obs_metric_constants = [_][]const u8{ "Counter", "Gauge", "Histogram" };
+/// Finished spans kept for `finished_spans` and export; past this the
+/// oldest are dropped.
+const obs_span_limit = 2048;
+
+/// `args` split into its positional arguments and a trailing Hash whose
+/// keys are all Symbols (Ruby's keyword arguments).
+const ObsArgs = struct {
+    positional: []const Value,
+    options: ?*value.Hash,
+
+    fn get(self: ObsArgs, allocator: std.mem.Allocator, name: []const u8) EvalError!?Value {
+        const table = self.options orelse return null;
+        const found = try jsonOption(table, allocator, name);
+        return if (found) |v| (if (v == .nil) null else v) else null;
+    }
+};
+
+fn obsArgs(args: []const Value) ObsArgs {
+    if (args.len > 0 and args[args.len - 1] == .hash) {
+        const table = args[args.len - 1].hash;
+        var it = table.entries.iterator();
+        var all_symbols = true;
+        while (it.next()) |entry| {
+            if (hash.decodeKey(entry.key_ptr.*) != .symbol) all_symbols = false;
+        }
+        if (all_symbols and hash.length(table) > 0) return .{ .positional = args[0 .. args.len - 1], .options = table };
+    }
+    return .{ .positional = args, .options = null };
+}
+
+/// Raise `ArgumentError` for a keyword in `parsed` that isn't in `allowed`.
+fn obsCheckOptions(parsed: ObsArgs, allowed: []const []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const table = parsed.options orelse return;
+    var it = table.entries.iterator();
+    outer: while (it.next()) |entry| {
+        const key = hash.decodeKey(entry.key_ptr.*).symbol;
+        for (allowed) |name| if (std.mem.eql(u8, key, name)) continue :outer;
+        return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "unknown keyword: :{s}", .{key}) catch return error.OutOfMemory, null);
+    }
+}
+
+/// A String or Symbol argument's text.
+fn obsName(v: Value) EvalError![]const u8 {
+    return switch (v) {
+        .string, .symbol => |s| s,
+        else => error.TypeMismatch,
+    };
+}
+
+/// A Hash key as text: Strings and Symbols as they are, others by `to_s`.
+fn obsKey(key: Value, allocator: std.mem.Allocator) EvalError![]const u8 {
+    return switch (key) {
+        .string, .symbol => |s| s,
+        else => valueToS(key, allocator),
+    };
+}
+
+fn obsFloat(v: Value) EvalError!f64 {
+    return switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => error.TypeMismatch,
+    };
+}
+
+/// `a + b`, staying an Integer while both are.
+fn obsAdd(a: Value, b: Value) EvalError!Value {
+    if (a == .integer and b == .integer) return .{ .integer = std.math.add(i64, a.integer, b.integer) catch return .{ .float = @as(f64, @floatFromInt(a.integer)) + @as(f64, @floatFromInt(b.integer)) } };
+    return .{ .float = try obsFloat(a) + try obsFloat(b) };
+}
+
+fn obsNumber(v: Value) EvalError!Value {
+    return switch (v) {
+        .integer, .float => v,
+        else => error.TypeMismatch,
+    };
+}
+
+fn obsSet(table: *value.Hash, allocator: std.mem.Allocator, key: []const u8, val: Value) EvalError!void {
+    _ = hash.set(table, allocator, .{ .string = key }, val) catch |err| return mapHashError(err);
+}
+
+fn obsGet(table: *value.Hash, allocator: std.mem.Allocator, key: []const u8) EvalError!?Value {
+    return hash.get(table, allocator, .{ .string = key }) catch |err| mapHashError(err);
+}
+
+fn obsHash(allocator: std.mem.Allocator) EvalError!*value.Hash {
+    return hash.create(allocator) catch error.OutOfMemory;
+}
+
+fn obsArray(allocator: std.mem.Allocator) EvalError!*value.Array {
+    return array.create(allocator) catch error.OutOfMemory;
+}
+
+fn obsAppend(list: *value.Array, allocator: std.mem.Allocator, v: Value) EvalError!void {
+    list.append(allocator, v) catch return error.OutOfMemory;
+}
+
+/// The environment variable `name`, or `null` when unset or empty.
+fn obsEnvVar(env: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!?[]const u8 {
+    const found = try obsGet(try envTable(env, allocator), allocator, name) orelse return null;
+    if (found != .string or found.string.len == 0) return null;
+    return found.string;
+}
+
+/// A module-level ivar on the builtin class `class_name`, created with
+/// `make` on first use.
+fn obsClassIvar(env: *Environment, allocator: std.mem.Allocator, class_name: []const u8, name: []const u8, comptime kind: enum { array, hash }) EvalError!switch (kind) {
+    .array => *value.Array,
+    .hash => *value.Hash,
+} {
+    const class_obj = try getBuiltinClass(env.root(), allocator, class_name);
+    if (class_obj.ivars.get(name)) |v| switch (kind) {
+        .array => if (v == .array) return v.array,
+        .hash => if (v == .hash) return v.hash,
+    };
+    switch (kind) {
+        .array => {
+            const list = try obsArray(allocator);
+            class_obj.ivars.put(allocator, name, .{ .array = list }) catch return error.OutOfMemory;
+            return list;
+        },
+        .hash => {
+            const table = try obsHash(allocator);
+            class_obj.ivars.put(allocator, name, .{ .hash = table }) catch return error.OutOfMemory;
+            return table;
+        },
+    }
+}
+
+/// The message of the exception being raised, and its class name.
+fn obsPendingError(env: *Environment, allocator: std.mem.Allocator, err: EvalError) EvalError!struct { class_name: []const u8, message: []const u8 } {
+    if (err == error.RaisedException) {
+        const exception = env.root().pending_exception;
+        if (exception == .object) return .{
+            .class_name = exception.object.class.name,
+            .message = try valueToS(exception.object.ivars.get("@message") orelse .{ .nil = {} }, allocator),
+        };
+    }
+    return .{ .class_name = "StandardError", .message = @errorName(err) };
+}
+
+/// Errors a block can end with that observability code reports (by
+/// recording a failed span or check) rather than ignores. The others are
+/// control flow or fatal and pass straight through.
+fn obsReportable(err: EvalError) bool {
+    return switch (err) {
+        error.OutOfMemory, error.Return, error.Retry, error.Thrown, error.ThreadKilled, error.WriteFailed => false,
+        else => true,
+    };
+}
+
+/// `[status, {"content-type" => type}, [body]]`, a Rack response.
+fn obsRackResponse(allocator: std.mem.Allocator, status: i64, content_type: []const u8, body: []const u8) EvalError!Value {
+    const headers = try obsHash(allocator);
+    try obsSet(headers, allocator, "content-type", .{ .string = content_type });
+    const parts = try obsArray(allocator);
+    try obsAppend(parts, allocator, .{ .string = body });
+    return .{ .array = array.copy(allocator, &.{ .{ .integer = status }, .{ .hash = headers }, .{ .array = parts } }) catch return error.OutOfMemory };
+}
+
+fn evalObservabilityClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const root = env.root();
+    if (isBuiltinClass(env, class_obj, "Fola")) {
+        if (n.args.len == 0) for (obs_roots) |name| {
+            if (std.mem.eql(u8, n.method, name["Fola::".len..])) return .{ .class = try getBuiltinClass(root, allocator, name) };
+        };
+        return null;
+    }
+    if (isBuiltinClass(env, class_obj, "Fola::Logger")) return loggerClassCall(n, env, allocator, writer);
+    if (isBuiltinClass(env, class_obj, "Fola::Telemetry")) {
+        if (n.args.len == 0) for (obs_telemetry_constants) |name| {
+            if (std.mem.eql(u8, n.method, name)) return .{ .class = try getBuiltinClass(root, allocator, std.fmt.allocPrint(allocator, "Fola::Telemetry::{s}", .{name}) catch return error.OutOfMemory) };
+        };
+        return telemetryModuleCall(n, block, env, allocator, writer);
+    }
+    if (isBuiltinClass(env, class_obj, "Fola::Metrics")) {
+        if (n.args.len == 0) for (obs_metric_constants) |name| {
+            if (std.mem.eql(u8, n.method, name)) return .{ .class = try getBuiltinClass(root, allocator, std.fmt.allocPrint(allocator, "Fola::Metrics::{s}", .{name}) catch return error.OutOfMemory) };
+        };
+        return metricsModuleCall(n, env, allocator, writer);
+    }
+    if (isBuiltinClass(env, class_obj, "Fola::Health")) return healthModuleCall(n, block, env, allocator, writer);
+    return null;
+}
+
+fn evalObservabilityObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (isBuiltinClass(env, object.class, "Fola::Logger")) return loggerCall(object, n, block, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Fola::Telemetry::Tracer")) return tracerCall(object, n, block, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Fola::Telemetry::Span")) return spanCall(object, n, env, allocator, writer);
+    if (isBuiltinClass(env, object.class, "Fola::Metrics::Counter") or
+        isBuiltinClass(env, object.class, "Fola::Metrics::Gauge") or
+        isBuiltinClass(env, object.class, "Fola::Metrics::Histogram")) return metricCall(object, n, block, env, allocator, writer);
+    return null;
+}
+
+//------------------------------------------------------------------------------
+// Fola::Logger
+//------------------------------------------------------------------------------
+
+const logger_options = [_][]const u8{ "output", "level", "format", "max_size", "max_files", "fields", "precision" };
+
+/// A level argument: a Symbol or String name, or Ruby `Logger`'s 0-4.
+fn loggerLevelArg(v: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!obs.Level {
+    const level = switch (v) {
+        .string, .symbol => |s| obs.Level.parse(s),
+        .integer => |i| obs.Level.fromInt(i),
+        else => return error.TypeMismatch,
+    };
+    return level orelse raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "invalid log level: {s}", .{try valueToS(v, allocator)}) catch return error.OutOfMemory, null);
+}
+
+fn levelSymbol(level: obs.Level) Value {
+    return .{ .symbol = @tagName(level) };
+}
+
+/// `Fola::Logger.level`: the level loggers without their own use, from
+/// `FOLA_LOG_LEVEL` until it's set, else `info`.
+fn loggerDefaultLevel(env: *Environment, allocator: std.mem.Allocator) EvalError!obs.Level {
+    const class_obj = try getBuiltinClass(env.root(), allocator, "Fola::Logger");
+    if (class_obj.ivars.get("default_level")) |v| if (v == .integer) return @enumFromInt(v.integer);
+    var level: obs.Level = .info;
+    if (try obsEnvVar(env, allocator, "FOLA_LOG_LEVEL")) |name| level = obs.Level.parse(name) orelse .info;
+    class_obj.ivars.put(allocator, "default_level", .{ .integer = @intFromEnum(level) }) catch return error.OutOfMemory;
+    return level;
+}
+
+fn loggerLevel(object: *value.Object, env: *Environment, allocator: std.mem.Allocator) EvalError!obs.Level {
+    const own = try specialGet(object, "level");
+    return if (own == .integer) @enumFromInt(own.integer) else loggerDefaultLevel(env, allocator);
+}
+
+/// Field Hash `source` merged into `into`, with its keys as Strings.
+fn loggerMergeFields(into: *value.Hash, source: *value.Hash, allocator: std.mem.Allocator) EvalError!void {
+    var it = source.entries.iterator();
+    while (it.next()) |entry| {
+        try obsSet(into, allocator, try obsKey(hash.decodeKey(entry.key_ptr.*), allocator), entry.value_ptr.*);
+    }
+}
+
+fn loggerClassCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const class_obj = try getBuiltinClass(env.root(), allocator, "Fola::Logger");
+    if (std.mem.eql(u8, n.method, "level")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return levelSymbol(try loggerDefaultLevel(env, allocator));
+    }
+    if (std.mem.eql(u8, n.method, "level=")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 1, 1);
+        const level = try loggerLevelArg(args[0], env, allocator);
+        class_obj.ivars.put(allocator, "default_level", .{ .integer = @intFromEnum(level) }) catch return error.OutOfMemory;
+        return args[0];
+    }
+    if (std.mem.eql(u8, n.method, "levels")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        const list = try obsArray(allocator);
+        for (std.enums.values(obs.Level)) |level| try obsAppend(list, allocator, levelSymbol(level));
+        return .{ .array = list };
+    }
+    if (!std.mem.eql(u8, n.method, "new")) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const parsed = obsArgs(args);
+    try expectArity(parsed.positional, 0, 1);
+    try obsCheckOptions(parsed, &logger_options, env, allocator);
+    const object = try specialObject(env.root(), allocator, "Fola::Logger");
+    const name: Value = if (parsed.positional.len == 1) switch (parsed.positional[0]) {
+        .nil => .{ .nil = {} },
+        else => |v| .{ .string = try obsName(v) },
+    } else .{ .nil = {} };
+    try specialIvar(object, allocator, "name", name);
+    var output: Value = .{ .nil = {} };
+    if (try parsed.get(allocator, "output")) |v| switch (v) {
+        .string => |path| {
+            if (path.len == 0) return error.ArgumentError;
+            output = v;
+        },
+        .symbol => |s| if (!std.mem.eql(u8, s, "stdout")) return raiseNamed(env, allocator, "ArgumentError", "output must be :stdout or a file path", null),
+        else => return error.TypeMismatch,
+    };
+    try specialIvar(object, allocator, "output", output);
+    try specialIvar(object, allocator, "level", if (try parsed.get(allocator, "level")) |v| .{ .integer = @intFromEnum(try loggerLevelArg(v, env, allocator)) } else .{ .nil = {} });
+    const format = if (try parsed.get(allocator, "format")) |v| try obsName(v) else "json";
+    if (!std.mem.eql(u8, format, "json") and !std.mem.eql(u8, format, "text"))
+        return raiseNamed(env, allocator, "ArgumentError", "format must be :json or :text", null);
+    try specialIvar(object, allocator, "format", .{ .string = format });
+    var max_size: Value = .{ .nil = {} };
+    if (try parsed.get(allocator, "max_size")) |v| {
+        if (v != .integer or v.integer <= 0) return raiseNamed(env, allocator, "ArgumentError", "max_size must be a positive Integer", null);
+        if (output == .nil) return raiseNamed(env, allocator, "ArgumentError", "max_size needs a file output", null);
+        max_size = v;
+    }
+    try specialIvar(object, allocator, "max_size", max_size);
+    const max_files = if (try parsed.get(allocator, "max_files")) |v| try expectInteger(v) else 5;
+    if (max_files < 0) return error.ArgumentError;
+    try specialIvar(object, allocator, "max_files", .{ .integer = max_files });
+    const precision = if (try parsed.get(allocator, "precision")) |v| try expectInteger(v) else 0;
+    if (precision < 0 or precision > 9) return raiseNamed(env, allocator, "ArgumentError", "precision must be 0 to 9", null);
+    try specialIvar(object, allocator, "precision", .{ .integer = precision });
+    const fields = try obsHash(allocator);
+    if (try parsed.get(allocator, "fields")) |v| {
+        if (v != .hash) return error.TypeMismatch;
+        try loggerMergeFields(fields, v.hash, allocator);
+    }
+    try specialIvar(object, allocator, "fields", .{ .hash = fields });
+    return .{ .object = object };
+}
+
+const LoggerMethod = enum { debug, info, warn, @"error", fatal, log, add, level, @"level=", @"debug?", @"info?", @"warn?", @"error?", @"fatal?", name, fields, with, child, rotate, close, output, format };
+
+fn loggerCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(LoggerMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    switch (method) {
+        .debug, .info, .warn, .@"error", .fatal => {
+            const level = std.meta.stringToEnum(obs.Level, n.method).?;
+            return .{ .boolean = try loggerWrite(object, level, args, block, env, allocator, writer) };
+        },
+        .log, .add => {
+            try expectArity(args, 1, null);
+            const level = try loggerLevelArg(args[0], env, allocator);
+            return .{ .boolean = try loggerWrite(object, level, args[1..], block, env, allocator, writer) };
+        },
+        .level => {
+            try expectArity(args, 0, 0);
+            return levelSymbol(try loggerLevel(object, env, allocator));
+        },
+        .@"level=" => {
+            try expectArity(args, 1, 1);
+            try specialIvar(object, allocator, "level", if (args[0] == .nil) .{ .nil = {} } else .{ .integer = @intFromEnum(try loggerLevelArg(args[0], env, allocator)) });
+            return args[0];
+        },
+        .@"debug?", .@"info?", .@"warn?", .@"error?", .@"fatal?" => {
+            try expectArity(args, 0, 0);
+            const level = std.meta.stringToEnum(obs.Level, n.method[0 .. n.method.len - 1]).?;
+            return .{ .boolean = @intFromEnum(level) >= @intFromEnum(try loggerLevel(object, env, allocator)) };
+        },
+        .name => {
+            try expectArity(args, 0, 0);
+            return try specialGet(object, "name");
+        },
+        .output => {
+            try expectArity(args, 0, 0);
+            const output = try specialGet(object, "output");
+            return if (output == .nil) .{ .symbol = "stdout" } else output;
+        },
+        .format => {
+            try expectArity(args, 0, 0);
+            return .{ .symbol = (try specialGet(object, "format")).string };
+        },
+        .fields => {
+            try expectArity(args, 0, 0);
+            const copy = try obsHash(allocator);
+            try loggerMergeFields(copy, (try specialGet(object, "fields")).hash, allocator);
+            return .{ .hash = copy };
+        },
+        .with, .child => {
+            // A logger sharing this one's output and settings, with more
+            // fields on every entry.
+            try expectArity(args, 0, 1);
+            const child = try specialObject(env.root(), allocator, "Fola::Logger");
+            var it = object.ivars.iterator();
+            while (it.next()) |entry| try specialIvar(child, allocator, entry.key_ptr.*, entry.value_ptr.*);
+            const fields = try obsHash(allocator);
+            try loggerMergeFields(fields, (try specialGet(object, "fields")).hash, allocator);
+            if (args.len == 1) {
+                if (args[0] != .hash) return error.TypeMismatch;
+                try loggerMergeFields(fields, args[0].hash, allocator);
+            }
+            try specialIvar(child, allocator, "fields", .{ .hash = fields });
+            return .{ .object = child };
+        },
+        .rotate => {
+            try expectArity(args, 0, 0);
+            const output = try specialGet(object, "output");
+            if (output != .string) return .{ .boolean = false };
+            const keep: usize = @intCast((try specialGet(object, "max_files")).integer);
+            obs.rotate(fileIo(env), allocator, output.string, keep) catch |err| return fileError(env, allocator, err, output.string);
+            return .{ .boolean = true };
+        },
+        .close => {
+            try expectArity(args, 0, 0);
+            return .{ .nil = {} };
+        },
+    }
+}
+
+/// A field value as JSON: an exception becomes its class and message.
+fn loggerFieldValue(v: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    if (v == .object and classInherits(v.object.class, try getBuiltinClass(env.root(), allocator, "Exception"))) {
+        const table = try obsHash(allocator);
+        try obsSet(table, allocator, "class", .{ .string = v.object.class.name });
+        try obsSet(table, allocator, "message", .{ .string = try valueToS(v.object.ivars.get("@message") orelse .{ .nil = {} }, allocator) });
+        return .{ .hash = table };
+    }
+    return v;
+}
+
+/// Log `args` (`message = nil, fields = {}`, or a block's result for the
+/// message) at `level`; whether the entry was written.
+fn loggerWrite(object: *value.Object, level: obs.Level, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!bool {
+    try expectArity(args, 0, 2);
+    if (@intFromEnum(level) < @intFromEnum(try loggerLevel(object, env, allocator))) return false;
+    var message: Value = .{ .nil = {} };
+    var extra: ?*value.Hash = null;
+    switch (args.len) {
+        1 => if (args[0] == .hash) {
+            extra = args[0].hash;
+        } else {
+            message = args[0];
+        },
+        2 => {
+            if (args[1] != .hash) return error.TypeMismatch;
+            message = args[0];
+            extra = args[1].hash;
+        },
+        else => {},
+    }
+    // A block's message is only built when the entry is written.
+    if (message == .nil) if (block) |b| {
+        message = try invokeClosureValues(b, &.{}, allocator, writer);
+    };
+    if (message == .object and classInherits(message.object.class, try getBuiltinClass(env.root(), allocator, "Exception"))) {
+        const failure = message;
+        message = failure.object.ivars.get("@message") orelse .{ .nil = {} };
+        const fields = try obsHash(allocator);
+        try obsSet(fields, allocator, "error", try loggerFieldValue(failure, env, allocator));
+        if (extra) |e| try loggerMergeFields(fields, e, allocator);
+        extra = fields;
+    }
+
+    const precision: u8 = @intCast((try specialGet(object, "precision")).integer);
+    const nanos = nowNanos(env);
+    const moment: times.Moment = .{
+        .sec = @intCast(@divFloor(nanos, std.time.ns_per_s)),
+        .nsec = @intCast(@mod(nanos, std.time.ns_per_s)),
+        .utc = true,
+    };
+    const entry = try obsHash(allocator);
+    try obsSet(entry, allocator, "timestamp", .{ .string = times.iso8601(allocator, moment, precision) catch return error.OutOfMemory });
+    try obsSet(entry, allocator, "level", .{ .string = level.label() });
+    try obsSet(entry, allocator, "message", if (message == .nil) .{ .nil = {} } else .{ .string = try valueToS(message, allocator) });
+    const reserved = [_][]const u8{ "timestamp", "level", "message" };
+    for ([_]?*value.Hash{ (try specialGet(object, "fields")).hash, extra }) |source| {
+        const table = source orelse continue;
+        var it = table.entries.iterator();
+        fields: while (it.next()) |field| {
+            const key = try obsKey(hash.decodeKey(field.key_ptr.*), allocator);
+            for (reserved) |r| if (std.mem.eql(u8, key, r)) continue :fields;
+            try obsSet(entry, allocator, key, try loggerFieldValue(field.value_ptr.*, env, allocator));
+        }
+    }
+    // Correlate the entry with the active trace.
+    if (try telemetryCurrentSpan(env, allocator)) |span| {
+        if (try obsGet(entry, allocator, "trace_id") == null) try obsSet(entry, allocator, "trace_id", try specialGet(span, "trace_id"));
+        if (try obsGet(entry, allocator, "span_id") == null) try obsSet(entry, allocator, "span_id", try specialGet(span, "span_id"));
+    }
+
+    var line: std.ArrayList(u8) = .empty;
+    if (std.mem.eql(u8, (try specialGet(object, "format")).string, "json")) {
+        line.appendSlice(allocator, try generateJson(.{ .hash = entry }, .{}, env, allocator, writer)) catch return error.OutOfMemory;
+    } else {
+        try loggerTextLine(&line, object, entry, env, allocator, writer);
+    }
+    line.append(allocator, '\n') catch return error.OutOfMemory;
+
+    const output = try specialGet(object, "output");
+    if (output != .string) {
+        writer.writeAll(line.items) catch return error.WriteFailed;
+        return true;
+    }
+    const io = fileIo(env);
+    const path = output.string;
+    const max_size = try specialGet(object, "max_size");
+    if (max_size == .integer) {
+        const current: u64 = if (file.stat(io, path)) |s| s.size else |err| switch (err) {
+            error.FileNotFound => 0,
+            else => return fileError(env, allocator, err, path),
+        };
+        if (obs.needsRotation(current, line.items.len, @intCast(max_size.integer))) {
+            obs.rotate(io, allocator, path, @intCast((try specialGet(object, "max_files")).integer)) catch |err| return fileError(env, allocator, err, path);
+        }
+    }
+    _ = file.writeFile(io, path, line.items, true) catch |err| return fileError(env, allocator, err, path);
+    return true;
+}
+
+/// `2024-01-15T10:30:00Z INFO myapp: Starting up version="1.0.0"`.
+fn loggerTextLine(line: *std.ArrayList(u8), object: *value.Object, entry: *value.Hash, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const timestamp = (try obsGet(entry, allocator, "timestamp")).?.string;
+    const level = (try obsGet(entry, allocator, "level")).?.string;
+    line.print(allocator, "{s} {s}", .{ timestamp, level }) catch return error.OutOfMemory;
+    const name = try specialGet(object, "name");
+    if (name == .string) line.print(allocator, " {s}:", .{name.string}) catch return error.OutOfMemory;
+    const message = (try obsGet(entry, allocator, "message")).?;
+    if (message == .string) line.print(allocator, " {s}", .{message.string}) catch return error.OutOfMemory;
+    var it = entry.entries.iterator();
+    while (it.next()) |field| {
+        const key = hash.decodeKey(field.key_ptr.*).string;
+        if (std.mem.eql(u8, key, "timestamp") or std.mem.eql(u8, key, "level") or std.mem.eql(u8, key, "message")) continue;
+        line.print(allocator, " {s}=", .{key}) catch return error.OutOfMemory;
+        const v = field.value_ptr.*;
+        const bare = v == .string and v.string.len > 0 and for (v.string) |c| {
+            if (c <= ' ' or c == '"' or c == '=' or c == '\\') break false;
+        } else true;
+        line.appendSlice(allocator, if (bare) v.string else try generateJson(v, .{}, env, allocator, writer)) catch return error.OutOfMemory;
+    }
+}
+
+//------------------------------------------------------------------------------
+// Fola::Telemetry: OpenTelemetry tracing
+//------------------------------------------------------------------------------
+
+const telemetry_options = [_][]const u8{ "service_name", "exporter", "endpoint", "headers" };
+const telemetry_exporters = [_][]const u8{ "memory", "otlp", "stdout", "none" };
+const span_options = [_][]const u8{ "attributes", "kind", "parent" };
+
+fn telemetryModule(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Class {
+    const module = try getBuiltinClass(env.root(), allocator, "Fola::Telemetry");
+    if (module.ivars.get("exporter") == null) try telemetryDefaults(module, env, allocator);
+    return module;
+}
+
+/// The configuration the standard `OTEL_*` variables give.
+fn telemetryDefaults(module: *value.Class, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const service = try obsEnvVar(env, allocator, "OTEL_SERVICE_NAME") orelse "fola";
+    const endpoint = try obsEnvVar(env, allocator, "OTEL_EXPORTER_OTLP_ENDPOINT");
+    var exporter: []const u8 = if (endpoint != null) "otlp" else "memory";
+    if (try obsEnvVar(env, allocator, "OTEL_TRACES_EXPORTER")) |name| {
+        if (std.mem.eql(u8, name, "otlp")) exporter = "otlp";
+        if (std.mem.eql(u8, name, "console")) exporter = "stdout";
+        if (std.mem.eql(u8, name, "none")) exporter = "none";
+    }
+    module.ivars.put(allocator, "service_name", .{ .string = service }) catch return error.OutOfMemory;
+    module.ivars.put(allocator, "exporter", .{ .string = exporter }) catch return error.OutOfMemory;
+    module.ivars.put(allocator, "endpoint", .{ .string = endpoint orelse "http://localhost:4318" }) catch return error.OutOfMemory;
+    module.ivars.put(allocator, "headers", .{ .hash = try obsHash(allocator) }) catch return error.OutOfMemory;
+}
+
+fn telemetryStack(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Array {
+    return obsClassIvar(env, allocator, "Fola::Telemetry", "stack", .array);
+}
+
+fn telemetryFinished(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Array {
+    return obsClassIvar(env, allocator, "Fola::Telemetry", "finished", .array);
+}
+
+/// The span `in_span` is running, if any.
+fn telemetryCurrentSpan(env: *Environment, allocator: std.mem.Allocator) EvalError!?*value.Object {
+    // Without telemetry in use, don't create its state just to look.
+    const module = env.root().builtin_classes.get("Fola::Telemetry") orelse return null;
+    _ = module.ivars.get("stack") orelse return null;
+    const stack = try telemetryStack(env, allocator);
+    if (stack.items.len == 0) return null;
+    return stack.items[stack.items.len - 1].object;
+}
+
+fn telemetryRandomId(env: *Environment, allocator: std.mem.Allocator, comptime len: usize) EvalError![]const u8 {
+    var bytes: [len]u8 = undefined;
+    // An all-zero id is invalid; the odds are nil but the check is cheap.
+    while (true) {
+        fileIo(env).random(&bytes);
+        if (std.mem.indexOfNone(u8, &bytes, &.{0}) != null) break;
+    }
+    return obs.hexId(allocator, &bytes) catch error.OutOfMemory;
+}
+
+/// A span attribute value: Strings, Symbols (as Strings), numbers,
+/// booleans, and Arrays of them; anything else by `to_s`.
+fn telemetryAttributeValue(v: Value, allocator: std.mem.Allocator) EvalError!Value {
+    return switch (v) {
+        .string, .integer, .float, .boolean => v,
+        .symbol => |s| .{ .string = s },
+        .array => |items| blk: {
+            const list = try obsArray(allocator);
+            for (items.items) |item| try obsAppend(list, allocator, try telemetryAttributeValue(item, allocator));
+            break :blk .{ .array = list };
+        },
+        else => .{ .string = try valueToS(v, allocator) },
+    };
+}
+
+fn telemetrySetAttributes(into: *value.Hash, source: Value, allocator: std.mem.Allocator) EvalError!void {
+    if (source != .hash) return error.TypeMismatch;
+    var it = source.hash.entries.iterator();
+    while (it.next()) |entry| {
+        try obsSet(into, allocator, try obsKey(hash.decodeKey(entry.key_ptr.*), allocator), try telemetryAttributeValue(entry.value_ptr.*, allocator));
+    }
+}
+
+/// Start a span named `name` from `scope`'s tracer. Its parent is the
+/// `parent:` option (a Span, a `traceparent` String, or `false`/`nil`... for
+/// a new trace) when given, else the current span.
+fn telemetryStartSpan(scope: []const u8, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
+    const parsed = obsArgs(args);
+    try expectArity(parsed.positional, 1, 1);
+    try obsCheckOptions(parsed, &span_options, env, allocator);
+    _ = try telemetryModule(env, allocator);
+    const name = try obsName(parsed.positional[0]);
+    const span = try specialObject(env.root(), allocator, "Fola::Telemetry::Span");
+    try specialIvar(span, allocator, "name", .{ .string = name });
+    try specialIvar(span, allocator, "scope", .{ .string = scope });
+
+    var trace_id: ?[]const u8 = null;
+    var parent_id: Value = .{ .nil = {} };
+    const explicit_parent = if (parsed.options) |table| try hash.hasKey(table, allocator, .{ .symbol = "parent" }) else false;
+    if (explicit_parent) {
+        const parent = (try jsonOption(parsed.options.?, allocator, "parent")).?;
+        switch (parent) {
+            .nil, .boolean => {},
+            .string => |header| {
+                const remote = obs.parseTraceParent(header) orelse return raiseNamed(env, allocator, "ArgumentError", "invalid traceparent", header);
+                trace_id = remote.trace_id;
+                parent_id = .{ .string = remote.span_id };
+            },
+            .object => |o| {
+                if (!isBuiltinClass(env, o.class, "Fola::Telemetry::Span")) return error.TypeMismatch;
+                trace_id = (try specialGet(o, "trace_id")).string;
+                parent_id = try specialGet(o, "span_id");
+            },
+            else => return error.TypeMismatch,
+        }
+    } else if (try telemetryCurrentSpan(env, allocator)) |current| {
+        trace_id = (try specialGet(current, "trace_id")).string;
+        parent_id = try specialGet(current, "span_id");
+    }
+    try specialIvar(span, allocator, "trace_id", .{ .string = trace_id orelse try telemetryRandomId(env, allocator, 16) });
+    try specialIvar(span, allocator, "span_id", .{ .string = try telemetryRandomId(env, allocator, 8) });
+    try specialIvar(span, allocator, "parent_span_id", parent_id);
+
+    const kind = if (try parsed.get(allocator, "kind")) |v| try obsName(v) else "internal";
+    if (obs.spanKind(kind) == null) return raiseNamed(env, allocator, "ArgumentError", "kind must be :internal, :server, :client, :producer, or :consumer", null);
+    try specialIvar(span, allocator, "kind", .{ .string = kind });
+    const attributes = try obsHash(allocator);
+    if (try parsed.get(allocator, "attributes")) |v| try telemetrySetAttributes(attributes, v, allocator);
+    try specialIvar(span, allocator, "attributes", .{ .hash = attributes });
+    try specialIvar(span, allocator, "events", .{ .array = try obsArray(allocator) });
+    try specialIvar(span, allocator, "status", .{ .string = "unset" });
+    try specialIvar(span, allocator, "status_message", .{ .nil = {} });
+    try specialIvar(span, allocator, "start", .{ .integer = @intCast(nowNanos(env)) });
+    try specialIvar(span, allocator, "end", .{ .nil = {} });
+    return span;
+}
+
+/// `in_span(name, **options) { |span| ... }`: run the block with a new
+/// current span, recording an exception it raises, and end the span.
+fn telemetryInSpan(scope: []const u8, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const body = block orelse return error.NoBlockGiven;
+    const span = try telemetryStartSpan(scope, args, env, allocator);
+    const stack = try telemetryStack(env, allocator);
+    try obsAppend(stack, allocator, .{ .object = span });
+    const result = invokeClosureValues(body, &.{.{ .object = span }}, allocator, writer);
+    // Pop this span even if the block left others (from `start_span`
+    // misuse) above it.
+    var depth = stack.items.len;
+    while (depth > 0) : (depth -= 1) {
+        const item = stack.items[depth - 1];
+        if (item == .object and item.object == span) {
+            stack.shrinkRetainingCapacity(depth - 1);
+            break;
+        }
+    }
+    if (result) |_| {} else |err| {
+        if (obsReportable(err)) {
+            const failure = try obsPendingError(env, allocator, err);
+            try spanRecordException(span, failure.class_name, failure.message, env, allocator);
+            try specialIvar(span, allocator, "status", .{ .string = "error" });
+            try specialIvar(span, allocator, "status_message", .{ .string = failure.message });
+        }
+    }
+    try telemetryFinishSpan(span, env, allocator, writer);
+    return result;
+}
+
+fn spanRecordException(span: *value.Object, class_name: []const u8, message: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const attributes = try obsHash(allocator);
+    try obsSet(attributes, allocator, "exception.type", .{ .string = class_name });
+    try obsSet(attributes, allocator, "exception.message", .{ .string = message });
+    try spanAddEvent(span, "exception", attributes, env, allocator);
+}
+
+fn spanAddEvent(span: *value.Object, name: []const u8, attributes: *value.Hash, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    const event = try obsHash(allocator);
+    try obsSet(event, allocator, "name", .{ .string = name });
+    try obsSet(event, allocator, "time_unix_nano", .{ .integer = @intCast(nowNanos(env)) });
+    try obsSet(event, allocator, "attributes", .{ .hash = attributes });
+    try obsAppend((try specialGet(span, "events")).array, allocator, .{ .hash = event });
+}
+
+/// End `span` (a second end does nothing) and hand it to the exporter:
+/// `:stdout` prints it, `:otlp` sends the buffer once a local root span
+/// ends, `:memory` keeps it for `finished_spans`, and `:none` drops it.
+fn telemetryFinishSpan(span: *value.Object, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    if ((try specialGet(span, "end")) != .nil) return;
+    try specialIvar(span, allocator, "end", .{ .integer = @intCast(nowNanos(env)) });
+    const module = try telemetryModule(env, allocator);
+    const exporter = module.ivars.get("exporter").?.string;
+    if (std.mem.eql(u8, exporter, "none")) return;
+    if (std.mem.eql(u8, exporter, "stdout")) {
+        const line = try generateJson(try spanToHash(span, allocator), .{}, env, allocator, writer);
+        writer.print("{s}\n", .{line}) catch return error.WriteFailed;
+        return;
+    }
+    const finished = try telemetryFinished(env, allocator);
+    if (finished.items.len >= obs_span_limit) _ = finished.orderedRemove(0);
+    try obsAppend(finished, allocator, .{ .object = span });
+    if (std.mem.eql(u8, exporter, "otlp") and (try telemetryStack(env, allocator)).items.len == 0) {
+        // An automatic export that fails keeps the spans for a later
+        // `flush` rather than raising into the traced code.
+        _ = telemetryExport(env, allocator, writer) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
+    }
+}
+
+const ExportError = error{ OutOfMemory, ExportFailed };
+
+/// POST the finished spans to the OTLP/HTTP endpoint and clear them; the
+/// number sent. A failure leaves them buffered and its reason in
+/// `last_export_error`.
+fn telemetryExport(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) ExportError!usize {
+    const module = telemetryModule(env, allocator) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.ExportFailed;
+    const finished = telemetryFinished(env, allocator) catch return error.OutOfMemory;
+    if (finished.items.len == 0) return 0;
+    const fail = struct {
+        fn f(m: *value.Class, a: std.mem.Allocator, reason: []const u8) ExportError {
+            m.ivars.put(a, "last_export_error", .{ .string = reason }) catch return error.OutOfMemory;
+            return error.ExportFailed;
+        }
+    }.f;
+    const body = telemetryOtlpJson(finished.items, env, allocator, writer) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else fail(module, allocator, "could not encode spans");
+    const url = obs.tracesUrl(allocator, module.ivars.get("endpoint").?.string) catch return error.OutOfMemory;
+    var headers: std.ArrayList(http.Header) = .empty;
+    headers.append(allocator, .{ .name = "Content-Type", .value = "application/json" }) catch return error.OutOfMemory;
+    var it = module.ivars.get("headers").?.hash.entries.iterator();
+    while (it.next()) |entry| {
+        const name = obsKey(hash.decodeKey(entry.key_ptr.*), allocator) catch return error.OutOfMemory;
+        const val = valueToS(entry.value_ptr.*, allocator) catch return error.OutOfMemory;
+        headers.append(allocator, .{ .name = name, .value = val }) catch return error.OutOfMemory;
+    }
+    const response = http.perform(allocator, fileIo(env), .{ .method = .POST, .url = url, .headers = headers.items, .body = body }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return fail(module, allocator, std.fmt.allocPrint(allocator, "{s} posting to {s}", .{ @errorName(err), url }) catch return error.OutOfMemory);
+    };
+    if (response.code < 200 or response.code >= 300) {
+        return fail(module, allocator, std.fmt.allocPrint(allocator, "HTTP {d} from {s}", .{ response.code, url }) catch return error.OutOfMemory);
+    }
+    const count = finished.items.len;
+    finished.clearRetainingCapacity();
+    _ = module.ivars.remove("last_export_error");
+    return count;
+}
+
+/// An OTLP `AnyValue` for an attribute value.
+fn telemetryAnyValue(v: Value, allocator: std.mem.Allocator) EvalError!Value {
+    const table = try obsHash(allocator);
+    switch (v) {
+        .string => |s| try obsSet(table, allocator, "stringValue", .{ .string = s }),
+        // Protobuf's JSON mapping writes 64-bit integers as strings.
+        .integer => |i| try obsSet(table, allocator, "intValue", .{ .string = std.fmt.allocPrint(allocator, "{d}", .{i}) catch return error.OutOfMemory }),
+        .float => try obsSet(table, allocator, "doubleValue", v),
+        .boolean => try obsSet(table, allocator, "boolValue", v),
+        .array => |items| {
+            const values = try obsArray(allocator);
+            for (items.items) |item| try obsAppend(values, allocator, try telemetryAnyValue(item, allocator));
+            const wrapper = try obsHash(allocator);
+            try obsSet(wrapper, allocator, "values", .{ .array = values });
+            try obsSet(table, allocator, "arrayValue", .{ .hash = wrapper });
+        },
+        else => try obsSet(table, allocator, "stringValue", .{ .string = try valueToS(v, allocator) }),
+    }
+    return .{ .hash = table };
+}
+
+/// An OTLP `KeyValue` list for an attribute Hash.
+fn telemetryKeyValues(attributes: *value.Hash, allocator: std.mem.Allocator) EvalError!Value {
+    const list = try obsArray(allocator);
+    var it = attributes.entries.iterator();
+    while (it.next()) |entry| {
+        const pair = try obsHash(allocator);
+        try obsSet(pair, allocator, "key", .{ .string = try obsKey(hash.decodeKey(entry.key_ptr.*), allocator) });
+        try obsSet(pair, allocator, "value", try telemetryAnyValue(entry.value_ptr.*, allocator));
+        try obsAppend(list, allocator, .{ .hash = pair });
+    }
+    return .{ .array = list };
+}
+
+fn telemetryNanoString(v: Value, allocator: std.mem.Allocator) EvalError!Value {
+    return .{ .string = std.fmt.allocPrint(allocator, "{d}", .{if (v == .integer) v.integer else 0}) catch return error.OutOfMemory };
+}
+
+/// `spans` as an OTLP/JSON `ExportTraceServiceRequest`, one scope per
+/// tracer name.
+fn telemetryOtlpJson(spans: []const Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]const u8 {
+    const module = try telemetryModule(env, allocator);
+    const scopes = try obsHash(allocator);
+    const order = try obsArray(allocator);
+    for (spans) |item| {
+        const span = item.object;
+        const scope = (try specialGet(span, "scope")).string;
+        const list = if (try obsGet(scopes, allocator, scope)) |existing| existing.array else blk: {
+            const created = try obsArray(allocator);
+            try obsSet(scopes, allocator, scope, .{ .array = created });
+            try obsAppend(order, allocator, .{ .string = scope });
+            break :blk created;
+        };
+        const out = try obsHash(allocator);
+        try obsSet(out, allocator, "traceId", try specialGet(span, "trace_id"));
+        try obsSet(out, allocator, "spanId", try specialGet(span, "span_id"));
+        const parent = try specialGet(span, "parent_span_id");
+        if (parent == .string) try obsSet(out, allocator, "parentSpanId", parent);
+        try obsSet(out, allocator, "name", try specialGet(span, "name"));
+        try obsSet(out, allocator, "kind", .{ .integer = obs.spanKind((try specialGet(span, "kind")).string).? });
+        try obsSet(out, allocator, "startTimeUnixNano", try telemetryNanoString(try specialGet(span, "start"), allocator));
+        try obsSet(out, allocator, "endTimeUnixNano", try telemetryNanoString(try specialGet(span, "end"), allocator));
+        try obsSet(out, allocator, "attributes", try telemetryKeyValues((try specialGet(span, "attributes")).hash, allocator));
+        const events = try obsArray(allocator);
+        for ((try specialGet(span, "events")).array.items) |e| {
+            const event = try obsHash(allocator);
+            try obsSet(event, allocator, "timeUnixNano", try telemetryNanoString((try obsGet(e.hash, allocator, "time_unix_nano")).?, allocator));
+            try obsSet(event, allocator, "name", (try obsGet(e.hash, allocator, "name")).?);
+            try obsSet(event, allocator, "attributes", try telemetryKeyValues((try obsGet(e.hash, allocator, "attributes")).?.hash, allocator));
+            try obsAppend(events, allocator, .{ .hash = event });
+        }
+        try obsSet(out, allocator, "events", .{ .array = events });
+        const status = try obsHash(allocator);
+        try obsSet(status, allocator, "code", .{ .integer = obs.statusCode((try specialGet(span, "status")).string).? });
+        const status_message = try specialGet(span, "status_message");
+        if (status_message == .string) try obsSet(status, allocator, "message", status_message);
+        try obsSet(out, allocator, "status", .{ .hash = status });
+        try obsAppend(list, allocator, .{ .hash = out });
+    }
+    const scope_spans = try obsArray(allocator);
+    for (order.items) |name| {
+        const entry = try obsHash(allocator);
+        const scope = try obsHash(allocator);
+        try obsSet(scope, allocator, "name", name);
+        try obsSet(entry, allocator, "scope", .{ .hash = scope });
+        try obsSet(entry, allocator, "spans", (try obsGet(scopes, allocator, name.string)).?);
+        try obsAppend(scope_spans, allocator, .{ .hash = entry });
+    }
+    const resource_attributes = try obsHash(allocator);
+    try obsSet(resource_attributes, allocator, "service.name", module.ivars.get("service_name").?);
+    try obsSet(resource_attributes, allocator, "telemetry.sdk.name", .{ .string = "fola" });
+    try obsSet(resource_attributes, allocator, "telemetry.sdk.language", .{ .string = "fola" });
+    const resource = try obsHash(allocator);
+    try obsSet(resource, allocator, "attributes", try telemetryKeyValues(resource_attributes, allocator));
+    const resource_spans = try obsHash(allocator);
+    try obsSet(resource_spans, allocator, "resource", .{ .hash = resource });
+    try obsSet(resource_spans, allocator, "scopeSpans", .{ .array = scope_spans });
+    const top = try obsHash(allocator);
+    const list = try obsArray(allocator);
+    try obsAppend(list, allocator, .{ .hash = resource_spans });
+    try obsSet(top, allocator, "resourceSpans", .{ .array = list });
+    return generateJson(.{ .hash = top }, .{}, env, allocator, writer);
+}
+
+/// A span as a Hash, the form `to_h` and the `:stdout` exporter use.
+fn spanToHash(span: *value.Object, allocator: std.mem.Allocator) EvalError!Value {
+    const out = try obsHash(allocator);
+    for ([_][]const u8{ "name", "trace_id", "span_id", "parent_span_id", "kind" }) |key| try obsSet(out, allocator, key, try specialGet(span, key));
+    try obsSet(out, allocator, "start_time_unix_nano", try specialGet(span, "start"));
+    try obsSet(out, allocator, "end_time_unix_nano", try specialGet(span, "end"));
+    try obsSet(out, allocator, "attributes", try specialGet(span, "attributes"));
+    try obsSet(out, allocator, "events", try specialGet(span, "events"));
+    const status = try obsHash(allocator);
+    try obsSet(status, allocator, "code", try specialGet(span, "status"));
+    try obsSet(status, allocator, "message", try specialGet(span, "status_message"));
+    try obsSet(out, allocator, "status", .{ .hash = status });
+    return .{ .hash = out };
+}
+
+fn spanTraceParent(span: *value.Object, allocator: std.mem.Allocator) EvalError!Value {
+    return .{ .string = std.fmt.allocPrint(allocator, "00-{s}-{s}-01", .{ (try specialGet(span, "trace_id")).string, (try specialGet(span, "span_id")).string }) catch return error.OutOfMemory };
+}
+
+const TelemetryMethod = enum { configure, service_name, exporter, endpoint, tracer, in_span, start_span, current_span, traceparent, finished_spans, flush, to_otlp, last_export_error, reset };
+
+fn telemetryModuleCall(n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(TelemetryMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const module = try telemetryModule(env, allocator);
+    const nil: Value = .{ .nil = {} };
+    switch (method) {
+        .configure => {
+            const parsed = obsArgs(args);
+            try expectArity(parsed.positional, 0, 0);
+            try obsCheckOptions(parsed, &telemetry_options, env, allocator);
+            if (try parsed.get(allocator, "service_name")) |v| module.ivars.put(allocator, "service_name", .{ .string = try obsName(v) }) catch return error.OutOfMemory;
+            if (try parsed.get(allocator, "endpoint")) |v| {
+                module.ivars.put(allocator, "endpoint", .{ .string = try stringArg(v) }) catch return error.OutOfMemory;
+                // An endpoint alone means "send spans there".
+                if (try parsed.get(allocator, "exporter") == null) module.ivars.put(allocator, "exporter", .{ .string = "otlp" }) catch return error.OutOfMemory;
+            }
+            if (try parsed.get(allocator, "exporter")) |v| {
+                const name = try obsName(v);
+                for (telemetry_exporters) |known| {
+                    if (std.mem.eql(u8, name, known)) break;
+                } else return raiseNamed(env, allocator, "ArgumentError", "exporter must be :memory, :otlp, :stdout, or :none", null);
+                module.ivars.put(allocator, "exporter", .{ .string = name }) catch return error.OutOfMemory;
+            }
+            if (try parsed.get(allocator, "headers")) |v| {
+                if (v != .hash) return error.TypeMismatch;
+                module.ivars.put(allocator, "headers", v) catch return error.OutOfMemory;
+            }
+            return nil;
+        },
+        .service_name, .endpoint => {
+            try expectArity(args, 0, 0);
+            return module.ivars.get(n.method).?;
+        },
+        .exporter => {
+            try expectArity(args, 0, 0);
+            return .{ .symbol = module.ivars.get("exporter").?.string };
+        },
+        .last_export_error => {
+            try expectArity(args, 0, 0);
+            return module.ivars.get("last_export_error") orelse nil;
+        },
+        .tracer => {
+            const parsed = obsArgs(args);
+            try expectArity(parsed.positional, 0, 1);
+            try obsCheckOptions(parsed, &.{"version"}, env, allocator);
+            const tracer = try specialObject(env.root(), allocator, "Fola::Telemetry::Tracer");
+            const name = if (parsed.positional.len == 1) try obsName(parsed.positional[0]) else module.ivars.get("service_name").?.string;
+            try specialIvar(tracer, allocator, "name", .{ .string = name });
+            try specialIvar(tracer, allocator, "version", if (try parsed.get(allocator, "version")) |v| .{ .string = try valueToS(v, allocator) } else nil);
+            return .{ .object = tracer };
+        },
+        .in_span => return try telemetryInSpan(module.ivars.get("service_name").?.string, args, block, env, allocator, writer),
+        .start_span => return .{ .object = try telemetryStartSpan(module.ivars.get("service_name").?.string, args, env, allocator) },
+        .current_span => {
+            try expectArity(args, 0, 0);
+            return if (try telemetryCurrentSpan(env, allocator)) |span| .{ .object = span } else nil;
+        },
+        .traceparent => {
+            try expectArity(args, 0, 0);
+            return if (try telemetryCurrentSpan(env, allocator)) |span| try spanTraceParent(span, allocator) else nil;
+        },
+        .finished_spans => {
+            try expectArity(args, 0, 0);
+            return .{ .array = array.copy(allocator, (try telemetryFinished(env, allocator)).items) catch return error.OutOfMemory };
+        },
+        .to_otlp => {
+            try expectArity(args, 0, 1);
+            const spans = if (args.len == 1) blk: {
+                if (args[0] != .array) return error.TypeMismatch;
+                for (args[0].array.items) |s| if (s != .object or !isBuiltinClass(env, s.object.class, "Fola::Telemetry::Span")) return error.TypeMismatch;
+                break :blk args[0].array.items;
+            } else (try telemetryFinished(env, allocator)).items;
+            return .{ .string = try telemetryOtlpJson(spans, env, allocator, writer) };
+        },
+        .flush => {
+            try expectArity(args, 0, 0);
+            if (!std.mem.eql(u8, module.ivars.get("exporter").?.string, "otlp")) return .{ .integer = 0 };
+            const sent = telemetryExport(env, allocator, writer) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ExportFailed => return raiseNamed(env, allocator, "Fola::Telemetry::ExportError", module.ivars.get("last_export_error").?.string, null),
+            };
+            return .{ .integer = @intCast(sent) };
+        },
+        .reset => {
+            try expectArity(args, 0, 0);
+            for ([_][]const u8{ "stack", "finished", "last_export_error" }) |key| _ = module.ivars.remove(key);
+            try telemetryDefaults(module, env, allocator);
+            return nil;
+        },
+    }
+}
+
+fn tracerCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const scope = (try specialGet(object, "name")).string;
+    if (std.mem.eql(u8, n.method, "name") or std.mem.eql(u8, n.method, "version")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return try specialGet(object, n.method);
+    }
+    if (std.mem.eql(u8, n.method, "in_span")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        return try telemetryInSpan(scope, args, block, env, allocator, writer);
+    }
+    if (std.mem.eql(u8, n.method, "start_span")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        return .{ .object = try telemetryStartSpan(scope, args, env, allocator) };
+    }
+    return null;
+}
+
+const SpanMethod = enum { name, trace_id, span_id, parent_span_id, kind, attributes, events, status, status_message, set_attribute, @"[]=", add_attributes, add_event, record_exception, set_status, @"status=", finish, @"finished?", @"recording?", duration, start_time_unix_nano, end_time_unix_nano, traceparent, to_h };
+
+fn spanCall(span: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(SpanMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const self: Value = .{ .object = span };
+    const ended = (try specialGet(span, "end")) != .nil;
+    switch (method) {
+        .name, .trace_id, .span_id, .parent_span_id, .status_message, .attributes, .events => {
+            try expectArity(args, 0, 0);
+            return try specialGet(span, n.method);
+        },
+        .kind, .status => {
+            try expectArity(args, 0, 0);
+            return .{ .symbol = (try specialGet(span, n.method)).string };
+        },
+        .start_time_unix_nano => return try specialGet(span, "start"),
+        .end_time_unix_nano => return try specialGet(span, "end"),
+        .@"finished?" => return .{ .boolean = ended },
+        .@"recording?" => return .{ .boolean = !ended },
+        .duration => {
+            const end = try specialGet(span, "end");
+            if (end == .nil) return .{ .nil = {} };
+            const start = (try specialGet(span, "start")).integer;
+            return .{ .float = @as(f64, @floatFromInt(end.integer - start)) / std.time.ns_per_s };
+        },
+        .traceparent => return try spanTraceParent(span, allocator),
+        .to_h => return try spanToHash(span, allocator),
+        // Changes to an ended span are ignored, as OpenTelemetry does.
+        .set_attribute, .@"[]=" => {
+            try expectArity(args, 2, 2);
+            if (!ended) try obsSet((try specialGet(span, "attributes")).hash, allocator, try obsKey(args[0], allocator), try telemetryAttributeValue(args[1], allocator));
+            return self;
+        },
+        .add_attributes => {
+            try expectArity(args, 1, 1);
+            if (!ended) try telemetrySetAttributes((try specialGet(span, "attributes")).hash, args[0], allocator);
+            return self;
+        },
+        .add_event => {
+            const parsed = obsArgs(args);
+            try expectArity(parsed.positional, 1, 1);
+            try obsCheckOptions(parsed, &.{"attributes"}, env, allocator);
+            const attributes = try obsHash(allocator);
+            if (try parsed.get(allocator, "attributes")) |v| try telemetrySetAttributes(attributes, v, allocator);
+            if (!ended) try spanAddEvent(span, try obsName(parsed.positional[0]), attributes, env, allocator);
+            return self;
+        },
+        .record_exception => {
+            try expectArity(args, 1, 1);
+            if (args[0] != .object or !classInherits(args[0].object.class, try getBuiltinClass(env.root(), allocator, "Exception"))) return error.TypeMismatch;
+            const message = try valueToS(args[0].object.ivars.get("@message") orelse .{ .nil = {} }, allocator);
+            if (!ended) try spanRecordException(span, args[0].object.class.name, message, env, allocator);
+            return self;
+        },
+        .set_status, .@"status=" => {
+            try expectArity(args, 1, 2);
+            const code = try obsName(args[0]);
+            if (obs.statusCode(code) == null) return raiseNamed(env, allocator, "ArgumentError", "status must be :unset, :ok, or :error", null);
+            if (!ended) {
+                try specialIvar(span, allocator, "status", .{ .string = code });
+                try specialIvar(span, allocator, "status_message", if (args.len == 2 and args[1] != .nil) .{ .string = try valueToS(args[1], allocator) } else .{ .nil = {} });
+            }
+            return if (method == .@"status=") args[0] else self;
+        },
+        .finish => {
+            try expectArity(args, 0, 0);
+            try telemetryFinishSpan(span, env, allocator, writer);
+            return self;
+        },
+    }
+}
+
+//------------------------------------------------------------------------------
+// Fola::Metrics: counters, gauges, and histograms in Prometheus format
+//------------------------------------------------------------------------------
+
+const MetricsMethod = enum { counter, gauge, histogram, @"[]", names, to_prometheus, response, call, reset };
+
+fn metricsRegistry(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Hash {
+    return obsClassIvar(env, allocator, "Fola::Metrics", "registry", .hash);
+}
+
+fn metricsModuleCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(MetricsMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const registry = try metricsRegistry(env, allocator);
+    switch (method) {
+        .counter, .gauge, .histogram => {
+            const parsed = obsArgs(args);
+            try expectArity(parsed.positional, 1, 2);
+            try obsCheckOptions(parsed, if (method == .histogram) &.{ "buckets", "help" } else &.{"help"}, env, allocator);
+            const name = try obsName(parsed.positional[0]);
+            if (!obs.validMetricName(name)) return raiseNamed(env, allocator, "ArgumentError", "invalid metric name", name);
+            const help: []const u8 = if (parsed.positional.len == 2) try stringArg(parsed.positional[1]) else if (try parsed.get(allocator, "help")) |v| try stringArg(v) else "";
+            const kind = @tagName(method);
+            if (try obsGet(registry, allocator, name)) |existing| {
+                if (!std.mem.eql(u8, (try specialGet(existing.object, "type")).string, kind))
+                    return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "metric {s} is already registered as a {s}", .{ name, (try specialGet(existing.object, "type")).string }) catch return error.OutOfMemory, null);
+                return existing;
+            }
+            const class_name = switch (method) {
+                .counter => "Fola::Metrics::Counter",
+                .gauge => "Fola::Metrics::Gauge",
+                else => "Fola::Metrics::Histogram",
+            };
+            const metric = try specialObject(env.root(), allocator, class_name);
+            try specialIvar(metric, allocator, "name", .{ .string = name });
+            try specialIvar(metric, allocator, "help", .{ .string = help });
+            try specialIvar(metric, allocator, "type", .{ .string = kind });
+            try specialIvar(metric, allocator, "series", .{ .hash = try obsHash(allocator) });
+            if (method == .histogram) {
+                const bounds = try obsArray(allocator);
+                if (try parsed.get(allocator, "buckets")) |v| {
+                    if (v != .array or v.array.items.len == 0) return raiseNamed(env, allocator, "ArgumentError", "buckets must be a non-empty Array of numbers", null);
+                    var previous = -std.math.inf(f64);
+                    for (v.array.items) |b| {
+                        const bound = try obsFloat(b);
+                        if (bound <= previous or std.math.isNan(bound)) return raiseNamed(env, allocator, "ArgumentError", "buckets must be in increasing order", null);
+                        previous = bound;
+                        // `+Inf` is always added, so drop a given one.
+                        if (!std.math.isInf(bound)) try obsAppend(bounds, allocator, .{ .float = bound });
+                    }
+                } else for (obs.default_buckets) |b| try obsAppend(bounds, allocator, .{ .float = b });
+                try specialIvar(metric, allocator, "buckets", .{ .array = bounds });
+            }
+            try obsSet(registry, allocator, name, .{ .object = metric });
+            return .{ .object = metric };
+        },
+        .@"[]" => {
+            try expectArity(args, 1, 1);
+            return try obsGet(registry, allocator, try obsName(args[0])) orelse .{ .nil = {} };
+        },
+        .names => {
+            try expectArity(args, 0, 0);
+            return .{ .array = hash.keys(allocator, registry) catch return error.OutOfMemory };
+        },
+        .to_prometheus => {
+            try expectArity(args, 0, 0);
+            return .{ .string = try metricsPrometheus(registry, allocator) };
+        },
+        .response, .call => {
+            try expectArity(args, 0, if (method == .call) 1 else 0);
+            return try obsRackResponse(allocator, 200, "text/plain; version=0.0.4; charset=utf-8", try metricsPrometheus(registry, allocator));
+        },
+        .reset => {
+            try expectArity(args, 0, 0);
+            hash.clear(registry, allocator);
+            return .{ .nil = {} };
+        },
+    }
+}
+
+/// The series key for a `labels:` Hash: its pairs sorted by name and
+/// written as Prometheus does, `method="GET",status="200"`.
+fn metricsLabelKey(labels: ?Value, forbid_le: bool, env: *Environment, allocator: std.mem.Allocator) EvalError![]const u8 {
+    const source = labels orelse return "";
+    if (source != .hash) return error.TypeMismatch;
+    const Pair = struct { name: []const u8, value: []const u8 };
+    var pairs: std.ArrayList(Pair) = .empty;
+    var it = source.hash.entries.iterator();
+    while (it.next()) |entry| {
+        const name = try obsKey(hash.decodeKey(entry.key_ptr.*), allocator);
+        if (!obs.validLabelName(name)) return raiseNamed(env, allocator, "ArgumentError", "invalid label name", name);
+        if (forbid_le and std.mem.eql(u8, name, "le")) return raiseNamed(env, allocator, "ArgumentError", "histograms reserve the label name", "le");
+        pairs.append(allocator, .{ .name = name, .value = try obsKey(entry.value_ptr.*, allocator) }) catch return error.OutOfMemory;
+    }
+    std.mem.sort(Pair, pairs.items, {}, struct {
+        fn lessThan(_: void, a: Pair, b: Pair) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lessThan);
+    var out: std.ArrayList(u8) = .empty;
+    for (pairs.items, 0..) |pair, i| {
+        if (i > 0) out.append(allocator, ',') catch return error.OutOfMemory;
+        out.print(allocator, "{s}=\"", .{pair.name}) catch return error.OutOfMemory;
+        obs.appendLabelValue(&out, allocator, pair.value) catch return error.OutOfMemory;
+        out.append(allocator, '"') catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice(allocator) catch error.OutOfMemory;
+}
+
+const MetricMethod = enum { name, help, type, increment, inc, decrement, dec, set, value, observe, time, count, sum, buckets, reset };
+
+fn metricCall(metric: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(MetricMethod, n.method) orelse return null;
+    const kind = (try specialGet(metric, "type")).string;
+    const is_counter = std.mem.eql(u8, kind, "counter");
+    const is_gauge = std.mem.eql(u8, kind, "gauge");
+    const is_histogram = std.mem.eql(u8, kind, "histogram");
+    // Methods another metric type has are unknown here.
+    switch (method) {
+        .increment, .inc => if (is_histogram) return null,
+        .decrement, .dec, .set => if (!is_gauge) return null,
+        .value => if (is_histogram) return null,
+        .observe, .time, .count, .sum, .buckets => if (!is_histogram) return null,
+        else => {},
+    }
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const parsed = obsArgs(args);
+    try obsCheckOptions(parsed, &.{"labels"}, env, allocator);
+    const series = (try specialGet(metric, "series")).hash;
+    const key = try metricsLabelKey(try parsed.get(allocator, "labels"), is_histogram, env, allocator);
+    const zero: Value = .{ .integer = 0 };
+    switch (method) {
+        .name, .help => return try specialGet(metric, n.method),
+        .type => return .{ .symbol = kind },
+        .buckets => return .{ .array = array.copy(allocator, (try specialGet(metric, "buckets")).array.items) catch return error.OutOfMemory },
+        .reset => {
+            hash.clear(series, allocator);
+            return .{ .nil = {} };
+        },
+        .value => {
+            try expectArity(parsed.positional, 0, 0);
+            return try obsGet(series, allocator, key) orelse zero;
+        },
+        .increment, .inc, .decrement, .dec, .set => {
+            try expectArity(parsed.positional, if (method == .set) 1 else 0, 1);
+            var amount = if (parsed.positional.len == 1) try obsNumber(parsed.positional[0]) else Value{ .integer = 1 };
+            if (is_counter and try obsFloat(amount) < 0) return raiseNamed(env, allocator, "ArgumentError", "counters can only increase", null);
+            if (method == .decrement or method == .dec) amount = switch (amount) {
+                .integer => |i| .{ .integer = -i },
+                else => .{ .float = -amount.float },
+            };
+            const current = try obsGet(series, allocator, key) orelse zero;
+            const updated = if (method == .set) amount else try obsAdd(current, amount);
+            try obsSet(series, allocator, key, updated);
+            return updated;
+        },
+        .observe => {
+            try expectArity(parsed.positional, 1, 1);
+            try metricsObserve(metric, series, key, try obsNumber(parsed.positional[0]), allocator);
+            return .{ .nil = {} };
+        },
+        .time => {
+            // Observe how long the block takes, in seconds.
+            try expectArity(parsed.positional, 0, 0);
+            const body = block orelse return error.NoBlockGiven;
+            const started = nowNanos(env);
+            const result = invokeClosureValues(body, &.{}, allocator, writer);
+            const elapsed = @as(f64, @floatFromInt(nowNanos(env) - started)) / std.time.ns_per_s;
+            try metricsObserve(metric, series, key, .{ .float = elapsed }, allocator);
+            return try result;
+        },
+        .count, .sum => {
+            try expectArity(parsed.positional, 0, 0);
+            const state = try obsGet(series, allocator, key) orelse return zero;
+            return state.array.items[if (method == .sum) 0 else 1];
+        },
+    }
+}
+
+/// Record `amount` in a histogram series, stored as `[sum, count, n0, n1,
+/// ...]` with one (non-cumulative) count per bucket and a last for `+Inf`.
+fn metricsObserve(metric: *value.Object, series: *value.Hash, key: []const u8, amount: Value, allocator: std.mem.Allocator) EvalError!void {
+    const bounds = (try specialGet(metric, "buckets")).array.items;
+    const state = if (try obsGet(series, allocator, key)) |existing| existing.array else blk: {
+        const created = try obsArray(allocator);
+        try obsAppend(created, allocator, .{ .integer = 0 });
+        try obsAppend(created, allocator, .{ .integer = 0 });
+        for (0..bounds.len + 1) |_| try obsAppend(created, allocator, .{ .integer = 0 });
+        try obsSet(series, allocator, key, .{ .array = created });
+        break :blk created;
+    };
+    const x = try obsFloat(amount);
+    state.items[0] = try obsAdd(state.items[0], amount);
+    state.items[1].integer += 1;
+    const slot = for (bounds, 0..) |b, i| {
+        if (x <= b.float) break i;
+    } else bounds.len;
+    state.items[2 + slot].integer += 1;
+}
+
+/// Join a series key and an extra label (`le` for buckets) into `{...}`.
+fn metricsLabels(out: *std.ArrayList(u8), allocator: std.mem.Allocator, key: []const u8, extra: ?[]const u8) !void {
+    if (key.len == 0 and extra == null) return;
+    try out.append(allocator, '{');
+    try out.appendSlice(allocator, key);
+    if (extra) |e| {
+        if (key.len > 0) try out.append(allocator, ',');
+        try out.appendSlice(allocator, e);
+    }
+    try out.append(allocator, '}');
+}
+
+/// Every registered metric in the Prometheus text exposition format.
+fn metricsPrometheus(registry: *value.Hash, allocator: std.mem.Allocator) EvalError![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    metricsPrometheusInto(&out, registry, allocator) catch return error.OutOfMemory;
+    return out.toOwnedSlice(allocator) catch error.OutOfMemory;
+}
+
+fn metricsPrometheusInto(out: *std.ArrayList(u8), registry: *value.Hash, allocator: std.mem.Allocator) !void {
+    var it = registry.entries.iterator();
+    while (it.next()) |entry| {
+        const metric = entry.value_ptr.object;
+        const name = metric.ivars.get("name").?.string;
+        const help = metric.ivars.get("help").?.string;
+        const kind = metric.ivars.get("type").?.string;
+        const series = metric.ivars.get("series").?.hash;
+        if (help.len > 0) {
+            try out.print(allocator, "# HELP {s} ", .{name});
+            try obs.appendHelp(out, allocator, help);
+            try out.append(allocator, '\n');
+        }
+        try out.print(allocator, "# TYPE {s} {s}\n", .{ name, kind });
+        if (!std.mem.eql(u8, kind, "histogram")) {
+            if (hash.isEmpty(series)) try out.print(allocator, "{s} 0\n", .{name});
+            var series_it = series.entries.iterator();
+            while (series_it.next()) |s| {
+                try out.appendSlice(allocator, name);
+                try metricsLabels(out, allocator, hash.decodeKey(s.key_ptr.*).string, null);
+                try out.append(allocator, ' ');
+                try obs.appendNumber(out, allocator, try obsFloat(s.value_ptr.*));
+                try out.append(allocator, '\n');
+            }
+            continue;
+        }
+        const bounds = metric.ivars.get("buckets").?.array.items;
+        var empty_state: [2 + 64]Value = undefined;
+        var keys: std.ArrayList([]const u8) = .empty;
+        var states: std.ArrayList([]const Value) = .empty;
+        var series_it = series.entries.iterator();
+        while (series_it.next()) |s| {
+            try keys.append(allocator, hash.decodeKey(s.key_ptr.*).string);
+            try states.append(allocator, s.value_ptr.array.items);
+        }
+        // An unobserved histogram shows its unlabeled series at zero.
+        if (keys.items.len == 0 and bounds.len + 3 <= empty_state.len) {
+            for (empty_state[0 .. bounds.len + 3]) |*v| v.* = .{ .integer = 0 };
+            try keys.append(allocator, "");
+            try states.append(allocator, empty_state[0 .. bounds.len + 3]);
+        }
+        for (keys.items, states.items) |key, state| {
+            var cumulative: i64 = 0;
+            for (0..bounds.len + 1) |i| {
+                cumulative += state[2 + i].integer;
+                var le: std.ArrayList(u8) = .empty;
+                try le.appendSlice(allocator, "le=\"");
+                if (i < bounds.len) try obs.appendNumber(&le, allocator, bounds[i].float) else try le.appendSlice(allocator, "+Inf");
+                try le.append(allocator, '"');
+                try out.print(allocator, "{s}_bucket", .{name});
+                try metricsLabels(out, allocator, key, le.items);
+                try out.print(allocator, " {d}\n", .{cumulative});
+            }
+            try out.print(allocator, "{s}_sum", .{name});
+            try metricsLabels(out, allocator, key, null);
+            try out.append(allocator, ' ');
+            try obs.appendNumber(out, allocator, try obsFloat(state[0]));
+            try out.print(allocator, "\n{s}_count", .{name});
+            try metricsLabels(out, allocator, key, null);
+            try out.print(allocator, " {d}\n", .{state[1].integer});
+        }
+    }
+}
+
+//------------------------------------------------------------------------------
+// Fola::Health: health checks and a JSON endpoint
+//------------------------------------------------------------------------------
+
+const HealthMethod = enum { check, checks, remove, status, @"healthy?", to_json, response, call, reset };
+
+fn healthChecks(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Array {
+    return obsClassIvar(env, allocator, "Fola::Health", "checks", .array);
+}
+
+fn healthModuleCall(n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const method = std.meta.stringToEnum(HealthMethod, n.method) orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const checks = try healthChecks(env, allocator);
+    switch (method) {
+        .check => {
+            // `check(:db, critical: true) { ... }`: a truthy result passes.
+            const parsed = obsArgs(args);
+            try expectArity(parsed.positional, 1, 1);
+            try obsCheckOptions(parsed, &.{"critical"}, env, allocator);
+            const body = block orelse return raiseNamed(env, allocator, "ArgumentError", "Fola::Health.check needs a block", null);
+            const name = try obsName(parsed.positional[0]);
+            const critical = if (try parsed.get(allocator, "critical")) |v| v.isTruthy() else true;
+            const entry = array.copy(allocator, &.{ .{ .string = name }, .{ .closure = try webKeepBlock(body, allocator) }, .{ .boolean = critical } }) catch return error.OutOfMemory;
+            for (checks.items) |*existing| if (std.mem.eql(u8, existing.array.items[0].string, name)) {
+                existing.* = .{ .array = entry };
+                return .{ .symbol = name };
+            };
+            try obsAppend(checks, allocator, .{ .array = entry });
+            return .{ .symbol = name };
+        },
+        .checks => {
+            try expectArity(args, 0, 0);
+            const names = try obsArray(allocator);
+            for (checks.items) |c| try obsAppend(names, allocator, .{ .symbol = c.array.items[0].string });
+            return .{ .array = names };
+        },
+        .remove => {
+            try expectArity(args, 1, 1);
+            const name = try obsName(args[0]);
+            for (checks.items, 0..) |c, i| if (std.mem.eql(u8, c.array.items[0].string, name)) {
+                _ = checks.orderedRemove(i);
+                return .{ .boolean = true };
+            };
+            return .{ .boolean = false };
+        },
+        .reset => {
+            try expectArity(args, 0, 0);
+            checks.clearRetainingCapacity();
+            return .{ .nil = {} };
+        },
+        .status => {
+            try expectArity(args, 0, 0);
+            return .{ .hash = (try healthRun(checks, env, allocator, writer)).report };
+        },
+        .@"healthy?" => {
+            try expectArity(args, 0, 0);
+            return .{ .boolean = (try healthRun(checks, env, allocator, writer)).healthy };
+        },
+        .to_json => {
+            try expectArity(args, 0, 0);
+            return .{ .string = try generateJson(.{ .hash = (try healthRun(checks, env, allocator, writer)).report }, .{}, env, allocator, writer) };
+        },
+        .response, .call => {
+            try expectArity(args, 0, if (method == .call) 1 else 0);
+            return try healthResponse(env, allocator, writer);
+        },
+    }
+}
+
+/// `[200 or 503, {"content-type" => "application/json"}, [report]]`.
+fn healthResponse(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const run = try healthRun(try healthChecks(env, allocator), env, allocator, writer);
+    const body = try generateJson(.{ .hash = run.report }, .{}, env, allocator, writer);
+    return obsRackResponse(allocator, if (run.healthy) 200 else 503, "application/json", body);
+}
+
+/// Run every check. The report's `status` is `ok` when all pass,
+/// `degraded` when only non-critical ones fail, and `error` otherwise.
+fn healthRun(checks: *value.Array, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!struct { report: *value.Hash, healthy: bool } {
+    const results = try obsHash(allocator);
+    var critical_failed = false;
+    var any_failed = false;
+    const root = env.root();
+    // Iterate a copy: a check may register or remove others.
+    const snapshot = array.copy(allocator, checks.items) catch return error.OutOfMemory;
+    for (snapshot.items) |item| {
+        const name = item.array.items[0].string;
+        const body = item.array.items[1].closure;
+        const critical = item.array.items[2].boolean;
+        const started = nowNanos(env);
+        const prior_exception = root.current_exception;
+        var failure: ?[]const u8 = null;
+        if (invokeClosureValues(body, &.{}, allocator, writer)) |result| {
+            if (!result.isTruthy()) failure = "check failed";
+        } else |err| {
+            if (!obsReportable(err)) return err;
+            const pending = try obsPendingError(env, allocator, err);
+            failure = std.fmt.allocPrint(allocator, "{s}: {s}", .{ pending.class_name, pending.message }) catch return error.OutOfMemory;
+            root.current_exception = prior_exception;
+        }
+        const elapsed_ms = @as(f64, @floatFromInt(nowNanos(env) - started)) / std.time.ns_per_ms;
+        const result = try obsHash(allocator);
+        try obsSet(result, allocator, "status", .{ .string = if (failure == null) "ok" else "error" });
+        if (failure) |message| try obsSet(result, allocator, "error", .{ .string = message });
+        if (!critical) try obsSet(result, allocator, "critical", .{ .boolean = false });
+        try obsSet(result, allocator, "duration_ms", .{ .float = @round(elapsed_ms * 1000) / 1000 });
+        try obsSet(results, allocator, name, .{ .hash = result });
+        if (failure != null) {
+            any_failed = true;
+            if (critical) critical_failed = true;
+        }
+    }
+    const report = try obsHash(allocator);
+    try obsSet(report, allocator, "status", .{ .string = if (critical_failed) "error" else if (any_failed) "degraded" else "ok" });
+    try obsSet(report, allocator, "checks", .{ .hash = results });
+    return .{ .report = report, .healthy = !critical_failed };
 }
