@@ -239,10 +239,15 @@ I18n.t("messages.count", count: 5)     # => "5 Nachrichten" (CLDR plural rules)
 I18n.t(:greeting, name: "Ada")         # => "Hallo, Ada!"  ("Hallo, %{name}!")
 
 I18n.locale = I18n.detect_locale(env["HTTP_ACCEPT_LANGUAGE"])
+
+I18n.l(Date.today, format: :long)      # => "5. März 2026"
+I18n.format_currency(1234.5)           # => "1.234,50 €"
+I18n.sort(%w[öga zebra åsna], locale: :sv)  # => ["zebra", "åsna", "öga"] (ICU)
 ```
 
 See [Internationalization](docs/i18n.md) for locale detection, fallbacks,
-plural rules, and loading translations.
+plural rules, loading translations, localized dates and numbers, and ICU
+collation and normalization.
 
 ### Compile to a standalone executable
 

@@ -8,6 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Localization and ICU integration for `I18n`. `I18n.l`/`localize` formats
+  Dates with `date.formats` and Times and DateTimes with `time.formats`.
+  `:default`, `:short`, `:long`, or any `strftime` String, with month and
+  day names, `am`/`pm`, and genitive vs. standalone months (Russian,
+  Ukrainian, Polish, Czech, Finnish). Data is built in for 22 languages plus
+  regional variants, and rails-i18n's translation keys override it.
+  `I18n.format_number`, `format_currency`, and `format_percentage` follow
+  CLDR: separators, Indian grouping, minimum grouping digits, currency
+  patterns and spacing, local vs. international symbols, and per-currency
+  precision. They also take Rails-style `precision:`, `delimiter:`,
+  `separator:`, `unit:`, `format:`, `negative_format:`, and
+  `strip_insignificant_zeros:`, rounding half up on decimal digits.
+  `I18n.compare`, `I18n.sort` (with `strength:`, `numeric:`, `case_first:`,
+  and `ignore_punctuation:`), `I18n.normalize`, and `I18n.normalized?`
+  (NFC/NFD/NFKC/NFKD) use ICU, loaded with `dlopen` like SQLite. Fola finds
+  ICU's version-suffixed symbols itself, and raises `I18n::ICUUnavailable`
+  when ICU isn't installed. `I18n.icu_version` reports the version. The ICU
+  binding is exported to Zig as `fola.icu`. `zig build test-i18n` runs the
+  internationalization tests. See `docs/i18n.md`.
+- YAML single-line flow collections (`[a, "b", ~]`, `{one: x}`, nested), so
+  rails-i18n locale files load their name lists as Arrays.
 - Internationalization core (`require 'fola/i18n'`, also `Fola::I18n`).
   `I18n.locale`, `default_locale`, and `with_locale` set the current
   locale. Locale tags are validated, and a missing key falls back to the

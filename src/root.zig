@@ -23,6 +23,7 @@ test {
     _ = doc_generator;
     _ = security;
     _ = i18n;
+    _ = icu;
 }
 
 /// Parser for the type expressions used by optional annotations.
@@ -55,8 +56,13 @@ pub const hash = @import("vm/hash.zig");
 /// Cryptographic hashes, HMAC, Argon2 password derivation, and secure random.
 pub const crypto = @import("vm/crypto.zig");
 
-/// CLDR plural rules, locale tags and negotiation behind `I18n`.
+/// CLDR plural rules, locale tags and negotiation, and the built-in
+/// localization data behind `I18n`.
 pub const i18n = @import("vm/i18n.zig");
+
+/// ICU collation and normalization (loaded with `dlopen`) behind
+/// `I18n.compare`, `I18n.sort` and `I18n.normalize`.
+pub const icu = @import("vm/icu.zig");
 
 /// Pure String operations backing the String builtin methods.
 pub const string = @import("vm/string.zig");
@@ -12380,6 +12386,286 @@ test "e2e: I18n.t options: scope, default, interpolation, raising and subtrees" 
         \\"Translation missing: en.nav.nope"
         \\true
         \\missing interpolation argument :name in "Hi %{name}, 100%% sure"
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: I18n acceptance: dates and numbers format correctly for multiple locales" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/i18n'
+        \\d = Date.new(2026, 3, 5)
+        \\t = Time.utc(2026, 3, 5, 14, 7, 9)
+        \\[:en, :"en-GB", :de, :fr, :es, :ru, :pl, :ja, :zh, :sw].each do |loc|
+        \\  puts [loc, I18n.l(d, locale: loc), I18n.l(d, format: :long, locale: loc), I18n.l(t, format: :short, locale: loc)].join(" | ")
+        \\end
+        \\# No-break spaces shown as "·", narrow ones as "‧".
+        \\def show(s)
+        \\  s.gsub("\u00a0", "·").gsub("\u202f", "‧")
+        \\end
+        \\[:en, :de, :fr, :es, :"es-MX", :"de-CH", :"pt-BR", :"pt-PT", :ru, :hi, :ja].each do |loc|
+        \\  puts show([loc, I18n.format_number(1234567.891, locale: loc), I18n.format_number(1234, locale: loc), I18n.format_currency(1234.5, locale: loc), I18n.format_percentage(12.5, locale: loc)].join(" | "))
+        \\end
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\en | 2026-03-05 | March 05, 2026 | 05 Mar 14:07
+        \\en-GB | 05/03/2026 | 5 March 2026 | 5 Mar 14:07
+        \\de | 05.03.2026 | 5. März 2026 | 5. Mär, 14:07
+        \\fr | 05/03/2026 | 5 mars 2026 | 5 mars 14:07
+        \\es | 05/03/2026 | 5 de marzo de 2026 | 5 mar 14:07
+        \\ru | 05.03.2026 | 5 марта 2026 | 5 мар., 14:07
+        \\pl | 05.03.2026 | 5 marca 2026 | 5 mar, 14:07
+        \\ja | 2026/03/05 | 2026年3月5日(木) | 03/05 14:07
+        \\zh | 2026-03-05 | 2026年3月5日 | 3月5日 14:07
+        \\sw | 05/03/2026 | 5 Machi 2026 | 5 Mac 14:07
+        \\en | 1,234,567.891 | 1,234 | $1,234.50 | 12.5%
+        \\de | 1.234.567,891 | 1.234 | 1.234,50·€ | 12,5·%
+        \\fr | 1‧234‧567,891 | 1‧234 | 1‧234,50·€ | 12,5‧%
+        \\es | 1.234.567,891 | 1234 | 1234,50·€ | 12,5·%
+        \\es-MX | 1,234,567.891 | 1,234 | $1,234.50 | 12.5·%
+        \\de-CH | 1’234’567.891 | 1’234 | CHF·1’234.50 | 12.5%
+        \\pt-BR | 1.234.567,891 | 1.234 | R$·1.234,50 | 12,5%
+        \\pt-PT | 1·234·567,891 | 1234 | 1234,50·€ | 12,5%
+        \\ru | 1·234·567,891 | 1·234 | 1·234,50·₽ | 12,5·%
+        \\hi | 12,34,567.891 | 1,234 | ₹1,234.50 | 12.5%
+        \\ja | 1,234,567.891 | 1,234 | ￥1,235 | 12.5%
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: I18n.l formats, month and day names, and translation overrides" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The shape of a rails-i18n locale file, flow sequences and all.
+    const locales_dir = try writeLocaleFiles(arena, &tmp, &.{.{
+        "locales/de.yml",
+        \\de:
+        \\  date:
+        \\    formats:
+        \\      default: "%d.%m.%Y"
+        \\      weekday: "%A, %-d. %B"
+        \\    abbr_day_names: [So., Mo., Di., Mi., Do., Fr., Sa.]
+        \\    abbr_month_names: [~, Jan., Feb., März, Apr., Mai, Juni, Juli, Aug., Sep., Okt., Nov., Dez.]
+        \\  time:
+        \\    formats:
+        \\      default: "%a, %d. %b %Y, %H:%M Uhr"
+        \\    am: vorm.
+        \\    pm: nachm.
+        \\
+    }});
+    const script =
+        \\require 'fola/i18n'
+        \\I18n.load_path << dir + "/locales/de.yml"
+        \\d = Date.new(2026, 3, 5)
+        \\t = Time.utc(2026, 3, 5, 14, 7, 9)
+        \\I18n.locale = :de
+        \\p I18n.l(d), I18n.l(d, format: :weekday), I18n.l(d, format: :short), I18n.l(t), I18n.localize(t, format: "%-I %p")
+        \\# A regional locale falls back to its language's translations.
+        \\p I18n.l(t, locale: :"de-AT")
+        \\p I18n.l(d, locale: :en), I18n.l(t, locale: :en), I18n.l(t, format: :long, locale: :en)
+        \\p I18n.l(DateTime.new(2026, 12, 24, 18, 30), format: :short, locale: :fr)
+        \\# Genitive months beside a day, nominative ones alone; upcasing beyond ASCII.
+        \\p I18n.l(d, format: "%-d %B", locale: :ru), I18n.l(d, format: "%B %Y / %^B", locale: :ru)
+        \\p I18n.l(d, format: "%^A %^b", locale: :de)
+        \\p I18n.l(d, format: "%c", locale: :fr), I18n.l(d, format: "100%% %Y", locale: :fr)
+        \\begin
+        \\  I18n.l(d, format: :medium)
+        \\rescue I18n::MissingTranslationData => e
+        \\  p e.message
+        \\end
+        \\begin
+        \\  I18n.l("2026-03-05")
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  I18n.l(d, format: 3)
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\# An unknown language uses the English data.
+        \\p I18n.l(d, format: :long, locale: :xx)
+        \\
+    ;
+    const source = try std.mem.concat(arena, u8, &.{ "dir = \"", locales_dir, "\"\n", script });
+    var buf: [2048]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\"05.03.2026"
+        \\"Donnerstag, 5. März"
+        \\"5. März"
+        \\"Do., 05. März 2026, 14:07 Uhr"
+        \\"2 NACHM."
+        \\"Do., 05. März 2026, 14:07 Uhr"
+        \\"2026-03-05"
+        \\"Thu, 05 Mar 2026 14:07:09 +0000"
+        \\"March 05, 2026 14:07"
+        \\"24 déc. 18:30"
+        \\"5 марта"
+        \\"март 2026 / МАРТ"
+        \\"DONNERSTAG MÄRZ"
+        \\"jeu. mars  5 00:00:00 2026"
+        \\"100% 2026"
+        \\"Translation missing: de.date.formats.medium"
+        \\Object must be a Date, DateTime, Time or number object. "2026-03-05" given.
+        \\"3 is not a valid format; use a Symbol or a String"
+        \\"March 05, 2026"
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: I18n number, currency and percentage formatting options" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/i18n'
+        \\def show(s)
+        \\  s.gsub("\u00a0", "·").gsub("\u202f", "‧")
+        \\end
+        \\p I18n.format_number(2.675, precision: 2), I18n.format_number(7, precision: 2), I18n.format_number(1.50, precision: 3, strip_insignificant_zeros: true)
+        \\p I18n.format_number(-1234567, delimiter: " ", separator: ","), I18n.format_number(10**20, locale: :de), I18n.format_number(0.1 + 0.2)
+        \\p I18n.l(1.0), show(I18n.l(1234.5, locale: :fr)), I18n.format_number(Float::NAN), I18n.format_number(Float::INFINITY * -1)
+        \\p I18n.format_currency(-1234.567), I18n.format_currency(0.004), I18n.format_currency(1234.5, currency: :jpy), I18n.format_currency(9.99, currency: "EUR")
+        \\p show(I18n.format_currency(9.99, currency: :EUR, locale: :de)), show(I18n.format_currency(9.99, currency: :USD, locale: :de)), I18n.format_currency(5, currency: :CAD, locale: :"en-CA"), I18n.format_currency(5, currency: :CAD)
+        \\p [I18n.format_currency(1500, locale: :"en-KE"), I18n.format_currency(1500, locale: :sw), I18n.format_currency(1500, locale: :"sw-KE"), I18n.format_currency(-3, locale: :sv)].map { |s| show(s) }
+        \\p I18n.format_currency(12, unit: "£", format: "%n %u", precision: 0), I18n.format_currency(-12, negative_format: "(%u%n)")
+        \\p I18n.format_percentage(50, locale: :tr), I18n.format_percentage(33.333, precision: 1), show(I18n.format_percentage(-5, locale: :fr))
+        \\# Translations override the built-in data, as rails-i18n's keys do.
+        \\I18n.store_translations(:en, { number: { format: { delimiter: "_" }, currency: { format: { unit: "USD ", precision: 1, format: "%u%n" } }, percentage: { format: { format: "%n pct" } } } })
+        \\p I18n.format_number(1234567), I18n.format_currency(1234.56), I18n.format_currency(1234.56, currency: :GBP), I18n.format_percentage(5)
+        \\begin
+        \\  I18n.format_currency(1, currency: "EURO")
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  I18n.format_number(1, precision: -1)
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\begin
+        \\  I18n.format_number("12")
+        \\rescue TypeError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  I18n.format_number(1, colour: :red)
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\
+    ;
+    var buf: [2048]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\"2.68"
+        \\"7.00"
+        \\"1.5"
+        \\"-1 234 567"
+        \\"100.000.000.000.000.000.000"
+        \\"0.30000000000000004"
+        \\"1.0"
+        \\"1‧234,5"
+        \\"NaN"
+        \\"-Infinity"
+        \\"-$1,234.57"
+        \\"$0.00"
+        \\"¥1,235"
+        \\"€9.99"
+        \\"9,99·€"
+        \\"9,99·$"
+        \\"$5.00"
+        \\"CA$5.00"
+        \\["Ksh·1,500.00", "TSh·1,500", "Ksh·1,500.00", "-3,00·kr"]
+        \\"12 £"
+        \\"($12.00)"
+        \\"%50"
+        \\"33.3%"
+        \\"-5‧%"
+        \\"1_234_567"
+        \\"USD 1_234.6"
+        \\"£1_234.56"
+        \\"5 pct"
+        \\"EURO" is not an ISO 4217 currency code
+        \\"precision: must be an Integer from 0 to 100"
+        \\"12" is not a number
+        \\"unknown keyword: :colour"
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: I18n collation and normalization through ICU" {
+    _ = icu.api() catch return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/i18n'
+        \\words = ["öga", "zebra", "ärlig", "åsna"]
+        \\p I18n.sort(words, locale: :sv), I18n.sort(words, locale: :de), words
+        \\I18n.locale = :es
+        \\p I18n.sort(["oso", "ñu", "nube"]), I18n.sort(["file10", "file2"], numeric: true), I18n.sort(["b", "B", "a"], case_first: :upper)
+        \\people = [{ name: "Zoë" }, { name: "Émile" }, { name: "Ada" }]
+        \\p I18n.sort(people, locale: :fr) { |person| person[:name] }.map { |person| person[:name] }
+        \\p I18n.compare("a", "b"), I18n.compare("resume", "Résumé", strength: :primary), I18n.compare("e-mail", "email", ignore_punctuation: true), I18n.compare("b", "a")
+        \\composed = "Caf\u00e9"
+        \\decomposed = "Cafe\u0301"
+        \\p composed == decomposed, I18n.normalize(decomposed) == composed, I18n.normalize(composed, :nfd) == decomposed
+        \\p I18n.normalize("\ufb01\u2075", :nfkc), I18n.normalized?(composed), I18n.normalized?(decomposed), I18n.normalized?(decomposed, :nfd)
+        \\p I18n.icu_version.is_a?(String)
+        \\begin
+        \\  I18n.normalize("x", :nfx)
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\begin
+        \\  I18n.sort([1, 2])
+        \\rescue TypeError => e
+        \\  p e.message
+        \\end
+        \\begin
+        \\  I18n.compare("a", "b", strength: :loud)
+        \\rescue ArgumentError => e
+        \\  p e.message
+        \\end
+        \\p I18n::ICUUnavailable.ancestors.include?(StandardError)
+        \\
+    ;
+    var buf: [2048]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\["zebra", "åsna", "ärlig", "öga"]
+        \\["ärlig", "åsna", "öga", "zebra"]
+        \\["öga", "zebra", "ärlig", "åsna"]
+        \\["nube", "ñu", "oso"]
+        \\["file2", "file10"]
+        \\["a", "B", "b"]
+        \\["Ada", "Émile", "Zoë"]
+        \\-1
+        \\0
+        \\0
+        \\1
+        \\false
+        \\true
+        \\true
+        \\"fi5"
+        \\true
+        \\false
+        \\true
+        \\true
+        \\":nfx is not a normalization form; use :nfc, :nfd, :nfkc or :nfkd"
+        \\"1 is not a String"
+        \\":loud is not a strength; use :primary, :secondary, :tertiary, :quaternary or :identical"
+        \\true
         \\
     , try evalPrinted(gpa, arena, source, &buf));
 }

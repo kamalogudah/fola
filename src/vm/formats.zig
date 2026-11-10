@@ -250,8 +250,13 @@ fn yamlChild(allocator: Allocator, lines: []const Line, index: *usize, indent: u
 }
 
 fn yamlScalar(allocator: Allocator, raw: []const u8) Error!Value {
-    if (std.mem.eql(u8, raw, "[]")) return .{ .array = array.create(allocator) catch return error.OutOfMemory };
-    if (std.mem.eql(u8, raw, "{}")) return .{ .hash = hash.create(allocator) catch return error.OutOfMemory };
+    if (raw.len > 0 and (raw[0] == '[' or raw[0] == '{')) {
+        var pos: usize = 0;
+        const result = try yamlFlow(allocator, raw, &pos, 0);
+        const rest = trimmed(raw[pos..]);
+        if (rest.len != 0 and rest[0] != '#') return error.InvalidFormat;
+        return result;
+    }
     if (std.mem.eql(u8, raw, "null") or std.mem.eql(u8, raw, "~")) return .{ .nil = {} };
     if (std.mem.eql(u8, raw, "true")) return .{ .boolean = true };
     if (std.mem.eql(u8, raw, "false")) return .{ .boolean = false };
@@ -280,6 +285,111 @@ fn yamlScalar(allocator: Allocator, raw: []const u8) Error!Value {
     }
     const comment = std.mem.indexOf(u8, raw, " #") orelse raw.len;
     return .{ .string = trimmed(raw[0..comment]) };
+}
+
+/// A flow collection on one line (`[a, "b", ~]`, `{one: x, other: [1, 2]}`)
+/// or one of its items, starting at `pos.*`; `pos.*` ends past it.
+fn yamlFlow(allocator: Allocator, text: []const u8, pos: *usize, depth: usize) Error!Value {
+    if (depth > 100) return error.InvalidFormat;
+    yamlFlowSpaces(text, pos);
+    if (pos.* >= text.len) return error.InvalidFormat;
+    switch (text[pos.*]) {
+        '[' => {
+            pos.* += 1;
+            const list = array.create(allocator) catch return error.OutOfMemory;
+            while (true) {
+                yamlFlowSpaces(text, pos);
+                if (pos.* >= text.len) return error.InvalidFormat;
+                if (text[pos.*] == ']') break;
+                try append(list, allocator, try yamlFlow(allocator, text, pos, depth + 1));
+                if (!try yamlFlowNext(text, pos, ']')) break;
+            }
+            pos.* += 1;
+            return .{ .array = list };
+        },
+        '{' => {
+            pos.* += 1;
+            const table = hash.create(allocator) catch return error.OutOfMemory;
+            while (true) {
+                yamlFlowSpaces(text, pos);
+                if (pos.* >= text.len) return error.InvalidFormat;
+                if (text[pos.*] == '}') break;
+                const key = switch (try yamlFlowAtom(allocator, text, pos, true)) {
+                    .string => |k| k,
+                    else => return error.InvalidFormat,
+                };
+                if (key.len == 0) return error.InvalidFormat;
+                yamlFlowSpaces(text, pos);
+                const item: Value = if (pos.* < text.len and text[pos.*] == ':') blk: {
+                    pos.* += 1;
+                    yamlFlowSpaces(text, pos);
+                    if (pos.* < text.len and (text[pos.*] == ',' or text[pos.*] == '}')) break :blk .{ .nil = {} };
+                    break :blk try yamlFlow(allocator, text, pos, depth + 1);
+                } else .{ .nil = {} };
+                try put(table, allocator, key, item);
+                if (!try yamlFlowNext(text, pos, '}')) break;
+            }
+            pos.* += 1;
+            return .{ .hash = table };
+        },
+        else => return yamlFlowAtom(allocator, text, pos, false),
+    }
+}
+
+fn yamlFlowSpaces(text: []const u8, pos: *usize) void {
+    while (pos.* < text.len and (text[pos.*] == ' ' or text[pos.*] == '\t')) pos.* += 1;
+}
+
+/// After a flow item: past a `,` (true, more may follow), or at `close`
+/// (false); anything else is malformed.
+fn yamlFlowNext(text: []const u8, pos: *usize, close: u8) Error!bool {
+    yamlFlowSpaces(text, pos);
+    if (pos.* >= text.len) return error.InvalidFormat;
+    if (text[pos.*] == ',') {
+        pos.* += 1;
+        return true;
+    }
+    if (text[pos.*] == close) return false;
+    return error.InvalidFormat;
+}
+
+/// A quoted or plain scalar inside a flow collection. A plain one ends at
+/// `,`, `]` or `}`, and, as a mapping key, at a `:` followed by a space or
+/// the end of the entry.
+fn yamlFlowAtom(allocator: Allocator, text: []const u8, pos: *usize, key: bool) Error!Value {
+    const start = pos.*;
+    if (text[start] == '"' or text[start] == '\'') {
+        const quote = text[start];
+        var i = start + 1;
+        while (i < text.len) : (i += 1) {
+            if (quote == '"' and text[i] == '\\') {
+                i += 1;
+                continue;
+            }
+            if (text[i] != quote) continue;
+            // `''` is an escaped quote inside a single-quoted scalar.
+            if (quote == '\'' and i + 1 < text.len and text[i + 1] == '\'') {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if (i >= text.len) return error.InvalidFormat;
+        pos.* = i + 1;
+        return yamlScalar(allocator, text[start..pos.*]);
+    }
+    var i = start;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == ',' or c == ']' or c == '}') break;
+        if (key and c == ':' and (i + 1 == text.len or text[i + 1] == ' ' or text[i + 1] == ',' or text[i + 1] == '}')) break;
+    }
+    pos.* = i;
+    const plain = trimmed(text[start..i]);
+    if (plain.len == 0) return .{ .nil = {} };
+    // Keys stay text, as block mapping keys do.
+    if (key) return .{ .string = plain };
+    return yamlScalar(allocator, plain);
 }
 
 pub fn generateYaml(allocator: Allocator, data: Value) Error![]const u8 {
@@ -396,6 +506,35 @@ test "YAML scalars, mappings, sequences and round trip" {
     try std.testing.expectEqual(@as(usize, 2), mapped_list.array.items.len);
     try std.testing.expect(mapped_list.equals(try parseYaml(a, try generateYaml(a, mapped_list))));
     try std.testing.expectError(error.InvalidFormat, parseYaml(a, "x:\n  - one\n y: two\n"));
+}
+
+test "YAML flow sequences and mappings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parsed = try parseYaml(a, "names: [~, Jan, \"Feb, ok\", 'it''s', 3, 1.5, true]\nempty: []\nmap: {one: x, \"other\": [1, [2]], at: 12:30, none:}\ntrailing: [a, b, ] # comment\n");
+    const names = (try hash.get(parsed.hash, a, .{ .string = "names" })).?.array.items;
+    try std.testing.expectEqual(@as(usize, 7), names.len);
+    try std.testing.expect(names[0] == .nil);
+    try std.testing.expectEqualStrings("Jan", names[1].string);
+    try std.testing.expectEqualStrings("Feb, ok", names[2].string);
+    try std.testing.expectEqualStrings("it's", names[3].string);
+    try std.testing.expectEqual(@as(i64, 3), names[4].integer);
+    try std.testing.expectEqual(@as(f64, 1.5), names[5].float);
+    try std.testing.expect(names[6].boolean);
+    try std.testing.expectEqual(@as(usize, 0), (try hash.get(parsed.hash, a, .{ .string = "empty" })).?.array.items.len);
+    const map = (try hash.get(parsed.hash, a, .{ .string = "map" })).?.hash;
+    try std.testing.expectEqualStrings("x", (try hash.get(map, a, .{ .string = "one" })).?.string);
+    try std.testing.expectEqual(@as(usize, 2), (try hash.get(map, a, .{ .string = "other" })).?.array.items.len);
+    try std.testing.expectEqualStrings("12:30", (try hash.get(map, a, .{ .string = "at" })).?.string);
+    try std.testing.expect((try hash.get(map, a, .{ .string = "none" })).? == .nil);
+    try std.testing.expectEqual(@as(usize, 2), (try hash.get(parsed.hash, a, .{ .string = "trailing" })).?.array.items.len);
+    // As a sequence item, and round-tripped through generateYaml.
+    const items = try parseYaml(a, "- [1, 2]\n- {a: b}\n");
+    try std.testing.expect(items.equals(try parseYaml(a, try generateYaml(a, items))));
+    for ([_][]const u8{ "x: [a, b\n", "x: {a: b\n", "x: [a] trailing\n", "x: [a b, ]]\n", "x: {: v}\n" }) |bad| {
+        try std.testing.expectError(error.InvalidFormat, parseYaml(a, bad));
+    }
 }
 
 test "INI comments, global keys, sections and values" {

@@ -26216,6 +26216,7 @@ fn i18nErrorSuperclass(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "I18n::ArgumentError")) return "ArgumentError";
     const subclasses = [_][]const u8{ "I18n::MissingTranslationData", "I18n::InvalidLocale", "I18n::InvalidLocaleData", "I18n::InvalidPluralizationData", "I18n::MissingInterpolationArgument", "I18n::UnknownFileType" };
     for (subclasses) |candidate| if (std.mem.eql(u8, name, candidate)) return "I18n::ArgumentError";
+    if (std.mem.eql(u8, name, "I18n::ICUUnavailable")) return "StandardError";
     return null;
 }
 
@@ -26685,6 +26686,16 @@ const I18nMethod = enum {
     @"exists?",
     plural_category,
     plural_categories,
+    l,
+    localize,
+    format_number,
+    format_currency,
+    format_percentage,
+    compare,
+    sort,
+    normalize,
+    @"normalized?",
+    icu_version,
     ArgumentError,
     MissingTranslationData,
     InvalidLocale,
@@ -26692,6 +26703,7 @@ const I18nMethod = enum {
     InvalidPluralizationData,
     MissingInterpolationArgument,
     UnknownFileType,
+    ICUUnavailable,
 };
 
 fn evalI18nClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
@@ -26707,7 +26719,7 @@ fn evalI18nClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.C
     defer allocator.free(args);
 
     switch (method) {
-        .ArgumentError, .MissingTranslationData, .InvalidLocale, .InvalidLocaleData, .InvalidPluralizationData, .MissingInterpolationArgument, .UnknownFileType => {
+        .ArgumentError, .MissingTranslationData, .InvalidLocale, .InvalidLocaleData, .InvalidPluralizationData, .MissingInterpolationArgument, .UnknownFileType, .ICUUnavailable => {
             try expectArity(args, 0, 0);
             const name = std.fmt.allocPrint(allocator, "I18n::{s}", .{@tagName(method)}) catch return error.OutOfMemory;
             return .{ .class = try getBuiltinClass(root, allocator, name) };
@@ -26876,5 +26888,399 @@ fn evalI18nClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.C
             for (i18n.categories(locale)) |c| list.append(allocator, .{ .symbol = @tagName(c) }) catch return error.OutOfMemory;
             return .{ .array = list };
         },
+        .l, .localize => return try i18nLocalize(module, env, allocator, args),
+        .format_number, .format_currency, .format_percentage => {
+            const parsed = obsArgs(args);
+            if (parsed.positional.len != 1) return error.ArgumentError;
+            const locale = if (try parsed.get(allocator, "locale")) |v| try i18nLocaleArg(env, allocator, v) else i18nCurrentLocale(module);
+            const number = parsed.positional[0];
+            return switch (method) {
+                .format_number => try i18nFormatNumber(module, env, allocator, number, parsed, locale),
+                .format_currency => try i18nFormatCurrency(module, env, allocator, number, parsed, locale),
+                else => try i18nFormatPercentage(module, env, allocator, number, parsed, locale),
+            };
+        },
+        .compare => {
+            const parsed = obsArgs(args);
+            if (parsed.positional.len != 2) return error.ArgumentError;
+            const a = try i18nCollationKey(env, allocator, parsed.positional[0]);
+            const b = try i18nCollationKey(env, allocator, parsed.positional[1]);
+            const collator = try i18nCollator(module, env, allocator, parsed);
+            defer collator.close();
+            return .{ .integer = switch (collator.compare(a, b)) {
+                .lt => -1,
+                .eq => 0,
+                .gt => 1,
+            } };
+        },
+        .sort => return try i18nSort(module, env, allocator, args, block, writer),
+        .normalize, .@"normalized?" => {
+            try expectArity(args, 1, 2);
+            const text = switch (args[0]) {
+                .string => |t| t,
+                else => |other| return raiseNamed(env, allocator, "TypeError", try i18nInspect(allocator, other, "is not a String"), null),
+            };
+            const form = try i18nNormalizationForm(env, allocator, args);
+            const a = try i18nIcu(env, allocator);
+            if (method == .normalize) return .{ .string = icu.normalize(a, allocator, text, form) catch |err| return i18nNormalizeError(env, allocator, err) };
+            return .{ .boolean = icu.isNormalized(a, allocator, text, form) catch |err| return i18nNormalizeError(env, allocator, err) };
+        },
+        .icu_version => {
+            try expectArity(args, 0, 0);
+            const a = icu.api() catch return .{ .nil = {} };
+            var buf: [24]u8 = undefined;
+            return .{ .string = allocator.dupe(u8, icu.version(a, &buf)) catch return error.OutOfMemory };
+        },
     }
+}
+
+//------------------------------------------------------------------------------
+// I18n localization (`I18n.l`, `format_number`, `format_currency`,
+// `format_percentage`) and ICU (`compare`, `sort`, `normalize`).
+//
+// Dates, times and numbers use the built-in data from `i18n.localeData`;
+// the translation keys rails-i18n uses (`date.formats.short`,
+// `date.month_names`, `time.am`, `number.format.delimiter`,
+// `number.currency.format.unit`, ...) override it per locale. Collation and
+// normalization go through ICU, loaded on first use by `icu.zig`.
+//------------------------------------------------------------------------------
+
+const icu = @import("icu.zig");
+
+/// The translation at `path` for `locale` or its parent locales, or `null`.
+fn i18nData(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, locale: []const u8, path: []const []const u8) EvalError!?Value {
+    const found = try i18nLookup(try i18nTranslations(module, env, allocator), allocator, locale, path) orelse return null;
+    return found.entry;
+}
+
+/// The String translation at `path`, or `null` (also for a non-String).
+fn i18nDataString(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, locale: []const u8, path: []const []const u8) EvalError!?[]const u8 {
+    const v = try i18nData(module, env, allocator, locale, path) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+/// A translated list of `count` names: an Array of that many Strings, or
+/// one more with a leading `nil` (Rails' `month_names` start that way).
+fn i18nNameList(comptime count: usize, v: ?Value) ?[count][]const u8 {
+    const list = (v orelse return null);
+    if (list != .array) return null;
+    var items = list.array.items;
+    if (items.len == count + 1 and items[0] == .nil) items = items[1..];
+    if (items.len != count) return null;
+    var out: [count][]const u8 = undefined;
+    for (items, &out) |item, *name| name.* = switch (item) {
+        .string, .symbol => |s| s,
+        else => return null,
+    };
+    return out;
+}
+
+/// The month and day names `I18n.l` shows for `locale`: translations under
+/// `date.*_names` and `time.am`/`time.pm`, else the built-in ones.
+fn i18nDateNames(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, locale: []const u8) EvalError!i18n.DateNames {
+    var names = i18n.localeData(locale).names;
+    if (i18nNameList(7, try i18nData(module, env, allocator, locale, &.{ "date", "day_names" }))) |list| names.days = list;
+    if (i18nNameList(7, try i18nData(module, env, allocator, locale, &.{ "date", "abbr_day_names" }))) |list| names.abbr_days = list;
+    // Translated month names replace both built-in forms, unless the
+    // standalone ones are translated too.
+    if (i18nNameList(12, try i18nData(module, env, allocator, locale, &.{ "date", "month_names" }))) |list| {
+        names.months = list;
+        names.standalone_months = null;
+    }
+    if (i18nNameList(12, try i18nData(module, env, allocator, locale, &.{ "date", "abbr_month_names" }))) |list| {
+        names.abbr_months = list;
+        names.standalone_abbr_months = null;
+    }
+    if (i18nNameList(12, try i18nData(module, env, allocator, locale, &.{ "date", "standalone_month_names" }))) |list| names.standalone_months = list;
+    if (i18nNameList(12, try i18nData(module, env, allocator, locale, &.{ "date", "standalone_abbr_month_names" }))) |list| names.standalone_abbr_months = list;
+    if (try i18nDataString(module, env, allocator, locale, &.{ "time", "am" })) |am| names.am = am;
+    if (try i18nDataString(module, env, allocator, locale, &.{ "time", "pm" })) |pm| names.pm = pm;
+    return names;
+}
+
+/// `I18n.l` of a time or date seen as `moment`: `format` is a Symbol naming
+/// one of `<scope>.formats` (`scope` is `"date"` or `"time"`) or a
+/// `strftime` String; month and day names come from `i18nDateNames`.
+fn i18nLocalizeMoment(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, locale: []const u8, moment: times.Moment, scope: []const u8, format_arg: ?Value) EvalError!Value {
+    const format: []const u8 = switch (format_arg orelse Value{ .symbol = "default" }) {
+        .string => |s| s,
+        .symbol => |name| blk: {
+            if (try i18nDataString(module, env, allocator, locale, &.{ scope, "formats", name })) |f| break :blk f;
+            const data = i18n.localeData(locale);
+            const builtin_formats = if (std.mem.eql(u8, scope, "date")) data.date else data.time;
+            if (builtin_formats.get(name)) |f| break :blk f;
+            const message = std.fmt.allocPrint(allocator, "Translation missing: {s}.{s}.formats.{s}", .{ locale, scope, name }) catch return error.OutOfMemory;
+            return raiseNamed(env, allocator, "I18n::MissingTranslationData", message, null);
+        },
+        else => |other| return raiseNamed(env, allocator, "ArgumentError", try i18nInspect(allocator, other, "is not a valid format; use a Symbol or a String"), null),
+    };
+    const names = try i18nDateNames(module, env, allocator, locale);
+    const localized = i18n.localizeFormat(allocator, format, names, moment.fields()) catch return error.OutOfMemory;
+    return .{ .string = times.strftime(allocator, localized, moment) catch return error.OutOfMemory };
+}
+
+/// A number as a plain decimal (`-1234.5`), the way Ruby writes it (`1.0`
+/// keeps its `.0`); `null` for NaN and the infinities, which aren't
+/// formatted (see `i18nUnformatted`).
+fn i18nDecimalText(env: *Environment, allocator: std.mem.Allocator, v: Value) EvalError!?[]const u8 {
+    switch (v) {
+        .integer => |n| return std.fmt.allocPrint(allocator, "{d}", .{n}) catch error.OutOfMemory,
+        .big_integer => return try valueToS(v, allocator),
+        .float => |x| {
+            if (std.math.isNan(x) or std.math.isInf(x)) return null;
+            const text = std.fmt.allocPrint(allocator, "{d}", .{x}) catch return error.OutOfMemory;
+            if (std.mem.indexOfScalar(u8, text, '.') != null) return text;
+            return std.mem.concat(allocator, u8, &.{ text, ".0" }) catch error.OutOfMemory;
+        },
+        else => return raiseNamed(env, allocator, "TypeError", try i18nInspect(allocator, v, "is not a number"), null),
+    }
+}
+
+/// NaN and the infinities as Ruby's `Float#to_s` writes them; the number
+/// formatters return them as they are.
+fn i18nUnformatted(v: Value) Value {
+    const x = v.float;
+    return .{ .string = if (std.math.isNan(x)) "NaN" else if (x > 0) "Infinity" else "-Infinity" };
+}
+
+/// The `precision:` option: a non-negative Integer (at most 100), or `null`.
+fn i18nPrecision(env: *Environment, allocator: std.mem.Allocator, parsed: ObsArgs) EvalError!?usize {
+    const v = try parsed.get(allocator, "precision") orelse return null;
+    if (v != .integer or v.integer < 0 or v.integer > 100) return raiseNamed(env, allocator, "ArgumentError", "precision: must be an Integer from 0 to 100", null);
+    return @intCast(v.integer);
+}
+
+/// A String option, or `null` when it isn't given.
+fn i18nStringOption(env: *Environment, allocator: std.mem.Allocator, parsed: ObsArgs, name: []const u8) EvalError!?[]const u8 {
+    const v = try parsed.get(allocator, name) orelse return null;
+    return switch (v) {
+        .string, .symbol => |s| s,
+        else => raiseNamed(env, allocator, "TypeError", std.fmt.allocPrint(allocator, "{s}: must be a String", .{name}) catch return error.OutOfMemory, null),
+    };
+}
+
+/// How numbers are written in `locale`: the built-in style, then the
+/// `number.format` translations, then those under `scope` (such as
+/// `number.currency.format`), then the call's `separator:`/`delimiter:`.
+fn i18nNumberStyle(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, locale: []const u8, scope: ?[]const []const u8, parsed: ObsArgs) EvalError!i18n.NumberStyle {
+    var style = i18n.localeData(locale).number;
+    try i18nApplyNumberScope(module, env, allocator, locale, &.{ "number", "format" }, &style);
+    if (scope) |s| try i18nApplyNumberScope(module, env, allocator, locale, s, &style);
+    if (try i18nStringOption(env, allocator, parsed, "separator")) |s| style.separator = s;
+    if (try i18nStringOption(env, allocator, parsed, "delimiter")) |s| style.delimiter = s;
+    return style;
+}
+
+/// Override `style` with the `separator` and `delimiter` translated under
+/// `scope` (three keys, such as `number.currency.format`).
+fn i18nApplyNumberScope(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, locale: []const u8, scope: []const []const u8, style: *i18n.NumberStyle) EvalError!void {
+    std.debug.assert(scope.len <= 3);
+    var key: [4][]const u8 = undefined;
+    @memcpy(key[0..scope.len], scope);
+    key[scope.len] = "separator";
+    if (try i18nDataString(module, env, allocator, locale, key[0 .. scope.len + 1])) |s| style.separator = s;
+    key[scope.len] = "delimiter";
+    if (try i18nDataString(module, env, allocator, locale, key[0 .. scope.len + 1])) |s| style.delimiter = s;
+}
+
+/// `text` (a plain decimal) rounded to `precision` (when given), without
+/// insignificant zeros (when asked), and written in `style`.
+fn i18nFormatDecimal(allocator: std.mem.Allocator, text: []const u8, precision: ?usize, strip: bool, style: i18n.NumberStyle) EvalError![]const u8 {
+    var t = text;
+    if (precision) |p| t = (i18n.roundDecimal(allocator, t, p) catch return error.OutOfMemory) orelse t;
+    if (strip) t = i18n.stripInsignificantZeros(t);
+    return (i18n.formatDecimal(allocator, t, style) catch return error.OutOfMemory) orelse t;
+}
+
+/// `I18n.format_number(number, locale:, precision:, separator:,
+/// delimiter:, strip_insignificant_zeros:)`, also `I18n.l(number)`.
+fn i18nFormatNumber(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, number: Value, parsed: ObsArgs, locale: []const u8) EvalError!Value {
+    try obsCheckOptions(parsed, &.{ "locale", "precision", "separator", "delimiter", "strip_insignificant_zeros" }, env, allocator);
+    const text = try i18nDecimalText(env, allocator, number) orelse return i18nUnformatted(number);
+    const style = try i18nNumberStyle(module, env, allocator, locale, null, parsed);
+    const strip = if (try parsed.get(allocator, "strip_insignificant_zeros")) |v| v.isTruthy() else false;
+    return .{ .string = try i18nFormatDecimal(allocator, text, try i18nPrecision(env, allocator, parsed), strip, style) };
+}
+
+/// `I18n.format_currency(amount, currency:, unit:, precision:, format:,
+/// negative_format:, separator:, delimiter:, strip_insignificant_zeros:,
+/// locale:)`. Without `currency:` the amount is in the locale's currency,
+/// shown with its local symbol (or `number.currency.format.unit`); with
+/// one, in that currency, with its international symbol unless it's the
+/// locale's own.
+fn i18nFormatCurrency(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, amount: Value, parsed: ObsArgs, locale: []const u8) EvalError!Value {
+    try obsCheckOptions(parsed, &.{ "locale", "currency", "unit", "precision", "format", "negative_format", "separator", "delimiter", "strip_insignificant_zeros" }, env, allocator);
+    const text = try i18nDecimalText(env, allocator, amount) orelse return i18nUnformatted(amount);
+    const data = i18n.localeData(locale);
+    const scope: []const []const u8 = &.{ "number", "currency", "format" };
+    const style = try i18nNumberStyle(module, env, allocator, locale, scope, parsed);
+
+    const requested: ?[]const u8 = if (try i18nStringOption(env, allocator, parsed, "currency")) |code| blk: {
+        const valid = code.len == 3 and for (code) |c| {
+            if (!std.ascii.isAlphabetic(c)) break false;
+        } else true;
+        if (!valid) return raiseNamed(env, allocator, "ArgumentError", try i18nInspect(allocator, .{ .string = code }, "is not an ISO 4217 currency code"), null);
+        break :blk std.ascii.allocUpperString(allocator, code) catch return error.OutOfMemory;
+    } else null;
+    // A foreign currency ignores the locale's translated unit and precision.
+    const foreign = if (requested) |code| !std.mem.eql(u8, code, data.currency) else false;
+    const code = requested orelse data.currency;
+    const info = i18n.currency(code);
+
+    const unit = if (try i18nStringOption(env, allocator, parsed, "unit")) |u|
+        u
+    else if (foreign)
+        if (info) |c| c.symbol else code
+    else if (try i18nDataString(module, env, allocator, locale, &.{ "number", "currency", "format", "unit" })) |u|
+        u
+    else if (info) |c| c.local else code;
+
+    const translated_precision: ?usize = if (foreign) null else if (try i18nData(module, env, allocator, locale, &.{ "number", "currency", "format", "precision" })) |p|
+        (if (p == .integer and p.integer >= 0 and p.integer <= 100) @as(usize, @intCast(p.integer)) else null)
+    else
+        null;
+    const precision = try i18nPrecision(env, allocator, parsed) orelse translated_precision orelse if (info) |c| c.digits else 2;
+    const strip = if (try parsed.get(allocator, "strip_insignificant_zeros")) |v| v.isTruthy() else false;
+
+    var rounded = (i18n.roundDecimal(allocator, text, precision) catch return error.OutOfMemory) orelse text;
+    const negative = rounded.len > 0 and rounded[0] == '-';
+    if (negative) rounded = rounded[1..];
+    const number = try i18nFormatDecimal(allocator, rounded, null, strip, style);
+
+    // Built-in patterns get CLDR's currency spacing; a format the program
+    // or its translations give is used as written.
+    const format = try i18nStringOption(env, allocator, parsed, "format") orelse
+        try i18nDataString(module, env, allocator, locale, &.{ "number", "currency", "format", "format" }) orelse
+        i18n.spaceCurrency(allocator, data.currency_format, unit) catch return error.OutOfMemory;
+    if (!negative) return .{ .string = i18n.applyPattern(allocator, format, number, unit) catch return error.OutOfMemory };
+    const negative_format = try i18nStringOption(env, allocator, parsed, "negative_format") orelse
+        try i18nDataString(module, env, allocator, locale, &.{ "number", "currency", "format", "negative_format" }) orelse
+        (std.mem.concat(allocator, u8, &.{ "-", format }) catch return error.OutOfMemory);
+    return .{ .string = i18n.applyPattern(allocator, negative_format, number, unit) catch return error.OutOfMemory };
+}
+
+/// `I18n.format_percentage(number, precision:, format:, separator:,
+/// delimiter:, strip_insignificant_zeros:, locale:)`: `number` is already a
+/// percentage, as in Rails (`50` is "50%").
+fn i18nFormatPercentage(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, number: Value, parsed: ObsArgs, locale: []const u8) EvalError!Value {
+    try obsCheckOptions(parsed, &.{ "locale", "precision", "format", "separator", "delimiter", "strip_insignificant_zeros" }, env, allocator);
+    const text = try i18nDecimalText(env, allocator, number) orelse return i18nUnformatted(number);
+    const scope: []const []const u8 = &.{ "number", "percentage", "format" };
+    const style = try i18nNumberStyle(module, env, allocator, locale, scope, parsed);
+    const strip = if (try parsed.get(allocator, "strip_insignificant_zeros")) |v| v.isTruthy() else false;
+    const formatted = try i18nFormatDecimal(allocator, text, try i18nPrecision(env, allocator, parsed), strip, style);
+    const format = try i18nStringOption(env, allocator, parsed, "format") orelse
+        try i18nDataString(module, env, allocator, locale, &.{ "number", "percentage", "format", "format" }) orelse
+        i18n.localeData(locale).percent_format;
+    return .{ .string = i18n.applyPattern(allocator, format, formatted, "") catch return error.OutOfMemory };
+}
+
+/// `I18n.l`/`localize(object, format: :default, locale:)`: a Date (with
+/// `date.formats`), a Time or DateTime (with `time.formats`), or a number
+/// (as `format_number`).
+fn i18nLocalize(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, args: []const Value) EvalError!Value {
+    const parsed = obsArgs(args);
+    if (parsed.positional.len != 1) return error.ArgumentError;
+    const locale = if (try parsed.get(allocator, "locale")) |v| try i18nLocaleArg(env, allocator, v) else i18nCurrentLocale(module);
+    const object = parsed.positional[0];
+    switch (object) {
+        .integer, .big_integer, .float => return i18nFormatNumber(module, env, allocator, object, parsed, locale),
+        .object => |o| {
+            if (timeOf(o)) |moment| if (isTimeObject(env, o)) {
+                try obsCheckOptions(parsed, &.{ "locale", "format" }, env, allocator);
+                return i18nLocalizeMoment(module, env, allocator, locale, moment, "time", try parsed.get(allocator, "format"));
+            };
+            if (dateOf(o)) |d| if (isDateObject(env, o)) {
+                try obsCheckOptions(parsed, &.{ "locale", "format" }, env, allocator);
+                const moment: times.Moment = .{ .sec = d.sec, .nsec = d.nsec, .offset = d.offset };
+                return i18nLocalizeMoment(module, env, allocator, locale, moment, if (d.kind == .date) "date" else "time", try parsed.get(allocator, "format"));
+            };
+        },
+        else => {},
+    }
+    const message = std.fmt.allocPrint(allocator, "Object must be a Date, DateTime, Time or number object. {s}", .{try i18nInspect(allocator, object, "given.")}) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "ArgumentError", message, null);
+}
+
+fn i18nIcu(env: *Environment, allocator: std.mem.Allocator) EvalError!*const icu.Api {
+    return icu.api() catch raiseNamed(env, allocator, "I18n::ICUUnavailable", "ICU (libicuuc and libicui18n) could not be loaded", null);
+}
+
+/// A collator for the `locale:` (or current locale) with the `strength:`,
+/// `numeric:`, `case_first:` and `ignore_punctuation:` options.
+fn i18nCollator(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, parsed: ObsArgs) EvalError!icu.Collator {
+    try obsCheckOptions(parsed, &.{ "locale", "strength", "numeric", "case_first", "ignore_punctuation" }, env, allocator);
+    const locale = if (try parsed.get(allocator, "locale")) |v| try i18nLocaleArg(env, allocator, v) else i18nCurrentLocale(module);
+    var options: icu.CollatorOptions = .{};
+    if (try parsed.get(allocator, "strength")) |v| {
+        options.strength = (if (v == .symbol) std.meta.stringToEnum(icu.Strength, v.symbol) else null) orelse
+            return raiseNamed(env, allocator, "ArgumentError", try i18nInspect(allocator, v, "is not a strength; use :primary, :secondary, :tertiary, :quaternary or :identical"), null);
+    }
+    if (try parsed.get(allocator, "numeric")) |v| options.numeric = v.isTruthy();
+    if (try parsed.get(allocator, "ignore_punctuation")) |v| options.ignore_punctuation = v.isTruthy();
+    if (try parsed.get(allocator, "case_first")) |v| if (v.isTruthy()) {
+        options.case_first = (if (v == .symbol) std.meta.stringToEnum(icu.CaseFirst, v.symbol) else null) orelse
+            return raiseNamed(env, allocator, "ArgumentError", try i18nInspect(allocator, v, "is not a case_first; use :upper or :lower"), null);
+    };
+    const a = try i18nIcu(env, allocator);
+    return icu.Collator.open(a, locale, options) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidLocale => raiseNamed(env, allocator, "I18n::InvalidLocale", try i18nInspect(allocator, .{ .symbol = locale }, "is not a valid locale"), null),
+        error.Icu => raiseNamed(env, allocator, "I18n::ArgumentError", try i18nInspect(allocator, .{ .symbol = locale }, "can not be collated"), null),
+    };
+}
+
+/// A String or Symbol to collate, else a `TypeError`.
+fn i18nCollationKey(env: *Environment, allocator: std.mem.Allocator, v: Value) EvalError![]const u8 {
+    return switch (v) {
+        .string, .symbol => |s| s,
+        else => raiseNamed(env, allocator, "TypeError", try i18nInspect(allocator, v, "is not a String"), null),
+    };
+}
+
+/// `I18n.sort(list, **collation) { |item| key }`: a new Array of `list`
+/// in the locale's collation order (stable), by each item or its key.
+fn i18nSort(module: *value.Class, env: *Environment, allocator: std.mem.Allocator, args: []const Value, block: ?*value.Closure, writer: *std.Io.Writer) EvalError!Value {
+    const parsed = obsArgs(args);
+    if (parsed.positional.len != 1) return error.ArgumentError;
+    const list = switch (parsed.positional[0]) {
+        .array => |a| a,
+        else => |other| return raiseNamed(env, allocator, "TypeError", try i18nInspect(allocator, other, "is not an Array"), null),
+    };
+    const Entry = struct { key: []const u8, item: Value };
+    const entries = allocator.alloc(Entry, list.items.len) catch return error.OutOfMemory;
+    defer allocator.free(entries);
+    // Keys first: the block may raise, and no collator is open yet.
+    for (list.items, entries) |item, *entry| {
+        const key = if (block) |b| try invokeClosureValues(b, &.{item}, allocator, writer) else item;
+        entry.* = .{ .key = try i18nCollationKey(env, allocator, key), .item = item };
+    }
+    const collator = try i18nCollator(module, env, allocator, parsed);
+    defer collator.close();
+    std.sort.block(Entry, entries, collator, struct {
+        fn lessThan(c: icu.Collator, x: Entry, y: Entry) bool {
+            return c.compare(x.key, y.key) == .lt;
+        }
+    }.lessThan);
+    const out = array.create(allocator) catch return error.OutOfMemory;
+    for (entries) |entry| out.append(allocator, entry.item) catch return error.OutOfMemory;
+    return .{ .array = out };
+}
+
+/// The normalization form argument (`:nfc` by default).
+fn i18nNormalizationForm(env: *Environment, allocator: std.mem.Allocator, args: []const Value) EvalError!icu.Form {
+    if (args.len < 2) return .nfc;
+    const form: ?icu.Form = switch (args[1]) {
+        .symbol, .string => |name| std.meta.stringToEnum(icu.Form, name),
+        else => null,
+    };
+    return form orelse raiseNamed(env, allocator, "ArgumentError", try i18nInspect(allocator, args[1], "is not a normalization form; use :nfc, :nfd, :nfkc or :nfkd"), null);
+}
+
+fn i18nNormalizeError(env: *Environment, allocator: std.mem.Allocator, err: icu.NormalizeError) EvalError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidUtf8 => raiseNamed(env, allocator, "ArgumentError", "invalid byte sequence in UTF-8", null),
+        error.Icu => raiseNamed(env, allocator, "I18n::ArgumentError", "ICU could not normalize the string", null),
+    };
 }

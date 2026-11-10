@@ -508,6 +508,16 @@ pub fn build(b: *std.Build) void {
     const sqlite_tests = b.addTest(.{ .root_module = sqlite_test_mod });
     const run_sqlite_tests = b.addRunArtifact(sqlite_tests);
 
+    // `icu.zig` loads ICU with `dlopen`, which needs libc; its tests skip
+    // when the libraries aren't installed.
+    const icu_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/icu.zig"),
+        .target = target,
+        .link_libc = true,
+    });
+    const icu_tests = b.addTest(.{ .root_module = icu_test_mod });
+    const run_icu_tests = b.addRunArtifact(icu_tests);
+
     const redis_test_mod = b.createModule(.{
         .root_source_file = b.path("src/vm/redis.zig"),
         .target = target,
@@ -822,6 +832,15 @@ pub fn build(b: *std.Build) void {
     doc_test_step.dependOn(&run_generator_tests.step);
     doc_test_step.dependOn(&run_doc_cli_tests.step);
     doc_test_step.dependOn(&run_doc_tests.step);
+    // Root-module tests whose names mention I18n (the e2e suite, which also
+    // compiles `i18n.zig`'s unit tests in), plus the ICU binding and the
+    // YAML codec translation files go through.
+    const i18n_tests = b.addTest(.{ .root_module = mod, .filters = &.{ "I18n", "plural", "locale", "Accept-Language", "interpolation templates", "decimal", "currency", "localized strftime", "pattern substitution" } });
+    const i18n_step = b.step("test-i18n", "Run internationalization, localization and ICU tests");
+    i18n_step.dependOn(&b.addRunArtifact(i18n_tests).step);
+    i18n_step.dependOn(&run_icu_tests.step);
+    i18n_step.dependOn(&run_formats_tests.step);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&native_cli_tests.step);
     test_step.dependOn(&spec_cli_tests.step);
@@ -849,6 +868,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_dir_tests.step);
     test_step.dependOn(&run_socket_tests.step);
     test_step.dependOn(&run_sqlite_tests.step);
+    test_step.dependOn(&run_icu_tests.step);
     test_step.dependOn(&run_redis_tests.step);
     test_step.dependOn(&run_uri_tests.step);
     test_step.dependOn(&run_http_tests.step);
