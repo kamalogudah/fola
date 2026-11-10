@@ -1598,6 +1598,11 @@ pub fn raiseNamed(env: *Environment, allocator: std.mem.Allocator, class_name: [
     return error.RaisedException;
 }
 
+/// Enforce the root environment's security policy at builtin boundaries.
+fn requireCapability(env: *Environment, allocator: std.mem.Allocator, capability: []const u8) EvalError!void {
+    if (env.root().sandbox) return raiseNamed(env, allocator, "SecurityError", "operation denied by sandbox", capability);
+}
+
 /// Raise the Ruby exception (`Errno::ENOENT`, ...) for an I/O failure on `path`.
 fn fileError(env: *Environment, allocator: std.mem.Allocator, err: anyerror, path: []const u8) EvalError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1818,6 +1823,11 @@ fn evalFileClassCall(n: *ast.CallNode, block: ?*value.Closure, env: *Environment
 /// `FileTest` and `Pathname`, which delegate here).
 fn fileClassCall(method: FileClassMethod, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const io = fileIo(env);
+
+    switch (method) {
+        .write, .binwrite, .rename, .symlink, .link, .delete, .unlink, .truncate, .chmod, .chown => try requireCapability(env, allocator, "filesystem mutation"),
+        else => {},
+    }
 
     switch (method) {
         .SEPARATOR, .Separator, .ALT_SEPARATOR, .PATH_SEPARATOR, .FNM_DOTMATCH => {
@@ -2586,6 +2596,10 @@ fn destinationFor(io: std.Io, allocator: std.mem.Allocator, source: []const u8, 
 /// Dispatch a `FileUtils` module function; `null` for any other name.
 fn evalFileUtilsCall(n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const method = std.meta.stringToEnum(FileUtilsMethod, n.method) orelse return null;
+    switch (method) {
+        .mkdir, .mkdir_p, .makedirs, .mkpath, .rmdir, .rm, .remove, .rm_f, .safe_unlink, .rm_r, .rm_rf, .rmtree, .remove_dir, .remove_entry, .touch, .cp, .copy, .cp_r, .mv, .move, .ln, .link, .ln_s, .symlink, .ln_sf, .copy_file => try requireCapability(env, allocator, "filesystem mutation"),
+        else => {},
+    }
     const all_args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(all_args);
     const args, const options = try fileUtilsOptions(all_args, allocator);
@@ -3289,9 +3303,11 @@ fn evalSocketClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value
         return null;
     if (is_socket) {
         const method = std.meta.stringToEnum(SocketClassMethod, n.method) orelse return null;
+        if (env.root().sandbox) try requireCapability(env, allocator, "network access");
         return try evalSocketModuleCall(method, n, block, env, allocator, writer);
     }
     if (!is_new) return null;
+    try requireCapability(env, allocator, "network access");
     const open_block = if (std.mem.eql(u8, n.method, "open")) block else null;
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
@@ -6252,6 +6268,10 @@ const ProcessClassMethod = enum {
 fn evalProcessClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     if (!isBuiltinClass(env, class_obj, "Process")) return null;
     const method = std.meta.stringToEnum(ProcessClassMethod, n.method) orelse return null;
+    switch (method) {
+        .spawn, .exec, .fork, .kill, .exit, .@"exit!", .abort => try requireCapability(env, allocator, "process control"),
+        else => {},
+    }
     switch (method) {
         .exit => return try evalExitOrAbort(n, env, allocator, writer, false),
         .abort => return try evalExitOrAbort(n, env, allocator, writer, true),

@@ -167,6 +167,13 @@ pub const Environment = struct {
     spec_state: ?*@import("spec.zig").State = null,
     allocator: std.mem.Allocator,
     parent: ?*Environment,
+    /// Security policy inherited by every lexical scope. When enabled,
+    /// evaluator builtins reject filesystem mutation, process execution,
+    /// and network access.
+    sandbox: bool = false,
+    /// Ruby-compatible safe level setting (0..4); higher levels reject
+    /// operations on externally supplied data. Enforced by security gates.
+    safe_level: u8 = 0,
     vars: Locals = .empty,
     functions: std.StringHashMapUnmanaged(*value.UserFunction) = .empty,
     /// Top-level constant bindings (e.g. `Point` → the class object created
