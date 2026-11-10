@@ -65,8 +65,10 @@ var state: ?*State = null;
 /// earlier profile (or before this one started) is ignored.
 var session: u32 = 0;
 
+/// Why a profile couldn't start: out of memory, or one is already running.
 pub const Error = error{ OutOfMemory, AlreadyRunning };
 
+/// Time, calls and allocations attributed to one function.
 pub const FunctionStats = struct {
     label: []const u8,
     calls: u64 = 0,
@@ -94,6 +96,7 @@ pub const TypeStats = struct {
     bytes: u64 = 0,
 };
 
+/// A (type, allocating function) pair, counted for the allocation report.
 pub const TypeSite = struct {
     /// `State.types` index.
     type_index: u32,
@@ -107,6 +110,8 @@ const Frame = struct {
     child_ns: u64 = 0,
 };
 
+/// Everything one profile records: the sampled stacks, per-function and
+/// per-type statistics, and the current call stack.
 pub const State = struct {
     interval_ns: u64,
     start_ns: u64,
@@ -225,6 +230,7 @@ pub fn now() u64 {
     return @intCast(@max(ns, 0));
 }
 
+/// How `start` configures a profile.
 pub const Options = struct {
     interval_ns: u64 = default_interval_ns,
 };
@@ -276,6 +282,7 @@ pub fn reset() void {
     state = null;
 }
 
+/// Whether a profile is in progress.
 pub fn isRunning() bool {
     return if (state) |s| s.running else false;
 }
@@ -396,6 +403,7 @@ fn noteObjectSlow(type_name: []const u8, bytes: usize) void {
 pub const TrackingAllocator = struct {
     child: std.mem.Allocator,
 
+    /// The wrapping allocator; forwards to `child` and records each allocation.
     pub fn allocator(self: *TrackingAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
     }
@@ -450,6 +458,7 @@ pub const Hotspot = struct {
     self_share: f64,
 };
 
+/// Which functions `hotspots` reports.
 pub const HotspotOptions = struct {
     /// At most this many hotspots, hottest first.
     limit: usize = 10,
@@ -567,8 +576,10 @@ pub const FlameGraph = struct {
     /// The deepest node's depth (the root, `<main>`, is depth 0).
     max_depth: u32 = 0,
 
+    /// The null node index.
     pub const none = std.math.maxInt(u32);
 
+    /// One frame of the call tree; children are a linked list in first-seen order.
     pub const Node = struct {
         label: []const u8,
         value: u64 = 0,
@@ -603,6 +614,7 @@ pub const FlameGraph = struct {
         return graph;
     }
 
+    /// Free the nodes.
     pub fn deinit(self: *FlameGraph, allocator: std.mem.Allocator) void {
         self.nodes.deinit(allocator);
     }
@@ -630,6 +642,7 @@ pub const FlameGraph = struct {
 // Report
 //------------------------------------------------------------------------------
 
+/// The report formats `writeReport` can produce.
 pub const Format = enum {
     /// The plain-text report (`writeTextReport`).
     text,
@@ -649,6 +662,7 @@ pub const Format = enum {
     }
 };
 
+/// How `writeReport` renders a profile.
 pub const ReportOptions = struct {
     format: Format = .text,
     /// Rows per table.
@@ -657,6 +671,7 @@ pub const ReportOptions = struct {
     hotspot_threshold: f64 = 0.05,
 };
 
+/// Why a report couldn't be written.
 pub const ReportError = std.Io.Writer.Error || error{OutOfMemory};
 
 /// `functions` copied and sorted by `lessThan`. Freed with `backing`.

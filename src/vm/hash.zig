@@ -23,6 +23,8 @@ const Value = value.Value;
 const Table = value.Hash;
 const List = value.Array;
 
+/// Errors the Hash helpers return; `eval.zig` maps each to the Ruby exception
+/// of the same name (`TypeMismatch` is `TypeError`).
 pub const Error = error{ OutOfMemory, TypeMismatch, ArgumentError, KeyError, IndexError };
 
 /// Type-preserving key encoding tag. The first byte of every stored key is

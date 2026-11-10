@@ -7,6 +7,9 @@ const json = @import("json.zig");
 const Allocator = std.mem.Allocator;
 const Value = value.Value;
 
+/// `InvalidFormat`: the input isn't valid YAML, CSV or INI. `UnsupportedValue`:
+/// a value with no YAML or CSV form. The evaluator raises `ArgumentError` for
+/// both.
 pub const Error = error{ OutOfMemory, InvalidFormat, UnsupportedValue, WriteFailed };
 
 fn put(table: *value.Hash, allocator: Allocator, key: []const u8, item: Value) Error!void {
@@ -77,6 +80,10 @@ pub fn parseCsv(allocator: Allocator, source: []const u8) Error!Value {
     return .{ .array = rows };
 }
 
+/// `CSV.generate(rows)`: one line per row of an Array of row Arrays, fields
+/// joined by `,`. Fields must be Strings, Symbols or nil (written empty); a
+/// field is quoted, with `"` doubled, when it contains a comma, quote or line
+/// break.
 pub fn generateCsv(allocator: Allocator, data: Value) Error![]const u8 {
     const rows = switch (data) {
         .array => |a| a.items,
@@ -144,6 +151,8 @@ pub fn parseIni(allocator: Allocator, source: []const u8) Error!Value {
 
 const Line = struct { indent: usize, text: []const u8 };
 
+/// `YAML.parse(text)`: the block-style subset of YAML (mappings,
+/// sequences and scalars) as Hashes, Arrays and scalars.
 pub fn parseYaml(allocator: Allocator, source: []const u8) Error!Value {
     var lines: std.ArrayList(Line) = .empty;
     defer lines.deinit(allocator);
@@ -392,6 +401,7 @@ fn yamlFlowAtom(allocator: Allocator, text: []const u8, pos: *usize, key: bool) 
     return yamlScalar(allocator, plain);
 }
 
+/// `YAML.generate(data)`: block-style YAML for a Hash, Array or scalar.
 pub fn generateYaml(allocator: Allocator, data: Value) Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();

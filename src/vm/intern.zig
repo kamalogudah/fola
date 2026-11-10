@@ -19,6 +19,7 @@
 
 const std = @import("std");
 
+/// Interning can only fail to allocate.
 pub const Error = error{OutOfMemory};
 
 /// Deduplicates byte strings: `intern`ing an already-seen string returns
@@ -39,6 +40,7 @@ pub const Interner = struct {
     /// this string's bytes were seen).
     misses: usize = 0,
 
+    /// Free every interned string; slices handed out become invalid.
     pub fn deinit(self: *Interner, allocator: std.mem.Allocator) void {
         var it = self.table.keyIterator();
         while (it.next()) |key| allocator.free(key.*);
@@ -81,6 +83,7 @@ pub const SymbolTable = struct {
     /// id → its interned name (index is the id).
     names: std.ArrayListUnmanaged([]const u8) = .empty,
 
+    /// Free the table and its interner.
     pub fn deinit(self: *SymbolTable, allocator: std.mem.Allocator) void {
         // `names`' entries are the same slices owned by `interner` (see
         // `idFor`), so only the list spine is freed here.

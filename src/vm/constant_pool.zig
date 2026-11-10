@@ -16,8 +16,11 @@ const value = @import("value");
 
 const Value = value.Value;
 
+/// `TooManyConstants`: a chunk can index at most 65536 constants.
 pub const Error = error{ OutOfMemory, TooManyConstants };
 
+/// A chunk's literals and functions, addressed by `u16` index from bytecode
+/// operands. Strings and symbols are interned.
 pub const ConstantPool = struct {
     items: std.ArrayListUnmanaged(Value) = .empty,
     strings: std.StringHashMapUnmanaged(u16) = .empty,
@@ -26,6 +29,7 @@ pub const ConstantPool = struct {
     /// they can be freed on `deinit` alongside the constants that reference them.
     functions: std.ArrayListUnmanaged(*value.UserFunction) = .empty,
 
+    /// Free the pool and the functions it owns.
     pub fn deinit(self: *ConstantPool, allocator: std.mem.Allocator) void {
         self.items.deinit(allocator);
         self.strings.deinit(allocator);
@@ -52,10 +56,12 @@ pub const ConstantPool = struct {
         return idx;
     }
 
+    /// Add an Integer constant; returns its index.
     pub fn addInteger(self: *ConstantPool, allocator: std.mem.Allocator, v: i64) Error!u16 {
         return self.appendRaw(allocator, .{ .integer = v });
     }
 
+    /// Add a Float constant; returns its index.
     pub fn addFloat(self: *ConstantPool, allocator: std.mem.Allocator, v: f64) Error!u16 {
         return self.appendRaw(allocator, .{ .float = v });
     }

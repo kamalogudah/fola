@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 
 /// Opaque `UCollator *` and `UNormalizer2 *`.
 pub const RawCollator = opaque {};
+/// Opaque `UNormalizer2 *`.
 pub const RawNormalizer = opaque {};
 
 /// ICU's `UErrorCode`: negative values are warnings, positive ones errors.
@@ -72,6 +73,7 @@ else
 const newest_version = 99;
 const oldest_version = 50;
 
+/// Why ICU couldn't be used: libicu isn't installed, or lacks a function.
 pub const LoadError = error{ LibraryNotFound, MissingSymbol };
 
 var loaded: ?Api = null;
@@ -194,8 +196,10 @@ pub const Strength = enum(c_int) {
     identical = 15,
 };
 
+/// Which case sorts first among strings that differ only by case.
 pub const CaseFirst = enum { upper, lower };
 
+/// Tailoring for `Collator.open`.
 pub const CollatorOptions = struct {
     /// `null` keeps the locale's default (tertiary nearly everywhere).
     strength: ?Strength = null,
@@ -207,6 +211,7 @@ pub const CollatorOptions = struct {
     ignore_punctuation: bool = false,
 };
 
+/// `InvalidLocale` for a malformed locale id; `Icu` for any failure ICU reports.
 pub const Error = error{ InvalidLocale, Icu, OutOfMemory };
 
 /// An open ICU collator for one locale.
@@ -249,6 +254,7 @@ pub const Collator = struct {
         if (failed(status)) return error.Icu;
     }
 
+    /// Close the collator. It must not be used afterwards.
     pub fn close(c: Collator) void {
         c.api.ucol_close(c.handle);
     }
@@ -268,8 +274,10 @@ pub const Collator = struct {
 // Normalization
 //------------------------------------------------------------------------------
 
+/// A Unicode normalization form.
 pub const Form = enum { nfc, nfd, nfkc, nfkd };
 
+/// Why `normalize` failed: the input isn't UTF-8, or ICU reported an error.
 pub const NormalizeError = error{ InvalidUtf8, Icu, OutOfMemory };
 
 fn normalizer(a: *const Api, form: Form) NormalizeError!*const RawNormalizer {

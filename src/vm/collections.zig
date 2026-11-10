@@ -20,16 +20,21 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// An array-backed binary heap of `T`. Ordering comes from the context passed
+/// to `push`/`pop` (`fn before(ctx, a, b) !bool`), which must be the same
+/// for every call on one heap.
 pub fn BinaryHeap(comptime T: type) type {
     return struct {
         const Self = @This();
 
         items: std.ArrayListUnmanaged(T) = .empty,
 
+        /// Free the heap's storage.
         pub fn deinit(self: *Self, gpa: Allocator) void {
             self.items.deinit(gpa);
         }
 
+        /// The number of elements.
         pub fn len(self: *const Self) usize {
             return self.items.items.len;
         }
@@ -39,11 +44,14 @@ pub fn BinaryHeap(comptime T: type) type {
             return if (self.items.items.len == 0) null else self.items.items[0];
         }
 
+        /// Add `item`, O(log n).
         pub fn push(self: *Self, gpa: Allocator, item: T, ctx: anytype) !void {
             try self.items.append(gpa, item);
             try self.siftUp(self.items.items.len - 1, ctx);
         }
 
+        /// Remove and return the first element by the context's order, or null
+        /// when empty. O(log n).
         pub fn pop(self: *Self, ctx: anytype) !?T {
             const items = self.items.items;
             if (items.len == 0) return null;
@@ -54,6 +62,7 @@ pub fn BinaryHeap(comptime T: type) type {
             return top;
         }
 
+        /// Remove every element, keeping the allocated capacity.
         pub fn clear(self: *Self) void {
             self.items.clearRetainingCapacity();
         }
@@ -97,18 +106,25 @@ pub fn BinaryHeap(comptime T: type) type {
     };
 }
 
+/// A sorted array of `T` without duplicates, ordered by the context passed to
+/// each call (`fn order(ctx, a, b) !std.math.Order`), which must be the same
+/// for every call on one list.
 pub fn SortedList(comptime T: type) type {
     return struct {
         const Self = @This();
 
         items: std.ArrayListUnmanaged(T) = .empty,
 
+        /// Where a probe belongs: the insertion index, and whether an equal element
+        /// is already there.
         pub const Position = struct { index: usize, found: bool };
 
+        /// Free the list's storage.
         pub fn deinit(self: *Self, gpa: Allocator) void {
             self.items.deinit(gpa);
         }
 
+        /// The number of elements.
         pub fn len(self: *const Self) usize {
             return self.items.items.len;
         }
@@ -126,6 +142,7 @@ pub fn SortedList(comptime T: type) type {
             return .{ .index = lo, .found = found };
         }
 
+        /// A pointer to the element equal to `probe`, or null. O(log n).
         pub fn get(self: *const Self, probe: T, ctx: anytype) !?*T {
             const pos = try self.find(probe, ctx);
             return if (pos.found) &self.items.items[pos.index] else null;
@@ -153,6 +170,7 @@ pub fn SortedList(comptime T: type) type {
             return true;
         }
 
+        /// Remove and return the element equal to `probe`, or null. O(n).
         pub fn remove(self: *Self, probe: T, ctx: anytype) !?T {
             const pos = try self.find(probe, ctx);
             if (!pos.found) return null;
@@ -180,6 +198,7 @@ pub fn SortedList(comptime T: type) type {
             return self.items.items[start..@max(start, end)];
         }
 
+        /// Remove every element, keeping the allocated capacity.
         pub fn clear(self: *Self) void {
             self.items.clearRetainingCapacity();
         }
@@ -204,10 +223,13 @@ pub fn LruCache(comptime V: type) type {
 
         const Node = struct { key: []const u8, value: V, prev: u32, next: u32 };
 
+        /// An empty cache holding at most `capacity` entries (a capacity of 0
+        /// stores nothing).
         pub fn init(capacity: usize) Self {
             return .{ .capacity = capacity };
         }
 
+        /// Free every key and the cache's storage.
         pub fn deinit(self: *Self, gpa: Allocator) void {
             self.clear(gpa);
             self.map.deinit(gpa);
@@ -215,6 +237,7 @@ pub fn LruCache(comptime V: type) type {
             self.free.deinit(gpa);
         }
 
+        /// The number of entries.
         pub fn len(self: *const Self) usize {
             return self.map.count();
         }
@@ -258,6 +281,7 @@ pub fn LruCache(comptime V: type) type {
             return null;
         }
 
+        /// Remove `key`, returning its value, or null when absent.
         pub fn remove(self: *Self, gpa: Allocator, key: []const u8) ?V {
             const index = self.map.get(key) orelse return null;
             const value = self.nodes.items[index].value;
@@ -272,6 +296,7 @@ pub fn LruCache(comptime V: type) type {
             while (self.map.count() > capacity) _ = self.evict(gpa);
         }
 
+        /// Remove every entry, freeing the keys and keeping the capacity.
         pub fn clear(self: *Self, gpa: Allocator) void {
             var index = self.head;
             while (index != none) {
@@ -291,6 +316,8 @@ pub fn LruCache(comptime V: type) type {
             cache: *const Self,
             index: u32,
 
+            /// The next entry, or null after the least recently used one. The key
+            /// borrows the cache's copy.
             pub fn next(it: *Iterator) ?struct { key: []const u8, value: V } {
                 if (it.index == none) return null;
                 const node = it.cache.nodes.items[it.index];
@@ -299,6 +326,7 @@ pub fn LruCache(comptime V: type) type {
             }
         };
 
+        /// Iterate from most to least recently used, without changing the order.
         pub fn iterator(self: *const Self) Iterator {
             return .{ .cache = self, .index = self.head };
         }
@@ -358,14 +386,17 @@ pub fn Trie(comptime V: type) type {
             count: usize = 0,
         };
 
+        /// A key and its value, as `collect` returns them.
         pub const Entry = struct { key: []u8, value: V };
 
+        /// Free every node.
         pub fn deinit(self: *Self, gpa: Allocator) void {
             for (self.nodes.items) |*node| node.edges.deinit(gpa);
             self.nodes.deinit(gpa);
             self.free.deinit(gpa);
         }
 
+        /// The number of keys.
         pub fn len(self: *const Self) usize {
             return if (self.nodes.items.len == 0) 0 else self.nodes.items[root].count;
         }
@@ -390,6 +421,7 @@ pub fn Trie(comptime V: type) type {
             return old;
         }
 
+        /// The value stored under exactly `key`, or null.
         pub fn get(self: *const Self, key: []const u8) ?V {
             const index = self.walk(key) orelse return null;
             return self.nodes.items[index].value;
@@ -400,6 +432,8 @@ pub fn Trie(comptime V: type) type {
             return self.countPrefix(prefix) > 0;
         }
 
+        /// How many keys start with `prefix` (all keys for an empty prefix).
+        /// O(prefix length).
         pub fn countPrefix(self: *const Self, prefix: []const u8) usize {
             const index = self.walk(prefix) orelse return 0;
             return self.nodes.items[index].count;
@@ -417,6 +451,8 @@ pub fn Trie(comptime V: type) type {
             return best;
         }
 
+        /// Remove `key`, returning its value, or null when absent. Nodes left
+        /// without keys are recycled.
         pub fn remove(self: *Self, gpa: Allocator, key: []const u8) ?V {
             const index = self.walk(key) orelse return null;
             const old = self.nodes.items[index].value orelse return null;
@@ -461,6 +497,7 @@ pub fn Trie(comptime V: type) type {
             return out.toOwnedSlice(gpa);
         }
 
+        /// Remove every key.
         pub fn clear(self: *Self, gpa: Allocator) void {
             for (self.nodes.items) |*node| node.edges.deinit(gpa);
             self.nodes.clearRetainingCapacity();

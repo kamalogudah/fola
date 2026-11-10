@@ -67,6 +67,9 @@ pub const Stats = struct {
     bytes_freed: usize = 0,
 };
 
+/// The tracing collector's bookkeeping for the tree-walking interpreter's
+/// objects: allocation accounting, the next collection threshold, and the
+/// mark phase's gray stack.
 pub const GC = struct {
     /// Bytes currently attributed to live `allocated_objects` entries.
     bytes_allocated: usize = 0,
@@ -87,6 +90,7 @@ pub const GC = struct {
     /// immediately.
     pub const growth_factor: usize = 2;
 
+    /// Free the gray stack.
     pub fn deinit(self: *GC, allocator: std.mem.Allocator) void {
         self.gray_stack.deinit(allocator);
     }

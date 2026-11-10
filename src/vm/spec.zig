@@ -7,6 +7,8 @@ const evaluator = @import("eval.zig");
 const Value = value.Value;
 const Error = evaluator.EvalError;
 
+/// A `describe`/`context` block: its description, the class or value it
+/// describes, its parent group, and its examples, hooks and `let`s.
 pub const Group = struct {
     name: []const u8,
     described: Value,
@@ -17,6 +19,7 @@ pub const Group = struct {
     helpers: std.StringHashMapUnmanaged(value.Closure) = .empty,
     subject_name: ?[]const u8 = null,
 };
+/// A child of a group, in definition order: a nested group or an `it` example.
 pub const Entry = union(enum) { group: *Group, example: struct { name: []const u8, block: value.Closure } };
 const Example = struct {
     group: *Group,
@@ -26,6 +29,8 @@ const Example = struct {
     mocks: std.ArrayList(Mock) = .empty,
 };
 const Mock = struct { target: Value, method: []const u8, result: Value = .nil, required: bool, calls: usize = 0 };
+/// The FolaSpec state of one interpreter: the registered group tree, the
+/// example being run, and coverage counters. Lives on the root environment.
 pub const State = struct {
     arena: std.heap.ArenaAllocator,
     roots: std.ArrayList(*Group) = .empty,
@@ -35,11 +40,13 @@ pub const State = struct {
     coverage: bool = false,
     covered_nodes: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     coverage_lines: std.ArrayList(CoverageLine) = .empty,
+    /// Free the tree and the state itself.
     pub fn deinit(self: *State, a: std.mem.Allocator) void {
         self.arena.deinit();
         a.destroy(self);
     }
 };
+/// The interpreter's spec state, created on first use.
 pub fn state(env: *Environment, a: std.mem.Allocator) Error!*State {
     const root = env.root();
     if (root.spec_state) |s| return s;
@@ -59,6 +66,9 @@ fn capture(n: *ast.CallNode, env: *Environment) Error!value.Closure {
     return .{ .params = b.block.params, .body = b.block.body, .env = env };
 }
 
+/// Handle a receiverless call that belongs to the spec DSL (`describe`, `it`,
+/// `let`, `expect`, matchers, ...). Returns null when `n` isn't a spec call,
+/// so the evaluator dispatches it normally.
 pub fn call(n: *ast.CallNode, env: *Environment, a: std.mem.Allocator, w: *std.Io.Writer) Error!?Value {
     const m = n.method;
     const group_call = std.mem.eql(u8, m, "describe") or std.mem.eql(u8, m, "context");
@@ -294,6 +304,11 @@ fn matches(actual: Value, matcher: *value.Object, env: *Environment, a: std.mem.
     }
     return error.ArgumentError;
 }
+/// Handle a call with a receiver that the spec DSL owns: inside a running
+/// example, a method stubbed on that receiver returns its stubbed result
+/// (counting the call); and the builder methods of matchers and mocks
+/// (`and_return`, `be_within(...).of`). Returns null to let the evaluator
+/// dispatch normally.
 pub fn receiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, a: std.mem.Allocator, w: *std.Io.Writer) Error!?Value {
     // Intercept sends without modifying the target's method table. The list is
     // owned by the example, so even failed hooks cannot leak stubs to siblings.
@@ -388,7 +403,10 @@ fn after(g: *Group, ex: *Example, a: std.mem.Allocator, w: *std.Io.Writer) ?Erro
     }
     return failure;
 }
+/// How many examples ran and how many failed.
 pub const Result = struct { examples: usize = 0, failures: usize = 0 };
+/// `FolaSpec.run`: run every registered example, writing progress and a
+/// failure report to `w` (with ANSI color when `color`).
 pub fn run(env: *Environment, a: std.mem.Allocator, w: *std.Io.Writer, color: bool) Error!Result {
     const s = try state(env, a);
     if (s.running or s.current != null) return invalid(env, a, "FolaSpec.run requires completed group definitions");
@@ -502,6 +520,7 @@ fn recordHitSlow(node: ast.Node, env: *Environment) void {
     };
     if (s.covered_nodes.get(key)) |index| s.coverage_lines.items[index].hits +|= 1;
 }
+/// Write the line coverage report when coverage was requested.
 pub fn reportCoverage(env: *Environment, w: *std.Io.Writer) Error!void {
     const s = env.root().spec_state orelse return;
     if (!s.coverage) return;

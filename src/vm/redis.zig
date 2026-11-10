@@ -8,7 +8,9 @@
 
 const std = @import("std");
 
+/// The host `Redis.new` connects to by default.
 pub const default_host = "127.0.0.1";
+/// The port `Redis.new` connects to by default.
 pub const default_port: u16 = 6379;
 
 /// One RESP2 reply. `bulk` and `array` are `null` for Redis's nil replies
@@ -31,6 +33,7 @@ pub fn encodeCommand(allocator: std.mem.Allocator, args: []const []const u8) err
     return out.toOwnedSlice() catch error.OutOfMemory;
 }
 
+/// Why `parseReply` couldn't produce a reply.
 pub const ParseError = error{
     /// `bytes` holds only part of a reply; read more and try again.
     Incomplete,
@@ -122,6 +125,7 @@ pub const Config = struct {
     password: ?[]const u8 = null,
 };
 
+/// A malformed `redis://` URL.
 pub const UrlError = error{InvalidUrl};
 
 /// Parse `redis://[[username]:password@]host[:port][/db]`. Fields the URL

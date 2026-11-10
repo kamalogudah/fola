@@ -164,12 +164,14 @@ pub fn expandPlaceholders(allocator: Allocator, sql: []const u8, counts: []const
     return out.toOwnedSlice(allocator);
 }
 
+/// SQL with named parameters rewritten to positional ones.
 pub const Named = struct {
     /// `sql` with each `:name` replaced by `?`.
     sql: []u8,
     /// The names in the order their placeholders appear.
     names: [][]const u8,
 
+    /// Free the rewritten SQL and the name list.
     pub fn deinit(self: Named, allocator: Allocator) void {
         allocator.free(self.sql);
         allocator.free(self.names);
@@ -514,6 +516,7 @@ pub fn joinCondition(allocator: Allocator, pk: []const u8, join_table: []const u
 // strings (with `'` doubled), never raw SQL.
 //------------------------------------------------------------------------------
 
+/// A column default that can be written into DDL safely.
 pub const Literal = union(enum) {
     null,
     integer: i64,
@@ -564,6 +567,7 @@ pub fn columnType(allocator: Allocator, name: []const u8, limit: ?i64, precision
     return null;
 }
 
+/// One column of a `create_table` or `add_column` statement.
 pub const ColumnDef = struct {
     name: []const u8,
     /// From `columnType`.

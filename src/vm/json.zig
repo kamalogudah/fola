@@ -27,6 +27,7 @@ pub const default_max_nesting = 100;
 // Lexer
 //------------------------------------------------------------------------------
 
+/// One lexical token of JSON text.
 pub const Token = struct {
     kind: Kind,
     /// The token's bytes in the source (a string token's include its
@@ -34,6 +35,7 @@ pub const Token = struct {
     text: []const u8,
     start: usize,
 
+    /// What a token is.
     pub const Kind = enum {
         begin_object,
         end_object,
@@ -61,10 +63,12 @@ pub const Lexer = struct {
     source: []const u8,
     pos: usize = 0,
 
+    /// A lexer at the start of `source`.
     pub fn init(source: []const u8) Lexer {
         return .{ .source = source };
     }
 
+    /// The next token; `.eof` at the end, repeatedly.
     pub fn next(self: *Lexer) Token {
         self.skipWhitespace();
         const start = self.pos;
@@ -168,6 +172,7 @@ pub const Lexer = struct {
 // Parser
 //------------------------------------------------------------------------------
 
+/// How `parse` (`JSON.parse`) maps JSON onto Fola values.
 pub const ParseOptions = struct {
     /// Key objects by Symbol (`{a: 1}`) rather than String (`{"a" => 1}`).
     symbolize_names: bool = true,
@@ -177,6 +182,8 @@ pub const ParseOptions = struct {
     allow_nan: bool = false,
 };
 
+/// `SyntaxError` is `JSON::ParserError`; `NestingError` is
+/// `JSON::NestingError` (deeper than `max_nesting`).
 pub const ParseError = error{ OutOfMemory, SyntaxError, NestingError };
 
 /// Why a parse failed, for the `JSON::ParserError`/`JSON::NestingError`
@@ -401,6 +408,9 @@ pub fn Generator(comptime Hooks: type) type {
     return struct {
         const Self = @This();
 
+        /// `GeneratorError` is `JSON::GeneratorError`: a NaN or infinite Float
+        /// without `allow_nan`, or a String that isn't valid UTF-8.
+        /// `NestingError` is too deep a structure.
         pub const Error = Hooks.Error || error{ WriteFailed, OutOfMemory, GeneratorError, NestingError };
 
         hooks: Hooks,
@@ -411,6 +421,7 @@ pub fn Generator(comptime Hooks: type) type {
         /// Why generation failed, on `GeneratorError` or `NestingError`.
         failure: []const u8 = "",
 
+        /// Write `val` as JSON in the generator's format.
         pub fn write(self: *Self, val: Value) Error!void {
             switch (val) {
                 .nil => try self.writer.writeAll("null"),

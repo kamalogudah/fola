@@ -3,29 +3,37 @@
 //! (argument handling, Strings, errors) lives in `eval.zig`.
 const std = @import("std");
 
+/// SHA-256 digests (`Fola::Crypto::SHA256`).
 pub const SHA256 = Digest(std.crypto.hash.sha2.Sha256);
+/// SHA-512 digests (`Fola::Crypto::SHA512`).
 pub const SHA512 = Digest(std.crypto.hash.sha2.Sha512);
 
 fn Digest(comptime Hash: type) type {
     return struct {
+        /// The digest size in bytes (32 for SHA-256, 64 for SHA-512).
         pub const digest_length = Hash.digest_length;
+        /// The raw digest of `message` (`.digest`).
         pub fn digest(message: []const u8) [Hash.digest_length]u8 {
             var out: [Hash.digest_length]u8 = undefined;
             Hash.hash(message, &out, .{});
             return out;
         }
+        /// The digest of `message` as lowercase hex (`.hexdigest`).
         pub fn hexdigest(message: []const u8) [Hash.digest_length * 2]u8 {
             return std.fmt.bytesToHex(digest(message), .lower);
         }
     };
 }
 
+/// HMAC message authentication (`Fola::Crypto::HMAC`).
 pub const HMAC = struct {
+    /// HMAC-SHA-256 of `message` under `key`.
     pub fn sha256(key: []const u8, message: []const u8) [32]u8 {
         var out: [32]u8 = undefined;
         std.crypto.auth.hmac.sha2.HmacSha256.create(&out, message, key);
         return out;
     }
+    /// HMAC-SHA-512 of `message` under `key`.
     pub fn sha512(key: []const u8, message: []const u8) [64]u8 {
         var out: [64]u8 = undefined;
         std.crypto.auth.hmac.sha2.HmacSha512.create(&out, message, key);
@@ -55,14 +63,18 @@ pub fn secureCompare(a: []const u8, b: []const u8) bool {
     return same_digest and (a.len == b.len);
 }
 
+/// Namespace mirroring Fola's `Random`.
 pub const Random = struct {
+    /// The operating system's cryptographic RNG (`Random::Secure`).
     pub const Secure = struct {
+        /// The RNG failed (no entropy source available).
         pub const Error = std.Io.RandomSecureError;
 
         /// Fill bytes from the operating system's cryptographic RNG.
         pub fn bytes(io: std.Io, out: []u8) Error!void {
             try io.randomSecure(out);
         }
+        /// A uniform random 64-bit integer.
         pub fn integer(io: std.Io) Error!u64 {
             var bytes_out: [8]u8 = undefined;
             try bytes(io, &bytes_out);
@@ -86,7 +98,10 @@ pub const Random = struct {
     };
 };
 
+/// Argon2id password hashing (`Fola::Crypto::Password`) with PHC-format
+/// encoded hashes.
 pub const Password = struct {
+    /// Argon2 cost parameters (memory, passes, lanes).
     pub const Params = std.crypto.pwhash.argon2.Params;
     const argon2 = std.crypto.pwhash.argon2;
 

@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Standard library reference in `docs/stdlib/`: Kernel and Object, numbers,
+  String, Array, Hash, collections, files, processes, time, data formats,
+  networking and `Fola::Web`, each listing what is implemented and where
+  Fola differs from Ruby, plus Queue, ConditionVariable, Fiber and Ractor
+  in `docs/concurrency.md`. Every public declaration in `src/vm/` now has a
+  doc comment.
+- `zig build check-docs` (part of `zig build test`) fails on an undocumented
+  public declaration or a builtin method missing from its reference page.
+- `zig build coverage` measures line coverage of `src/vm/` with kcov and
+  fails below 90% for the standard library or any module in it
+  (`-Dcoverage-threshold`). See CONTRIBUTING.
 - Localization and ICU integration for `I18n`. `I18n.l`/`localize` formats
   Dates with `date.formats` and Times and DateTimes with `time.formats`.
   `:default`, `:short`, `:long`, or any `strftime` String, with month and
@@ -674,6 +685,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file interleaves correctly with what spawned or forked children write
 
 ### Fixed
+- A Float beyond the 64-bit range no longer crashes `to_i`, `round`,
+  `floor`, `ceil`, `truncate`, or `divmod`; the result is a big Integer
+  (`1e20.to_i # => 100000000000000000000`).
+- `Integer#<<` and `#>>` follow Ruby: a left shift past 64 bits gives a
+  big Integer instead of crashing or wrapping, a right shift rounds toward
+  negative infinity and saturates at 0 or -1, and a negative count shifts
+  the other way.
 - Regexp now supports the `\A`, `\z`, and `\Z` string anchors (`\A` used to
   match a literal `A`), `\b` and `\B` word boundaries, `\h` and `\H` hex
   digits, and `{n}`, `{n,}`, `{,m}`, and `{n,m}` repetition. A `{` that

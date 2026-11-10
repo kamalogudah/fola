@@ -23,7 +23,9 @@ pub const epoch_jd: i64 = 2440588;
 /// Ruby's `Date::ITALY`: the Julian Day the Gregorian calendar started,
 /// shown by `inspect`.
 pub const italy_jd: i64 = 2299161;
+/// Seconds per day.
 pub const secs_per_day: i64 = 86400;
+/// Nanoseconds per day.
 pub const ns_per_day: i128 = secs_per_day * times.ns_per_s;
 
 /// The furthest year from 0 a date may name, keeping every instant well
@@ -70,6 +72,7 @@ pub fn addMonths(date: times.Date, months: i64) times.Date {
 // Parsed fields
 //------------------------------------------------------------------------------
 
+/// An `AM`/`PM` marker from a parsed string.
 pub const Meridian = enum { am, pm };
 
 /// The fields a string names, each `null` when it didn't mention it.
@@ -95,6 +98,7 @@ pub const Resolved = struct {
     local_nanos: i128,
     offset: i32,
 
+    /// The instant as nanoseconds since the Unix epoch in UTC.
     pub fn utcNanos(r: Resolved) i128 {
         return r.local_nanos - @as(i128, r.offset) * times.ns_per_s;
     }
@@ -205,6 +209,7 @@ fn meridianAt(text: []const u8, pos: *usize) ?Meridian {
     return meridian;
 }
 
+/// A parsed UTC offset: seconds east of UTC, and how many bytes it used.
 pub const Offset = struct { seconds: i32, len: usize };
 
 const named_zones = [_]struct { name: []const u8, hours: i32 }{

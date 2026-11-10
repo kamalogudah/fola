@@ -7,10 +7,16 @@ const hash = @import("hash.zig");
 const array = @import("array.zig");
 
 const Value = value.Value;
+/// Errors from `dump` and `load`: `UnsupportedType` for values with no
+/// serialized form (objects, procs, ...) and for an Array or Hash that
+/// contains itself, `TooDeep` past 128 levels of nesting, and `InvalidData`
+/// for input `dump` did not produce.
 pub const Error = error{ OutOfMemory, InvalidData, UnsupportedType, TooDeep };
 const magic = "FOLA\x01";
 const max_depth = 128;
 
+/// Serialize `input` (`Marshal.dump`) into a new caller-owned buffer that
+/// starts with the `FOLA\x01` header.
 pub fn dump(allocator: std.mem.Allocator, input: Value) Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -79,6 +85,8 @@ fn writeValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8), stack: *std
     }
 }
 
+/// Deserialize a buffer produced by `dump` (`Marshal.load`). Fails with
+/// `InvalidData` on a missing header, truncated input or trailing bytes.
 pub fn load(allocator: std.mem.Allocator, bytes: []const u8) Error!Value {
     if (!std.mem.startsWith(u8, bytes, magic)) return error.InvalidData;
     var cursor: usize = magic.len;

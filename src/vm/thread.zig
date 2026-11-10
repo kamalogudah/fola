@@ -93,10 +93,14 @@ const stack_size = 32 * 1024 * 1024;
 /// `checkpoint()` free for single-threaded programs.
 threadlocal var current_thread: ?*Thread = null;
 
+/// The `Thread` running on this OS thread, or null outside the interpreter.
 pub fn current() ?*Thread {
     return current_thread;
 }
 
+/// Runs Fola threads on OS threads under a global interpreter lock (GIL):
+/// one thread evaluates at a time, and the holder hands the lock over every
+/// `quantum` ticks or when it blocks.
 pub const Scheduler = struct {
     allocator: std.mem.Allocator,
     root: *Environment,
@@ -167,11 +171,14 @@ pub const Scheduler = struct {
         self.allocator.destroy(self);
     }
 
+    /// Take the lock guarding the scheduler's shared state; returns `self` for
+    /// chaining. Pair with `unlockState`.
     pub fn lockState(self: *Scheduler) *Scheduler {
         _ = c.pthread_mutex_lock(&self.lock);
         return self;
     }
 
+    /// Release the lock taken by `lockState`.
     pub fn unlockState(self: *Scheduler) void {
         _ = c.pthread_mutex_unlock(&self.lock);
     }
@@ -231,6 +238,7 @@ pub const Scheduler = struct {
         }
     }
 
+    /// Whether a blocking wait can be ended by `Thread#kill`.
     pub const Interrupt = enum {
         /// `Thread#kill` ends the wait (`sleep`, `join`, `Mutex#lock`).
         interruptible,
@@ -397,6 +405,8 @@ pub const Scheduler = struct {
         self.notify();
     }
 
+    /// Block `t` until `fiber` reaches `wanted` (`running`, or, for any other
+    /// state, suspended or dead).
     pub fn fiberWait(self: *Scheduler, t: *Thread, fiber: *Fiber, wanted: Fiber.State) Wake {
         return self.block(t, FiberReady{ .fiber = fiber, .wanted = wanted }, null, .interruptible);
     }
@@ -453,7 +463,10 @@ pub const Scheduler = struct {
     };
 };
 
+/// A `Fiber`: a coroutine run on its own OS thread, handing control back and
+/// forth with its owner through the scheduler.
 pub const Fiber = struct {
+    /// Where a fiber is in its life: not yet resumed, running, yielded, or finished.
     pub const State = enum { created, running, suspended, dead };
     owner: *Thread,
     thread: *Thread,
@@ -548,6 +561,7 @@ pub const Thread = struct {
         if (self != self.scheduler.main) allocator.free(self.args);
     }
 
+    /// `Thread#alive?`: whether the thread hasn't finished.
     pub fn alive(self: *const Thread) bool {
         return !self.finished;
     }

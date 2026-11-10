@@ -10,15 +10,19 @@ const value = @import("value");
 
 const Value = value.Value;
 
+/// `StackUnderflow`: an instruction needed more operands than the stack held.
 pub const Error = error{ OutOfMemory, StackUnderflow };
 
+/// A growable operand stack.
 pub const Stack = struct {
     items: std.ArrayListUnmanaged(Value) = .empty,
 
+    /// Free the stack's storage.
     pub fn deinit(self: *Stack, allocator: std.mem.Allocator) void {
         self.items.deinit(allocator);
     }
 
+    /// The number of values on the stack.
     pub fn len(self: *const Stack) usize {
         return self.items.items.len;
     }

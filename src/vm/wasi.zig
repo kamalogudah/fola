@@ -19,6 +19,7 @@ pub const is_wasi = builtin.os.tag == .wasi;
 
 const wasi = std.os.wasi;
 
+/// A WASI call failed in a way with no more specific error.
 pub const Error = error{ OutOfMemory, Unexpected };
 
 /// A directory the host granted the module (`wasmtime --dir`), as WASI
@@ -51,6 +52,7 @@ pub fn preopens(allocator: std.mem.Allocator) Error![]Preopen {
     return list.toOwnedSlice(allocator);
 }
 
+/// Free a list returned by `preopens`.
 pub fn freePreopens(allocator: std.mem.Allocator, list: []Preopen) void {
     for (list) |p| allocator.free(p.path);
     allocator.free(list);
@@ -171,6 +173,7 @@ fn preopenTable() *const PreopenTable {
     return &preopen_table.?;
 }
 
+/// A clock `clockTime` can read.
 pub const Clock = enum { realtime, monotonic, process_cputime };
 
 /// Nanoseconds on `clock` (`clock_time_get`).

@@ -53,8 +53,8 @@ parent's output and settings, and its fields are merged into every entry.
 
 The levels are `debug`, `info`, `warn`, `error`, and `fatal`. Each has a
 method that returns `true` when the entry is written and `false` when the
-level filters it out. `debug?` through `fatal?` report whether a level is
-enabled. `log(level, message, **fields)`, also named `add`, takes the level
+level filters it out. `debug?`, `info?`, `warn?`, `error?`, and `fatal?`
+report whether a level is enabled. `log(level, message, **fields)`, also named `add`, takes the level
 as a Symbol, a String, or Ruby `Logger`'s 0 to 4.
 
 A block is called only when the entry will be written, so it can build an
@@ -77,7 +77,8 @@ rotates it. `app.log` moves to `app.log.1`, `app.log.1` moves to `app.log.2`,
 and so on. The oldest file past `max_files:` is deleted. An entry larger than
 `max_size` still goes into a fresh file. `logger.rotate` rotates the file
 immediately. The file is opened for each entry, so external tools such as
-logrotate can also move it.
+logrotate can also move it, and `logger.close` (kept for Ruby `Logger`
+compatibility) has nothing to do.
 
 ## Tracing with OpenTelemetry
 
@@ -109,16 +110,19 @@ fields, which connects logs to traces.
   `traceparent` header to continue a remote trace. `parent: nil` starts a
   new trace.
 
-`Fola::Telemetry.traceparent` returns the header for the current span, for
-propagation on outgoing requests.
+`Fola::Telemetry.current_span` is the innermost span in progress on this
+thread, or `nil`. `Fola::Telemetry.traceparent` returns the header for the
+current span, for propagation on outgoing requests.
 
 A span has these methods:
 
 - Identity and timing: `trace_id`, `span_id`, `parent_span_id`, `name`,
-  `kind`, `duration`, and `finished?`.
+  `kind`, `duration`, `start_time_unix_nano`, `end_time_unix_nano` (`nil`
+  until it ends), `finished?`, and `recording?` (not yet ended).
 - Recording: `set_attribute(key, value)` (also `span[key] = value`),
   `add_attributes(hash)`, `add_event(name, attributes: {})`,
-  `record_exception(e)`, and `set_status(:ok | :error | :unset, message)`.
+  `record_exception(e)`, and `set_status(:ok | :error | :unset, message)`
+  (also `span.status = :ok`).
 - Inspection: `attributes`, `events`, `status`, `status_message`, and `to_h`.
 
 Once a span has ended, further changes are ignored.
@@ -166,8 +170,8 @@ puts Fola::Metrics.to_prometheus
 ```
 
 Registering a name a second time returns the existing metric. Registering it
-as a different type raises `ArgumentError`. The metric types have these
-methods:
+as a different type raises `ArgumentError`. Every metric has `name` and
+`help` (its description), and the types add these methods:
 
 - Counters: `increment(by = 1)` (also `inc`) and `value`. A counter raises
   `ArgumentError` if asked to decrease.

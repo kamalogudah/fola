@@ -10,6 +10,7 @@ const file = @import("file.zig");
 // Log levels
 //------------------------------------------------------------------------------
 
+/// A log severity, lowest first (`Fola::Logger` levels).
 pub const Level = enum(u3) {
     debug,
     info,
@@ -159,6 +160,7 @@ pub fn validId(id: []const u8, len: usize) bool {
     return nonzero;
 }
 
+/// The parts of a W3C `traceparent` header.
 pub const TraceParent = struct { trace_id: []const u8, span_id: []const u8, sampled: bool };
 
 /// Parse a W3C `traceparent` header: `00-<trace id>-<span id>-<flags>`.

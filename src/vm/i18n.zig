@@ -28,6 +28,7 @@ pub const Operands = struct {
     f: u64 = 0,
     t: u64 = 0,
 
+    /// The operands of an Integer: `i` is its absolute value, with no fraction.
     pub fn fromInt(n: i64) Operands {
         return .{ .i = @abs(n) };
     }
@@ -468,6 +469,7 @@ pub const Template = struct {
     source: []const u8,
     pos: usize = 0,
 
+    /// The next segment, or null at the end of the template.
     pub fn next(self: *Template) ?Segment {
         const s = self.source;
         if (self.pos >= s.len) return null;
@@ -535,6 +537,7 @@ pub const Formats = struct {
     short: []const u8,
     long: []const u8,
 
+    /// The format named `name` (`"default"`, `"short"` or `"long"`), or null.
     pub fn get(f: Formats, name: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, name, "default")) return f.default;
         if (std.mem.eql(u8, name, "short")) return f.short;

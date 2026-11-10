@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 
 /// Opaque `sqlite3 *` and `sqlite3_stmt *`.
 pub const RawDb = opaque {};
+/// Opaque `sqlite3_stmt *`.
 pub const RawStmt = opaque {};
 
 /// `SQLITE_TRANSIENT`: SQLite copies bound text/blobs before returning. It
@@ -24,8 +25,11 @@ const open_readwrite: c_int = 0x02;
 const open_create: c_int = 0x04;
 const open_uri: c_int = 0x40;
 
+/// `SQLITE_OK`.
 pub const ok: c_int = 0;
+/// `SQLITE_ROW`: `sqlite3_step` produced a row.
 pub const row: c_int = 100;
+/// `SQLITE_DONE`: `sqlite3_step` finished the statement.
 pub const done: c_int = 101;
 
 /// The `sqlite3_*` entry points Fola uses, resolved once from the library.
@@ -67,6 +71,8 @@ const library_names: []const [:0]const u8 = if (builtin.os.tag.isDarwin())
 else
     &.{ "libsqlite3.so.0", "libsqlite3.so" };
 
+/// Why libsqlite3 couldn't be used: it isn't installed, or it lacks an entry
+/// point Fola needs (too old a version).
 pub const LoadError = error{ LibraryNotFound, MissingSymbol };
 
 var loaded: ?Api = null;
@@ -107,8 +113,10 @@ pub const Error = error{ Sqlite, OutOfMemory };
 /// An SQLite result code and its message.
 pub const Failure = struct { code: c_int, message: []const u8 };
 
+/// How `Database.open` opens a file.
 pub const OpenOptions = struct { readonly: bool = false };
 
+/// An open SQLite connection (`SQLite3::Database`).
 pub const Database = struct {
     api: *const Api,
     handle: *RawDb,
@@ -130,6 +138,7 @@ pub const Database = struct {
         return .{ .api = a, .handle = handle.? };
     }
 
+    /// Close the connection. The handle must not be used afterwards.
     pub fn close(db: Database) void {
         _ = db.api.close_v2(db.handle);
     }
@@ -162,10 +171,12 @@ pub const Database = struct {
         }
     }
 
+    /// Rows changed by the most recent INSERT, UPDATE or DELETE.
     pub fn changes(db: Database) i64 {
         return db.api.changes(db.handle);
     }
 
+    /// The rowid of the most recent successful INSERT on this connection.
     pub fn lastInsertRowId(db: Database) i64 {
         return db.api.last_insert_rowid(db.handle);
     }
@@ -195,6 +206,7 @@ pub const Bind = union(enum) {
     null,
 };
 
+/// A compiled SQL statement (`SQLite3::Statement`).
 pub const Statement = struct {
     db: Database,
     handle: *RawStmt,
@@ -214,23 +226,30 @@ pub const Statement = struct {
         _ = stmt.db.api.reset(stmt.handle);
     }
 
+    /// Reset every bound parameter to NULL.
     pub fn clearBindings(stmt: Statement) void {
         _ = stmt.db.api.clear_bindings(stmt.handle);
     }
 
+    /// Destroy the statement. It must not be used afterwards.
     pub fn finalize(stmt: Statement) void {
         _ = stmt.db.api.finalize(stmt.handle);
     }
 
+    /// The number of result columns (0 for statements that return no rows).
     pub fn columnCount(stmt: Statement) usize {
         return @intCast(stmt.db.api.column_count(stmt.handle));
     }
 
+    /// The name of result column `index`, valid until the statement is finalized.
     pub fn columnName(stmt: Statement, index: usize) []const u8 {
         const name = stmt.db.api.column_name(stmt.handle, @intCast(index)) orelse return "";
         return std.mem.span(name);
     }
 
+    /// The value of column `index` in the current row, by its SQLite storage
+    /// class. Text and blob slices are valid until the next `step`, `reset` or
+    /// `finalize`.
     pub fn column(stmt: Statement, index: usize) Column {
         const a = stmt.db.api;
         const i: c_int = @intCast(index);
@@ -250,6 +269,7 @@ pub const Statement = struct {
         };
     }
 
+    /// The number of `?`/named parameters the statement takes.
     pub fn parameterCount(stmt: Statement) usize {
         return @intCast(stmt.db.api.bind_parameter_count(stmt.handle));
     }

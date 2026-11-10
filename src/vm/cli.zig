@@ -34,6 +34,7 @@ pub fn looksNumeric(token: []const u8) bool {
     return parseNumeric(token) != null;
 }
 
+/// A parsed `type: :numeric` option value.
 pub const Numeric = union(enum) { integer: i64, float: f64 };
 
 /// `token` as an Integer, else a Float; `null` when it is neither.
@@ -80,6 +81,7 @@ pub fn defaultBanner(allocator: std.mem.Allocator, kind: OptionType, key: []cons
     };
 }
 
+/// An ASCII-uppercased copy of `text`, caller-owned (option banners).
 pub fn upcase(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
     const out = try allocator.dupe(u8, text);
     for (out) |*c| c.* = std.ascii.toUpper(c.*);
@@ -129,6 +131,7 @@ pub fn matchPrefix(names: []const []const u8, prefix: []const u8) PrefixMatch {
 
 // --- shell completion --------------------------------------------------------
 
+/// A shell `fola completion` can write a completion script for.
 pub const Shell = enum { bash, zsh, fish };
 
 /// An option as completion offers it: every switch that names it

@@ -29,9 +29,9 @@ exception. A `return` in the block ends the thread with that value.
 it's blocked; `Thread.exit` stops the current one. `status` is `"run"`,
 `"sleep"` (blocked), `"aborting"`, `false` (finished or killed), or `nil`
 (ended by an exception). `alive?`, `stop?`, `name`/`name=`, `wakeup` (ends
-a `sleep`), and `run` (`wakeup`, then `Thread.pass`) are available, as are
-`Thread.current`, `Thread.main`, `Thread.list` (live threads), and
-`Thread.pass`.
+a `sleep`), `run` (`wakeup`, then `Thread.pass`), and `to_s`/`inspect`
+(`#<Thread:0x7d7e6b640000 run>`) are available, as are `Thread.current`,
+`Thread.main`, `Thread.list` (live threads), and `Thread.pass`.
 
 `Thread#[]`/`[]=`/`key?`/`keys` hold thread-local values by Symbol or
 String name (assigning `nil` removes one), and so do
@@ -61,6 +61,95 @@ starve the others. Because that can happen between any two nodes,
 
 When the main program ends, threads still running are killed and waited
 for.
+
+## ConditionVariable
+
+`ConditionVariable.new` pairs with a `Mutex`. `cv.wait(mutex)` releases the
+mutex, sleeps until signalled, and takes the mutex again before returning.
+`cv.signal` wakes one waiting thread and `cv.broadcast` wakes all of them.
+
+```ruby
+m = Mutex.new
+cv = ConditionVariable.new
+worker = Thread.new do
+  m.lock
+  cv.wait(m)          # m is held again here
+  m.unlock
+  :woken
+end
+Thread.pass until worker.status == "sleep"
+cv.signal
+worker.value          # => :woken
+```
+
+## Queue and SizedQueue
+
+`Queue.new` is a thread-safe FIFO. `push(item)` (also `enq`) adds to the
+back (the `<<` operator isn't supported on queues yet); `pop` (also `shift` and `deq`) takes from the front, sleeping
+while the queue is empty. `pop(true)` doesn't wait: it raises
+`ThreadError` ("queue empty") instead. `size`/`length` and `empty?` report
+on it.
+
+`SizedQueue.new(max)` holds at most `max` items (a positive Integer, else
+`ArgumentError`): `push` sleeps while it is full, and `push(item, true)`
+raises `ThreadError` ("queue full") instead. `max` reads the limit.
+
+```ruby
+jobs = SizedQueue.new(10)
+workers = 3.times.map { Thread.new { while (job = jobs.pop) != :stop; run(job); end } }
+items.each { |job| jobs.push(job) }
+3.times { jobs.push(:stop) }
+workers.each(&:join)
+```
+
+## Fiber
+
+`Fiber.new { |*args| ... }` is a coroutine. `fiber.resume(*args)` runs it
+until it calls `Fiber.yield(*values)` or finishes; `resume` returns the
+yielded values (one value, or an Array of several) or the block's result,
+and the next `resume`'s arguments become `Fiber.yield`'s return value.
+`alive?` is false once the block has finished.
+
+```ruby
+fiber = Fiber.new do |a, b|
+  x = Fiber.yield(a, b)
+  Fiber.yield(x * 2)
+  42
+end
+fiber.resume(3, 4)   # => [3, 4]
+fiber.resume(9)      # => 18
+fiber.resume         # => 42
+fiber.alive?         # => false
+```
+
+Resuming a finished fiber raises `FiberError` ("dead fiber called"), and
+so does `Fiber.yield` outside a fiber. A fiber runs on its own thread
+under the GIL but reports the thread that resumed it as `Thread.current`.
+
+## Ractor (actors)
+
+`Ractor.new(*args) { |*args| ... }` (also `Actor`) runs a block in an
+isolated actor with its own scope: the block sees only its arguments, not
+the surrounding local variables, so state is shared by passing messages.
+
+| Method | Description |
+|---|---|
+| `ractor.send(message)`, `ractor << message` | Put a message in the actor's mailbox. |
+| `Ractor.receive` | (Inside an actor) Wait for the next message. |
+| `Ractor.yield(value)` | (Inside an actor) Hand `value` to the next `take`, waiting for it. |
+| `ractor.take` | Wait for the next yielded value, or the block's result once it ends. |
+| `ractor.alive?` | Whether the actor is still running. |
+| `Ractor.current` | (Inside an actor) The current actor; outside one it raises. |
+
+```ruby
+r = Ractor.new(10) { |base| base + Ractor.receive }
+r.send(5)
+r.take               # => 15
+```
+
+Values cross between actors by copy. Referring to an outer local variable
+inside an actor's block currently aborts the program instead of raising
+`Ractor::IsolationError`.
 
 ## Limitations
 

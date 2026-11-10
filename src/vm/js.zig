@@ -23,12 +23,18 @@ const root = @import("root");
 /// Whether this build talks to a JavaScript host.
 pub const enabled = builtin.cpu.arch.isWasm() and @hasDecl(root, "fola_js_bridge") and root.fola_js_bridge;
 
+/// An index into the host's table of JavaScript values.
 pub const Handle = i32;
 
+/// JavaScript `undefined`.
 pub const undefined_handle: Handle = 0;
+/// JavaScript `null`.
 pub const null_handle: Handle = 1;
+/// JavaScript `true`.
 pub const true_handle: Handle = 2;
+/// JavaScript `false`.
 pub const false_handle: Handle = 3;
+/// `globalThis` (`JS.global`).
 pub const global_handle: Handle = 4;
 /// Handles below this are fixed; `release` ignores them.
 pub const first_dynamic: Handle = 5;
@@ -37,6 +43,7 @@ pub const first_dynamic: Handle = 5;
 const thrown: i32 = -1;
 const unwind: i32 = -2;
 
+/// Why a bridge call failed.
 pub const Error = error{
     /// No JavaScript host (not the browser runtime).
     Unavailable,
@@ -87,6 +94,8 @@ fn check(status: i32) Error!Handle {
     };
 }
 
+/// Drop the host's reference to `h`, letting JavaScript collect the value.
+/// Fixed handles and calls without a host are ignored.
 pub fn release(h: Handle) void {
     if (enabled and h >= first_dynamic) host.release(h);
 }
@@ -98,20 +107,24 @@ pub fn eval(source: []const u8) Error!Handle {
     return check(host.eval(source.ptr, source.len));
 }
 
+/// A JavaScript string holding `text` (decoded as UTF-8).
 pub fn string(text: []const u8) Error!Handle {
     if (!enabled) return error.Unavailable;
     return host.string(text.ptr, text.len);
 }
 
+/// A JavaScript number.
 pub fn number(v: f64) Error!Handle {
     if (!enabled) return error.Unavailable;
     return host.number(v);
 }
 
+/// The fixed handle for `b`; needs no host.
 pub fn boolean(b: bool) Handle {
     return if (b) true_handle else false_handle;
 }
 
+/// A new empty JavaScript array.
 pub fn arrayNew() Error!Handle {
     if (!enabled) return error.Unavailable;
     return host.array_new();
@@ -122,16 +135,19 @@ pub fn arrayPush(array: Handle, item: Handle) void {
     if (enabled) host.array_push(array, item);
 }
 
+/// `array.length`.
 pub fn arrayLength(array: Handle) Error!usize {
     if (!enabled) return error.Unavailable;
     return @intCast(@max(0, host.array_length(array)));
 }
 
+/// `array[index]`.
 pub fn arrayGet(array: Handle, index: usize) Error!Handle {
     if (!enabled) return error.Unavailable;
     return check(host.array_get(array, @intCast(index)));
 }
 
+/// A new empty JavaScript object (`{}`).
 pub fn objectNew() Error!Handle {
     if (!enabled) return error.Unavailable;
     return host.object_new();
@@ -174,6 +190,8 @@ pub fn function(id: u32) Error!Handle {
     return host.function(@intCast(id));
 }
 
+/// How the bridge classifies `h`, to decide its Fola representation
+/// (`.undefined` without a host).
 pub fn kind(h: Handle) Kind {
     if (!enabled) return .undefined;
     return @enumFromInt(host.kind(h));
@@ -185,6 +203,7 @@ pub fn typeOf(h: Handle) Error!Handle {
     return host.type_of(h);
 }
 
+/// `Number(h)` (NaN without a host).
 pub fn toNumber(h: Handle) f64 {
     if (!enabled) return std.math.nan(f64);
     return host.to_number(h);
@@ -208,10 +227,12 @@ pub fn toArray(h: Handle) Error!Handle {
     return check(host.to_array(h));
 }
 
+/// `a === b` (false without a host).
 pub fn strictEqual(a: Handle, b: Handle) bool {
     return enabled and host.strict_equal(a, b) != 0;
 }
 
+/// `h instanceof constructor`; `Thrown` if `constructor` isn't callable.
 pub fn instanceOf(h: Handle, constructor: Handle) Error!bool {
     if (!enabled) return error.Unavailable;
     return (try check(host.instance_of(h, constructor))) != 0;
@@ -256,6 +277,7 @@ pub const Session = struct {
     report: *const fn (err: anyerror) void,
 };
 
+/// The current session; null until the runtime starts a program.
 pub var session: ?Session = null;
 
 /// Whether Fola code is running further up the stack. A callback that

@@ -18,6 +18,7 @@ const wasi = @import("wasi.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// Nanoseconds per second.
 pub const ns_per_s: i64 = std.time.ns_per_s;
 const secs_per_day: i64 = 86400;
 
@@ -25,6 +26,7 @@ const secs_per_day: i64 = 86400;
 // Calendar math
 //------------------------------------------------------------------------------
 
+/// A proleptic Gregorian calendar date; `month` and `day` are 1-based.
 pub const Date = struct { year: i64, month: u8, day: u8 };
 
 /// Days from 1970-01-01 to `year`-`month`-`day` (Howard Hinnant's
@@ -53,10 +55,12 @@ pub fn civilFromDays(days: i64) Date {
     return .{ .year = yoe + era * 400 + @intFromBool(month <= 2), .month = @intCast(month), .day = @intCast(day) };
 }
 
+/// Whether `year` is a Gregorian leap year.
 pub fn isLeapYear(year: i64) bool {
     return @mod(year, 4) == 0 and (@mod(year, 100) != 0 or @mod(year, 400) == 0);
 }
 
+/// The number of days in `month` (1-12) of `year`.
 pub fn daysInMonth(year: i64, month: u8) u8 {
     return switch (month) {
         2 => if (isLeapYear(year)) 29 else 28,
@@ -126,7 +130,10 @@ fn isoWeeksIn(year: i64) u8 {
     return if (p(year) == 4 or p(year - 1) == 3) 53 else 52;
 }
 
+/// English month names, January first (`Date::MONTHNAMES` without the
+/// leading nil).
 pub const month_names = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+/// English day names, Sunday first (`Date::DAYNAMES`).
 pub const day_names = [_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
 
 /// The month (1-12) a name or three-letter abbreviation (`"jan"`, `"Sep"`)
@@ -265,6 +272,8 @@ pub const Rule = struct {
     std_offset: i32,
     dst: ?Dst = null,
 
+    /// The summer-time half of a rule: its abbreviation, offset, and the local
+    /// times it starts and ends each year.
     pub const Dst = struct {
         abbr: []const u8,
         offset: i32,
@@ -276,6 +285,7 @@ pub const Rule = struct {
         end_time: i32 = 7200,
     };
 
+    /// A day of the year in one of POSIX TZ's three notations.
     pub const Day = union(enum) {
         /// `Jn`: 1-365, never counting February 29th.
         julian: u16,
@@ -301,6 +311,7 @@ pub const Rule = struct {
         }
     };
 
+    /// The offset, abbreviation and DST flag in effect at Unix time `t`.
     pub fn lookup(r: Rule, t: i64) Local {
         const standard: Local = .{ .offset = r.std_offset, .abbr = r.std_abbr, .isdst = false };
         const dst = r.dst orelse return standard;
@@ -408,17 +419,20 @@ const RuleParser = struct {
     }
 };
 
+/// A time zone: UTC, a POSIX TZ rule, or a compiled zoneinfo (TZif) file.
 pub const Zone = union(enum) {
     utc,
     rule: Rule,
     tzif: Tzif,
 
+    /// A parsed zoneinfo file and the rule its footer gives for later times.
     pub const Tzif = struct {
         tz: std.tz.Tz,
         /// The footer rule, for instants after the last transition.
         rule: ?Rule,
     };
 
+    /// The offset, abbreviation and DST flag in effect at Unix time `t`.
     pub fn lookup(z: Zone, t: i64) Local {
         switch (z) {
             .utc => return .{ .offset = 0, .abbr = "UTC", .isdst = false },
@@ -482,6 +496,8 @@ fn loadTzif(allocator: Allocator, io: std.Io, path: []const u8) ?Zone {
     return parseTzif(allocator, bytes);
 }
 
+/// A zone from the contents of a zoneinfo (TZif) file, or null when they
+/// don't parse or define no time types.
 pub fn parseTzif(allocator: Allocator, bytes: []const u8) ?Zone {
     var reader: std.Io.Reader = .fixed(bytes);
     const tz = std.tz.Tz.parse(allocator, &reader) catch return null;
@@ -503,6 +519,7 @@ pub const Moment = struct {
     zone: ?[]const u8 = null,
     utc: bool = false,
 
+    /// The calendar fields of the moment in its own offset.
     pub fn fields(m: Moment) Fields {
         return fieldsOf(m.sec + m.offset);
     }

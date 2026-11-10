@@ -891,6 +891,92 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_disassembler_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
 
+    // `zig build check-docs`: every public declaration in `src/vm/` has a
+    // doc comment and every builtin method is on its reference page in
+    // docs/ (see scripts/check_docs.py and docs/stdlib/README.md).
+    const check_docs = b.addSystemCommand(&.{"python3"});
+    check_docs.addFileArg(b.path("scripts/check_docs.py"));
+    check_docs.addArg(b.pathFromRoot("."));
+    check_docs.has_side_effects = true;
+    const check_docs_step = b.step("check-docs", "Check that the runtime and standard library are fully documented");
+    check_docs_step.dependOn(&check_docs.step);
+    test_step.dependOn(&check_docs.step);
+
+    // `zig build coverage`: line coverage of the runtime and standard
+    // library (`src/vm/`) with kcov (https://github.com/SimonKagstrom/kcov).
+    // Each test module below is rebuilt with the LLVM backend (kcov reads
+    // DWARF line tables, which the self-hosted backend doesn't emit in a
+    // form it understands), run under kcov into its own directory in
+    // zig-out/coverage/, and the runs are merged into
+    // zig-out/coverage/merged. `scripts/coverage_report.py` then prints a
+    // per-file table and fails if the standard library is below
+    // -Dcoverage-threshold percent (default 90). Open
+    // zig-out/coverage/merged/index.html for the annotated sources.
+    //
+    // Zig compiles only the functions a test binary references, so code no
+    // test reaches at all is absent from the denominator; the report counts
+    // the lines of every function that is compiled into some test binary.
+    const coverage_threshold = b.option([]const u8, "coverage-threshold", "Minimum standard library line coverage `zig build coverage` accepts, in percent (default: 90)") orelse "90";
+    const coverage_step = b.step("coverage", "Measure runtime and standard library line coverage with kcov (writes zig-out/coverage/)");
+    const coverage_root = b.getInstallPath(.prefix, "coverage");
+    const coverage_modules = [_]struct { []const u8, *std.Build.Module }{
+        .{ "root", mod },
+        .{ "eval", eval_test_mod },
+        .{ "vm", vm_test_mod },
+        .{ "value", value_test_mod },
+        .{ "env", env_test_mod },
+        .{ "intern", intern_test_mod },
+        .{ "inline_cache", inline_cache_test_mod },
+        .{ "array", array_test_mod },
+        .{ "hash", hash_test_mod },
+        .{ "string", string_test_mod },
+        .{ "regexp", regexp_test_mod },
+        .{ "file", file_test_mod },
+        .{ "dir", dir_test_mod },
+        .{ "socket", socket_test_mod },
+        .{ "sqlite", sqlite_test_mod },
+        .{ "icu", icu_test_mod },
+        .{ "redis", redis_test_mod },
+        .{ "uri", uri_test_mod },
+        .{ "time", time_test_mod },
+        .{ "date", date_test_mod },
+        .{ "process", process_test_mod },
+        .{ "json", json_test_mod },
+        .{ "formats", formats_test_mod },
+        .{ "collections", collections_test_mod },
+        .{ "http", http_test_mod },
+        .{ "web", web_server_test_mod },
+        .{ "db", db_test_mod },
+        .{ "cli", cli_test_mod },
+        .{ "terminal", terminal_test_mod },
+        .{ "instructions", instructions_test_mod },
+        .{ "constant_pool", constant_pool_test_mod },
+        .{ "stack", stack_test_mod },
+        .{ "frame", frame_test_mod },
+    };
+    const coverage_merge = b.addSystemCommand(&.{ "kcov", "--merge", b.pathJoin(&.{ coverage_root, "merged" }) });
+    coverage_merge.has_side_effects = true;
+    // kcov creates its output directory but not that directory's parent.
+    const coverage_mkdir = b.addSystemCommand(&.{ "mkdir", "-p", coverage_root });
+    coverage_mkdir.has_side_effects = true;
+    for (coverage_modules) |entry| {
+        const name, const module = entry;
+        const out_dir = b.pathJoin(&.{ coverage_root, name });
+        const cov_test = b.addTest(.{ .name = b.fmt("coverage-{s}", .{name}), .root_module = module, .use_llvm = true });
+        const run = b.addSystemCommand(&.{ "kcov", b.fmt("--include-path={s}", .{b.pathFromRoot("src/vm")}), out_dir });
+        run.addArtifactArg(cov_test);
+        run.has_side_effects = true;
+        run.step.dependOn(&coverage_mkdir.step);
+        coverage_merge.addArg(out_dir);
+        coverage_merge.step.dependOn(&run.step);
+    }
+    const coverage_report = b.addSystemCommand(&.{"python3"});
+    coverage_report.addFileArg(b.path("scripts/coverage_report.py"));
+    coverage_report.addArgs(&.{ b.pathJoin(&.{ coverage_root, "merged" }), coverage_threshold });
+    coverage_report.has_side_effects = true;
+    coverage_report.step.dependOn(&coverage_merge.step);
+    coverage_step.dependOn(&coverage_report.step);
+
     // The WebAssembly runtime `fola build --target wasm32-wasi` bundles
     // scripts into, installed next to `fola` (where it looks for it).
     const wasm_runtime = addWasmRuntime(b, optimize, false);

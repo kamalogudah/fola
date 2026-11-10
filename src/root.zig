@@ -2430,7 +2430,7 @@ test "e2e: raise with a custom exception class carries the given message" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);
     defer runtime_arena.deinit();
-    const source = "class MyError\nend\nraise MyError, \"custom\"\n";
+    const source = "class MyError < StandardError\nend\nraise MyError, \"custom\"\n";
 
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
@@ -2456,7 +2456,7 @@ test "e2e: raise with just a class defaults the message to the class name" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);
     defer runtime_arena.deinit();
-    const source = "class MyError\nend\nraise MyError\n";
+    const source = "class MyError < StandardError\nend\nraise MyError\n";
 
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
@@ -2680,7 +2680,7 @@ test "e2e: raise with an already-built instance propagates it as-is" {
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);
     defer runtime_arena.deinit();
     const source =
-        \\class MyError
+        \\class MyError < StandardError
         \\end
         \\e = MyError.new
         \\raise e
@@ -2690,7 +2690,8 @@ test "e2e: raise with an already-built instance propagates it as-is" {
     var environment = try evalExpectError(gpa, runtime_arena.allocator(), source, &buf, error.RaisedException);
     defer environment.deinit();
     try std.testing.expectEqualStrings("MyError", environment.pending_exception.object.class.name);
-    try std.testing.expect(environment.pending_exception.object.ivars.get("@message") == null);
+    // `Exception.new` without a message defaults it to the class name.
+    try std.testing.expectEqualStrings("MyError", environment.pending_exception.object.ivars.get("@message").?.string);
 }
 
 test "e2e: rand with a Float argument stays within [0, n)" {
@@ -12668,4 +12669,62 @@ test "e2e: I18n collation and normalization through ICU" {
         \\true
         \\
     , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Float to Integer conversions past 64 bits give big Integers" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts 1e20.to_i
+        \\puts -1e20.round
+        \\puts 1e20.floor + 1
+        \\puts 1.5e300.ceil.to_s.length
+        \\puts 1e20.divmod(4)[0]
+        \\puts 9.2e18.to_i
+        \\puts -9223372036854775808.0.to_i
+        \\puts 3.7.truncate
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\100000000000000000000
+        \\-100000000000000000000
+        \\100000000000000000001
+        \\301
+        \\25000000000000000000
+        \\9200000000000000000
+        \\-9223372036854775808
+        \\3
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Integer shifts promote, saturate and accept negative counts" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts 1 << 70
+        \\puts (1 << 70) >> 69
+        \\puts 1 << 63
+        \\puts -7 >> 1
+        \\puts 5 >> 64
+        \\puts -5 >> 100
+        \\puts 8 << -2
+        \\puts 8 >> -2
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\1180591620717411303424
+        \\2
+        \\9223372036854775808
+        \\-4
+        \\0
+        \\-1
+        \\2
+        \\32
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }

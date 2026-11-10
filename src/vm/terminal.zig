@@ -130,6 +130,7 @@ pub fn displayWidth(text: []const u8) usize {
 
 // --- tables ------------------------------------------------------------------
 
+/// How a table column's cells are aligned.
 pub const Align = enum { left, right, center };
 
 /// `plain` is space-separated columns (Thor's `print_table`); the others
@@ -147,6 +148,8 @@ const Border = struct {
 const ascii_border: Border = .{ .h = "-", .v = "|", .top = .{ "+", "+", "+" }, .mid = .{ "+", "+", "+" }, .bottom = .{ "+", "+", "+" } };
 const unicode_border: Border = .{ .h = "─", .v = "│", .top = .{ "┌", "┬", "┐" }, .mid = .{ "├", "┼", "┤" }, .bottom = .{ "└", "┴", "┘" } };
 
+/// A table for `print_table`/`Fola::CLI::Table`: optional headers, rows of
+/// cells, and per-column alignment.
 pub const Table = struct {
     headers: ?[]const []const u8 = null,
     rows: []const []const []const u8,
@@ -265,9 +268,12 @@ pub fn writeTable(writer: *std.Io.Writer, allocator: std.mem.Allocator, table: T
 
 // --- progress bars -----------------------------------------------------------
 
+/// The progress bar format when the bar has a title.
 pub const default_bar_format = ":title [:bar] :percent (:current/:total)";
+/// The progress bar format when it has none.
 pub const untitled_bar_format = "[:bar] :percent (:current/:total)";
 
+/// The state of a progress bar (`Fola::CLI::ProgressBar`).
 pub const Bar = struct {
     current: u64 = 0,
     total: u64,
@@ -331,8 +337,10 @@ pub fn writeRedraw(writer: *std.Io.Writer, line: []const u8, previous: usize) st
 
 // --- spinners ----------------------------------------------------------------
 
+/// The built-in spinner animations.
 pub const SpinnerStyle = enum { line, dots, arrow, bounce, circle };
 
+/// The frames `style` cycles through.
 pub fn spinnerFrames(style: SpinnerStyle) []const []const u8 {
     return switch (style) {
         .line => &.{ "|", "/", "-", "\\" },
@@ -343,7 +351,9 @@ pub fn spinnerFrames(style: SpinnerStyle) []const []const u8 {
     };
 }
 
+/// What a spinner shows when it finishes successfully.
 pub const success_mark = "✔";
+/// What a spinner shows when it fails.
 pub const failure_mark = "✖";
 
 // --- tests -------------------------------------------------------------------

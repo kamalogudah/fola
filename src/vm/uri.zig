@@ -13,6 +13,8 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
+/// A parsed URI reference (RFC 3986). Components are null when absent, and
+/// are kept percent-encoded as written.
 pub const Uri = struct {
     scheme: ?[]const u8 = null,
     userinfo: ?[]const u8 = null,
@@ -32,6 +34,7 @@ pub const Uri = struct {
         return h;
     }
 
+    /// `URI#absolute?`: whether the URI has a scheme.
     pub fn isAbsolute(u: Uri) bool {
         return u.scheme != null;
     }
@@ -43,6 +46,7 @@ pub const Kind = enum {
     http,
     https,
 
+    /// The Fola class name for this kind (`URI::HTTP`, ...).
     pub fn className(k: Kind) []const u8 {
         return switch (k) {
             .generic => "URI::Generic",
@@ -60,6 +64,7 @@ pub const Kind = enum {
         };
     }
 
+    /// The kind whose class is named `name`, or null.
     pub fn fromClassName(name: []const u8) ?Kind {
         inline for (@typeInfo(Kind).@"enum".fields) |field| {
             const k: Kind = @enumFromInt(field.value);
@@ -69,6 +74,8 @@ pub const Kind = enum {
     }
 };
 
+/// The class for a URI with `scheme` (case-insensitive); unknown schemes
+/// are `URI::Generic`.
 pub fn kindOf(scheme: ?[]const u8) Kind {
     const s = scheme orelse return .generic;
     if (std.ascii.eqlIgnoreCase(s, "http")) return .http;
@@ -91,6 +98,7 @@ pub fn defaultPort(scheme: ?[]const u8) ?u16 {
 // Parsing
 //------------------------------------------------------------------------------
 
+/// `InvalidUri` is `URI::InvalidURIError`.
 pub const ParseError = error{ InvalidUri, OutOfMemory };
 
 /// Parse `text` as an absolute URI or a relative reference. The result's
@@ -215,6 +223,7 @@ pub fn format(u: Uri, default_port: ?u16, writer: *std.Io.Writer) std.Io.Writer.
     if (u.fragment) |f| try writer.print("#{s}", .{f});
 }
 
+/// `URI#to_s`: `format` into a new caller-owned string.
 pub fn toString(allocator: Allocator, u: Uri, default_port: ?u16) error{OutOfMemory}![]const u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     format(u, default_port, &out.writer) catch return error.OutOfMemory;
@@ -317,6 +326,7 @@ pub fn removeDotSegments(allocator: Allocator, path: []const u8) error{OutOfMemo
 // Percent-encoding
 //------------------------------------------------------------------------------
 
+/// Which characters `encode` leaves unescaped.
 pub const Encoding = enum {
     /// `URI.encode_www_form_component`: `*-._` and alphanumerics are kept,
     /// a space becomes `+`.
@@ -335,6 +345,8 @@ fn keeps(encoding: Encoding, c: u8) bool {
     };
 }
 
+/// Percent-encode `text` under `encoding` (uppercase hex), into a new
+/// caller-owned string.
 pub fn encode(allocator: Allocator, text: []const u8, encoding: Encoding) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -350,8 +362,10 @@ pub fn encode(allocator: Allocator, text: []const u8, encoding: Encoding) error{
     return out.toOwnedSlice(allocator);
 }
 
+/// `InvalidEncoding` is a malformed `%` escape where `decoding` rejects one.
 pub const DecodeError = error{ InvalidEncoding, OutOfMemory };
 
+/// How `decode` treats `+` and malformed escapes.
 pub const Decoding = enum {
     /// `URI.decode_www_form_component`: `+` is a space, and a malformed `%`
     /// escape is an error.
@@ -362,6 +376,8 @@ pub const Decoding = enum {
     uri,
 };
 
+/// Decode `%XX` escapes in `text` under `decoding`, into a new caller-owned
+/// string.
 pub fn decode(allocator: Allocator, text: []const u8, decoding: Decoding) DecodeError![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -385,6 +401,7 @@ pub fn decode(allocator: Allocator, text: []const u8, decoding: Decoding) Decode
     return out.toOwnedSlice(allocator);
 }
 
+/// One form pair; a null value has no `=`.
 pub const Pair = struct { key: []const u8, value: ?[]const u8 };
 
 /// `URI.encode_www_form`: `k=v` pairs joined by `&`; a `null` value is just

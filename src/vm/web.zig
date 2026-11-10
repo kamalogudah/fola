@@ -26,12 +26,16 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
+/// One header field, name as received (case preserved) and value with
+/// surrounding whitespace trimmed.
 pub const Header = struct { name: []const u8, value: []const u8 };
 
+/// The HTTP versions the parser accepts.
 pub const Version = enum {
     @"HTTP/1.0",
     @"HTTP/1.1",
 
+    /// The version as it appears on the request and status lines.
     pub fn text(version: Version) []const u8 {
         return @tagName(version);
     }
@@ -75,6 +79,8 @@ pub const Request = struct {
     }
 };
 
+/// Size limits a request must fit; exceeding one is a parse error rather
+/// than unbounded buffering.
 pub const Limits = struct {
     /// The request line and headers together.
     max_head_bytes: usize = 64 * 1024,
@@ -82,6 +88,8 @@ pub const Limits = struct {
     max_body_bytes: usize = 16 * 1024 * 1024,
 };
 
+/// Why a request failed to parse; `errorStatus` maps each to the HTTP status
+/// to answer with.
 pub const ParseError = error{
     OutOfMemory,
     InvalidRequestLine,
@@ -101,6 +109,7 @@ pub const ParseError = error{
     BodyTooLarge,
 };
 
+/// The outcome of `parse` on a buffer that held no malformed request.
 pub const Parsed = union(enum) {
     complete: struct { request: Request, consumed: usize },
     /// The buffer ends before the request does.
@@ -147,6 +156,7 @@ fn isTokenChar(c: u8) bool {
     };
 }
 
+/// Whether `s` is a non-empty RFC 9110 token (a valid method or header name).
 pub fn isToken(s: []const u8) bool {
     if (s.len == 0) return false;
     for (s) |c| if (!isTokenChar(c)) return false;
@@ -458,6 +468,7 @@ pub fn headerJoiner(name: []const u8) []const u8 {
     return if (std.ascii.eqlIgnoreCase(name, "cookie")) "; " else ", ";
 }
 
+/// A `Host` value split into host name and optional port.
 pub const HostPort = struct { name: []const u8, port: ?u16 };
 
 /// Split a `Host` value (`example.com:8080`, `[::1]:3000`) into name and
@@ -518,12 +529,15 @@ pub fn escape(allocator: Allocator, s: []const u8) Allocator.Error![]u8 {
 pub const QueryIterator = struct {
     rest: []const u8,
 
+    /// One raw query pair.
     pub const Pair = struct { key: []const u8, value: ?[]const u8 };
 
+    /// Iterate the pairs of `query` (without the leading `?`).
     pub fn init(query: []const u8) QueryIterator {
         return .{ .rest = query };
     }
 
+    /// The next non-empty pair, or null at the end.
     pub fn next(it: *QueryIterator) ?Pair {
         while (it.rest.len > 0) {
             const end = std.mem.indexOfAny(u8, it.rest, "&;") orelse it.rest.len;
@@ -545,6 +559,7 @@ pub const ParamKeyIterator = struct {
     pos: usize = 0,
     plain: bool,
 
+    /// Iterate the parts of the parameter name `key`.
     pub fn init(key: []const u8) ParamKeyIterator {
         return .{ .key = key, .plain = !balanced(key) };
     }
@@ -562,6 +577,7 @@ pub const ParamKeyIterator = struct {
         return true;
     }
 
+    /// The next part (empty for `[]`), or null after the last.
     pub fn next(it: *ParamKeyIterator) ?[]const u8 {
         if (it.pos >= it.key.len) return null;
         if (it.plain) {
@@ -586,12 +602,15 @@ pub const ParamKeyIterator = struct {
 pub const CookieIterator = struct {
     rest: []const u8,
 
+    /// One cookie, undecoded.
     pub const Cookie = struct { name: []const u8, value: []const u8 };
 
+    /// Iterate the cookies of a `Cookie` header value.
     pub fn init(header: []const u8) CookieIterator {
         return .{ .rest = header };
     }
 
+    /// The next cookie, or null at the end. Pieces without `=` are skipped.
     pub fn next(it: *CookieIterator) ?Cookie {
         while (it.rest.len > 0) {
             const end = std.mem.indexOfScalar(u8, it.rest, ';') orelse it.rest.len;
@@ -683,12 +702,16 @@ pub fn validHeader(header: Header) bool {
     return std.mem.indexOfAny(u8, header.value, "\r\n\x00") == null;
 }
 
+/// How `writeResponse` frames a response.
 pub const SerializeOptions = struct {
     version: Version = .@"HTTP/1.1",
     /// A reply to HEAD: headers as for the full response, but no body.
     head: bool = false,
 };
 
+/// Why a response could not be written: the writer failed, the status is
+/// outside 100-999, or a header name or value is malformed (which would
+/// allow response splitting).
 pub const SerializeError = error{ WriteFailed, InvalidStatus, InvalidHeader };
 
 /// Write a response: the status line, `headers` in order, a
@@ -722,6 +745,9 @@ pub fn writeResponse(w: *std.Io.Writer, status: u16, headers: []const Header, bo
 // segment, a splat: `*name`, or a bare `*` captured as `splat`, which
 // takes the rest of the path, slashes and all.
 
+/// A route pattern is malformed: it doesn't start with `/`, has a `:` with
+/// no name or directly after another parameter, has a `*` splat that isn't
+/// a whole final segment, or has a `?` or `#`.
 pub const RouteError = error{InvalidRoute};
 
 /// What a route pattern captured from a path: `value` is still
@@ -907,6 +933,8 @@ pub fn mimeType(path: []const u8) []const u8 {
 // line N of the template is line N of the source and a parse or runtime
 // error points at the right template line.
 
+/// Why a template failed to compile: a `<%` without its `%>`, or a local
+/// variable name that isn't a valid identifier.
 pub const TemplateError = error{ UnterminatedTag, InvalidLocal, OutOfMemory };
 
 /// Where a template failed to compile.
@@ -1083,6 +1111,7 @@ pub fn escapeHtml(allocator: Allocator, s: []const u8) Allocator.Error![]u8 {
 // `Assembler` joins fragmented frames into messages and checks what the
 // protocol requires of them along the way.
 
+/// The GUID RFC 6455 appends to a handshake key before hashing it.
 pub const websocket_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /// `Sec-WebSocket-Accept` for a `Sec-WebSocket-Key`: the base64 SHA-1 of
@@ -1119,6 +1148,8 @@ pub fn headerListHas(list: []const u8, token: []const u8) bool {
     return false;
 }
 
+/// A WebSocket frame opcode (RFC 6455 section 5.2); unknown values are kept
+/// so the parser can reject them.
 pub const Opcode = enum(u4) {
     continuation = 0x0,
     text = 0x1,
@@ -1128,10 +1159,12 @@ pub const Opcode = enum(u4) {
     pong = 0xA,
     _,
 
+    /// Whether this is a control opcode (close, ping, pong, or reserved 0xB-0xF).
     pub fn isControl(op: Opcode) bool {
         return @intFromEnum(op) & 0x8 != 0;
     }
 
+    /// Whether RFC 6455 defines this opcode.
     pub fn known(op: Opcode) bool {
         return switch (op) {
             .continuation, .text, .binary, .close, .ping, .pong => true,
@@ -1148,7 +1181,9 @@ pub const Frame = struct {
     payload: []u8,
 };
 
+/// What `parseFrame` accepts.
 pub const FrameLimits = struct {
+    /// The default payload limit, 16 MiB.
     pub const default_max: usize = 16 * 1024 * 1024;
 
     /// The largest payload accepted, in a frame or a whole message.
@@ -1158,6 +1193,7 @@ pub const FrameLimits = struct {
     require_mask: ?bool = null,
 };
 
+/// Why a frame was rejected; `closeCodeFor` gives the close status to send.
 pub const FrameError = error{
     ReservedBits,
     UnknownOpcode,
@@ -1170,6 +1206,8 @@ pub const FrameError = error{
     OutOfMemory,
 };
 
+/// The outcome of `parseFrame`: a whole frame and the bytes it used, or a
+/// buffer that ends before the frame does.
 pub const FrameParsed = union(enum) {
     incomplete,
     complete: struct { frame: Frame, consumed: usize },
@@ -1263,6 +1301,7 @@ pub fn closePayload(allocator: Allocator, code: u16, reason: []const u8) Allocat
     return out;
 }
 
+/// What a `Message` carries.
 pub const MessageKind = enum { text, binary, ping, pong, close };
 
 /// A whole message, or a control frame. A `close` with no status code
@@ -1273,6 +1312,9 @@ pub const Message = struct {
     code: u16 = 0,
 };
 
+/// Why an `Assembler` rejected a frame: a continuation with no message in
+/// progress, a new data frame before the last one finished, text that isn't
+/// UTF-8, a message over the limit, or a malformed close payload.
 pub const AssembleError = error{
     UnexpectedContinuation,
     ExpectedContinuation,
@@ -1320,10 +1362,12 @@ pub const Assembler = struct {
     buffer: std.ArrayList(u8) = .empty,
     max_message: usize = 16 * 1024 * 1024,
 
+    /// Free any partially assembled message.
     pub fn deinit(self: *Assembler, allocator: Allocator) void {
         self.buffer.deinit(allocator);
     }
 
+    /// Take the next frame; returns a message once one is complete, else null.
     pub fn feed(self: *Assembler, allocator: Allocator, frame: Frame) AssembleError!?Message {
         switch (frame.opcode) {
             .ping, .pong => return .{ .kind = if (frame.opcode == .ping) .ping else .pong, .data = try allocator.dupe(u8, frame.payload) },

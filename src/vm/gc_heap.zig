@@ -96,6 +96,7 @@ pub fn unblockCollectionForTesting() void {
     collection_blocked = false;
 }
 
+/// Whether `blockCollection` has disabled collection for this process.
 pub fn collectionBlocked() bool {
     return collection_blocked;
 }
@@ -183,6 +184,7 @@ const FreeBlock = struct {
     next: ?*FreeBlock,
 };
 
+/// Running totals a `Heap` keeps (`GC.stat`).
 pub const Stats = struct {
     collections: usize = 0,
     bytes_freed: usize = 0,
@@ -194,6 +196,10 @@ pub const Stats = struct {
     pause_ns: u64 = 0,
 };
 
+/// A conservative mark-and-sweep heap: size-classed chunks for small blocks
+/// plus individually tracked large blocks. Roots are found by scanning the
+/// stack (and registered ranges) for anything that looks like a pointer into
+/// the heap.
 pub const Heap = struct {
     /// Holds the heap's own bookkeeping, which is never scanned.
     backing: std.mem.Allocator,
@@ -233,6 +239,7 @@ pub const Heap = struct {
         return self;
     }
 
+    /// Free every block and the heap itself.
     pub fn destroy(self: *Heap) void {
         const backing = self.backing;
         self.deinit();
@@ -255,6 +262,7 @@ pub const Heap = struct {
         self.* = undefined;
     }
 
+    /// An allocator whose blocks are garbage collected.
     pub fn allocator(self: *Heap) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
     }

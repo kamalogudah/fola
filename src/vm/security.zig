@@ -165,6 +165,7 @@ pub const Denial = struct {
     detail_buffer: [512]u8 = undefined,
     detail_len: usize = 0,
 
+    /// What kind of operation the sandbox refused.
     pub const Kind = enum {
         /// A path outside the sandbox root.
         outside_root,
@@ -176,6 +177,7 @@ pub const Denial = struct {
         process,
     };
 
+    /// The refused path, host or operation, for the error message.
     pub fn detail(self: *const Denial) []const u8 {
         return self.detail_buffer[0..self.detail_len];
     }
@@ -939,6 +941,118 @@ test "the wrapped Io confines paths to the root, through .. and symlinks" {
     try cwd.deleteFile(jailed, new_path);
     try testing.expectError(error.AccessDenied, cwd.deleteFile(jailed, outside));
     try tmp.dir.access(io, "outside.txt", .{});
+}
+
+/// Expect `result` to be an error the sandbox raised, recording a `kind` denial.
+fn expectDenied(kind: Denial.Kind, result: anytype) !void {
+    if (result) |_| return error.TestExpectedError else |_| {}
+    const denial = takeDenial() orelse return error.TestExpectedDenial;
+    try testing.expectEqual(kind, denial.kind);
+}
+
+test "the wrapped Io confines renames, links, directories and processes to the root" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "jail/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "jail/a.txt", .data = "a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "out" });
+    const root = try tmp.dir.realPathFileAlloc(io, "jail", testing.allocator);
+    defer testing.allocator.free(root);
+    const outside = try tmp.dir.realPathFileAlloc(io, "outside.txt", testing.allocator);
+    defer testing.allocator.free(outside);
+    const parent = std.fs.path.dirname(root).?;
+
+    var s: State = .{};
+    s.set(.{ .sandbox = true, .writable = true, .root = root });
+    const jailed = s.io(io);
+    const cwd = Io.Dir.cwd();
+    const a = testing.allocator;
+
+    const a_path = try std.fmt.allocPrint(a, "{s}/a.txt", .{root});
+    defer a.free(a_path);
+    const b_path = try std.fmt.allocPrint(a, "{s}/b.txt", .{root});
+    defer a.free(b_path);
+    const c_path = try std.fmt.allocPrint(a, "{s}/c.txt", .{root});
+    defer a.free(c_path);
+    const link_path = try std.fmt.allocPrint(a, "{s}/sub/link", .{root});
+    defer a.free(link_path);
+    const escape_path = try std.fmt.allocPrint(a, "{s}/escape", .{root});
+    defer a.free(escape_path);
+    const moved_out = try std.fmt.allocPrint(a, "{s}/moved.txt", .{parent});
+    defer a.free(moved_out);
+    const sub_path = try std.fmt.allocPrint(a, "{s}/sub", .{root});
+    defer a.free(sub_path);
+
+    // Inside the root, renames and links work, and a relative symlink
+    // target is resolved against the link's own directory.
+    try cwd.rename(a_path, cwd, b_path, jailed);
+    try testing.expect(takeDenial() == null);
+    try cwd.hardLink(b_path, cwd, a_path, jailed, .{});
+    try cwd.symLink(jailed, "../b.txt", link_path, .{});
+    try testing.expect(takeDenial() == null);
+    var sub = try cwd.openDir(jailed, sub_path, .{});
+    sub.close(jailed);
+
+    // Anything that would reach outside it is refused.
+    try expectDenied(.outside_root, cwd.rename(b_path, cwd, moved_out, jailed));
+    try expectDenied(.outside_root, cwd.hardLink(outside, cwd, c_path, jailed, .{}));
+    try expectDenied(.outside_root, cwd.symLink(jailed, "../outside.txt", escape_path, .{}));
+    try expectDenied(.outside_root, cwd.symLink(jailed, outside, escape_path, .{}));
+    try expectDenied(.outside_root, cwd.openDir(jailed, parent, .{}));
+    try expectDenied(.outside_root, std.process.setCurrentPath(jailed, parent));
+    {
+        const file = try cwd.openFile(jailed, a_path, .{});
+        defer file.close(jailed);
+        try expectDenied(.outside_root, file.hardLink(jailed, cwd, moved_out, .{}));
+    }
+    try tmp.dir.access(io, "outside.txt", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "moved.txt", .{}));
+
+    // Sandbox mode refuses processes and Unix sockets as well.
+    try expectDenied(.process, std.process.spawnPath(jailed, cwd, .{ .argv = &.{"true"} }));
+    const socket_path = try std.fmt.allocPrint(a, "{s}/fola.sock", .{root});
+    defer a.free(socket_path);
+    const unix = try net.UnixAddress.init(socket_path);
+    try expectDenied(.network, unix.listen(jailed, .{}));
+    try expectDenied(.network, unix.connect(jailed));
+}
+
+test "the wrapped Io refuses changes through open handles in a read-only sandbox" {
+    var s: State = .{};
+    s.set(.{ .sandbox = true });
+    const io = s.io(testing.io);
+    const cwd = Io.Dir.cwd();
+    const file = try cwd.openFile(io, "build.zig", .{});
+    defer file.close(io);
+    try expectDenied(.write, file.setPermissions(io, .fromMode(0o644)));
+    var dir = try cwd.openDir(io, "src", .{});
+    defer dir.close(io);
+    try expectDenied(.write, dir.setPermissions(io, .fromMode(0o755)));
+}
+
+test "the network allow list matches localhost and IP literals by address and port" {
+    var s: State = .{};
+    const rules = [_]Rule{ .{ .host = "localhost", .port = 9 }, .{ .host = "10.1.2.3" } };
+    s.set(.{ .network = .{ .rules = &rules } });
+    const io = s.io(testing.io);
+
+    // `localhost` names both loopback addresses; the port must match.
+    const v4: net.IpAddress = .{ .ip4 = .loopback(10) };
+    try expectDenied(.network, v4.connect(io, .{ .mode = .stream }));
+    const v6_wrong_port: net.IpAddress = .{ .ip6 = .loopback(10) };
+    try expectDenied(.network, v6_wrong_port.connect(io, .{ .mode = .stream }));
+    // Allowed through to the OS, which then fails or refuses it however it
+    // does: the sandbox records no denial.
+    const v6: net.IpAddress = .{ .ip6 = .loopback(9) };
+    if (v6.connect(io, .{ .mode = .stream })) |stream| stream.close(io) else |_| {}
+    try testing.expect(takeDenial() == null);
+
+    // An IP literal rule matches that address only, on any port.
+    const other: net.IpAddress = try .parse("10.1.2.4", 80);
+    try expectDenied(.network, other.connect(io, .{ .mode = .stream }));
+    const other_v6: net.IpAddress = try .parse("::2", 80);
+    try expectDenied(.network, other_v6.connect(io, .{ .mode = .stream }));
 }
 
 test "read-only paths expose source files to require, and nothing else" {

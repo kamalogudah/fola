@@ -15,6 +15,8 @@ const array = @import("array.zig");
 const Value = value.Value;
 const List = value.Array;
 
+/// Errors the String helpers return; `eval.zig` maps each to the Ruby
+/// exception of the same name (`TypeMismatch` is `TypeError`).
 pub const Error = error{ OutOfMemory, TypeMismatch, ArgumentError, IndexError };
 
 /// ASCII whitespace (space, tabs, newlines, and other vertical/format
@@ -284,11 +286,20 @@ pub fn scan(allocator: std.mem.Allocator, s: []const u8, pattern: []const u8) Er
     while (std.mem.indexOfPos(u8, s, start, pattern)) |found| { result.append(allocator, .{ .string = s[found .. found + pattern.len] }) catch return error.OutOfMemory; start = found + pattern.len; }
     return result;
 }
+/// The first occurrence of the literal `pattern` in `s` (an empty pattern
+/// matches at the start), or null. Regexp patterns go through `regexp.zig`.
 pub fn match(s: []const u8, pattern: []const u8) ?[]const u8 { if (pattern.len == 0) return s[0..0]; const found = std.mem.indexOf(u8, s, pattern) orelse return null; return s[found .. found + pattern.len]; }
+/// Whether `s` contains the literal `pattern`.
 pub fn matches(s: []const u8, pattern: []const u8) bool { return match(s, pattern) != null; }
 fn trContains(spec: []const u8, c: u8) bool { var i: usize = 0; while (i < spec.len) : (i += 1) { if (i + 2 < spec.len and spec[i + 1] == 45) { if (c >= spec[i] and c <= spec[i + 2]) return true; i += 2; } else if (spec[i] == c) return true; } return false; }
 fn trAt(spec: []const u8, index: usize) u8 { var i: usize = 0; var n: usize = 0; var last: u8 = 0; while (i < spec.len) : (i += 1) { if (i + 2 < spec.len and spec[i + 1] == 45) { var c = spec[i]; while (true) : (c += 1) { if (n == index) return c; last = c; n += 1; if (c == spec[i + 2]) break; } i += 2; } else { if (n == index) return spec[i]; last = spec[i]; n += 1; } } return last; }
+/// `String#tr`: map each byte of `s` found in `from` to the byte at the same
+/// position in `to` (repeating `to`'s last byte when it is shorter). Both
+/// sets accept `a-z` style ranges. Returns a new caller-owned string.
 pub fn tr(allocator: std.mem.Allocator, s: []const u8, from: []const u8, to: []const u8) Error![]const u8 { const buf = try allocator.alloc(u8, s.len); for (s, 0..) |c, i| { var pos: usize = 0; var found = false; var j: usize = 0; while (j < from.len) : (j += 1) { if (j + 2 < from.len and from[j + 1] == 45) { if (c >= from[j] and c <= from[j + 2]) { pos += c - from[j]; found = true; break; } pos += from[j + 2] - from[j] + 1; j += 2; } else { if (c == from[j]) { found = true; break; } pos += 1; } } buf[i] = if (found and to.len > 0) trAt(to, pos) else c; } return buf; }
+/// `String#squeeze`: collapse runs of a repeated byte to one, for bytes in
+/// `chars` (with ranges), or for whitespace when `chars` is null. Returns a
+/// new caller-owned string.
 pub fn squeeze(allocator: std.mem.Allocator, s: []const u8, chars: ?[]const u8) Error![]const u8 { var out: std.Io.Writer.Allocating = .init(allocator); var previous: ?u8 = null; for (s) |c| { const selected = if (chars) |set| trContains(set, c) else isWhitespace(c); if (selected and previous == c) continue; out.writer.writeByte(c) catch return error.OutOfMemory; previous = c; } return out.toOwnedSlice() catch return error.OutOfMemory; }
 
 test "scan, match, and match predicate" {

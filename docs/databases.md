@@ -62,6 +62,13 @@ Rows come back with INTEGER, REAL, and NULL mapped to Integer, Float, and
 options. With a block, it yields the database and closes it when the block
 finishes. `prepare` also takes a block, and closes the statement afterwards.
 
+Besides the calls above, a database has `query` (the same as `execute`),
+`get_first_row(sql, *binds)`, `results_as_hash=`, `transaction` without a
+block (then `commit` or `rollback`), `transaction_active?`, and `closed?`. A
+statement has `bind_params(*binds)` (bind now, execute later with no
+arguments), `reset!` (run it again), `column_count`, `columns`, `close`, and
+`closed?`.
+
 A failure raises the sqlite3 gem's exception class for SQLite's result code,
 with SQLite's message. For example, `SQLite3::SQLException` reads
 `near "SELEC": syntax error` and `SQLite3::ConstraintException` reads
@@ -110,8 +117,10 @@ Class methods:
 Records have these methods:
 
 - **Attributes:** a reader and writer for each column, `[]`, `[]=`,
-  `attributes`, and `assign_attributes`. Assigning `name:` calls the
-  model's own `name=` method when it defines one.
+  `read_attribute(name)`, `write_attribute(name, value)`,
+  `has_attribute?(name)`, `id`, `id=`, `attributes`, `assign_attributes`,
+  and `attributes=` (the same). Assigning `name:` calls the model's own
+  `name=` method when it defines one.
 - **Persistence:** `save`, `update(attrs)`, `destroy`, `reload`,
   `new_record?`, `persisted?`, and `destroyed?`
 - **Dirty tracking:** `changed?`, `changed`, `changes`,
@@ -120,8 +129,10 @@ Records have these methods:
   the values last loaded or saved. `save` writes only the columns that
   changed. A new record inserts only the columns it set, so the table's
   defaults fill the rest.
-- **Equality:** two records are `==` when they're persisted rows of the
-  same table with the same primary key.
+- **Equality:** two records are `==` (and `eql?`) when they're persisted
+  rows of the same table with the same primary key.
+- `inspect` shows the class and every attribute:
+  `#<User id: 1, name: "ada">`.
 
 A model's own methods take precedence over all of these.
 
@@ -135,9 +146,11 @@ returns a new relation, and SQL runs only when you read results:
 - `where.not(...)`, which negates each condition
 - `order(:name)`, `order(age: :desc)`, `order("name DESC")`, and `reorder`
 - `limit(n)` and `offset(n)`, where `nil` removes either one
-- **Reading results:** `to_a`, `each`, `first`, `first(n)`, `last`,
-  `take`, `count`, `exists?`, `empty?`, `any?`, `pluck(:a, :b)`, `ids`,
-  and `to_sql`
+- **Reading results:** `to_a` (also `to_ary`, `load` and `records`),
+  `each`, `first`, `first(n)`, `last`, `take`, `count`, `exists?`,
+  `empty?`, `any?`, `pluck(:a, :b)`, `ids`, `to_sql`, `model` (the model
+  class), and `inspect`, which shows the SQL: `#<Fola::DB::Relation SELECT
+  * FROM "users">`
 - **Bulk writes:** `update_all(attrs)`, `update_all("sql", *binds)`,
   `delete_all`, and `destroy_all`. On a limited relation, these act only on
   the rows that limit selects.
@@ -271,8 +284,9 @@ validations. `valid?` and `invalid?` run them without saving.
 - `add(:attr, message)` adds an error. The message can be a String or a
   Symbol such as `:blank`, `:invalid`, or `:taken`.
 - `each { |attribute, message| }` yields each error.
-- `count`, `any?`, `empty?`, `include?(:attr)`, `attribute_names`, and
-  `clear` work as their names say.
+- `count`, `size`, `any?`/`present?`, `empty?`/`blank?`,
+  `include?(:attr)`/`key?`/`has_key?`, `attribute_names`, `to_hash` (as
+  `to_h`), `inspect`, and `clear` work as their names say.
 
 ### Scopes
 
@@ -417,7 +431,7 @@ Fola::DB.pool.checkin(conn)            # ...and give it back
 `Fola::DB.connection` is the calling thread's connection. `connect` returns
 the pool, and `Fola::DB.pool` reads it later. The pool also has `size`,
 `checkout_timeout`, `connection`, `with_connection`, `release_connection`,
-`connected?`, and `disconnect`. Threads in Fola share an interpreter lock,
+`connected?`, `disconnect`, and `inspect`. Threads in Fola share an interpreter lock,
 so SQLite doesn't wait out a lock that another thread holds. A write that
 conflicts with another connection's open transaction raises
 `SQLite3::BusyException` right away.

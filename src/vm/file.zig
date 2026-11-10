@@ -15,7 +15,9 @@ const wasi = @import("wasi.zig");
 const Io = std.Io;
 const Dir = std.Io.Dir;
 
+/// `File::SEPARATOR`: the path component separator.
 pub const separator = "/";
+/// `File::PATH_SEPARATOR`: the separator between entries of `PATH`-style lists.
 pub const path_separator = ":";
 
 /// The `std.Io` to fall back to when the host (e.g. a test) hasn't handed
@@ -29,6 +31,7 @@ pub fn defaultIo() Io {
 // Path helpers
 //------------------------------------------------------------------------------
 
+/// `File.absolute_path?`: whether `path` starts at the root.
 pub fn isAbsolute(path: []const u8) bool {
     return path.len > 0 and path[0] == '/';
 }
@@ -192,6 +195,7 @@ pub fn plus(allocator: std.mem.Allocator, base: []const u8, other: []const u8) e
     return fromComponents(allocator, isAbsolute(base), base_parts.items);
 }
 
+/// `expandPath` failed: a `~` path with no home directory known.
 pub const ExpandError = error{ OutOfMemory, NoHomeDirectory };
 
 /// `File.expand_path(path, dir = nil)`: an absolute, normalized form of
@@ -274,6 +278,8 @@ pub const Errno = struct {
     message: []const u8,
 };
 
+/// The Ruby `Errno::*` exception class and message for a filesystem error;
+/// errors without a specific `Errno` class map to `IOError`.
 pub fn errnoFor(err: anyerror) Errno {
     return switch (err) {
         error.FileNotFound => .{ .class_name = "Errno::ENOENT", .message = "No such file or directory" },
@@ -294,7 +300,9 @@ pub fn errnoFor(err: anyerror) Errno {
 // Filesystem wrappers
 //------------------------------------------------------------------------------
 
+/// What `stat`/`lstat` report about a file (`File::Stat`).
 pub const Stat = Io.File.Stat;
+/// A file's type: regular file, directory, symlink, and so on.
 pub const Kind = Io.File.Kind;
 
 /// Whole seconds since the Unix epoch (floored), the resolution the
@@ -303,6 +311,7 @@ pub fn epochSeconds(ts: Io.Timestamp) i64 {
     return @intCast(@divFloor(ts.nanoseconds, std.time.ns_per_s));
 }
 
+/// `File.stat`: information about `path`, following symlinks.
 pub fn stat(io: Io, path: []const u8) !Stat {
     const at = wasi.resolve(path);
     return at.dir.statFile(io, at.path, .{});
@@ -321,8 +330,11 @@ pub fn kindOf(io: Io, path: []const u8, follow_symlinks: bool) ?Kind {
     return s.kind;
 }
 
+/// A permission `accessible` checks for.
 pub const Access = enum { read, write, execute };
 
+/// `File.readable?`/`writable?`/`executable?`: whether this process may access
+/// `path` in `mode`. False for missing files and on any error.
 pub fn accessible(io: Io, path: []const u8, mode: Access) bool {
     const at = wasi.resolve(path);
     at.dir.access(io, at.path, switch (mode) {
@@ -363,6 +375,7 @@ pub fn modeBits(s: Stat) u32 {
     return type_bits | @as(u32, @intCast(s.permissions.toMode() & 0o7777));
 }
 
+/// `File.read`: the whole contents of `path`, caller-owned.
 pub fn readFile(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const at = wasi.resolve(path);
     return at.dir.readFileAlloc(io, at.path, allocator, .unlimited);
@@ -379,17 +392,20 @@ pub fn writeFile(io: Io, path: []const u8, data: []const u8, append: bool) !usiz
     return data.len;
 }
 
+/// `File.rename`: move `old_path` to `new_path`, replacing any file there.
 pub fn rename(io: Io, old_path: []const u8, new_path: []const u8) !void {
     const from = wasi.resolve(old_path);
     const to = wasi.resolve(new_path);
     return from.dir.rename(from.path, to.dir, to.path, io);
 }
 
+/// `File.delete`/`unlink`: remove a file (not a directory).
 pub fn delete(io: Io, path: []const u8) !void {
     const at = wasi.resolve(path);
     return at.dir.deleteFile(io, at.path);
 }
 
+/// `File.truncate`: cut or extend `path` to exactly `length` bytes.
 pub fn truncate(io: Io, path: []const u8, length: u64) !void {
     const at = wasi.resolve(path);
     const file = try at.dir.openFile(io, at.path, .{ .mode = .write_only });
@@ -397,6 +413,7 @@ pub fn truncate(io: Io, path: []const u8, length: u64) !void {
     try file.setLength(io, length);
 }
 
+/// `File.chmod`: set the permission bits of `path` to `mode`.
 pub fn chmod(io: Io, path: []const u8, mode: u32) !void {
     const at = wasi.resolve(path);
     return at.dir.setFilePermissions(io, at.path, .fromMode(@intCast(mode)), .{});
@@ -413,17 +430,20 @@ pub fn chown(io: Io, path: []const u8, owner: ?u32, group: ?u32) !void {
     try file.setOwner(io, owner, group);
 }
 
+/// `File.symlink`: create `link_path` as a symbolic link to `target`.
 pub fn symlink(io: Io, target: []const u8, link_path: []const u8) !void {
     const at = wasi.resolve(link_path);
     return at.dir.symLink(io, target, at.path, .{});
 }
 
+/// `File.link`: create `new_path` as a hard link to `old_path`.
 pub fn link(io: Io, old_path: []const u8, new_path: []const u8) !void {
     const from = wasi.resolve(old_path);
     const to = wasi.resolve(new_path);
     return from.dir.hardLink(from.path, to.dir, to.path, io, .{});
 }
 
+/// `File.readlink`: the target a symlink points to, caller-owned.
 pub fn readLink(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     var buffer: [Dir.max_path_bytes]u8 = undefined;
     const at = wasi.resolve(path);
@@ -431,6 +451,8 @@ pub fn readLink(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return allocator.dupe(u8, buffer[0..n]);
 }
 
+/// `File.realpath`: the absolute path of `path` with every symlink resolved;
+/// fails if it doesn't exist. Caller-owned.
 pub fn realPath(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     if (wasi.is_wasi) {
         // No `realpath` in WASI: check the path exists, then normalize it.
@@ -441,6 +463,7 @@ pub fn realPath(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return at.dir.realPathFileAlloc(io, at.path, allocator);
 }
 
+/// `Dir.pwd`: the current working directory, caller-owned.
 pub fn currentPath(io: Io, allocator: std.mem.Allocator) ![]u8 {
     if (wasi.is_wasi) return allocator.dupe(u8, wasi.currentPath());
     return std.process.currentPathAlloc(io, allocator);

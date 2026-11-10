@@ -1,15 +1,32 @@
+//! Loading native extensions: shared libraries written against the
+//! `fola_ext` C ABI (`include/fola_ext.h`, `src/vm/fola_ext.zig`) that
+//! register modules and classes with Fola methods. `require` of a native
+//! extension opens it with `Library.open`, which validates the descriptor the
+//! library's `fola_ext_init` returns before anything is registered.
 const std = @import("std");
+/// The extension ABI definitions shared with extension authors.
 pub const abi = @import("fola_ext.zig");
+/// The platform's shared library file extension, appended when `require`
+/// looks for a native extension.
 pub const suffix = switch (@import("builtin").os.tag) {
     .windows => ".dll",
     .macos, .ios, .tvos, .watchos, .visionos => ".dylib",
     else => ".so",
 };
+/// Why an extension failed to load: the file can't be opened (or this is
+/// WASI), it exports no `fola_ext_init`, init returned null, it was built for
+/// another ABI version, or its descriptor has an invalid or duplicate name or
+/// method entry.
 pub const Error = error{ LibraryNotFound, MissingInit, InitializationFailed, AbiMismatch, InvalidDescriptor };
+/// An opened, validated native extension and its descriptor.
 pub const Library = struct {
     handle: std.DynLib,
     descriptor: *const abi.Extension,
 
+    /// Open the shared library at `path`, call its `fola_ext_init` with this
+    /// runtime's ABI version, and validate the returned descriptor. Opening an
+    /// extension permanently blocks garbage collection, since native code may
+    /// hold heap pointers the collector cannot see.
     pub fn open(path: []const u8) Error!Library {
         if (std.mem.indexOfScalar(u8, path, 0) != null) return error.LibraryNotFound;
         if (@import("builtin").os.tag == .wasi) return error.LibraryNotFound;
@@ -35,6 +52,7 @@ pub const Library = struct {
         return .{ .handle = handle, .descriptor = descriptor };
     }
 
+    /// Close the library handle. Pointers into its descriptor become invalid.
     pub fn close(self: *Library) void {
         if (@import("builtin").os.tag == .wasi) return;
         self.handle.close();

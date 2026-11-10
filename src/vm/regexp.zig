@@ -3,25 +3,42 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// A compiled-on-demand regular expression, the backing for Fola's `Regexp`.
+/// Holds only the pattern source; each match parses it into a backtracking
+/// NFA in a scratch arena, so a `Regexp` is a plain value that is free to
+/// copy and never needs freeing.
 pub const Regexp = struct {
     pattern: []const u8,
 
+    /// Wrap `pattern` (Ruby regexp syntax, without the surrounding slashes). The
+    /// slice is borrowed, not copied, and must outlive the `Regexp`. An invalid
+    /// pattern is not reported here; it simply never matches.
     pub fn init(pattern: []const u8) Regexp {
         return .{ .pattern = pattern };
     }
+    /// The pattern text, as `Regexp#source` returns it.
     pub fn source(self: Regexp) []const u8 {
         return self.pattern;
     }
 
+    /// The leftmost match of the whole pattern in `input` (capture group 0), or
+    /// null when nothing matches.
     pub fn match(self: Regexp, input: []const u8) ?[]const u8 {
         const data = self.matchData(input) orelse return null;
         return data.get(0);
     }
 
+    /// The leftmost match in `input` with every capture group's position, or null
+    /// when nothing matches. Equivalent to `matchFrom(input, 0)`.
     pub fn matchData(self: Regexp, input: []const u8) ?MatchData {
         return self.matchFrom(input, 0);
     }
 
+    /// The leftmost match that starts at or after byte `offset` of `input`, with
+    /// capture positions relative to the start of `input` (so anchors and
+    /// lookbehind still see the text before `offset`). Returns null when nothing
+    /// matches, when `offset` is past the end, when the pattern is invalid, or
+    /// when matching exceeds the backtracking budget at every start position.
     pub fn matchFrom(self: Regexp, input: []const u8, offset: usize) ?MatchData {
         if (offset > input.len) return null;
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -42,33 +59,45 @@ pub const Regexp = struct {
         return null;
     }
 
+    /// Whether the pattern matches anywhere in `input` (`Regexp#match?`).
     pub fn matches(self: Regexp, input: []const u8) bool {
         return self.match(input) != null;
     }
 };
 
+/// A half-open byte range `[start, end)` of the matched input.
 pub const Span = struct { start: usize, end: usize };
+/// The most capture groups a pattern may define; group 0 (the whole match)
+/// is not counted.
 pub const max_captures = 32;
+/// The result of a successful match, backing Fola's `MatchData`. Borrows the
+/// input; `spans[i]` is null for a group that did not participate.
 pub const MatchData = struct {
     input: []const u8,
     count: usize = 0,
     spans: [max_captures + 1]?Span = @splat(null),
     names: [max_captures + 1]?[]const u8 = @splat(null),
 
+    /// The text of capture group `index` (0 is the whole match), or null when the
+    /// group does not exist or did not participate (`MatchData#[]`).
     pub fn get(self: MatchData, index: usize) ?[]const u8 {
         if (index > self.count) return null;
         const span = self.spans[index] orelse return null;
         return self.input[span.start..span.end];
     }
+    /// The text of the named group `(?<name>...)`, or null when no group has that
+    /// name or it did not participate.
     pub fn named(self: MatchData, name: []const u8) ?[]const u8 {
         for (self.names[1 .. self.count + 1], 1..) |entry, i| {
             if (entry) |candidate| if (std.mem.eql(u8, candidate, name)) return self.get(i);
         }
         return null;
     }
+    /// Byte offset where group `index` starts, or null (`MatchData#begin`).
     pub fn begin(self: MatchData, index: usize) ?usize {
         return if (index <= self.count and self.spans[index] != null) self.spans[index].?.start else null;
     }
+    /// Byte offset just past the end of group `index`, or null (`MatchData#end`).
     pub fn end(self: MatchData, index: usize) ?usize {
         return if (index <= self.count and self.spans[index] != null) self.spans[index].?.end else null;
     }

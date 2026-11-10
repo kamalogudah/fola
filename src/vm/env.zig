@@ -9,6 +9,7 @@ const profiler = @import("profiler.zig");
 const ast = @import("ast");
 const value = @import("value");
 const time = @import("time.zig");
+/// Sandbox and taint state, re-exported for code that holds an `Environment`.
 pub const security = @import("security.zig");
 const Value = value.Value;
 
@@ -54,6 +55,7 @@ pub const Locals = struct {
     const inline_capacity = 4;
     const index_threshold = 16;
 
+    /// A local as `Iterator` yields it: pointers into the scope's slot.
     pub const Entry = struct {
         key_ptr: *[]const u8,
         value_ptr: *Value,
@@ -69,6 +71,7 @@ pub const Locals = struct {
     len: u32 = 0,
     index: std.StringHashMapUnmanaged(u32) = .empty,
 
+    /// A scope with no locals.
     pub const empty: Locals = .{};
 
     fn slots(self: anytype) switch (@TypeOf(self)) {
@@ -87,6 +90,7 @@ pub const Locals = struct {
         return null;
     }
 
+    /// The value of local `name`, or null when it isn't defined in this scope.
     pub fn get(self: *const Locals, name: []const u8) ?Value {
         const i = self.find(name) orelse return null;
         return self.slots()[i].value;
@@ -98,14 +102,18 @@ pub const Locals = struct {
         return &self.slots()[i].value;
     }
 
+    /// Whether local `name` is defined in this scope.
     pub fn contains(self: *const Locals, name: []const u8) bool {
         return self.find(name) != null;
     }
 
+    /// The number of locals.
     pub fn count(self: *const Locals) usize {
         return self.len;
     }
 
+    /// Set local `name`, defining it at the end of the order if it is new. `name`
+    /// is borrowed and must outlive the scope.
     pub fn put(self: *Locals, allocator: std.mem.Allocator, name: []const u8, val: Value) !void {
         if (self.getPtr(name)) |slot| {
             slot.* = val;
@@ -128,16 +136,19 @@ pub const Locals = struct {
         }
     }
 
+    /// Free the overflow storage and index, leaving an empty scope.
     pub fn deinit(self: *Locals, allocator: std.mem.Allocator) void {
         self.heap_slots.deinit(allocator);
         self.index.deinit(allocator);
         self.* = .empty;
     }
 
+    /// Walks the locals in definition order.
     pub const Iterator = struct {
         slots: []Slot,
         i: usize = 0,
 
+        /// The next local, or null after the last.
         pub fn next(it: *Iterator) ?Entry {
             if (it.i >= it.slots.len) return null;
             const slot = &it.slots[it.i];
@@ -146,9 +157,11 @@ pub const Locals = struct {
         }
     };
 
+    /// Walks the local names in definition order.
     pub const KeyIterator = struct {
         inner: Iterator,
 
+        /// The next name, or null after the last.
         pub fn next(it: *KeyIterator) ?*[]const u8 {
             return if (it.inner.next()) |entry| entry.key_ptr else null;
         }
@@ -159,11 +172,16 @@ pub const Locals = struct {
         return .{ .slots = self.slots() };
     }
 
+    /// Iterate the local names in definition order.
     pub fn keyIterator(self: *Locals) KeyIterator {
         return .{ .inner = self.iterator() };
     }
 };
 
+/// A lexical scope: its locals, plus, on the root scope, the interpreter's
+/// global state (classes, constants, globals, loaded files, sandbox and
+/// security settings, threads). Child scopes reach that state through
+/// `root()`.
 pub const Environment = struct {
     spec_state: ?*@import("spec.zig").State = null,
     allocator: std.mem.Allocator,
@@ -336,6 +354,7 @@ pub const Environment = struct {
     /// anything they might still be using is freed. Set with `threads`.
     stop_threads: ?*const fn (root: *Environment) void = null,
 
+    /// A scope nested in `parent`, or a root scope when `parent` is null.
     pub fn init(allocator: std.mem.Allocator, parent: ?*Environment) Environment {
         return .{ .allocator = allocator, .parent = parent, .vars = .empty, .functions = .empty };
     }
@@ -373,6 +392,7 @@ pub const Environment = struct {
         while (current) |scope| : (current = scope.parent) scope.escaped = true;
     }
 
+    /// Stop this scope's threads (a root scope's), then free everything it owns.
     pub fn deinit(self: *Environment) void {
         if (self.stop_threads) |stop| stop(self);
         if (self.spec_state) |spec| spec.deinit(self.allocator);
@@ -467,6 +487,8 @@ pub const Environment = struct {
         return null;
     }
 
+    /// Whether this scope runs inside an actor, where shared mutable state is
+    /// off limits.
     pub fn insideActor(self: *const Environment) bool {
         if (self.actor_boundary) return true;
         if (self.parent) |p| return p.insideActor();
@@ -530,12 +552,14 @@ pub const Environment = struct {
         return null;
     }
 
+    /// The method whose body this scope (or the nearest enclosing one) runs.
     pub fn findCurrentFunction(self: *const Environment) ?*value.UserFunction {
         if (self.current_function) |f| return f;
         if (self.parent) |p| return p.findCurrentFunction();
         return null;
     }
 
+    /// The arguments the current method was called with (for zsuper).
     pub fn findCurrentArgs(self: *const Environment) []const Value {
         if (self.current_function != null) return self.current_args;
         if (self.parent) |p| return p.findCurrentArgs();

@@ -3,11 +3,18 @@
 const std = @import("std");
 const value = @import("value");
 const hash = @import("hash.zig");
+/// The extension ABI being marshalled to and from.
 pub const abi = @import("fola_ext.zig");
+/// Marshalling failures: `TooDeep` beyond 64 levels of nesting,
+/// `InvalidValue` for malformed ABI data or more than a million nodes in one
+/// call, and `UnsupportedValue` for runtime values with no ABI form.
 pub const Error = error{ OutOfMemory, InvalidValue, UnsupportedValue, TooDeep };
 const limit = 64;
 const max_items = 1_000_000;
 
+/// The state of one native method call: the scratch arena for ABI buffers,
+/// the runtime allocator for decoded results, the object handles passed out,
+/// and any exception or failure the extension reported.
 pub const Call = struct {
     scratch: std.mem.Allocator,
     runtime: std.mem.Allocator,
@@ -17,6 +24,7 @@ pub const Call = struct {
     encoded_nodes: usize = 0,
     decoded_nodes: usize = 0,
 
+    /// The `abi.Context` handed to the native method, bound to this call.
     pub fn context(self: *Call) abi.Context {
         return .{ .data = self, .alloc = alloc, .raise = raise, .get_ivar = getIvar, .set_ivar = setIvar };
     }
@@ -91,6 +99,9 @@ pub const Call = struct {
         };
         return 0;
     }
+    /// Convert a runtime value to its ABI form, copying strings and collections
+    /// into scratch memory; objects and classes become handles. `depth` is the
+    /// current nesting level (pass 0).
     pub fn encode(self: *Call, v: value.Value, depth: usize) Error!abi.Value {
         if (depth > limit) return error.TooDeep;
         self.encoded_nodes += 1;
@@ -134,6 +145,9 @@ pub const Call = struct {
             else => error.UnsupportedValue,
         };
     }
+    /// Convert an ABI value returned by the extension into a runtime value,
+    /// copying its data with the runtime allocator. Handles must be ones this
+    /// call passed out. `depth` is the current nesting level (pass 0).
     pub fn decode(self: *Call, v: abi.Value, depth: usize) Error!value.Value {
         if (depth > limit) return error.TooDeep;
         self.decoded_nodes += 1;

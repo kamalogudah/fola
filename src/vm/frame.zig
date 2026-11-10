@@ -11,6 +11,8 @@ const value = @import("value");
 
 const Value = value.Value;
 
+/// One activation on the VM's frame stack: a method call, a block invocation,
+/// or the top-level script.
 pub const CallFrame = struct {
     /// The function being executed by this frame. `null` for the top-level
     /// (script) frame, which has no enclosing `UserFunction`.

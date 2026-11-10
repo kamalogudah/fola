@@ -54,8 +54,10 @@ const Value = value.Value;
 const OpCode = instructions.OpCode;
 const Chunk = compiler.Chunk;
 const Stack = stack_mod.Stack;
+/// One activation on the frame stack.
 pub const CallFrame = frame_mod.CallFrame;
 
+/// Why bytecode execution failed.
 pub const Error = stack_mod.Error || error{
     InvalidOpcode,
     TypeMismatch,
@@ -107,6 +109,8 @@ pub const Handler = struct {
     frame_len: usize,
 };
 
+/// The bytecode interpreter: executes a compiled `Chunk` on an operand stack
+/// and a stack of call frames.
 pub const VM = struct {
     allocator: std.mem.Allocator,
     chunk: *const Chunk,
@@ -163,10 +167,12 @@ pub const VM = struct {
     /// realistic program's constant pool reaches.
     pub const CATCH_ALL_CLASS: u16 = std.math.maxInt(u16);
 
+    /// A VM ready to run `chunk`, printing to `writer`.
     pub fn init(allocator: std.mem.Allocator, chunk: *const Chunk, writer: *std.Io.Writer) VM {
         return .{ .allocator = allocator, .chunk = chunk, .writer = writer };
     }
 
+    /// Free the stacks and globals.
     pub fn deinit(self: *VM) void {
         self.stack.deinit(self.allocator);
         self.frames.deinit(self.allocator);
@@ -717,8 +723,9 @@ pub const VM = struct {
         try self.stack.push(self.allocator, result);
     }
 
-    /// Same as `execBinaryOpValue`, for the bitwise/shift ops, whose Zig
-    /// signature doesn't take an allocator (they never allocate).
+    /// Same as `execBinaryOpValue`, for the bitwise ops, whose Zig
+    /// signature doesn't take an allocator (they never allocate). Shifts
+    /// can promote to a big integer, so they go through `execBinaryOpValue`.
     fn execBinaryOpBitwise(
         self: *VM,
         comptime op: fn (Value, Value) Value.OpError!Value,
@@ -780,8 +787,8 @@ pub const VM = struct {
                 .bit_and => try self.execBinaryOpBitwise(Value.bitwiseAnd),
                 .bit_or => try self.execBinaryOpBitwise(Value.bitwiseOr),
                 .bit_xor => try self.execBinaryOpBitwise(Value.bitwiseXor),
-                .lshift => try self.execBinaryOpBitwise(Value.lshift),
-                .rshift => try self.execBinaryOpBitwise(Value.rshift),
+                .lshift => try self.execBinaryOpValue(Value.lshift),
+                .rshift => try self.execBinaryOpValue(Value.rshift),
 
                 .eq => {
                     const b = try self.stack.pop();
@@ -3231,4 +3238,35 @@ test "benchmark: inline cache hit vs. full method resolution on a deep superclas
     // cache would defeat the point.
     try testing.expectEqual(@as(?*value.UserFunction, &func), uncached_found);
     try testing.expectEqual(@as(?*value.UserFunction, &func), cached_found);
+}
+
+test "lshift past 64 bits promotes to a big integer; rshift saturates" {
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    const gpa = arena_impl.allocator();
+    var chunk: Chunk = .{};
+
+    const one = try chunk.constants.addInteger(gpa, 1);
+    const seventy = try chunk.constants.addInteger(gpa, 70);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, one);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, seventy);
+    try emitOp(&chunk, gpa, .lshift);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    const result = try vm.run();
+    try testing.expectEqualStrings("1180591620717411303424", try result.big_integer.managed.toString(gpa, 10, .lower));
+
+    var chunk2: Chunk = .{};
+    const minus = try chunk2.constants.addInteger(gpa, -5);
+    const big_count = try chunk2.constants.addInteger(gpa, 100);
+    try emitOp(&chunk2, gpa, .push_const);
+    try emitU16(&chunk2, gpa, minus);
+    try emitOp(&chunk2, gpa, .push_const);
+    try emitU16(&chunk2, gpa, big_count);
+    try emitOp(&chunk2, gpa, .rshift);
+    var vm2 = VM.init(gpa, &chunk2, &discard.writer);
+    try testing.expectEqual(@as(i64, -1), (try vm2.run()).integer);
 }

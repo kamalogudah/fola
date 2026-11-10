@@ -15,7 +15,9 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const sockets = @import("socket.zig");
 
+/// A request or response header.
 pub const Header = std.http.Header;
+/// An HTTP request method.
 pub const Method = std.http.Method;
 
 //------------------------------------------------------------------------------
@@ -26,6 +28,7 @@ pub const Method = std.http.Method;
 /// status family, or `Net::HTTPResponse` for a family).
 pub const ResponseClass = struct { name: []const u8, superclass: []const u8 };
 
+/// The root of the response class hierarchy.
 pub const base_response = "Net::HTTPResponse";
 
 const families = [_]ResponseClass{
@@ -125,6 +128,7 @@ pub const RequestClass = struct {
     has_body: bool,
 };
 
+/// The `Net::HTTP::*` request classes, one per method.
 pub const request_classes = [_]RequestClass{
     .{ .name = "Net::HTTP::Get", .method = .GET, .has_body = false },
     .{ .name = "Net::HTTP::Head", .method = .HEAD, .has_body = false },
@@ -150,6 +154,7 @@ pub fn requestClass(short: ?[]const u8, method: ?Method) ?RequestClass {
 // Requests
 //------------------------------------------------------------------------------
 
+/// A request for `perform` (`Net::HTTP#request`).
 pub const Request = struct {
     method: Method,
     /// `http://host:port/path?query` (or `https://...`), already escaped.
@@ -161,6 +166,7 @@ pub const Request = struct {
     body: ?[]const u8 = null,
 };
 
+/// A response `perform` read in full.
 pub const Response = struct {
     /// `"1.1"` or `"1.0"`.
     http_version: []const u8,
@@ -174,6 +180,8 @@ pub const Response = struct {
     decoded: bool,
 };
 
+/// Why `perform` failed: a bad URL or header, or a connection, protocol or
+/// decoding failure from `std.http`.
 pub const Error = error{
     OutOfMemory,
     InvalidUrl,

@@ -52,6 +52,9 @@ const Value = value.Value;
 const Environment = env_mod.Environment;
 const security = env_mod.security;
 
+/// Every way evaluating Fola code can fail. `RaisedException` means a Ruby
+/// exception is pending on the root environment; the others are mapped to
+/// the matching Ruby exception class when they reach a `rescue`.
 pub const EvalError = error{
     TypeMismatch,
     DivisionByZero,
@@ -408,9 +411,9 @@ noinline fn evalBinaryValues(n: *ast.BinaryNode, left: Value, right: Value, env:
                 };
                 break :blk Value{ .string = string.concat(allocator, left.string, suffix) catch |err| return mapStringError(err) };
             }
-            break :blk left.lshift(right) catch |err| mapOpError(err);
+            break :blk left.lshift(right, allocator) catch |err| mapOpError(err);
         },
-        .rshift => left.rshift(right) catch |err| mapOpError(err),
+        .rshift => left.rshift(right, allocator) catch |err| mapOpError(err),
         .eq => .{ .boolean = left.equals(right) },
         .neq => .{ .boolean = !left.equals(right) },
         .lt => .{ .boolean = (left.compare(right) catch return error.TypeMismatch) == .lt },
@@ -12993,6 +12996,25 @@ fn floatMethod(name: []const u8) ?FloatMethod {
     return null;
 }
 
+/// A finite, already-whole Float as an Integer: an `i64` when it fits, else
+/// a big integer (`1e20.to_i` is `100000000000000000000`, as in Ruby).
+/// `@intFromFloat` would trap on anything outside the `i64` range.
+fn wholeFloatToInteger(whole: f64, allocator: std.mem.Allocator) EvalError!Value {
+    if (!std.math.isFinite(whole)) return error.TypeMismatch;
+    // 2^63 is exactly representable; every f64 below it in magnitude is
+    // within range (and -2^63 itself is `minInt(i64)`).
+    const limit: f64 = 9223372036854775808.0;
+    if (whole >= -limit and whole < limit) return .{ .integer = @intFromFloat(whole) };
+    const big = allocator.create(value.BigInteger) catch return error.OutOfMemory;
+    big.managed = std.math.big.int.Managed.init(allocator) catch return error.OutOfMemory;
+    // An f64's integer part needs at most 1024 bits.
+    big.managed.ensureCapacity(std.math.big.int.calcTwosCompLimbCount(1025)) catch return error.OutOfMemory;
+    var m = big.managed.toMutable();
+    _ = m.setFloat(whole, .trunc);
+    big.managed.setMetadata(m.positive, m.len);
+    return .{ .big_integer = big };
+}
+
 fn applyRoundMode(x: f64, mode: RoundMode) f64 {
     return switch (mode) {
         .ceil => @ceil(x),
@@ -13017,8 +13039,7 @@ fn evalFloatRound(v: f64, n: *ast.CallNode, env: *Environment, allocator: std.me
         } else {
             scaled = applyRoundMode(v, mode);
         }
-        if (!std.math.isFinite(scaled)) return error.TypeMismatch;
-        return .{ .integer = @intFromFloat(@round(scaled)) };
+        return wholeFloatToInteger(@round(scaled), allocator);
     }
     const p = std.math.pow(f64, 10, @as(f64, @floatFromInt(ndigits)));
     return .{ .float = applyRoundMode(v * p, mode) / p };
@@ -13085,8 +13106,7 @@ fn evalFloatCall(v: f64, n: *ast.CallNode, env: *Environment, allocator: std.mem
     switch (method) {
         .to_i => {
             if (n.args.len != 0) return error.ArgumentError;
-            if (!std.math.isFinite(v)) return error.TypeMismatch;
-            return .{ .integer = @intFromFloat(@trunc(v)) };
+            return wholeFloatToInteger(@trunc(v), allocator);
         },
         .to_f => {
             if (n.args.len != 0) return error.ArgumentError;
@@ -13145,7 +13165,7 @@ fn evalFloatCall(v: f64, n: *ast.CallNode, env: *Environment, allocator: std.mem
             const q = @floor(v / other);
             const r = v - q * other;
             const result = array.create(allocator) catch return error.OutOfMemory;
-            result.append(allocator, .{ .integer = @intFromFloat(q) }) catch return error.OutOfMemory;
+            result.append(allocator, try wholeFloatToInteger(q, allocator)) catch return error.OutOfMemory;
             result.append(allocator, .{ .float = r }) catch return error.OutOfMemory;
             return .{ .array = result };
         },
@@ -13304,6 +13324,7 @@ fn invokeFunction(func: *value.UserFunction, arg_nodes: []ast.Node, block: ?*val
     return invokeFunctionValues(func, args, block, self_value, env, allocator, writer);
 }
 
+/// Evaluate call arguments left to right into a new caller-owned slice.
 pub fn evalArguments(arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]Value {
     const args = allocator.alloc(Value, arg_nodes.len) catch return error.OutOfMemory;
     errdefer allocator.free(args);
@@ -13459,6 +13480,7 @@ fn writeArrayValue(writer: *std.Io.Writer, items: []const Value, allocator: std.
     try writer.writeAll("]");
 }
 
+/// Write `val` the way `inspect` (and `p`) shows it.
 pub fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
     var status_buf: [64]u8 = undefined;
     switch (val) {

@@ -67,3 +67,23 @@ jobs:
         run: |
           python3 tests/folagem_cli.py zig-out/bin/folagem zig-out/bin/fola
           zig build test-folagem-registry
+
+      - name: Install kcov (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y kcov
+
+      - name: Coverage (Linux)
+        # Fails below 90% for the standard library or any module in it; see
+        # CONTRIBUTING.md#test-coverage.
+        if: runner.os == 'Linux'
+        run: |
+          zig build coverage
+          cat zig-out/coverage/merged/kcov-merged/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report (Linux)
+        if: runner.os == 'Linux' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: zig-out/coverage/merged/kcov-merged
+          if-no-files-found: ignore

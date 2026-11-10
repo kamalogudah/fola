@@ -18,6 +18,8 @@ const value = @import("value");
 
 const Value = value.Value;
 
+/// Errors from `format`: `ArgumentError` for too few arguments or a malformed
+/// directive, `TypeMismatch` for an argument a directive can't convert.
 pub const Error = error{ ArgumentError, TypeMismatch, OutOfMemory };
 
 /// Render `fmt` against `args`, consuming one argument per directive

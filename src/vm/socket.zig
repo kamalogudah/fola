@@ -17,21 +17,29 @@ const is_wasi = @import("builtin").os.tag == .wasi;
 /// The longest host name `hostname` returns.
 pub const host_name_max = if (is_wasi) 255 else std.posix.HOST_NAME_MAX;
 
+/// An IPv4 or IPv6 address with port.
 pub const IpAddress = net.IpAddress;
+/// An OS socket descriptor.
 pub const Handle = net.Socket.Handle;
 
 /// Ruby's `Socket::AF_INET`/`AF_INET6`/`SOCK_STREAM`/... values (Linux).
 pub const af_inet: i64 = 2;
+/// `Socket::AF_INET6`.
 pub const af_inet6: i64 = 10;
+/// `Socket::SOCK_STREAM`.
 pub const sock_stream: i64 = 1;
+/// `Socket::SOCK_DGRAM`.
 pub const sock_dgram: i64 = 2;
+/// `Socket::IPPROTO_TCP`.
 pub const ipproto_tcp: i64 = 6;
+/// `Socket::IPPROTO_UDP`.
 pub const ipproto_udp: i64 = 17;
 
 //------------------------------------------------------------------------------
 // Addresses
 //------------------------------------------------------------------------------
 
+/// An address family.
 pub const Family = enum {
     ip4,
     ip6,
@@ -55,6 +63,7 @@ pub const Family = enum {
     }
 };
 
+/// The family of `address`.
 pub fn familyOf(address: IpAddress) Family {
     return switch (address) {
         .ip4 => .ip4,
@@ -70,6 +79,7 @@ pub fn unspecified(family: Family, port: u16) IpAddress {
     };
 }
 
+/// Why a host name couldn't be resolved to an address.
 pub const ResolveError = error{UnknownHostName} || net.HostName.LookupError || net.HostName.ValidateError;
 
 /// The address for `host` and `port`: an IP literal, `""` (the wildcard
@@ -129,6 +139,7 @@ pub fn hostString(allocator: std.mem.Allocator, address: IpAddress) error{OutOfM
 // Errors
 //------------------------------------------------------------------------------
 
+/// The Ruby exception a networking failure surfaces as.
 pub const Errno = struct { class_name: []const u8, message: []const u8 };
 
 /// The Ruby exception class and message for a networking failure.
@@ -188,10 +199,13 @@ pub fn bindUdp(io: Io, address: IpAddress) IpAddress.BindError!net.Socket {
     return address.bind(io, .{ .mode = .dgram, .protocol = .udp });
 }
 
+/// Close a socket.
 pub fn close(io: Io, handle: Handle) void {
     io.vtable.netClose(io.userdata, (&handle)[0..1]);
 }
 
+/// `BasicSocket#shutdown`/`close_read`/`close_write`: stop reading, writing
+/// or both, while keeping the descriptor open.
 pub fn shutdown(io: Io, handle: Handle, how: net.ShutdownHow) net.ShutdownError!void {
     return io.vtable.netShutdown(io.userdata, handle, how);
 }
@@ -203,6 +217,7 @@ pub fn read(io: Io, handle: Handle, buffer: []u8) net.Stream.Reader.Error!usize 
     return io.vtable.netRead(io.userdata, handle, &data);
 }
 
+/// Write all of `bytes`, looping over short writes.
 pub fn writeAll(io: Io, handle: Handle, bytes: []const u8) net.Stream.Writer.Error!void {
     var rest = bytes;
     while (rest.len > 0) {
@@ -217,6 +232,8 @@ pub fn sendTo(io: Io, handle: Handle, dest: IpAddress, data: []const u8) net.Soc
     return socket.send(io, &dest, data);
 }
 
+/// A received datagram: its bytes (a prefix of the caller's buffer) and the
+/// sender's address.
 pub const Datagram = struct { data: []u8, from: IpAddress };
 
 /// Block for one datagram, truncated to `buffer.len` bytes.

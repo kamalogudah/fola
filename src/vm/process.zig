@@ -15,36 +15,43 @@ const c = std.c;
 /// Whether the host has POSIX processes and signals (not WASI).
 pub const supported = builtin.os.tag != .wasi;
 
+/// `Process.pid`: this process's id (1 on WASI).
 pub fn pid() i64 {
     if (!supported) return 1;
     return c.getpid();
 }
 
+/// `Process.ppid`: the parent's process id (0 on WASI).
 pub fn ppid() i64 {
     if (!supported) return 0;
     return c.getppid();
 }
 
+/// `Process.uid`: the real user id (0 on WASI).
 pub fn uid() i64 {
     if (!supported) return 0;
     return c.getuid();
 }
 
+/// `Process.euid`: the effective user id (0 on WASI).
 pub fn euid() i64 {
     if (!supported) return 0;
     return c.geteuid();
 }
 
+/// `Process.gid`: the real group id (0 on WASI).
 pub fn gid() i64 {
     if (!supported) return 0;
     return c.getgid();
 }
 
+/// `Process.egid`: the effective group id (0 on WASI).
 pub fn egid() i64 {
     if (!supported) return 0;
     return c.getegid();
 }
 
+/// Why a process call failed, each from its `errno`.
 pub const Error = error{
     /// `EAGAIN`/`ENOMEM`: no room for another process.
     SystemResources,
@@ -95,31 +102,40 @@ pub const Status = struct {
     /// The raw wait status.
     raw: u32,
 
+    /// `Process::Status#exited?`: whether the child exited normally.
     pub fn exited(s: Status) bool {
         return s.raw & 0x7f == 0;
     }
 
+    /// `Process::Status#exitstatus`: the exit code, or null unless it exited.
     pub fn exitStatus(s: Status) ?u8 {
         return if (s.exited()) @intCast(s.raw >> 8 & 0xff) else null;
     }
 
+    /// `Process::Status#signaled?`: whether a signal terminated the child.
     pub fn signaled(s: Status) bool {
         const sig = s.raw & 0x7f;
         return sig != 0 and sig != 0x7f;
     }
 
+    /// `Process::Status#termsig`: the terminating signal, or null.
     pub fn termSig(s: Status) ?u8 {
         return if (s.signaled()) @intCast(s.raw & 0x7f) else null;
     }
 
+    /// `Process::Status#stopped?`: whether the child is stopped (traced or
+    /// `WUNTRACED`).
     pub fn stopped(s: Status) bool {
         return s.raw & 0xff == 0x7f;
     }
 
+    /// `Process::Status#stopsig`: the signal that stopped the child, or null.
     pub fn stopSig(s: Status) ?u8 {
         return if (s.stopped()) @intCast(s.raw >> 8 & 0xff) else null;
     }
 
+    /// `Process::Status#success?`: whether it exited with status 0; null if it
+    /// didn't exit (killed or stopped).
     pub fn success(s: Status) ?bool {
         const code = s.exitStatus() orelse return null;
         return code == 0;

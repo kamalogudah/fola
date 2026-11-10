@@ -17,6 +17,7 @@ const Dir = std.Io.Dir;
 // Glob patterns
 //------------------------------------------------------------------------------
 
+/// How `Dir.glob` and `File.fnmatch` patterns match.
 pub const MatchOptions = struct {
     /// Let wildcards match a leading `.` (Ruby's `File::FNM_DOTMATCH`).
     dotmatch: bool = false,
@@ -277,6 +278,7 @@ fn joinDisplay(allocator: std.mem.Allocator, base: []const u8, name: []const u8)
 // Directory listing
 //------------------------------------------------------------------------------
 
+/// A directory entry: its name and type.
 pub const Entry = struct {
     name: []const u8,
     kind: file.Kind,
@@ -317,6 +319,7 @@ pub fn entries(io: Io, allocator: std.mem.Allocator, path: []const u8) ![]const 
     return std.mem.concat(allocator, []const u8, &.{ &.{ ".", ".." }, names });
 }
 
+/// `Dir.empty?`: whether the directory `path` has no entries.
 pub fn isEmpty(io: Io, path: []const u8) !bool {
     const at = wasi.resolve(path);
     var dir = try at.dir.openDir(io, at.path, .{ .iterate = true });
@@ -345,6 +348,7 @@ pub fn makePath(io: Io, path: []const u8) !void {
     return at.dir.createDirPath(io, at.path);
 }
 
+/// `Dir.rmdir`: remove an empty directory.
 pub fn removeDir(io: Io, path: []const u8) !void {
     const at = wasi.resolve(path);
     return at.dir.deleteDir(io, at.path);
@@ -386,6 +390,7 @@ pub fn symlink(io: Io, target: []const u8, link_path: []const u8, force: bool) !
     return file.symlink(io, target, link_path);
 }
 
+/// `FileUtils.cp`: copy the file `source` to `dest`, replacing it.
 pub fn copyFile(io: Io, source: []const u8, dest: []const u8) !void {
     const from = wasi.resolve(source);
     const to = wasi.resolve(dest);

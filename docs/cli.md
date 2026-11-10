@@ -42,7 +42,8 @@ A command without `desc` gets a usage made from its parameters, such as
 - a `map` entry (`map "-V" => :version, "st" => :status`),
 - a unique prefix (`gr` runs `greet`; an ambiguous prefix is an error),
 - or, when there are no arguments or the first one is a switch, the
-  `default_command` (which is `help` unless you set one).
+  `default_command` (which is `help` unless you set one; `default_task` is
+  the same setting under Thor's name).
 
 The remaining arguments are split into options and positional arguments.
 The positional arguments are checked against the method's parameters, so a
@@ -277,7 +278,8 @@ spinner.run("Fetched") do |s|
 end
 ```
 
-`spin` draws the next frame. `update(message)` changes the message.
+`spin` draws the next frame. `update(message)` (or `message = text`) changes
+the message.
 `success(message = nil)` ends with `✔` (green), `error(message = nil)` with
 `✖` (red), and `stop(message = nil)` with just the message, or clears the
 line without one. `run(message = nil) { |spinner| }` draws a frame, runs
