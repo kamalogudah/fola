@@ -214,6 +214,7 @@ pub const Node = union(enum) {
     instance_variable_write: *InstanceVariableWriteNode,
     class_variable_read: *ClassVariableReadNode,
     global_variable_read: *GlobalVariableReadNode,
+    global_variable_write: *GlobalVariableWriteNode,
     constant_read: *ConstantReadNode,
     self: *SelfNode,
 
@@ -398,6 +399,13 @@ pub const ClassVariableReadNode = struct {
 pub const GlobalVariableReadNode = struct {
     loc: Location,
     name: []const u8,
+};
+
+/// Write to a global variable (e.g. `$SAFE = 1`).
+pub const GlobalVariableWriteNode = struct {
+    loc: Location,
+    name: []const u8,
+    value: Node,
 };
 
 /// Read a constant (e.g. `Math::PI`).
@@ -654,6 +662,7 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         InstanceVariableWriteNode => return .{ .instance_variable_write = ptr },
         ClassVariableReadNode => return .{ .class_variable_read = ptr },
         GlobalVariableReadNode => return .{ .global_variable_read = ptr },
+        GlobalVariableWriteNode => return .{ .global_variable_write = ptr },
         ConstantReadNode => return .{ .constant_read = ptr },
         SelfNode => return .{ .self = ptr },
         BinaryNode => return .{ .binary = ptr },
@@ -964,6 +973,10 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
         },
         .class_variable_read => |n| try writer.print("CVarRead({s})\n", .{n.name}),
         .global_variable_read => |n| try writer.print("GVarRead({s})\n", .{n.name}),
+        .global_variable_write => |n| {
+            try writer.print("GVarWrite({s})\n", .{n.name});
+            try print(n.value, writer, indent + 1);
+        },
         .constant_read => |n| try writer.print("ConstRead({s})\n", .{n.name}),
         .self => try writer.print("self\n", .{}),
         .binary => |n| {

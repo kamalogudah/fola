@@ -183,6 +183,49 @@ Fola::Health.check(:database) { DB.connection.execute("SELECT 1") }
 See [Logging and observability](docs/observability.md) for levels,
 rotation, exporters, and the `/metrics` and health endpoints.
 
+### Sandbox untrusted code
+
+Sandbox mode denies file changes, processes, network access, and native
+code. Run a whole program sandboxed with `fola run` options, or one block
+with `Fola::Sandbox.run`:
+
+```sh
+fola run --sandbox untrusted.fola
+fola run --sandbox-root=./data --sandbox-writable --allow-net=localhost untrusted.fola
+```
+
+```ruby
+require 'fola/sandbox'
+
+Fola::Sandbox.run(root: "jail", network: ["api.example.com:443"]) do
+  File.read("jail/input.txt")   # allowed
+  File.delete("jail/input.txt") # SecurityError: filesystem change denied by sandbox
+end
+
+$SAFE = 1
+File.read(ARGV[0])              # SecurityError: Insecure operation - File.read
+```
+
+See [Sandbox mode and taint checking](docs/security.md) for the filesystem
+root, network allow lists, taint tracking, and what each `$SAFE` level
+denies.
+
+### Hash, sign, and generate secrets
+
+```ruby
+Fola::Crypto::SHA256.hexdigest("hello")         # => "2cf24dba…9824"
+Fola::Crypto::HMAC.hexdigest(:sha256, key, body)
+Fola::Crypto.secure_compare(signature, expected) # constant-time
+
+hash = Fola::Crypto::Password.create(password)  # Argon2id PHC string
+Fola::Crypto::Password.verify(attempt, hash)     # => true / false
+
+Random::Secure.hex(32)   # 64 hex digits from the OS's CSPRNG
+Random::Secure.uuid
+```
+
+See [Cryptography and secure random](docs/crypto.md).
+
 ### Compile to a standalone executable
 
 `folac` compiles a script into a single native executable that runs without

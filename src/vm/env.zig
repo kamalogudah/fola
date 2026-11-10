@@ -9,6 +9,7 @@ const profiler = @import("profiler.zig");
 const ast = @import("ast");
 const value = @import("value");
 const time = @import("time.zig");
+pub const security = @import("security.zig");
 const Value = value.Value;
 
 /// A source file parsed for `require`/`load`. `root` borrows from state
@@ -167,13 +168,18 @@ pub const Environment = struct {
     spec_state: ?*@import("spec.zig").State = null,
     allocator: std.mem.Allocator,
     parent: ?*Environment,
-    /// Security policy inherited by every lexical scope. When enabled,
-    /// evaluator builtins reject filesystem mutation, process execution,
-    /// and network access.
-    sandbox: bool = false,
-    /// Ruby-compatible safe level setting (0..4); higher levels reject
-    /// operations on externally supplied data. Enforced by security gates.
-    safe_level: u8 = 0,
+    /// Sandbox mode, the filesystem jail, network allow list and `$SAFE`
+    /// level, with the `Io` wrapper that enforces them (see `security.zig`).
+    /// Only meaningful on the root scope, which must not move once a policy
+    /// is active.
+    security: security.State = .{},
+    /// Set of tainted values (`Object#taint`, and everything read from
+    /// outside the program: `ENV`, `ARGV`, files, sockets, `gets`), keyed
+    /// like `frozen`; Strings by the address of their bytes, so a slice
+    /// from the start of a tainted String is tainted too. Root scope only.
+    tainted: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    /// User-defined global variables (`$name = value`). Root scope only.
+    globals: std.StringHashMapUnmanaged(value.Value) = .empty,
     vars: Locals = .empty,
     functions: std.StringHashMapUnmanaged(*value.UserFunction) = .empty,
     /// Top-level constant bindings (e.g. `Point` → the class object created
@@ -389,6 +395,8 @@ pub const Environment = struct {
         self.native_extensions.deinit(self.allocator);
         self.builtin_classes.deinit(self.allocator);
         self.frozen.deinit(self.allocator);
+        self.tainted.deinit(self.allocator);
+        self.globals.deinit(self.allocator);
         self.traps.deinit(self.allocator);
         for (self.parsed_sources.items) |parsed| parsed.release(parsed.context);
         self.parsed_sources.deinit(self.allocator);

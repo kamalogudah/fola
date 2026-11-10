@@ -74,7 +74,7 @@ pub const MatchData = struct {
     }
 };
 
-const Kind = enum { epsilon, literal, any, class, begin, end, accept, capture_start, capture_end, backref, lookahead, lookbehind };
+const Kind = enum { epsilon, literal, any, class, begin, end, end_before_newline, word_boundary, non_word_boundary, accept, capture_start, capture_end, backref, lookahead, lookbehind };
 const State = struct {
     kind: Kind,
     out1: ?usize = null,
@@ -146,22 +146,22 @@ const Parser = struct {
     }
 
     fn quantified(self: *Parser) ParseError!Fragment {
+        const first_state = self.states.items.len;
         var part = try self.atom();
+        const last_state = self.states.items.len;
         if (self.peek()) |c| {
-            if (c == '*' or c == '+' or c == '?') {
+            if (c == '*') {
                 self.pos += 1;
-                const split = try self.state(.{ .kind = .epsilon, .out1 = part.start });
-                const end = try self.state(.{ .kind = .epsilon });
-                self.states.items[split].out2 = end;
-                if (c == '*') {
-                    self.states.items[part.end].out1 = split;
-                    part = .{ .start = split, .end = end };
-                } else if (c == '+') {
-                    self.states.items[part.end].out1 = split;
-                    part.end = end;
-                } else {
-                    self.states.items[part.end].out1 = end;
-                    part = .{ .start = split, .end = end };
+                part = try self.star(part);
+            } else if (c == '+') {
+                self.pos += 1;
+                part = try self.plus(part);
+            } else if (c == '?') {
+                self.pos += 1;
+                part = try self.optional(part);
+            } else if (c == '{') {
+                if (self.counted()) |bounds| {
+                    part = try self.repeat(part, first_state, last_state, bounds.min, bounds.max);
                 }
             }
         }
@@ -169,6 +169,92 @@ const Parser = struct {
             if (c == '*' or c == '+' or c == '?') return error.InvalidPattern;
         }
         return part;
+    }
+
+    /// The largest count `{n,m}` accepts, which bounds how many copies of
+    /// the repeated atom the NFA holds.
+    const max_repeat = 1000;
+
+    /// Parse `{n}`, `{n,}`, `{,m}` or `{n,m}` at `pos`, consuming it.
+    /// Anything else (`{`, `{a}`) is left alone, to be matched literally as
+    /// Ruby does.
+    fn counted(self: *Parser) ?struct { min: usize, max: ?usize } {
+        const rest = self.pattern[self.pos..];
+        const close = std.mem.indexOfScalar(u8, rest, '}') orelse return null;
+        const body = rest[1..close];
+        const comma = std.mem.indexOfScalar(u8, body, ',');
+        const min_text = if (comma) |i| body[0..i] else body;
+        const max_text: ?[]const u8 = if (comma) |i| body[i + 1 ..] else null;
+        if (min_text.len == 0 and (max_text == null or max_text.?.len == 0)) return null;
+        const min = if (min_text.len == 0) 0 else std.fmt.parseUnsigned(usize, min_text, 10) catch return null;
+        const max: ?usize = if (max_text) |text|
+            (if (text.len == 0) null else std.fmt.parseUnsigned(usize, text, 10) catch return null)
+        else
+            min;
+        if (min > max_repeat or (max != null and (max.? < min or max.? > max_repeat))) return null;
+        self.pos += close + 1;
+        return .{ .min = min, .max = max };
+    }
+
+    fn star(self: *Parser, part: Fragment) ParseError!Fragment {
+        const split = try self.state(.{ .kind = .epsilon, .out1 = part.start });
+        const end = try self.state(.{ .kind = .epsilon });
+        self.states.items[split].out2 = end;
+        self.states.items[part.end].out1 = split;
+        return .{ .start = split, .end = end };
+    }
+
+    fn plus(self: *Parser, part: Fragment) ParseError!Fragment {
+        const split = try self.state(.{ .kind = .epsilon, .out1 = part.start });
+        const end = try self.state(.{ .kind = .epsilon });
+        self.states.items[split].out2 = end;
+        self.states.items[part.end].out1 = split;
+        return .{ .start = part.start, .end = end };
+    }
+
+    fn optional(self: *Parser, part: Fragment) ParseError!Fragment {
+        const split = try self.state(.{ .kind = .epsilon, .out1 = part.start });
+        const end = try self.state(.{ .kind = .epsilon });
+        self.states.items[split].out2 = end;
+        self.states.items[part.end].out1 = end;
+        return .{ .start = split, .end = end };
+    }
+
+    /// A fresh copy of the fragment built from states `first..last`, with
+    /// its internal links moved to the copy. An atom's states are contiguous
+    /// and link only among themselves, so a shifted copy is self-contained.
+    fn clone(self: *Parser, part: Fragment, first: usize, last: usize) ParseError!Fragment {
+        const offset = self.states.items.len - first;
+        for (first..last) |i| {
+            var copy = self.states.items[i];
+            inline for (.{ "out1", "out2" }) |field| {
+                if (@field(copy, field)) |target| {
+                    if (target >= first and target < last) @field(copy, field) = target + offset;
+                }
+            }
+            if (copy.kind == .lookahead or copy.kind == .lookbehind) {
+                copy.assertion_start += offset;
+                copy.assertion_end += offset;
+            }
+            try self.states.append(self.allocator, copy);
+        }
+        return .{ .start = part.start + offset, .end = part.end + offset };
+    }
+
+    /// `part{min,max}`: `min` required copies, then `max - min` optional
+    /// ones, or a `*` loop when unbounded.
+    fn repeat(self: *Parser, part: Fragment, first: usize, last: usize, min: usize, max: ?usize) ParseError!Fragment {
+        var result: ?Fragment = null;
+        var used_original = false;
+        var copies: usize = 0;
+        const total = max orelse min + 1;
+        while (copies < total) : (copies += 1) {
+            var copy = if (used_original) try self.clone(part, first, last) else part;
+            used_original = true;
+            if (copies >= min) copy = if (max == null) try self.star(copy) else try self.optional(copy);
+            result = if (result) |left| self.join(left, copy) else copy;
+        }
+        return result orelse try self.epsilon();
     }
 
     fn atom(self: *Parser) ParseError!Fragment {
@@ -241,6 +327,16 @@ const Parser = struct {
                 self.pos += 1;
                 if (shorthand(escaped)) |class| {
                     value = class;
+                } else if (escaped == 'A') {
+                    value.kind = .begin;
+                } else if (escaped == 'z') {
+                    value.kind = .end;
+                } else if (escaped == 'Z') {
+                    value.kind = .end_before_newline;
+                } else if (escaped == 'b') {
+                    value.kind = .word_boundary;
+                } else if (escaped == 'B') {
+                    value.kind = .non_word_boundary;
                 } else if (escaped >= '1' and escaped <= '9') {
                     const slot = escaped - '0';
                     if (slot > self.capture_count) return error.InvalidPattern;
@@ -321,7 +417,7 @@ const Parser = struct {
 };
 
 fn shorthand(c: u8) ?State {
-    if (c != 'd' and c != 'D' and c != 'w' and c != 'W' and c != 's' and c != 'S') return null;
+    if (std.mem.indexOfScalar(u8, "dDwWsShH", c) == null) return null;
     var value: State = .{ .kind = .class };
     for (0..256) |i| {
         const b: u8 = @intCast(i);
@@ -329,6 +425,7 @@ fn shorthand(c: u8) ?State {
             'd' => std.ascii.isDigit(b),
             'w' => std.ascii.isAlphanumeric(b) or b == '_',
             's' => std.ascii.isWhitespace(b),
+            'h' => std.ascii.isHex(b),
             else => unreachable,
         };
         value.bytes[i] = if (std.ascii.isUpper(c)) !matches else matches;
@@ -337,6 +434,17 @@ fn shorthand(c: u8) ?State {
 }
 
 const Result = struct { pos: usize, data: MatchData };
+
+fn isWordByte(b: u8) bool {
+    return std.ascii.isAlphanumeric(b) or b == '_';
+}
+
+/// Whether a word character sits on exactly one side of `pos`.
+fn atWordBoundary(input: []const u8, pos: usize) bool {
+    const before = pos > 0 and isWordByte(input[pos - 1]);
+    const after = pos < input.len and isWordByte(input[pos]);
+    return before != after;
+}
 
 fn walk(states: []const State, index: usize, accept: usize, input: []const u8, pos: usize, original: MatchData, visiting: []bool, budget: *usize, required_end: ?usize) ?Result {
     if (budget.* == 0) return null;
@@ -364,6 +472,9 @@ fn walk(states: []const State, index: usize, accept: usize, input: []const u8, p
         },
         .begin => if (pos != 0) return null,
         .end => if (pos != input.len) return null,
+        .end_before_newline => if (pos != input.len and !(pos + 1 == input.len and input[pos] == '\n')) return null,
+        .word_boundary => if (!atWordBoundary(input, pos)) return null,
+        .non_word_boundary => if (atWordBoundary(input, pos)) return null,
         .literal => {
             if (pos == input.len or input[pos] != state.byte) return null;
             next_pos += 1;
@@ -452,4 +563,39 @@ test "captures, named groups, lookaround, and backreferences" {
     try std.testing.expectEqualStrings("catcat", Regexp.init("(cat)\\1").match("catcat").?);
     try std.testing.expectEqualStrings("catcat", Regexp.init("(?<word>cat)\\k<word>").match("catcat").?);
     try std.testing.expect(Regexp.init("(?<=foo)bar").match("bar") == null);
+}
+
+test "string anchors, word boundaries, and hex digits" {
+    try std.testing.expect(Regexp.init("\\Aab\\z").matches("ab"));
+    try std.testing.expect(!Regexp.init("\\Aab\\z").matches("xab"));
+    try std.testing.expect(!Regexp.init("\\Aab\\z").matches("ab\n"));
+    try std.testing.expect(Regexp.init("\\Aab\\Z").matches("ab\n"));
+    try std.testing.expect(!Regexp.init("\\Aab\\Z").matches("ab\n\n"));
+    try std.testing.expectEqualStrings("cat", Regexp.init("\\bcat\\b").match("a cat!").?);
+    try std.testing.expect(!Regexp.init("\\bcat\\b").matches("concatenate"));
+    try std.testing.expectEqualStrings("cat", Regexp.init("\\Bcat\\B").match("concatenate").?);
+    try std.testing.expectEqualStrings("beef", Regexp.init("\\h+").match("xbeefy").?);
+    try std.testing.expectEqualStrings("xy", Regexp.init("\\H+").match("xy12").?);
+    // In a class, `\b` is not a boundary; `[\h-]` mixes a shorthand in.
+    try std.testing.expectEqualStrings("ab-12", Regexp.init("[\\h-]+").match("ab-12z").?);
+}
+
+test "counted repetition" {
+    try std.testing.expectEqualStrings("aaa", Regexp.init("a{3}").match("aaaa").?);
+    try std.testing.expect(!Regexp.init("\\Aa{3}\\z").matches("aaaa"));
+    try std.testing.expectEqualStrings("aaaa", Regexp.init("a{2,}").match("aaaa").?);
+    try std.testing.expect(!Regexp.init("a{2,}").matches("a"));
+    try std.testing.expectEqualStrings("aaa", Regexp.init("a{1,3}").match("aaaaa").?);
+    try std.testing.expectEqualStrings("aa", Regexp.init("a{,2}").match("aaa").?);
+    try std.testing.expectEqualStrings("b", Regexp.init("a{0}b").match("ab").?);
+    try std.testing.expectEqualStrings("ababab", Regexp.init("(ab){2,3}").match("abababab").?);
+    try std.testing.expectEqualStrings("ab", Regexp.init("(ab){2,3}").matchData("abababab").?.get(1).?);
+    try std.testing.expectEqualStrings("foofoo", Regexp.init("(?:fo(?=o)o){2}").match("foofoo").?);
+    const uuid = "\\A\\h{8}-\\h{4}-4\\h{3}-[89ab]\\h{3}-\\h{12}\\z";
+    try std.testing.expect(Regexp.init(uuid).matches("fca3a6ec-d916-4b06-b6cd-0362ffe5cf11"));
+    try std.testing.expect(!Regexp.init(uuid).matches("fca3a6ec-d916-5b06-b6cd-0362ffe5cf11"));
+    // Not a valid count: matched literally, as in Ruby.
+    try std.testing.expectEqualStrings("a{", Regexp.init("a{").match("a{").?);
+    try std.testing.expectEqualStrings("a{x}", Regexp.init("a{x}").match("a{x}").?);
+    try std.testing.expectEqualStrings("a{2,1}", Regexp.init("a{2,1}").match("a{2,1}").?);
 }

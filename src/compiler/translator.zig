@@ -153,6 +153,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE => return translateInstanceVariableOperatorWrite(ctx, node),
         prism.PM_CLASS_VARIABLE_READ_NODE => return translateClassVariableRead(ctx, node),
         prism.PM_GLOBAL_VARIABLE_READ_NODE => return translateGlobalVariableRead(ctx, node),
+        prism.PM_GLOBAL_VARIABLE_WRITE_NODE => return translateGlobalVariableWrite(ctx, node),
         prism.PM_CONSTANT_READ_NODE => return translateConstantRead(ctx, node),
         prism.PM_CONSTANT_PATH_NODE => return translateConstantPath(ctx, node),
         prism.PM_SELF_NODE => return translateSelfNode(ctx, node),
@@ -489,6 +490,16 @@ fn translateGlobalVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Nod
     return ast.makeNode(ctx.arena, ast.GlobalVariableReadNode{
         .loc = loc,
         .name = name,
+    });
+}
+
+fn translateGlobalVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const write_node = @as(*prism.pm_global_variable_write_node_t, @ptrCast(@alignCast(node)));
+    return ast.makeNode(ctx.arena, ast.GlobalVariableWriteNode{
+        .loc = loc,
+        .name = prism.slice(ctx.source, write_node.name_loc),
+        .value = translateNode(ctx, write_node.value),
     });
 }
 
@@ -2241,9 +2252,32 @@ test "translate class variable read" {
     try std.testing.expect(!translator.hasErrors());
 }
 
+test "translate global variable write" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "$SAFE = 1";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    const program = @as(*prism.pm_program_node_t, @ptrCast(@alignCast(root)));
+    const statements = program.statements orelse return error.TestUnexpectedResult;
+    const write_node = statements.body.nodes.?[0];
+    try std.testing.expectEqual(prism.PM_GLOBAL_VARIABLE_WRITE_NODE, write_node.type);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_node = translateNode(&translator, write_node);
+
+    try std.testing.expect(std.meta.activeTag(fola_node) == .global_variable_write);
+    try std.testing.expectEqualStrings("$SAFE", fola_node.global_variable_write.name);
+    try std.testing.expectEqual(@as(i64, 1), fola_node.global_variable_write.value.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
 test "translate global variable read" {
-    // Global variable assignment (PM_GLOBAL_VARIABLE_WRITE_NODE) has no
-    // translator support yet, so isolate the read as above.
+    // Isolate the read from the assignment before it, as above.
     const gpa = std.testing.allocator;
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();

@@ -46,9 +46,11 @@ const threads = @import("thread.zig");
 const wasi = @import("wasi.zig");
 const js = @import("js.zig");
 const profiler = @import("profiler.zig");
+const crypto = @import("crypto.zig");
 
 const Value = value.Value;
 const Environment = env_mod.Environment;
+const security = env_mod.security;
 
 pub const EvalError = error{
     TypeMismatch,
@@ -105,6 +107,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
             break :blk val;
         },
         .global_variable_read => |n| evalGlobalRead(n.name, env, allocator),
+        .global_variable_write => |n| evalGlobalWrite(n, env, allocator, writer),
         .constant_read => |n| if (env.getConstant(n.name)) |v|
             v
         else if (if (env.insideActor()) null else try specialConstant(env, allocator, n.name)) |v|
@@ -278,7 +281,12 @@ fn evalBinary(n: *ast.BinaryNode, env: *Environment, allocator: std.mem.Allocato
     } else if (left == .float and right == .float) {
         if (floatBinary(n.op, left.float, right.float)) |result| return result;
     }
-    return evalBinaryValues(n, left, right, env, allocator, writer);
+    const result = try evalBinaryValues(n, left, right, env, allocator, writer);
+    if (env.root().tainted.count() > 0) {
+        try propagateTaint(left, result, env);
+        try propagateTaint(right, result, env);
+    }
+    return result;
 }
 
 /// `a op b` for two Integers, or `null` where the general path is needed
@@ -995,6 +1003,7 @@ fn buildException(env: *Environment, allocator: std.mem.Allocator, class_obj: ?*
 /// (`true` -> 0, `false` -> 1); `abort(msg)` takes an optional message
 /// (written before exiting) and always exits 1.
 fn evalExitOrAbort(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, comptime is_abort: bool) EvalError!Value {
+    try requireCapability(env, allocator, .exit, if (is_abort) "abort" else "exit");
     if (n.args.len > 1) return error.ArgumentError;
     var status: u8 = if (is_abort) 1 else 0;
     if (n.args.len == 1) {
@@ -1575,7 +1584,8 @@ fn evalComplexConstructorFromInts(env: *Environment, allocator: std.mem.Allocato
 
 /// The host `std.Io` the `File` builtins run against (see `Environment.io`).
 fn fileIo(env: *Environment) std.Io {
-    return env.root().io orelse file.defaultIo();
+    const root = env.root();
+    return root.security.io(root.io orelse file.defaultIo());
 }
 
 /// Whether `class_obj` is the builtin pseudo-class `name`, compared by
@@ -1598,14 +1608,192 @@ pub fn raiseNamed(env: *Environment, allocator: std.mem.Allocator, class_name: [
     return error.RaisedException;
 }
 
-/// Enforce the root environment's security policy at builtin boundaries.
-fn requireCapability(env: *Environment, allocator: std.mem.Allocator, capability: []const u8) EvalError!void {
-    if (env.root().sandbox) return raiseNamed(env, allocator, "SecurityError", "operation denied by sandbox", capability);
+//------------------------------------------------------------------------------
+// Security: sandbox capabilities, taint tracking and `$SAFE` (the policy and
+// its enforcement on `std.Io` are in security.zig).
+//------------------------------------------------------------------------------
+
+/// What a builtin needs the security policy to allow.
+const Capability = enum {
+    /// Creating, changing or deleting files and directories.
+    filesystem_change,
+    /// Starting, replacing or signalling processes.
+    process,
+    /// Ending the process (`exit`, `abort`) from inside `Fola::Sandbox.run`,
+    /// which would take the host program down with it.
+    exit,
+    /// Any network access at all (finer checks happen per address).
+    network,
+    /// FFI and native extensions, which run outside every other check.
+    native_code,
+    /// Opening files `std.Io` doesn't see (SQLite databases).
+    foreign_file,
+};
+
+/// Raise `SecurityError` unless the policy in force allows `capability`;
+/// `operation` (e.g. `"File.delete"`) is named in the message.
+fn requireCapability(env: *Environment, allocator: std.mem.Allocator, capability: Capability, operation: []const u8) EvalError!void {
+    const policy = env.root().security.policy;
+    const message: []const u8 = switch (capability) {
+        .filesystem_change => if (policy.readOnly()) "filesystem change denied by sandbox" else return,
+        .process => if (policy.noProcesses()) "process execution denied by sandbox" else return,
+        .exit => if (policy.scoped) "exit denied inside Fola::Sandbox.run" else return,
+        .network => if (policy.networkRules()) |rules| (if (rules.len == 0) "network access denied by sandbox" else return) else return,
+        .native_code => if (policy.noNativeCode()) "native code denied by sandbox" else return,
+        .foreign_file => if (policy.noNativeCode()) "SQLite files denied by sandbox" else return,
+    };
+    return raiseNamed(env, allocator, "SecurityError", message, operation);
+}
+
+/// `"Class.method"`, naming an operation in a `SecurityError`.
+fn qualifiedName(allocator: std.mem.Allocator, owner: []const u8, method: []const u8) EvalError![]const u8 {
+    return std.fmt.allocPrint(allocator, "{s}.{s}", .{ owner, method }) catch error.OutOfMemory;
+}
+
+/// The `SecurityError` for the operation the sandboxed `Io` just refused
+/// with `err`, or `null` when `err` isn't such a refusal.
+fn denialError(env: *Environment, allocator: std.mem.Allocator, err: anyerror) ?EvalError {
+    // The errors `security.zig` refuses with; a denial left over from a
+    // refused question (`File.exist?`) mustn't explain an unrelated error.
+    switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.UnknownHostName, error.AddressUnavailable => {},
+        else => return null,
+    }
+    const denial = security.takeDenial() orelse return null;
+    const detail = allocator.dupe(u8, denial.detail()) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "SecurityError", denial.message(), detail);
+}
+
+/// Whether taint checks apply: `$SAFE` is 1 or more.
+fn taintChecking(env: *Environment) bool {
+    return env.root().security.policy.safe_level >= 1;
+}
+
+/// The identity `taint`/`tainted?` track `v` by (see `Environment.tainted`),
+/// or `null` for values that can't be tainted (numbers, symbols, `nil`, ...).
+fn taintKey(v: Value) ?usize {
+    return switch (v) {
+        .string => |s| if (s.len == 0) null else @intFromPtr(s.ptr),
+        .array => |p| @intFromPtr(p),
+        .hash => |p| @intFromPtr(p),
+        .object => |p| @intFromPtr(p),
+        else => null,
+    };
+}
+
+fn isTainted(v: Value, env: *Environment) bool {
+    const root = env.root();
+    if (root.tainted.count() == 0) return false;
+    const key = taintKey(v) orelse return false;
+    return root.tainted.contains(key);
+}
+
+fn markTainted(v: Value, env: *Environment) EvalError!void {
+    const root = env.root();
+    if (taintKey(v)) |key| root.tainted.put(root.allocator, key, {}) catch return error.OutOfMemory;
+}
+
+/// Mark data that came from outside the program (a file, a socket) as
+/// tainted while taint checks are on, Strings inside Arrays included.
+/// Returns `v`.
+fn taintInput(env: *Environment, v: Value) EvalError!Value {
+    if (!taintChecking(env)) return v;
+    try markTainted(v, env);
+    if (v == .array) for (v.array.items) |item| try markTainted(item, env);
+    return v;
+}
+
+/// Taint `result` when `source` is tainted: Strings derived from tainted
+/// Strings (`+`, `upcase`, `split`, `dup`, ...) stay tainted.
+fn propagateTaint(source: Value, result: Value, env: *Environment) EvalError!void {
+    if (!isTainted(source, env)) return;
+    switch (result) {
+        .string => try markTainted(result, env),
+        .array => |list| {
+            try markTainted(result, env);
+            for (list.items) |item| if (item == .string) try markTainted(item, env);
+        },
+        else => {},
+    }
+}
+
+/// Whether `v`, or a String inside it (an Array of command words), is
+/// tainted.
+fn containsTainted(v: Value, env: *Environment) bool {
+    if (isTainted(v, env)) return true;
+    if (v == .array) for (v.array.items) |item| if (isTainted(item, env)) return true;
+    return false;
+}
+
+/// At `$SAFE` 1 and up, raise `SecurityError` ("Insecure operation") when
+/// any of `args` is tainted: external data can't name files, hosts,
+/// commands or code to load.
+fn checkTainted(env: *Environment, allocator: std.mem.Allocator, args: []const Value, operation: []const u8) EvalError!void {
+    if (!taintChecking(env)) return;
+    for (args) |arg| {
+        const tainted = switch (arg) {
+            .object => |o| blk: {
+                const path = specialGet(o, "path") catch break :blk false;
+                break :blk isTainted(path, env);
+            },
+            else => containsTainted(arg, env),
+        };
+        if (tainted) return raiseNamed(env, allocator, "SecurityError", "Insecure operation", operation);
+    }
+}
+
+/// `Object#taint`/`untaint`/`tainted?` and their `trust` aliases, or `null`
+/// for any other method.
+fn evalTaintBuiltin(receiver: Value, m: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
+    if (std.mem.eql(u8, m, "tainted?") or std.mem.eql(u8, m, "untrusted?")) return .{ .boolean = isTainted(receiver, env) };
+    if (std.mem.eql(u8, m, "taint") or std.mem.eql(u8, m, "untrust")) {
+        try markTainted(receiver, env);
+        return receiver;
+    }
+    if (std.mem.eql(u8, m, "untaint") or std.mem.eql(u8, m, "trust")) {
+        if (env.root().security.policy.safe_level >= 3) return raiseNamed(env, allocator, "SecurityError", "Insecure operation", "untaint at $SAFE >= 3");
+        if (taintKey(receiver)) |key| _ = env.root().tainted.remove(key);
+        return receiver;
+    }
+    return null;
+}
+
+/// `$SAFE = level`: raising the level is allowed, lowering it is not.
+fn setSafeLevel(env: *Environment, allocator: std.mem.Allocator, v: Value) EvalError!void {
+    const level = switch (v) {
+        .integer => |i| i,
+        else => return raiseNamed(env, allocator, "TypeError", "$SAFE must be an Integer", null),
+    };
+    const root = env.root();
+    var policy = root.security.policy;
+    if (level < 0 or level > security.max_safe_level) {
+        return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "$SAFE={d} is out of range", .{level}) catch return error.OutOfMemory, null);
+    }
+    if (level < policy.safe_level) {
+        return raiseNamed(env, allocator, "SecurityError", std.fmt.allocPrint(allocator, "tried to downgrade safe level from {d} to {d}", .{ policy.safe_level, level }) catch return error.OutOfMemory, null);
+    }
+    policy.safe_level = @intCast(level);
+    if (level >= security.max_safe_level) policy.sandbox = true;
+    root.security.set(policy);
+}
+
+/// `$name = value`.
+fn evalGlobalWrite(n: *ast.GlobalVariableWriteNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (env.insideActor()) return actorError(env, allocator, "global variables are not available inside an actor");
+    const v = try eval(n.value, env, allocator, writer);
+    if (std.mem.eql(u8, n.name, "$SAFE")) {
+        try setSafeLevel(env, allocator, v);
+        return v;
+    }
+    const root = env.root();
+    root.globals.put(root.allocator, n.name, v) catch return error.OutOfMemory;
+    return v;
 }
 
 /// Raise the Ruby exception (`Errno::ENOENT`, ...) for an I/O failure on `path`.
 fn fileError(env: *Environment, allocator: std.mem.Allocator, err: anyerror, path: []const u8) EvalError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (denialError(env, allocator, err)) |refused| return refused;
     const errno = file.errnoFor(err);
     return raiseNamed(env, allocator, errno.class_name, errno.message, path);
 }
@@ -1825,8 +2013,22 @@ fn fileClassCall(method: FileClassMethod, args: []const Value, block: ?*value.Cl
     const io = fileIo(env);
 
     switch (method) {
-        .write, .binwrite, .rename, .symlink, .link, .delete, .unlink, .truncate, .chmod, .chown => try requireCapability(env, allocator, "filesystem mutation"),
+        .write, .binwrite, .rename, .symlink, .link, .delete, .unlink, .truncate, .chmod, .chown => try requireCapability(env, allocator, .filesystem_change, try qualifiedName(allocator, "File", @tagName(method))),
         else => {},
+    }
+    switch (method) {
+        // Pure path arithmetic touches no file, so tainted names are fine.
+        .basename, .dirname, .extname, .split, .join, .expand_path, .absolute_path, .@"absolute_path?", .SEPARATOR, .Separator, .ALT_SEPARATOR, .PATH_SEPARATOR, .FNM_DOTMATCH => {},
+        else => {
+            // Only the arguments naming files: writing tainted data is fine.
+            const paths: []const Value = switch (method) {
+                .rename, .symlink, .link => args[0..@min(args.len, 2)],
+                .chmod => if (args.len > 1) args[1..] else &.{},
+                .chown => if (args.len > 2) args[2..] else &.{},
+                else => args[0..@min(args.len, 1)],
+            };
+            try checkTainted(env, allocator, paths, try qualifiedName(allocator, "File", @tagName(method)));
+        },
     }
 
     switch (method) {
@@ -1859,8 +2061,9 @@ fn fileClassCall(method: FileClassMethod, args: []const Value, block: ?*value.Cl
             try expectArity(args, 1, 1);
             const path = try filePathArg(args[0], env);
             const contents = file.readFile(io, allocator, path) catch |err| return fileError(env, allocator, err, path);
-            if (method == .read or method == .binread) return .{ .string = contents };
+            if (method == .read or method == .binread) return try taintInput(env, .{ .string = contents });
             const lines = try linesArray(allocator, contents);
+            _ = try taintInput(env, .{ .array = lines });
             if (method == .readlines) return .{ .array = lines };
             const b = block orelse return error.NoBlockGiven;
             for (lines.items) |line| _ = try invokeClosureValues(b, &.{line}, allocator, writer);
@@ -2167,7 +2370,7 @@ fn evalFileObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Cl
             const line = readLineAt(handle, io, pos, allocator) catch |err| return fileError(env, allocator, err, path);
             const l = line orelse return if (method == .gets) .{ .nil = {} } else raiseNamed(env, allocator, "EOFError", "end of file reached", null);
             try specialIvar(object, allocator, "pos", .{ .integer = @intCast(pos + l.len) });
-            return .{ .string = l };
+            return try taintInput(env, .{ .string = l });
         },
         .readlines, .each_line, .each => {
             try expectArity(args, 0, 0);
@@ -2177,6 +2380,7 @@ fn evalFileObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Cl
             while (readLineAt(handle, io, at, allocator) catch |err| return fileError(env, allocator, err, path)) |line| {
                 at += line.len;
                 try specialIvar(object, allocator, "pos", .{ .integer = @intCast(at) });
+                _ = try taintInput(env, .{ .string = line });
                 if (b) |closure| {
                     _ = try invokeClosureValues(closure, &.{.{ .string = line }}, allocator, writer);
                 } else {
@@ -2423,6 +2627,7 @@ fn evalDirClassCall(n: *ast.CallNode, block: ?*value.Closure, env: *Environment,
     const method = std.meta.stringToEnum(DirClassMethod, n.method) orelse return null;
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
+    try checkTainted(env, allocator, args, try qualifiedName(allocator, "Dir", @tagName(method)));
     const io = fileIo(env);
 
     switch (method) {
@@ -2597,11 +2802,12 @@ fn destinationFor(io: std.Io, allocator: std.mem.Allocator, source: []const u8, 
 fn evalFileUtilsCall(n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const method = std.meta.stringToEnum(FileUtilsMethod, n.method) orelse return null;
     switch (method) {
-        .mkdir, .mkdir_p, .makedirs, .mkpath, .rmdir, .rm, .remove, .rm_f, .safe_unlink, .rm_r, .rm_rf, .rmtree, .remove_dir, .remove_entry, .touch, .cp, .copy, .cp_r, .mv, .move, .ln, .link, .ln_s, .symlink, .ln_sf, .copy_file => try requireCapability(env, allocator, "filesystem mutation"),
+        .mkdir, .mkdir_p, .makedirs, .mkpath, .rmdir, .rm, .remove, .rm_f, .safe_unlink, .rm_r, .rm_rf, .rmtree, .remove_dir, .remove_entry, .touch, .cp, .copy, .cp_r, .mv, .move, .ln, .link, .ln_s, .symlink, .ln_sf, .copy_file => try requireCapability(env, allocator, .filesystem_change, try qualifiedName(allocator, "FileUtils", @tagName(method))),
         else => {},
     }
     const all_args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(all_args);
+    try checkTainted(env, allocator, all_args, try qualifiedName(allocator, "FileUtils", @tagName(method)));
     const args, const options = try fileUtilsOptions(all_args, allocator);
     const io = fileIo(env);
 
@@ -3083,6 +3289,7 @@ const socket_read_chunk = 4096;
 /// and `port`.
 fn socketError(env: *Environment, allocator: std.mem.Allocator, err: anyerror, syscall: []const u8, host: []const u8, port: u16) EvalError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (denialError(env, allocator, err)) |refused| return refused;
     const errno = sockets.errnoFor(err);
     if (std.mem.eql(u8, errno.class_name, "SocketError")) return raiseNamed(env, allocator, errno.class_name, errno.message, null);
     const detail = std.fmt.allocPrint(allocator, "{s} for \"{s}\" port {d}", .{ syscall, host, port }) catch return error.OutOfMemory;
@@ -3092,6 +3299,7 @@ fn socketError(env: *Environment, allocator: std.mem.Allocator, err: anyerror, s
 /// Raise for a failed read or write on an already-open socket.
 fn socketIoError(env: *Environment, allocator: std.mem.Allocator, err: anyerror) EvalError {
     if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (denialError(env, allocator, err)) |refused| return refused;
     const errno = sockets.errnoFor(err);
     return raiseNamed(env, allocator, errno.class_name, errno.message, null);
 }
@@ -3303,14 +3511,15 @@ fn evalSocketClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value
         return null;
     if (is_socket) {
         const method = std.meta.stringToEnum(SocketClassMethod, n.method) orelse return null;
-        if (env.root().sandbox) try requireCapability(env, allocator, "network access");
+        try requireCapability(env, allocator, .network, try qualifiedName(allocator, "Socket", n.method));
         return try evalSocketModuleCall(method, n, block, env, allocator, writer);
     }
     if (!is_new) return null;
-    try requireCapability(env, allocator, "network access");
+    try requireCapability(env, allocator, .network, try qualifiedName(allocator, class_name, n.method));
     const open_block = if (std.mem.eql(u8, n.method, "open")) block else null;
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
+    try checkTainted(env, allocator, args, try qualifiedName(allocator, class_name, n.method));
     const io = fileIo(env);
 
     if (std.mem.eql(u8, class_name, "TCPSocket")) {
@@ -3419,6 +3628,14 @@ const SocketMethod = enum {
 /// or `Socket`; `null` for any other object or method name, so generic
 /// object builtins (`class`, `is_a?`, ...) still apply.
 fn evalSocketObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const result = try socketObjectCall(object, n, block, env, allocator, writer) orelse return null;
+    // What the peer sent comes from outside the program.
+    const reads = [_][]const u8{ "read", "readpartial", "recv", "recvfrom", "gets", "readline", "readlines" };
+    for (reads) |name| if (std.mem.eql(u8, n.method, name)) return try taintInput(env, result);
+    return result;
+}
+
+fn socketObjectCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const is_server = isBuiltinClass(env, object.class, "TCPServer");
     const is_udp = isBuiltinClass(env, object.class, "UDPSocket");
     if (!is_server and !is_udp and !isStreamSocket(env, object)) return null;
@@ -4250,6 +4467,7 @@ fn requestObject(env: *Environment, allocator: std.mem.Allocator, rc: http.Reque
 
 /// Raise the Ruby exception for a failed request to `target`.
 fn httpError(env: *Environment, allocator: std.mem.Allocator, err: http.Error, target: HttpTarget) EvalError {
+    if (denialError(env, allocator, err)) |refused| return refused;
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidHeader => return raiseNamed(env, allocator, "ArgumentError", "header field names and values cannot include CR/LF", null),
@@ -5971,6 +6189,7 @@ fn processStatusObject(env: *Environment, allocator: std.mem.Allocator, status: 
 
 /// Raise the `Errno` exception for a failed process call.
 fn processError(env: *Environment, allocator: std.mem.Allocator, err: processes.Error, detail: ?[]const u8) EvalError {
+    if (denialError(env, allocator, err)) |refused| return refused;
     const class_name, const message = switch (err) {
         error.SystemResources => .{ "Errno::EAGAIN", "Resource temporarily unavailable" },
         error.NoChildProcesses => .{ "Errno::ECHILD", "No child processes" },
@@ -6076,6 +6295,8 @@ fn commandArgs(env: *Environment, allocator: std.mem.Allocator, args: []const Va
 /// `Process.spawn([env,] command... [, options])`: start a program and
 /// return its pid without waiting for it. The only option is `chdir:`.
 fn processSpawn(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, args: []const Value) EvalError!Value {
+    try requireCapability(env, allocator, .process, "spawn");
+    try checkTainted(env, allocator, args, "spawn");
     const command = try commandArgs(env, allocator, args);
     var map = try childEnviron(env, allocator, command.overrides);
     defer map.deinit();
@@ -6093,6 +6314,8 @@ fn processSpawn(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io
 /// raising. Unlike Ruby, the `EXIT` trap doesn't run, since the process
 /// image is gone.
 fn processExec(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, args: []const Value) EvalError!Value {
+    try requireCapability(env, allocator, .process, "exec");
+    try checkTainted(env, allocator, args, "exec");
     const command = try commandArgs(env, allocator, args);
     var map = try childEnviron(env, allocator, command.overrides);
     defer map.deinit();
@@ -6105,6 +6328,7 @@ fn processExec(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.
 /// `Process.fork`: in the parent, the child's pid; in the child, `nil`, or
 /// with a block, run the block and exit (0, or 1 if it raised).
 fn processFork(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, block: ?*value.Closure) EvalError!Value {
+    try requireCapability(env, allocator, .process, "fork");
     // Anything still buffered would otherwise be written by both processes.
     writer.flush() catch {};
     const pid = processes.fork() catch |err| return processError(env, allocator, err, "fork(2)");
@@ -6269,7 +6493,8 @@ fn evalProcessClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*valu
     if (!isBuiltinClass(env, class_obj, "Process")) return null;
     const method = std.meta.stringToEnum(ProcessClassMethod, n.method) orelse return null;
     switch (method) {
-        .spawn, .exec, .fork, .kill, .exit, .@"exit!", .abort => try requireCapability(env, allocator, "process control"),
+        .kill => try requireCapability(env, allocator, .process, "Process.kill"),
+        .exit, .@"exit!", .abort => try requireCapability(env, allocator, .exit, try qualifiedName(allocator, "Process", @tagName(method))),
         else => {},
     }
     switch (method) {
@@ -6871,6 +7096,12 @@ fn closeSqliteStatement(object: *value.Object, allocator: std.mem.Allocator) Eva
 fn openSqliteDatabase(args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Object {
     try expectArity(args, 1, 2);
     const path = try filePathArg(args[0], env);
+    // SQLite opens its files itself, out of the sandbox's sight: only an
+    // in-memory database is allowed in one.
+    if (!std.mem.eql(u8, path, ":memory:")) {
+        try requireCapability(env, allocator, .foreign_file, path);
+        try checkTainted(env, allocator, args[0..1], "SQLite3::Database.new");
+    }
     var options: sqlite.OpenOptions = .{};
     var as_hash = false;
     if (args.len == 2) if (try jsonOptions(args[1])) |table| {
@@ -7563,7 +7794,10 @@ fn specialConstant(env: *Environment, allocator: std.mem.Allocator, name: []cons
         const root = env.root();
         if (root.argv_array == null) {
             const list = array.create(allocator) catch return error.OutOfMemory;
-            for (root.argv) |arg| list.append(allocator, .{ .string = arg }) catch return error.OutOfMemory;
+            for (root.argv) |arg| {
+                list.append(allocator, .{ .string = arg }) catch return error.OutOfMemory;
+                try markTainted(.{ .string = arg }, env);
+            }
             root.argv_array = list;
         }
         return .{ .array = root.argv_array.? };
@@ -7579,6 +7813,8 @@ fn envObject(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.O
         var it = map.iterator();
         while (it.next()) |entry| {
             _ = hash.set(table, allocator, .{ .string = entry.key_ptr.* }, .{ .string = entry.value_ptr.* }) catch |err| return mapHashError(err);
+            // The environment comes from outside the program.
+            try markTainted(.{ .string = entry.value_ptr.* }, env);
         }
     }
     const object = try specialObject(root, allocator, "Object");
@@ -7683,7 +7919,7 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 /// The standard libraries whose classes are builtin here, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "fola/web", "fola/db", "fola/cli", "fola/jobs", "fola/logger", "fola/telemetry", "fola/metrics", "fola/health" };
+const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "fola/web", "fola/db", "fola/cli", "fola/jobs", "fola/logger", "fola/telemetry", "fola/metrics", "fola/health", "fola/sandbox", "fola/crypto", "securerandom" };
 
 /// The extensions `require` tries, in order, on a feature named without one.
 const source_extensions = [_][]const u8{ ".fola", ".rb", extension.suffix };
@@ -7698,6 +7934,7 @@ fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
     try expectArity(args, 1, 1);
+    try checkTainted(env, allocator, args, "require");
     const feature = try filePathArg(args[0], env);
     const features = try loadedFeatures(env, allocator);
 
@@ -7732,6 +7969,7 @@ fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
 
 fn loadFeatureFile(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, path: []const u8, real: []const u8) EvalError!void {
     if (!std.mem.eql(u8, file.extname(path), extension.suffix)) return loadSourceFile(env, allocator, writer, path);
+    try requireCapability(env, allocator, .native_code, path);
     var library = extension.Library.open(real) catch |err| {
         const message = std.fmt.allocPrint(allocator, "native extension {s}: {s}", .{ path, @errorName(err) }) catch return error.OutOfMemory;
         return raiseNamed(env, allocator, "LoadError", message, null);
@@ -7840,6 +8078,7 @@ fn evalLoad(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
     try expectArity(args, 1, 2);
+    try checkTainted(env, allocator, args[0..1], "load");
     const name = try filePathArg(args[0], env);
     if (args.len == 2 and args[1].isTruthy()) return raiseNamed(env, allocator, "NotImplementedError", "load with wrap is not supported", null);
     const path = if (try explicitPath(env, allocator, name)) |p|
@@ -8002,6 +8241,8 @@ fn evalGlobalRead(name: []const u8, env: *Environment, allocator: std.mem.Alloca
     if (std.mem.eql(u8, name, "$0") or std.mem.eql(u8, name, "$PROGRAM_NAME")) {
         return if (env.root().script_path) |p| .{ .string = p } else .{ .nil = {} };
     }
+    if (std.mem.eql(u8, name, "$SAFE")) return .{ .integer = env.root().security.policy.safe_level };
+    if (env.root().globals.get(name)) |v| return v;
     return error.UnsupportedNode;
 }
 
@@ -8063,6 +8304,9 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
     if (try @import("spec.zig").receiverCall(receiver, n, env, allocator, writer)) |result| return result;
 
     if (try evalEnumerableCall(receiver, n, block, env, allocator, writer)) |result| return result;
+    if (receiver == .object) if (receiver.object.native_range) |range| {
+        if (try evalRangeCall(receiver.object, range, n, block, env, allocator, writer)) |result| return result;
+    };
 
     // Fast path for user-defined classes: none of the builtin handlers below
     // apply to them, so dispatch straight to the user's method (or `new`)
@@ -8122,6 +8366,8 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             if (try evalCliClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalJobsClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalObservabilityClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalSandboxClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
+            if (try evalCryptoClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (std.mem.eql(u8, n.method, "attr_reader") or
                 std.mem.eql(u8, n.method, "attr_writer") or
                 std.mem.eql(u8, n.method, "attr_accessor"))
@@ -8186,11 +8432,15 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             }
             return err;
         },
-        .string => |s| return evalStringCall(s, n, block, env, allocator, writer) catch |err| {
-            if (err == error.UnknownMethod) {
-                if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
-            }
-            return err;
+        .string => |s| {
+            const result = evalStringCall(s, n, block, env, allocator, writer) catch |err| {
+                if (err == error.UnknownMethod) {
+                    if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+                }
+                return err;
+            };
+            try propagateTaint(receiver, result, env);
+            return result;
         },
         .symbol => |s| return evalSymbolCall(s, n) catch |err| {
             if (err == error.UnknownMethod) {
@@ -9739,6 +9989,128 @@ fn evalRange(n: *ast.RangeNode, env: *Environment, allocator: std.mem.Allocator,
     return .{ .object = object };
 }
 
+/// `1..4`, `1...4`, or `1..` for an endless Range.
+fn writeRange(writer: *std.Io.Writer, range: value.Range) error{WriteFailed}!void {
+    try writer.print("{d}{s}", .{ range.start, if (range.inclusive) ".." else "..." });
+    if (range.end) |end| try writer.print("{d}", .{end});
+}
+
+/// How many Integers `range` holds, or `null` when it's endless.
+fn rangeCount(range: value.Range) ?i128 {
+    const end = range.end orelse return null;
+    return @max(0, @as(i128, end) - range.start + @intFromBool(range.inclusive));
+}
+
+/// The Integers in a finite `range`, as a new Array.
+fn rangeToArray(range: value.Range, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Array {
+    const count = rangeCount(range) orelse return raiseNamed(env, allocator, "RangeError", "cannot convert endless range to an array", null);
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    const len = std.math.cast(usize, count) orelse return error.OutOfMemory;
+    list.ensureTotalCapacity(allocator, len) catch return error.OutOfMemory;
+    var i: i128 = 0;
+    while (i < count) : (i += 1) list.appendAssumeCapacity(.{ .integer = @intCast(range.start + i) });
+    return list;
+}
+
+/// Whether `v` lies within `range`'s bounds (Integers and Floats).
+fn rangeCovers(range: value.Range, v: Value) bool {
+    const x: f64 = switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| f,
+        else => return false,
+    };
+    if (x < @as(f64, @floatFromInt(range.start))) return false;
+    const end: f64 = @floatFromInt(range.end orelse return true);
+    return if (range.inclusive) x <= end else x < end;
+}
+
+/// The Enumerable methods a finite Range answers by acting as the Array of
+/// its Integers (`(1..4).map`, `.all?`, `.sum`, ...).
+const range_enumerable_methods = [_][]const u8{
+    "all?",           "any?",    "none?",       "one?",       "map",       "collect",   "flat_map",     "collect_concat",
+    "select",         "filter",  "reject",      "find",       "detect",    "find_all",  "find_index",   "filter_map",
+    "reduce",         "inject",  "sum",         "min",        "max",       "min_by",    "max_by",       "minmax",
+    "sort",           "sort_by", "group_by",    "partition",  "tally",     "uniq",      "zip",          "each_slice",
+    "each_cons",      "take",    "take_while",  "drop",       "drop_while", "each_with_index", "each_with_object", "to_h",
+    "reverse_each",   "to_set",  "chunk_while", "slice_when", "sample",    "shuffle",   "count",
+};
+
+/// Range's own methods (bounds, membership, iteration, `step`, `to_a`),
+/// then the Enumerable ones, answered through the Array of its Integers.
+/// Endless Ranges answer what doesn't need every element; `lazy` is
+/// handled by `evalEnumerableCall`.
+fn evalRangeCall(object: *value.Object, range: value.Range, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const m = n.method;
+    const no_args = n.args.len == 0;
+    if (no_args and (std.mem.eql(u8, m, "begin") or (std.mem.eql(u8, m, "first") and block == null))) return .{ .integer = range.start };
+    if (no_args and std.mem.eql(u8, m, "end")) return if (range.end) |end| .{ .integer = end } else .{ .nil = {} };
+    if (no_args and std.mem.eql(u8, m, "exclude_end?")) return .{ .boolean = !range.inclusive };
+    if (no_args and (std.mem.eql(u8, m, "to_s") or std.mem.eql(u8, m, "inspect"))) {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        writeRange(&out.writer, range) catch return error.OutOfMemory;
+        return .{ .string = out.toOwnedSlice() catch return error.OutOfMemory };
+    }
+    if (no_args and block == null and (std.mem.eql(u8, m, "size") or std.mem.eql(u8, m, "count"))) {
+        const count = rangeCount(range) orelse return .{ .float = std.math.inf(f64) };
+        return .{ .integer = std.math.cast(i64, count) orelse return raiseNamed(env, allocator, "RangeError", "range size too big", null) };
+    }
+    if (std.mem.eql(u8, m, "include?") or std.mem.eql(u8, m, "member?") or std.mem.eql(u8, m, "cover?") or std.mem.eql(u8, m, "===")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        return .{ .boolean = rangeCovers(range, try eval(n.args[0], env, allocator, writer)) };
+    }
+    if (std.mem.eql(u8, m, "each")) {
+        if (!no_args) return error.ArgumentError;
+        const b = block orelse return error.NoBlockGiven;
+        var current = range.start;
+        while (true) {
+            if (range.end) |end| if (current > end or (!range.inclusive and current == end)) break;
+            _ = try invokeClosureValues(b, &.{.{ .integer = current }}, allocator, writer);
+            current = std.math.add(i64, current, 1) catch break;
+        }
+        return .{ .object = object };
+    }
+    if (std.mem.eql(u8, m, "step") or std.mem.eql(u8, m, "%")) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const step = try evalInt(n.args[0], env, allocator, writer);
+        if (step <= 0) return raiseNamed(env, allocator, "ArgumentError", "step can't be negative or zero", null);
+        const list = array.create(allocator) catch return error.OutOfMemory;
+        if (block == null and range.end == null) return raiseNamed(env, allocator, "RangeError", "cannot convert endless range to an array", null);
+        var current = range.start;
+        while (true) {
+            if (range.end) |end| if (current > end or (!range.inclusive and current == end)) break;
+            if (block) |b| {
+                _ = try invokeClosureValues(b, &.{.{ .integer = current }}, allocator, writer);
+            } else list.append(allocator, .{ .integer = current }) catch return error.OutOfMemory;
+            current = std.math.add(i64, current, step) catch break;
+        }
+        return if (block != null) .{ .object = object } else .{ .array = list };
+    }
+    if ((std.mem.eql(u8, m, "first") or std.mem.eql(u8, m, "take")) and n.args.len == 1 and range.end == null) {
+        // The only Array-shaped call an endless Range can answer.
+        const want = try evalInt(n.args[0], env, allocator, writer);
+        if (want < 0) return raiseNamed(env, allocator, "ArgumentError", "negative array size", null);
+        const list = array.create(allocator) catch return error.OutOfMemory;
+        var i: i64 = 0;
+        while (i < want) : (i += 1) list.append(allocator, .{ .integer = std.math.add(i64, range.start, i) catch break }) catch return error.OutOfMemory;
+        return .{ .array = list };
+    }
+    if (no_args and (std.mem.eql(u8, m, "to_a") or std.mem.eql(u8, m, "entries"))) return .{ .array = try rangeToArray(range, env, allocator) };
+    if (no_args and block == null and range.end != null) {
+        // `min`/`max` of an Integer Range are its bounds; `last` its end.
+        const count = rangeCount(range).?;
+        const last = range.start + count - 1;
+        if (std.mem.eql(u8, m, "min")) return if (count > 0) .{ .integer = range.start } else .{ .nil = {} };
+        if (std.mem.eql(u8, m, "max") or std.mem.eql(u8, m, "last")) return if (count > 0) .{ .integer = @intCast(last) } else .{ .nil = {} };
+        if (std.mem.eql(u8, m, "sum")) return .{ .integer = std.math.cast(i64, @divExact(count * (range.start + last), 2)) orelse return raiseNamed(env, allocator, "RangeError", "range sum too big", null) };
+    }
+    const enumerable = for (range_enumerable_methods) |name| {
+        if (std.mem.eql(u8, m, name)) break true;
+    } else std.mem.eql(u8, m, "first") or std.mem.eql(u8, m, "last");
+    if (!enumerable) return null;
+    const list = try rangeToArray(range, env, allocator);
+    return try evalReceiverCall(.{ .array = list }, n, env, allocator, writer);
+}
+
 fn enumerableSource(v: Value) bool {
     return switch (v) {
         .array => true,
@@ -10146,6 +10518,7 @@ fn evalObjectBuiltin(receiver: Value, n: *ast.CallNode, env: *Environment, alloc
     if (std.mem.eql(u8, m, "clone")) return try evalDup(receiver, env, allocator, true);
     if (std.mem.eql(u8, m, "freeze")) return try evalFreeze(receiver, env, allocator);
     if (std.mem.eql(u8, m, "frozen?")) return .{ .boolean = isFrozen(receiver, env) };
+    if (try evalTaintBuiltin(receiver, m, env, allocator)) |result| return result;
     if (std.mem.eql(u8, m, "equal?")) {
         if (n.args.len != 1) return error.ArgumentError;
         return .{ .boolean = valuesIdentical(receiver, try eval(n.args[0], env, allocator, writer)) };
@@ -10287,6 +10660,7 @@ fn evalBindingCall(b: *value.BindingObject, n: *ast.CallNode, env: *Environment,
         if (n.args.len != 1) return error.ArgumentError;
         const source = try eval(n.args[0], env, allocator, writer);
         if (source != .string) return error.TypeMismatch;
+        try checkTainted(env, allocator, &.{source}, "eval");
         return evalBindingSource(b, source.string, allocator, writer);
     }
     if (std.mem.eql(u8, n.method, "irb")) {
@@ -10387,7 +10761,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, superclass);
     } else if (cliSuperclassName(name)) |superclass| {
         c.superclass = try getBuiltinClass(root, allocator, superclass);
-    } else if (std.mem.eql(u8, name, "Fola::Jobs::Error") or std.mem.eql(u8, name, "Fola::Telemetry::ExportError")) {
+    } else if (std.mem.eql(u8, name, "Fola::Jobs::Error") or std.mem.eql(u8, name, "Fola::Telemetry::ExportError") or std.mem.eql(u8, name, "Fola::Crypto::Error")) {
         c.superclass = try getBuiltinClass(root, allocator, "StandardError");
     } else if (std.mem.eql(u8, name, "MinHeap") or std.mem.eql(u8, name, "MaxHeap")) {
         c.superclass = try getBuiltinClass(root, allocator, "Heap");
@@ -10423,7 +10797,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::Jobs") or std.mem.eql(u8, name, "Fola::Telemetry") or std.mem.eql(u8, name, "Fola::Metrics") or std.mem.eql(u8, name, "Fola::Health") or std.mem.eql(u8, name, "Fola::CLI::Color")) {
+    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::Jobs") or std.mem.eql(u8, name, "Fola::Telemetry") or std.mem.eql(u8, name, "Fola::Metrics") or std.mem.eql(u8, name, "Fola::Health") or std.mem.eql(u8, name, "Fola::Sandbox") or std.mem.eql(u8, name, "Fola::CLI::Color") or isCryptoModuleName(name)) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
         // Modules, which have no superclass.
@@ -10586,6 +10960,7 @@ fn evalDup(receiver: Value, env: *Environment, allocator: std.mem.Allocator, pre
     if (preserve_frozen and isFrozen(receiver, env)) {
         markFrozen(copy_val, root, allocator) catch return error.OutOfMemory;
     }
+    if (isTainted(receiver, env)) try markTainted(copy_val, env);
     return copy_val;
 }
 
@@ -11351,7 +11726,10 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .sum => {
             if (n.args.len > 1) return error.ArgumentError;
             var total: Value = if (n.args.len == 1) try eval(n.args[0], env, allocator, writer) else .{ .integer = 0 };
-            for (list.items) |item| total = total.add(item, allocator) catch return error.TypeMismatch;
+            for (list.items) |item| {
+                const term = if (block) |b| try invokeClosureValues(b, &.{item}, allocator, writer) else item;
+                total = total.add(term, allocator) catch return error.TypeMismatch;
+            }
             return total;
         },
         .pack => {
@@ -13043,6 +13421,8 @@ fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) 
         .hash => |table| try writeHashValue(writer, table, allocator),
         .object => |o| if (jsRefOf(o)) |h|
             try writeJsText(writer, h, allocator, false)
+        else if (o.native_range) |range|
+            try writeRange(writer, range)
         else if (pathnamePath(o)) |path|
             try writer.writeAll(path)
         else if (try uriObjectString(o, allocator)) |text|
@@ -14989,6 +15369,7 @@ fn evalFfiClassCall(cls: *value.Class, n: *ast.CallNode, env: *Environment, allo
     if (is_struct or cls.native_ffi == null) return null;
     const state: *ffi.Library = @ptrCast(@alignCast(cls.native_ffi.?));
     if (std.mem.eql(u8, m, "ffi_lib")) {
+        try requireCapability(env, allocator, .native_code, "ffi_lib");
         const args = try evalArguments(n.args, env, allocator, writer);
         defer allocator.free(args);
         try expectArity(args, 1, null);
@@ -25359,4 +25740,453 @@ fn healthRun(checks: *value.Array, env: *Environment, allocator: std.mem.Allocat
     try obsSet(report, allocator, "status", .{ .string = if (critical_failed) "error" else if (any_failed) "degraded" else "ok" });
     try obsSet(report, allocator, "checks", .{ .hash = results });
     return .{ .report = report, .healthy = !critical_failed };
+}
+
+//------------------------------------------------------------------------------
+// Fola::Sandbox (`require 'fola/sandbox'`): run a block under a tighter
+// security policy. Policies only tighten: a block can't make the sandbox
+// around it writable, widen its root or network, or lower `$SAFE`, and the
+// outer policy is back in force when the block returns or raises.
+//------------------------------------------------------------------------------
+
+fn evalSandboxClassCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const root = env.root();
+    if (isBuiltinClass(env, class_obj, "Fola")) {
+        if (n.args.len == 0 and std.mem.eql(u8, n.method, "Sandbox")) return .{ .class = try getBuiltinClass(root, allocator, "Fola::Sandbox") };
+        return null;
+    }
+    if (!isBuiltinClass(env, class_obj, "Fola::Sandbox")) return null;
+    const policy = root.security.policy;
+    const m = n.method;
+    if (std.mem.eql(u8, m, "run")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        const parsed = obsArgs(args);
+        if (parsed.positional.len != 0) return error.ArgumentError;
+        try obsCheckOptions(parsed, &.{ "root", "writable", "network", "safe" }, env, allocator);
+        const b = block orelse return raiseNamed(env, allocator, "ArgumentError", "Fola::Sandbox.run needs a block", null);
+        const inner = try sandboxPolicy(env, allocator, policy, parsed);
+        root.security.set(inner);
+        defer root.security.set(policy);
+        return try invokeClosureValues(b, &.{}, allocator, writer);
+    }
+    if (n.args.len > 0 and !std.mem.eql(u8, m, "allowed_host?")) return null;
+    if (std.mem.eql(u8, m, "enabled?")) return .{ .boolean = policy.sandbox };
+    if (std.mem.eql(u8, m, "writable?")) return .{ .boolean = !policy.readOnly() };
+    if (std.mem.eql(u8, m, "root")) return if (policy.root) |dir| .{ .string = dir } else .{ .nil = {} };
+    if (std.mem.eql(u8, m, "safe_level")) return .{ .integer = policy.safe_level };
+    if (std.mem.eql(u8, m, "network")) {
+        const rules = policy.networkRules() orelse return .{ .nil = {} };
+        const list = array.create(allocator) catch return error.OutOfMemory;
+        for (rules) |rule| list.append(allocator, .{ .string = try ruleText(allocator, rule) }) catch return error.OutOfMemory;
+        return .{ .array = list };
+    }
+    if (std.mem.eql(u8, m, "allowed_host?")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 1, 2);
+        const host = try stringArg(args[0]);
+        const port: ?u16 = if (args.len == 2 and args[1] != .nil) std.math.cast(u16, try expectInteger(args[1])) orelse return error.ArgumentError else null;
+        return .{ .boolean = root.security.allowsHost(host, port) };
+    }
+    return null;
+}
+
+/// `rule` as written in an allow list (`host`, `host:port`, `[v6]:port`).
+fn ruleText(allocator: std.mem.Allocator, rule: security.Rule) EvalError![]const u8 {
+    const v6 = std.mem.indexOfScalar(u8, rule.host, ':') != null;
+    const port = rule.port orelse return rule.host;
+    return (if (v6)
+        std.fmt.allocPrint(allocator, "[{s}]:{d}", .{ rule.host, port })
+    else
+        std.fmt.allocPrint(allocator, "{s}:{d}", .{ rule.host, port })) catch error.OutOfMemory;
+}
+
+/// Parse a network allow list given as a String or an Array of Strings;
+/// `true` allows any host, `false` none.
+fn sandboxRules(env: *Environment, allocator: std.mem.Allocator, v: Value) EvalError![]const security.Rule {
+    const items: []const Value = switch (v) {
+        .boolean => |allow| return if (allow) allocator.dupe(security.Rule, &.{.{ .host = "*" }}) catch error.OutOfMemory else &.{},
+        .string => (&v)[0..1],
+        .array => |list| list.items,
+        else => return raiseNamed(env, allocator, "TypeError", "network: expects host names, true or false", null),
+    };
+    const rules = allocator.alloc(security.Rule, items.len) catch return error.OutOfMemory;
+    for (items, rules) |item, *rule| {
+        const text = switch (item) {
+            .string, .symbol => |t| t,
+            else => return raiseNamed(env, allocator, "TypeError", "network: expects host names, true or false", null),
+        };
+        rule.* = security.Rule.parse(text) catch return raiseNamed(env, allocator, "ArgumentError", "invalid network rule", text);
+    }
+    return rules;
+}
+
+/// The canonical directories outside a sandbox root that stay readable: the
+/// load path and the main script's directory, so `require` still works.
+pub fn sandboxReadOnlyPaths(env: *Environment, allocator: std.mem.Allocator) error{OutOfMemory}![]const []const u8 {
+    const root = env.root();
+    const host = root.io orelse file.defaultIo();
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (root.lib_paths) |dir| {
+        const real = file.realPath(host, allocator, dir) catch continue;
+        try paths.append(allocator, real);
+    }
+    if (root.script_path) |script| {
+        if (file.realPath(host, allocator, script)) |real| {
+            try paths.append(allocator, file.dirname(real));
+        } else |_| {}
+    }
+    return paths.toOwnedSlice(allocator);
+}
+
+/// The policy for a `Fola::Sandbox.run` block inside `outer`: sandboxed,
+/// and never looser than `outer`.
+fn sandboxPolicy(env: *Environment, allocator: std.mem.Allocator, outer: security.Policy, parsed: ObsArgs) EvalError!security.Policy {
+    var policy = outer;
+    policy.sandbox = true;
+    policy.scoped = true;
+
+    const writable = if (try parsed.get(allocator, "writable")) |v| v.isTruthy() else false;
+    if (writable and outer.readOnly()) return raiseNamed(env, allocator, "SecurityError", "filesystem change denied by sandbox", "writable: inside a read-only sandbox");
+    policy.writable = writable;
+
+    if (try parsed.get(allocator, "root")) |v| {
+        const dir = try filePathArg(v, env);
+        const io = fileIo(env);
+        // Resolved through the current policy, so a root outside the
+        // enclosing one is refused.
+        const real = file.realPath(io, allocator, dir) catch |err| return fileError(env, allocator, err, dir);
+        if (file.kindOf(io, real, true) != .directory) return raiseNamed(env, allocator, "ArgumentError", "sandbox root is not a directory", dir);
+        policy.root = real;
+        if (outer.root == null) policy.read_only = try sandboxReadOnlyPaths(env, allocator);
+    }
+
+    if (try parsed.get(allocator, "network")) |v| {
+        const rules = try sandboxRules(env, allocator, v);
+        if (outer.networkRules()) |allowed| for (rules) |rule| {
+            if (!security.hostAllowed(allowed, rule.host, rule.port)) return raiseNamed(env, allocator, "SecurityError", "network access denied by sandbox", try ruleText(allocator, rule));
+        };
+        policy.network = .{ .rules = rules };
+    } else {
+        policy.network = .{ .rules = outer.networkRules() orelse &.{} };
+    }
+
+    if (try parsed.get(allocator, "safe")) |v| {
+        const level = try expectInteger(v);
+        if (level < 0 or level > security.max_safe_level) return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "$SAFE={d} is out of range", .{level}) catch return error.OutOfMemory, null);
+        policy.safe_level = @max(outer.safe_level, @as(u8, @intCast(level)));
+    }
+    return policy;
+}
+
+//------------------------------------------------------------------------------
+// Fola::Crypto (`require 'fola/crypto'`) and Random::Secure
+// (`require 'securerandom'`): SHA-256/SHA-512 digests, HMAC, Argon2id
+// password hashing, constant-time comparison, and the OS's cryptographically
+// secure RNG. The primitives are in `crypto.zig`; this is the glue.
+//------------------------------------------------------------------------------
+
+fn isCryptoModuleName(name: []const u8) bool {
+    const names = [_][]const u8{ "Fola::Crypto", "Fola::Crypto::SHA256", "Fola::Crypto::SHA512", "Fola::Crypto::HMAC", "Fola::Crypto::Password", "Random::Secure" };
+    for (names) |candidate| if (std.mem.eql(u8, name, candidate)) return true;
+    return false;
+}
+
+const CryptoDigest = enum { sha256, sha512 };
+
+/// The algorithm an HMAC call names: `:sha256`/`"SHA256"` (any case, with or
+/// without a dash) or the `Fola::Crypto::SHA256`/`SHA512` module itself.
+fn cryptoAlgorithm(env: *Environment, allocator: std.mem.Allocator, v: Value) EvalError!CryptoDigest {
+    switch (v) {
+        .class => |c| {
+            if (isBuiltinClass(env, c, "Fola::Crypto::SHA256")) return .sha256;
+            if (isBuiltinClass(env, c, "Fola::Crypto::SHA512")) return .sha512;
+        },
+        .string, .symbol => |text| {
+            var buf: [8]u8 = undefined;
+            var len: usize = 0;
+            for (text) |ch| {
+                if (ch == '-') continue;
+                if (len == buf.len) break;
+                buf[len] = std.ascii.toLower(ch);
+                len += 1;
+            }
+            if (std.mem.eql(u8, buf[0..len], "sha256")) return .sha256;
+            if (std.mem.eql(u8, buf[0..len], "sha512")) return .sha512;
+            return raiseNamed(env, allocator, "ArgumentError", "unsupported digest algorithm", text);
+        },
+        else => {},
+    }
+    return raiseNamed(env, allocator, "TypeError", "digest algorithm must be :sha256 or :sha512", null);
+}
+
+const CryptoEncoding = enum { raw, hex, base64 };
+
+/// `bytes` as a new String: as they are, as lowercase hex, or as Base64.
+fn cryptoEncode(allocator: std.mem.Allocator, bytes: []const u8, encoding: CryptoEncoding) EvalError![]const u8 {
+    return switch (encoding) {
+        .raw => allocator.dupe(u8, bytes) catch error.OutOfMemory,
+        .hex => blk: {
+            const out = allocator.alloc(u8, bytes.len * 2) catch return error.OutOfMemory;
+            const digits = "0123456789abcdef";
+            for (bytes, 0..) |b, i| {
+                out[2 * i] = digits[b >> 4];
+                out[2 * i + 1] = digits[b & 0xf];
+            }
+            break :blk out;
+        },
+        .base64 => blk: {
+            const enc = std.base64.standard.Encoder;
+            const out = allocator.alloc(u8, enc.calcSize(bytes.len)) catch return error.OutOfMemory;
+            break :blk enc.encode(out, bytes);
+        },
+    };
+}
+
+/// The encoding a `digest`/`hexdigest`/`base64digest` method name asks for.
+fn cryptoDigestMethod(m: []const u8) ?CryptoEncoding {
+    if (std.mem.eql(u8, m, "digest")) return .raw;
+    if (std.mem.eql(u8, m, "hexdigest")) return .hex;
+    if (std.mem.eql(u8, m, "base64digest")) return .base64;
+    return null;
+}
+
+fn cryptoDigest(algorithm: CryptoDigest, message: []const u8, out: *[64]u8) []const u8 {
+    switch (algorithm) {
+        .sha256 => {
+            out[0..32].* = crypto.SHA256.digest(message);
+            return out[0..32];
+        },
+        .sha512 => {
+            out.* = crypto.SHA512.digest(message);
+            return out[0..64];
+        },
+    }
+}
+
+fn cryptoHmac(algorithm: CryptoDigest, key: []const u8, message: []const u8, out: *[64]u8) []const u8 {
+    switch (algorithm) {
+        .sha256 => {
+            out[0..32].* = crypto.HMAC.sha256(key, message);
+            return out[0..32];
+        },
+        .sha512 => {
+            out.* = crypto.HMAC.sha512(key, message);
+            return out[0..64];
+        },
+    }
+}
+
+/// `Fola::Crypto`'s own methods, its constants, its digest/HMAC/Password
+/// modules, and `Random::Secure`; `null` for anything else.
+fn evalCryptoClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const root = env.root();
+    const m = n.method;
+    if (isBuiltinClass(env, class_obj, "Fola")) {
+        if (n.args.len == 0 and std.mem.eql(u8, m, "Crypto")) return .{ .class = try getBuiltinClass(root, allocator, "Fola::Crypto") };
+        return null;
+    }
+    if (isBuiltinClass(env, class_obj, "Random")) {
+        if (n.args.len == 0 and std.mem.eql(u8, m, "Secure")) return .{ .class = try getBuiltinClass(root, allocator, "Random::Secure") };
+        return null;
+    }
+    if (isBuiltinClass(env, class_obj, "Fola::Crypto")) {
+        if (n.args.len == 0) {
+            const nested = [_][]const u8{ "SHA256", "SHA512", "HMAC", "Password", "Error" };
+            for (nested) |name| if (std.mem.eql(u8, m, name)) {
+                return .{ .class = try getBuiltinClass(root, allocator, std.fmt.allocPrint(allocator, "Fola::Crypto::{s}", .{name}) catch return error.OutOfMemory) };
+            };
+        }
+        if (std.mem.eql(u8, m, "secure_compare")) {
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            try expectArity(args, 2, 2);
+            return .{ .boolean = crypto.secureCompare(try stringArg(args[0]), try stringArg(args[1])) };
+        }
+        return null;
+    }
+    const digest_algorithm: ?CryptoDigest = if (isBuiltinClass(env, class_obj, "Fola::Crypto::SHA256"))
+        .sha256
+    else if (isBuiltinClass(env, class_obj, "Fola::Crypto::SHA512"))
+        .sha512
+    else
+        null;
+    if (digest_algorithm) |algorithm| {
+        const encoding = cryptoDigestMethod(m) orelse return null;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 1, 1);
+        var buf: [64]u8 = undefined;
+        const result: Value = .{ .string = try cryptoEncode(allocator, cryptoDigest(algorithm, try stringArg(args[0]), &buf), encoding) };
+        try propagateTaint(args[0], result, env);
+        return result;
+    }
+    if (isBuiltinClass(env, class_obj, "Fola::Crypto::HMAC")) {
+        const encoding = cryptoDigestMethod(m) orelse return null;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 3, 3);
+        const algorithm = try cryptoAlgorithm(env, allocator, args[0]);
+        var buf: [64]u8 = undefined;
+        const result: Value = .{ .string = try cryptoEncode(allocator, cryptoHmac(algorithm, try stringArg(args[1]), try stringArg(args[2]), &buf), encoding) };
+        try propagateTaint(args[2], result, env);
+        return result;
+    }
+    if (isBuiltinClass(env, class_obj, "Fola::Crypto::Password")) return evalPasswordCall(n, env, allocator, writer);
+    if (isBuiltinClass(env, class_obj, "Random::Secure")) return evalSecureRandomCall(n, env, allocator, writer);
+    return null;
+}
+
+/// Raise `Fola::Crypto::Error` for a failed Argon2 operation.
+fn cryptoError(env: *Environment, allocator: std.mem.Allocator, err: anyerror, detail: ?[]const u8) EvalError {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    const message: []const u8 = switch (err) {
+        error.InvalidEncoding, error.NoSpaceLeft, error.InvalidCharacter, error.InvalidLength => "invalid password hash",
+        error.WeakParameters, error.OutputTooLong, error.WeakPassword => "invalid Argon2 parameters",
+        else => @errorName(err),
+    };
+    return raiseNamed(env, allocator, "Fola::Crypto::Error", message, detail);
+}
+
+/// A positive `u32` cost option (`t:`, `m:`, `p:`), or `default`.
+fn passwordCost(env: *Environment, allocator: std.mem.Allocator, parsed: ObsArgs, name: []const u8, default: u32) EvalError!u32 {
+    const v = try parsed.get(allocator, name) orelse return default;
+    const cost = try expectInteger(v);
+    if (cost < 1 or cost > std.math.maxInt(u24)) return raiseNamed(env, allocator, "ArgumentError", std.fmt.allocPrint(allocator, "{s}: must be between 1 and {d}", .{ name, std.math.maxInt(u24) }) catch return error.OutOfMemory, null);
+    return @intCast(cost);
+}
+
+/// `Fola::Crypto::Password.create(password, t:, m:, p:)` (alias `hash`): an
+/// Argon2id PHC string with a fresh salt, at OWASP's cost unless given (`m:`
+/// in KiB). `Password.verify(password, hash)`: whether they match.
+fn evalPasswordCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const m = n.method;
+    if (std.mem.eql(u8, m, "create") or std.mem.eql(u8, m, "hash")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        const parsed = obsArgs(args);
+        if (parsed.positional.len != 1) return error.ArgumentError;
+        try obsCheckOptions(parsed, &.{ "t", "m", "p" }, env, allocator);
+        const defaults = crypto.Password.default_params;
+        const params: crypto.Password.Params = .{
+            .t = try passwordCost(env, allocator, parsed, "t", defaults.t),
+            .m = try passwordCost(env, allocator, parsed, "m", defaults.m),
+            .p = @intCast(try passwordCost(env, allocator, parsed, "p", defaults.p)),
+        };
+        if (params.m < 8 * @as(u32, params.p)) return raiseNamed(env, allocator, "ArgumentError", "m: must be at least 8 KiB per lane (8 * p:)", null);
+        var buf: [crypto.Password.max_encoded_len]u8 = undefined;
+        const encoded = crypto.Password.create(try stringArg(parsed.positional[0]), params, &buf, fileIo(env)) catch |err| return cryptoError(env, allocator, err, null);
+        return .{ .string = allocator.dupe(u8, encoded) catch return error.OutOfMemory };
+    }
+    if (std.mem.eql(u8, m, "verify")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 2, 2);
+        const password = try stringArg(args[0]);
+        const encoded = try stringArg(args[1]);
+        const ok = crypto.Password.verify(encoded, password, fileIo(env)) catch |err| return cryptoError(env, allocator, err, null);
+        return .{ .boolean = ok };
+    }
+    return null;
+}
+
+fn secureRandomBytes(env: *Environment, allocator: std.mem.Allocator, out: []u8) EvalError!void {
+    crypto.Random.Secure.bytes(fileIo(env), out) catch |err| return secureRandomError(env, allocator, err);
+}
+
+fn secureRandomError(env: *Environment, allocator: std.mem.Allocator, err: crypto.Random.Secure.Error) EvalError {
+    return raiseNamed(env, allocator, "RuntimeError", "secure random source unavailable", @errorName(err));
+}
+
+/// The byte count argument of `bytes`/`hex`/`base64` (16 when omitted).
+fn secureRandomLength(env: *Environment, allocator: std.mem.Allocator, args: []const Value) EvalError!usize {
+    if (args.len == 0 or args[0] == .nil) return 16;
+    const len = try expectInteger(args[0]);
+    if (len < 0) return raiseNamed(env, allocator, "ArgumentError", "negative string size (or size too big)", null);
+    return @intCast(len);
+}
+
+/// `Random::Secure`: `bytes(n)`, `hex(n = 16)`, `base64(n = 16)`,
+/// `urlsafe_base64(n = 16, padding = false)`, `uuid`, `alphanumeric(n = 16)`,
+/// and `random_number`/`rand` (a Float in [0, 1) with no limit or 0, an
+/// Integer below an Integer limit, a Float below a Float one, or an Integer
+/// in a Range), all from the OS's cryptographic RNG.
+fn evalSecureRandomCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const m = n.method;
+    const io = fileIo(env);
+    if (std.mem.eql(u8, m, "bytes") or std.mem.eql(u8, m, "random_bytes") or std.mem.eql(u8, m, "hex") or std.mem.eql(u8, m, "base64")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, if (std.mem.eql(u8, m, "bytes")) 1 else 0, 1);
+        const raw = allocator.alloc(u8, try secureRandomLength(env, allocator, args)) catch return error.OutOfMemory;
+        try secureRandomBytes(env, allocator, raw);
+        if (std.mem.eql(u8, m, "hex")) return .{ .string = try cryptoEncode(allocator, raw, .hex) };
+        if (std.mem.eql(u8, m, "base64")) return .{ .string = try cryptoEncode(allocator, raw, .base64) };
+        return .{ .string = raw };
+    }
+    if (std.mem.eql(u8, m, "urlsafe_base64")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 0, 2);
+        const raw = allocator.alloc(u8, try secureRandomLength(env, allocator, args)) catch return error.OutOfMemory;
+        try secureRandomBytes(env, allocator, raw);
+        const padding = args.len == 2 and args[1].isTruthy();
+        const enc = if (padding) std.base64.url_safe.Encoder else std.base64.url_safe_no_pad.Encoder;
+        const out = allocator.alloc(u8, enc.calcSize(raw.len)) catch return error.OutOfMemory;
+        return .{ .string = enc.encode(out, raw) };
+    }
+    if (std.mem.eql(u8, m, "uuid")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        var raw: [16]u8 = undefined;
+        try secureRandomBytes(env, allocator, &raw);
+        raw[6] = (raw[6] & 0x0f) | 0x40; // version 4
+        raw[8] = (raw[8] & 0x3f) | 0x80; // RFC 4122 variant
+        const hex = std.fmt.bytesToHex(raw, .lower);
+        return .{ .string = std.fmt.allocPrint(allocator, "{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] }) catch return error.OutOfMemory };
+    }
+    if (std.mem.eql(u8, m, "alphanumeric")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 0, 1);
+        const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        const out = allocator.alloc(u8, try secureRandomLength(env, allocator, args)) catch return error.OutOfMemory;
+        for (out) |*ch| {
+            const index = crypto.Random.Secure.uintLessThan(io, alphabet.len) catch |err| return secureRandomError(env, allocator, err);
+            ch.* = alphabet[@intCast(index)];
+        }
+        return .{ .string = out };
+    }
+    if (std.mem.eql(u8, m, "random_number") or std.mem.eql(u8, m, "rand")) {
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        try expectArity(args, 0, 1);
+        const limit: Value = if (args.len == 0) .{ .nil = {} } else args[0];
+        const unit = crypto.Random.Secure.float(io) catch |err| return secureRandomError(env, allocator, err);
+        switch (limit) {
+            .nil => return .{ .float = unit },
+            .integer => |max| {
+                if (max <= 0) return .{ .float = unit };
+                const drawn = crypto.Random.Secure.uintLessThan(io, @intCast(max)) catch |err| return secureRandomError(env, allocator, err);
+                return .{ .integer = @intCast(drawn) };
+            },
+            .float => |max| return .{ .float = if (max > 0) unit * max else unit },
+            .object => |o| if (o.native_range) |range| {
+                const last: i128 = range.end orelse return raiseNamed(env, allocator, "ArgumentError", "invalid argument - endless range", null);
+                const span: i128 = last - range.start + @intFromBool(range.inclusive);
+                if (span <= 0) return raiseNamed(env, allocator, "ArgumentError", "invalid argument - empty range", null);
+                // Only `Integer::MIN..Integer::MAX` spans all 2^64 values,
+                // where any 64 random bits will do.
+                if (span > std.math.maxInt(u64)) {
+                    const bits = crypto.Random.Secure.integer(io) catch |err| return secureRandomError(env, allocator, err);
+                    return .{ .integer = @bitCast(bits) };
+                }
+                const offset = crypto.Random.Secure.uintLessThan(io, @intCast(span)) catch |err| return secureRandomError(env, allocator, err);
+                return .{ .integer = @intCast(range.start + @as(i128, offset)) };
+            },
+            else => {},
+        }
+        return error.TypeMismatch;
+    }
+    return null;
 }

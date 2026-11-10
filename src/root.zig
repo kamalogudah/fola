@@ -14,12 +14,14 @@ pub const doc_generator = @import("compiler/doc_generator.zig");
 test {
     _ = @import("spec_test.zig");
     _ = wasi;
+    _ = crypto;
     _ = js;
     _ = profiler;
     _ = wasm;
     _ = native;
     _ = doc_parser;
     _ = doc_generator;
+    _ = security;
 }
 
 /// Parser for the type expressions used by optional annotations.
@@ -50,7 +52,7 @@ pub const array = @import("vm/array.zig");
 pub const hash = @import("vm/hash.zig");
 
 /// Cryptographic hashes, HMAC, Argon2 password derivation, and secure random.
-pub const crypto = @import("crypto.zig");
+pub const crypto = @import("vm/crypto.zig");
 
 /// Pure String operations backing the String builtin methods.
 pub const string = @import("vm/string.zig");
@@ -103,6 +105,8 @@ pub const native = @import("compiler/native.zig");
 
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");
+/// Sandbox mode, the filesystem jail, network allow lists and `$SAFE`.
+pub const security = @import("vm/security.zig");
 
 /// Conservative mark-and-sweep heap the `run` command evaluates on.
 pub const gc_heap = @import("vm/gc_heap.zig");
@@ -11378,4 +11382,656 @@ test "e2e: Fola::Health runs checks and serves liveness through Fola::Web" {
         \\"Fola::Health.check needs a block"
         \\
     , (try evalPrinted(gpa, arena, source, &buf))[0..]);
+}
+
+//------------------------------------------------------------------------------
+// Security: sandbox mode, the filesystem jail, network allow lists, taint
+// checking and $SAFE levels.
+//------------------------------------------------------------------------------
+
+/// A fresh directory under `.zig-cache/tmp`, as a path relative to the cwd.
+fn securityTestDir(arena: std.mem.Allocator, tmp: *const std.testing.TmpDir) ![]const u8 {
+    return std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+}
+
+test "e2e: Fola::Sandbox acceptance: sandbox mode prevents file deletion and network access" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\require 'fola/sandbox'
+        \\require 'fileutils'
+        \\require 'socket'
+        \\path = dir + "/keep.txt"
+        \\File.write(path, "data")
+        \\Fola::Sandbox.run do
+        \\  begin
+        \\    File.delete(path)
+        \\  rescue SecurityError => e
+        \\    puts e.message
+        \\  end
+        \\  begin
+        \\    FileUtils.rm_f(path)
+        \\  rescue SecurityError => e
+        \\    puts e.message
+        \\  end
+        \\  begin
+        \\    TCPSocket.new("127.0.0.1", 9)
+        \\  rescue SecurityError => e
+        \\    puts e.message
+        \\  end
+        \\  begin
+        \\    TCPServer.new("127.0.0.1", 0)
+        \\  rescue SecurityError => e
+        \\    puts e.message
+        \\  end
+        \\  p File.read(path)
+        \\end
+        \\p File.exist?(path)
+        \\File.delete(path)
+        \\p File.exist?(path)
+        \\
+    ;
+    const source = try std.mem.concat(arena, u8, &.{ "dir = \"", try securityTestDir(arena, &tmp), "\"\n", script });
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\filesystem change denied by sandbox - File.delete
+        \\filesystem change denied by sandbox - FileUtils.rm_f
+        \\network access denied by sandbox - TCPSocket.new
+        \\network access denied by sandbox - TCPServer.new
+        \\"data"
+        \\true
+        \\false
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Fola::Sandbox is read-only, refuses processes and exit, and ends with its block" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\require 'fola/sandbox'
+        \\p Fola::Sandbox.enabled?, Fola::Sandbox.writable?, Fola::Sandbox.network
+        \\result = Fola::Sandbox.run do
+        \\  p Fola::Sandbox.enabled?, Fola::Sandbox.writable?, Fola::Sandbox.network
+        \\  # Opening for writing is refused below the File methods, too.
+        \\  begin
+        \\    File.open(dir + "/new.txt", "w")
+        \\  rescue SecurityError => e
+        \\    puts e.message == "filesystem change denied by sandbox - " + dir + "/new.txt"
+        \\  end
+        \\  begin
+        \\    Dir.mkdir(dir + "/sub")
+        \\  rescue SecurityError => e
+        \\    puts e.class.name
+        \\  end
+        \\  begin
+        \\    Process.spawn("true")
+        \\  rescue SecurityError => e
+        \\    puts e.message
+        \\  end
+        \\  begin
+        \\    exit 1
+        \\  rescue SecurityError => e
+        \\    puts e.message
+        \\  end
+        \\  :done
+        \\end
+        \\p result, Fola::Sandbox.enabled?
+        \\begin
+        \\  Fola::Sandbox.run { raise "boom" }
+        \\rescue => e
+        \\  p e.message, Fola::Sandbox.enabled?
+        \\end
+        \\File.write(dir + "/new.txt", "ok")
+        \\p File.read(dir + "/new.txt")
+        \\
+    ;
+    const source = try std.mem.concat(arena, u8, &.{ "dir = \"", try securityTestDir(arena, &tmp), "\"\n", script });
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\false
+        \\true
+        \\nil
+        \\true
+        \\false
+        \\[]
+        \\true
+        \\SecurityError
+        \\process execution denied by sandbox - spawn
+        \\exit denied inside Fola::Sandbox.run - exit
+        \\:done
+        \\false
+        \\"boom"
+        \\false
+        \\"ok"
+        \\
+    , try evalPrintedWithProcess(gpa, arena, source, &buf, null, &.{}));
+}
+
+test "e2e: Fola::Sandbox root confines file access, through .. and symlinks" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\require 'fola/sandbox'
+        \\Dir.mkdir(dir + "/jail")
+        \\File.write(dir + "/secret.txt", "secret")
+        \\File.write(dir + "/jail/note.txt", "note")
+        \\File.symlink("../secret.txt", dir + "/jail/link")
+        \\Fola::Sandbox.run(root: dir + "/jail", writable: true) do
+        \\  p Fola::Sandbox.root == File.realpath(dir + "/jail"), Fola::Sandbox.writable?
+        \\  p File.read(dir + "/jail/note.txt")
+        \\  [dir + "/secret.txt", dir + "/jail/../secret.txt", dir + "/jail/link"].each do |path|
+        \\    begin
+        \\      File.read(path)
+        \\    rescue SecurityError => e
+        \\      p e.message.start_with?("path outside sandbox root - "), e.message.end_with?("/secret.txt")
+        \\    end
+        \\  end
+        \\  # Outside the root, files look absent.
+        \\  p File.exist?(dir + "/secret.txt"), File.exist?(dir + "/jail/note.txt")
+        \\  File.write(dir + "/jail/new.txt", "new")
+        \\  p File.read(dir + "/jail/new.txt")
+        \\  File.delete(dir + "/jail/new.txt")
+        \\  begin
+        \\    File.delete(dir + "/secret.txt")
+        \\  rescue SecurityError => e
+        \\    puts e.class.name
+        \\  end
+        \\  begin
+        \\    Fola::Sandbox.run(root: dir) { }
+        \\  rescue SecurityError => e
+        \\    puts e.class.name
+        \\  end
+        \\end
+        \\p File.read(dir + "/secret.txt")
+        \\
+    ;
+    const source = try std.mem.concat(arena, u8, &.{ "dir = \"", try securityTestDir(arena, &tmp), "\"\n", script });
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\true
+        \\"note"
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\true
+        \\false
+        \\true
+        \\"new"
+        \\SecurityError
+        \\SecurityError
+        \\"secret"
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Fola::Sandbox network allow list and nested policies only tighten" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/sandbox'
+        \\require 'socket'
+        \\Fola::Sandbox.run(network: ["localhost", "api.example.com:443"]) do
+        \\  p Fola::Sandbox.network
+        \\  p Fola::Sandbox.allowed_host?("localhost"), Fola::Sandbox.allowed_host?("api.example.com", 80), Fola::Sandbox.allowed_host?("example.com")
+        \\  server = TCPServer.new("localhost", 0)
+        \\  client = TCPSocket.new("localhost", server.addr[1])
+        \\  conn = server.accept
+        \\  client.write("hi\n")
+        \\  p conn.gets == "hi\n"
+        \\  [client, conn, server].each { |s| s.close }
+        \\  begin
+        \\    TCPSocket.new("example.com", 80)
+        \\  rescue SecurityError => e
+        \\    puts e.message
+        \\  end
+        \\  begin
+        \\    TCPSocket.new("10.255.255.1", 80)
+        \\  rescue SecurityError => e
+        \\    puts e.message
+        \\  end
+        \\  begin
+        \\    Fola::Sandbox.run(network: ["example.com"]) { }
+        \\  rescue SecurityError => e
+        \\    puts e.message
+        \\  end
+        \\  begin
+        \\    Fola::Sandbox.run(writable: true) { }
+        \\  rescue SecurityError => e
+        \\    puts e.message
+        \\  end
+        \\  Fola::Sandbox.run(network: false, safe: 1) { p Fola::Sandbox.network, $SAFE }
+        \\  p $SAFE
+        \\end
+        \\p Fola::Sandbox.enabled?, Fola::Sandbox.network
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\["localhost", "api.example.com:443"]
+        \\true
+        \\false
+        \\false
+        \\true
+        \\network access denied by sandbox - example.com
+        \\network access denied by sandbox - 10.255.255.1:80
+        \\network access denied by sandbox - example.com
+        \\filesystem change denied by sandbox - writable: inside a read-only sandbox
+        \\[]
+        \\1
+        \\0
+        \\false
+        \\nil
+        \\
+    , try evalPrintedWithProcess(gpa, arena, source, &buf, null, &.{}));
+}
+
+test "e2e: Regexp string anchors, \\h, word boundaries and counted repetition" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\p "ab" =~ /\Aab\z/, "xab" =~ /\Aab\z/, "ab\n".match?(/\Aab\Z/), "ab\n".match?(/\Aab\z/)
+        \\p "a cat sat" =~ /\bsat\b/, "concat".match?(/\bcat\b/)
+        \\p "id=00ff" =~ /\h{4}\z/, "2026-11-10".match?(/\A\d{4}-\d{2}-\d{2}\z/), "aaaa" =~ /a{2,3}\z/, "a{1" =~ /a{1/
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\0
+        \\nil
+        \\true
+        \\false
+        \\6
+        \\false
+        \\3
+        \\true
+        \\1
+        \\0
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Range bounds, membership, iteration and Enumerable methods" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\r = 1..4
+        \\p r, (1...4), r.to_a, (1...4).to_a, r.size, (3..1).to_a
+        \\p r.begin, r.end, r.first, r.last, r.min, r.max, r.sum, (1...4).last, r.exclude_end?
+        \\p r.include?(4), (1...4).include?(4), r.cover?(2.5), r === 0
+        \\p r.all? { |x| x > 0 }, r.any? { |x| x > 3 }, r.count { |x| x > 1 }
+        \\p r.map { |x| x * 2 }, r.select { |x| x.even? }, r.reduce(:+), r.sum { |x| x * 10 }
+        \\p r.first(2), r.last(2), (1..10).step(3)
+        \\r.each { |x| print x }
+        \\puts
+        \\endless = 1..Float::INFINITY
+        \\p endless, endless.first(3), endless.include?(10**9), endless.end
+        \\begin
+        \\  endless.to_a
+        \\rescue RangeError => e
+        \\  puts e.message
+        \\end
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\1..4
+        \\1...4
+        \\[1, 2, 3, 4]
+        \\[1, 2, 3]
+        \\4
+        \\[]
+        \\1
+        \\4
+        \\1
+        \\4
+        \\1
+        \\4
+        \\10
+        \\3
+        \\false
+        \\true
+        \\false
+        \\true
+        \\false
+        \\true
+        \\true
+        \\3
+        \\[2, 4, 6, 8]
+        \\[2, 4]
+        \\10
+        \\100
+        \\[1, 2]
+        \\[3, 4]
+        \\[1, 4, 7, 10]
+        \\1234
+        \\1..
+        \\[1, 2, 3]
+        \\true
+        \\nil
+        \\cannot convert endless range to an array
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Fola::Crypto acceptance: SHA256.hexdigest(\"hello\")" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\p Fola::Crypto::SHA256.hexdigest("hello") == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("true\n", try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Fola::Crypto digests, HMAC and secure_compare" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'fola/crypto'
+        \\p Fola::Crypto::SHA256.hexdigest("")
+        \\p Fola::Crypto::SHA256.digest("hello").size, Fola::Crypto::SHA256.base64digest("hello")
+        \\p Fola::Crypto::SHA512.hexdigest("abc")
+        \\p Fola::Crypto::SHA512.digest("abc").size
+        \\msg = "The quick brown fox jumps over the lazy dog"
+        \\p Fola::Crypto::HMAC.hexdigest(:sha256, "key", msg)
+        \\p Fola::Crypto::HMAC.hexdigest("SHA-512", "key", msg) == Fola::Crypto::HMAC.hexdigest(Fola::Crypto::SHA512, "key", msg)
+        \\p Fola::Crypto::HMAC.digest("sha256", "key", msg).size
+        \\begin
+        \\  Fola::Crypto::HMAC.hexdigest(:md5, "key", msg)
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\p Fola::Crypto.secure_compare("token", "token"), Fola::Crypto.secure_compare("token", "tokem"), Fola::Crypto.secure_compare("token", "token!")
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        \\32
+        \\"LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="
+        \\"ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        \\64
+        \\"f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        \\true
+        \\32
+        \\unsupported digest algorithm - md5
+        \\true
+        \\false
+        \\false
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Fola::Crypto::Password hashes with Argon2id and verifies" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\hash = Fola::Crypto::Password.create("hunter2", t: 1, m: 64)
+        \\p hash.start_with?("$argon2id$v=19$m=64,t=1,p=1$")
+        \\p Fola::Crypto::Password.verify("hunter2", hash), Fola::Crypto::Password.verify("hunter3", hash)
+        \\p Fola::Crypto::Password.hash("hunter2", t: 1, m: 64) == hash
+        \\begin
+        \\  Fola::Crypto::Password.verify("hunter2", "not a hash")
+        \\rescue Fola::Crypto::Error => e
+        \\  p e.message, e.is_a?(StandardError)
+        \\end
+        \\begin
+        \\  Fola::Crypto::Password.create("x", m: 4)
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  Fola::Crypto::Password.create("x", cost: 4)
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\true
+        \\false
+        \\false
+        \\"invalid password hash"
+        \\true
+        \\m: must be at least 8 KiB per lane (8 * p:)
+        \\unknown keyword: :cost
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: Random::Secure draws from the OS RNG, sandboxed too" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\require 'securerandom'
+        \\p Random::Secure.bytes(10).size, Random::Secure.hex.size, Random::Secure.hex(4).size
+        \\p Random::Secure.base64.size, Random::Secure.urlsafe_base64.size, Random::Secure.urlsafe_base64(16, true).size
+        \\p Random::Secure.alphanumeric(20).size, Random::Secure.hex == Random::Secure.hex
+        \\p Random::Secure.uuid =~ /\A\h{8}-\h{4}-4\h{3}-[89ab]\h{3}-\h{12}\z/
+        \\dice = (1..200).all? { (1..6).include?(Random::Secure.random_number(1..6)) }
+        \\ints = (1..200).all? { Random::Secure.rand(10) < 10 }
+        \\floats = (1..200).all? { f = Random::Secure.rand; f >= 0 && f < 1 }
+        \\p dice, ints, floats
+        \\p Random::Secure.random_number(2.5) < 2.5
+        \\begin
+        \\  Random::Secure.bytes(-1)
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\Fola::Sandbox.run { p Random::Secure.hex(8).size }
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\10
+        \\32
+        \\8
+        \\24
+        \\22
+        \\24
+        \\20
+        \\false
+        \\0
+        \\true
+        \\true
+        \\true
+        \\true
+        \\negative string size (or size too big)
+        \\16
+        \\
+    , try evalPrinted(gpa, arena, source, &buf));
+}
+
+test "e2e: taint marks ENV, ARGV and derived Strings, and taint/untaint toggle it" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var environ: std.process.Environ.Map = .init(arena);
+    try environ.put("GREETING", "hello");
+    const source =
+        \\p ENV["GREETING"].tainted?, ARGV[0].tainted?, "literal".tainted?
+        \\s = ARGV[0]
+        \\p((s + "!").tainted?, ("<" + s).tainted?, s.upcase.tainted?, s.dup.tainted?)
+        \\p s.split("/").map { |part| part.tainted? }
+        \\o = Object.new
+        \\p o.tainted?, o.taint.equal?(o), o.tainted?, o.untrusted?
+        \\o.untaint
+        \\p o.tainted?, 5.taint.tainted?, nil.tainted?
+        \\list = [1, 2].taint
+        \\p list.tainted?, list.dup.tainted?, [1, 2].tainted?
+        \\p s.untaint.tainted?
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\true
+        \\true
+        \\false
+        \\true
+        \\true
+        \\true
+        \\true
+        \\[true, true]
+        \\false
+        \\true
+        \\true
+        \\true
+        \\false
+        \\false
+        \\false
+        \\true
+        \\true
+        \\false
+        \\false
+        \\
+    , try evalPrintedWithProcess(gpa, arena, source, &buf, &environ, &.{"usr/bin"}));
+}
+
+test "e2e: $SAFE levels reject tainted data, then file changes, then the network" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "input.txt", .data = "payload" });
+    const path = try std.fmt.allocPrint(arena, "{s}/input.txt", .{try securityTestDir(arena, &tmp)});
+    const source =
+        \\require 'socket'
+        \\path = ARGV[0]
+        \\p $SAFE, File.read(path), File.read(path).tainted?
+        \\$SAFE = 1
+        \\p $SAFE
+        \\begin
+        \\  File.read(path)
+        \\rescue SecurityError => e
+        \\  puts e.message
+        \\end
+        \\p File.basename(path)
+        \\data = File.read(path.untaint)
+        \\p data, data.tainted?, data.upcase.tainted?
+        \\p File.write(path, data)
+        \\begin
+        \\  require data
+        \\rescue SecurityError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  Process.spawn(data)
+        \\rescue SecurityError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  $SAFE = 0
+        \\rescue SecurityError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  $SAFE = 9
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\$SAFE = 2
+        \\begin
+        \\  File.write(path, "changed")
+        \\rescue SecurityError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  Process.spawn("true")
+        \\rescue SecurityError => e
+        \\  puts e.message
+        \\end
+        \\$SAFE = 3
+        \\begin
+        \\  data.untaint
+        \\rescue SecurityError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  TCPSocket.new("localhost", 1)
+        \\rescue SecurityError => e
+        \\  puts e.message
+        \\end
+        \\p File.read(path)
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\0
+        \\"payload"
+        \\false
+        \\1
+        \\Insecure operation - File.read
+        \\"input.txt"
+        \\"payload"
+        \\true
+        \\true
+        \\7
+        \\Insecure operation - require
+        \\Insecure operation - spawn
+        \\tried to downgrade safe level from 1 to 0
+        \\$SAFE=9 is out of range
+        \\filesystem change denied by sandbox - File.write
+        \\process execution denied by sandbox - spawn
+        \\Insecure operation - untaint at $SAFE >= 3
+        \\network access denied by sandbox - TCPSocket.new
+        \\"payload"
+        \\
+    , try evalPrintedWithProcess(gpa, arena, source, &buf, null, &.{path}));
+}
+
+test "e2e: global variables can be assigned and read back" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const arena = runtime_arena.allocator();
+    const source =
+        \\$counter = 1
+        \\def bump
+        \\  $counter = $counter + 1
+        \\end
+        \\bump
+        \\bump
+        \\p $counter
+        \\$name = "fola"
+        \\p $name
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("3\n\"fola\"\n", try evalPrinted(gpa, arena, source, &buf));
 }

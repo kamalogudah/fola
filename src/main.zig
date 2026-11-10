@@ -66,10 +66,20 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, command, "parse") or std.mem.eql(u8, command, "run")) {
         // `-I dir` / `-Idir` options before the file add to `$LOAD_PATH`.
         // `--profile[=PATH]` profiles the whole run (see `finishProfile`).
+        // The security options (`--sandbox`, ...) are in `SecurityOptions`.
         var lib_paths: std.ArrayList([]const u8) = .empty;
         var profile: ?ProfileOutput = null;
+        var security_options: SecurityOptions = .{};
         var file_index: usize = 2;
-        while (file_index < args.len and (std.mem.startsWith(u8, args[file_index], "-I") or isProfileFlag(args[file_index]))) : (file_index += 1) {
+        while (file_index < args.len and (std.mem.startsWith(u8, args[file_index], "-I") or isProfileFlag(args[file_index]) or SecurityOptions.isFlag(args[file_index]))) : (file_index += 1) {
+            if (SecurityOptions.isFlag(args[file_index])) {
+                security_options.parse(gpa, args[file_index]) catch |err| {
+                    try stderr.print("Error: invalid option '{s}': {s}\n", .{ args[file_index], @errorName(err) });
+                    try stderr.flush();
+                    return error.InvalidUsage;
+                };
+                continue;
+            }
             if (isProfileFlag(args[file_index])) {
                 const flag = args[file_index];
                 profile = .{ .path = if (flag.len > "--profile=".len) flag["--profile=".len..] else null };
@@ -178,6 +188,11 @@ pub fn main(init: std.process.Init) !void {
         env.debugger_hook = eval_mod.debuggerRepl;
         env.data_offset = loader.dataOffsetOf(source, root);
         loader.install(&env);
+        security_options.apply(&env, gpa, io) catch |err| {
+            try stderr.print("Error: cannot set up the sandbox: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            return err;
+        };
 
         if (profile != null) fola.profiler.start(.{}) catch |err| {
             try stderr.print("Error: cannot start the profiler: {s}\n", .{@errorName(err)});
@@ -233,6 +248,66 @@ pub fn main(init: std.process.Init) !void {
     try stderr.flush();
     return error.InvalidUsage;
 }
+
+/// `fola run`'s security options, applied to the root scope before the
+/// script starts (see `vm/security.zig`):
+///
+///   --sandbox             no file changes, processes, network or native code
+///   --sandbox-root=DIR    confine all file access to DIR (implies --sandbox)
+///   --sandbox-writable    allow file changes (inside the root, if any)
+///   --allow-net=HOSTS     comma-separated network allow list (`host[:port]`,
+///                         `*.domain`); on its own, restricts the network only
+///   --safe=N              start at `$SAFE = N` (0..4)
+const SecurityOptions = struct {
+    sandbox: bool = false,
+    root: ?[]const u8 = null,
+    writable: bool = false,
+    network: ?[]const fola.security.Rule = null,
+    safe_level: u8 = 0,
+
+    fn isFlag(arg: []const u8) bool {
+        return std.mem.eql(u8, arg, "--sandbox") or std.mem.eql(u8, arg, "--sandbox-writable") or
+            std.mem.startsWith(u8, arg, "--sandbox-root=") or std.mem.startsWith(u8, arg, "--allow-net=") or
+            std.mem.startsWith(u8, arg, "--safe=");
+    }
+
+    fn parse(self: *SecurityOptions, allocator: std.mem.Allocator, arg: []const u8) !void {
+        if (std.mem.eql(u8, arg, "--sandbox")) {
+            self.sandbox = true;
+        } else if (std.mem.eql(u8, arg, "--sandbox-writable")) {
+            self.sandbox = true;
+            self.writable = true;
+        } else if (std.mem.startsWith(u8, arg, "--sandbox-root=")) {
+            const dir = arg["--sandbox-root=".len..];
+            if (dir.len == 0) return error.MissingDirectory;
+            self.sandbox = true;
+            self.root = dir;
+        } else if (std.mem.startsWith(u8, arg, "--allow-net=")) {
+            var rules: std.ArrayList(fola.security.Rule) = .empty;
+            var it = std.mem.tokenizeScalar(u8, arg["--allow-net=".len..], ',');
+            while (it.next()) |entry| try rules.append(allocator, try fola.security.Rule.parse(std.mem.trim(u8, entry, " ")));
+            self.network = try rules.toOwnedSlice(allocator);
+        } else if (std.mem.startsWith(u8, arg, "--safe=")) {
+            const level = try std.fmt.parseInt(u8, arg["--safe=".len..], 10);
+            if (level > fola.security.max_safe_level) return error.SafeLevelOutOfRange;
+            self.safe_level = level;
+        } else unreachable;
+    }
+
+    fn apply(self: SecurityOptions, env: *env_mod.Environment, allocator: std.mem.Allocator, io: std.Io) !void {
+        var policy: fola.security.Policy = .{
+            .sandbox = self.sandbox or self.safe_level >= fola.security.max_safe_level,
+            .writable = self.writable,
+            .safe_level = self.safe_level,
+        };
+        if (self.network) |rules| policy.network = .{ .rules = rules };
+        if (self.root) |dir| {
+            policy.root = try std.Io.Dir.cwd().realPathFileAlloc(io, dir, allocator);
+            policy.read_only = try eval_mod.sandboxReadOnlyPaths(env, allocator);
+        }
+        env.security.set(policy);
+    }
+};
 
 /// Where `fola run --profile[=PATH]` sends its report: the text report to
 /// stderr, or a file whose extension picks the format (`.html`, `.folded`
@@ -370,6 +445,122 @@ fn exitCode(term: std.process.Child.Term) !u8 {
         .exited => |code| code,
         else => error.UnexpectedTermination,
     };
+}
+
+/// Run `fola run <options> <tmp_dir>/script.fola` on `source`.
+fn runSandboxedScript(gpa: std.mem.Allocator, tmp_dir: *std.testing.TmpDir, options: []const []const u8, source: []const u8) !std.process.RunResult {
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "script.fola", .data = source });
+    const script_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/script.fola", .{tmp_dir.sub_path});
+    defer gpa.free(script_path);
+    const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ build_options.fola_exe_path, "run" }, options, &.{script_path} });
+    defer gpa.free(argv);
+    return std.process.run(gpa, std.testing.io, .{ .argv = argv });
+}
+
+test "CLI: --sandbox prevents file deletion and network access" {
+    const gpa = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "keep.txt", .data = "kept" });
+    const keep = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/keep.txt", .{tmp_dir.sub_path});
+    defer gpa.free(keep);
+    const source = try std.mem.concat(gpa, u8, &.{
+        "require 'socket'\npath = \"", keep, "\"\n",
+        \\begin
+        \\  File.delete(path)
+        \\rescue SecurityError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  TCPSocket.new("127.0.0.1", 9)
+        \\rescue SecurityError => e
+        \\  puts e.message
+        \\end
+        \\puts File.read(path)
+        \\File.unlink(path)
+        \\
+    });
+    defer gpa.free(source);
+    const result = try runSandboxedScript(gpa, &tmp_dir, &.{"--sandbox"}, source);
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqualStrings(
+        \\filesystem change denied by sandbox - File.delete
+        \\network access denied by sandbox - TCPSocket.new
+        \\kept
+        \\
+    , result.stdout);
+    // The uncaught `SecurityError` ends the script with status 1.
+    try std.testing.expectEqual(@as(u8, 1), try exitCode(result.term));
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "filesystem change denied by sandbox - File.unlink") != null);
+    try tmp_dir.dir.access(std.testing.io, "keep.txt", .{});
+}
+
+test "CLI: --sandbox-root confines the script, which can still require from its load path" {
+    const gpa = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.createDirPath(std.testing.io, "jail");
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "jail/in.txt", .data = "inside" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "secret.txt", .data = "outside" });
+    try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = "helper.rb", .data = "def helper\n  \"helped\"\nend\n" });
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp_dir.sub_path});
+    defer gpa.free(dir);
+    const root_flag = try std.fmt.allocPrint(gpa, "--sandbox-root={s}/jail", .{dir});
+    defer gpa.free(root_flag);
+    const source = try std.mem.concat(gpa, u8, &.{
+        "dir = \"", dir, "\"\n",
+        \\require 'helper'
+        \\puts helper
+        \\puts File.read(dir + "/jail/in.txt")
+        \\File.write(dir + "/jail/out.txt", "written")
+        \\puts File.read(dir + "/jail/out.txt")
+        \\[dir + "/secret.txt", dir + "/jail/../secret.txt"].each do |path|
+        \\  begin
+        \\    File.read(path)
+        \\  rescue SecurityError => e
+        \\    puts e.message.start_with?("path outside sandbox root")
+        \\  end
+        \\end
+        \\
+    });
+    defer gpa.free(source);
+    // `helper.rb` is found on the load path, outside the root.
+    const result = try runSandboxedScript(gpa, &tmp_dir, &.{ "-I", dir, root_flag, "--sandbox-writable" }, source);
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqualStrings("", result.stderr);
+    try std.testing.expectEqualStrings(
+        \\helped
+        \\inside
+        \\written
+        \\true
+        \\true
+        \\
+    , result.stdout);
+}
+
+test "CLI: --safe and --allow-net set the policy, and bad values are usage errors" {
+    const gpa = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const source =
+        \\require 'fola/sandbox'
+        \\p $SAFE, Fola::Sandbox.enabled?, Fola::Sandbox.network
+        \\
+    ;
+    const result = try runSandboxedScript(gpa, &tmp_dir, &.{ "--safe=1", "--allow-net=localhost:8080, *.example.com" }, source);
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqualStrings("1\nfalse\n[\"localhost:8080\", \"*.example.com\"]\n", result.stdout);
+
+    for ([_][]const u8{ "--safe=5", "--safe=x", "--allow-net=host:http", "--sandbox-root=" }) |flag| {
+        const bad = try runSandboxedScript(gpa, &tmp_dir, &.{flag}, source);
+        defer gpa.free(bad.stdout);
+        defer gpa.free(bad.stderr);
+        try std.testing.expect(try exitCode(bad.term) != 0);
+        try std.testing.expect(std.mem.indexOf(u8, bad.stderr, "invalid option") != null);
+    }
 }
 
 test "CLI: exit with no arguments exits 0" {

@@ -8,6 +8,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Cryptographic primitives and secure random. `Fola::Crypto::SHA256` and
+  `SHA512` provide `digest`, `hexdigest`, and `base64digest`.
+  `Fola::Crypto::HMAC.digest`, `hexdigest`, and `base64digest(algorithm, key,
+  message)` support SHA-256 and SHA-512. `Fola::Crypto::Password.create(password,
+  t:, m:, p:)` hashes with Argon2id at OWASP's default cost and a fresh salt,
+  and returns a PHC string. `Password.verify(password, hash)` checks a
+  password against it. `Fola::Crypto.secure_compare` compares secrets in
+  constant time. `Random::Secure` provides `bytes`, `hex`, `base64`,
+  `urlsafe_base64`, `alphanumeric`, `uuid`, and `random_number`/`rand` with
+  unbiased Integer and Range results, all from the operating system's
+  cryptographic RNG. The primitives are also exported to Zig as
+  `fola.crypto`. See `docs/crypto.md`.
+- Sandbox mode and taint checking (`require 'fola/sandbox'`). Sandbox mode
+  denies file changes, processes, network access, FFI, native extensions,
+  and SQLite files. Turn it on for a whole program with `fola run
+  --sandbox`, `--sandbox-root=DIR`, `--sandbox-writable`, and
+  `--allow-net=HOSTS`, or for one block with `Fola::Sandbox.run(root:,
+  writable:, network:, safe:)`. A nested policy can only tighten the one
+  around it. A root confines all file access, including reads, after `..`
+  and symbolic links are resolved. Network allow lists take host names,
+  `*.domain` wildcards, IP literals, and ports, and are checked both at name
+  lookup and at connect. `ENV` and `ARGV`, and file and socket input when
+  `$SAFE >= 1`, are tainted, and taint spreads through String operations.
+  `Object#taint`, `untaint`, `tainted?`, and their `trust` aliases are
+  available. `$SAFE` levels 1 to 4 reject tainted file names, hosts,
+  commands, and code, then file changes and processes, then the network,
+  and finally everything sandbox mode denies. `$SAFE` can be raised but not
+  lowered. Refused operations raise `SecurityError`. The checks run in a
+  wrapper around the interpreter's `std.Io`, so every file, socket, HTTP,
+  and process builtin goes through them. See `docs/security.md`.
+- Global variable assignment (`$name = value`).
 - Logging and observability (`require 'fola/logger'`). `Fola::Logger` writes
   one-line JSON entries (`timestamp`, `level`, `message`, then fields) or
   `format: :text` lines to stdout or a file. Each logger has a level, and a
@@ -603,6 +634,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file interleaves correctly with what spawned or forked children write
 
 ### Fixed
+- Regexp now supports the `\A`, `\z`, and `\Z` string anchors (`\A` used to
+  match a literal `A`), `\b` and `\B` word boundaries, `\h` and `\H` hex
+  digits, and `{n}`, `{n,}`, `{,m}`, and `{n,m}` repetition. A `{` that
+  doesn't start a valid count still matches literally, as in Ruby.
+- Integer Ranges work as values. They have `begin`, `end`, `first`, `last`,
+  `min`, `max`, `size`, `sum`, `exclude_end?`, `include?`, `member?`,
+  `cover?`, `===`, `each`, `step`, `to_a`, and `to_s`, and they print as
+  `1..4`. The Enumerable methods Array supports (`all?`, `any?`, `map`,
+  `select`, `reduce`, `count`, ...) work on finite Ranges. Endless Ranges
+  (`1..Float::INFINITY`) answer `first(n)` and membership. `to_a` on one
+  raises `RangeError`. Before, a Range only answered `lazy`.
+- `Array#sum` with a block now adds the block's results instead of ignoring
+  the block.
 - A Regexp literal (or `MatchData`) made inside a class or method body is a
   `Regexp` everywhere. Before, it belonged to a copy of the class private to
   that scope, so `=~`, `match`, and `format:` validations rejected it
