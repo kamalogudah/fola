@@ -49,6 +49,9 @@ pub const array = @import("vm/array.zig");
 /// Pure Hash operations backing the Hash builtin methods.
 pub const hash = @import("vm/hash.zig");
 
+/// Cryptographic hashes, HMAC, Argon2 password derivation, and secure random.
+pub const crypto = @import("crypto.zig");
+
 /// Pure String operations backing the String builtin methods.
 pub const string = @import("vm/string.zig");
 
