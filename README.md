@@ -163,6 +163,23 @@ allocation tables. `--profile=app.folded` writes collapsed stacks for
 See [Profiling](docs/profiling.md) for the report, `Profile.result`'s raw
 data, and what is measured.
 
+### Compile to a standalone executable
+
+`folac` compiles a script into a single native executable that runs without
+Fola installed. It can cross-compile to Linux and macOS on x86_64 and aarch64,
+and to WebAssembly:
+
+```bash
+zig-out/bin/folac --target x86_64-linux --release --static -o myapp myapp.fola
+zig-out/bin/folac --target aarch64-macos --release -o myapp-mac myapp.fola
+```
+
+`--static` links nothing at all (musl), `--release` uses the optimized,
+stripped runtime, and `--upx` compresses the result. Build the release and
+cross-target runtimes with `zig build runtimes -Druntime-targets=all`, and
+install everything with `scripts/install.sh`. See
+[Compilation and distribution](docs/compilation.md).
+
 ### Compile to WebAssembly
 
 `zig build` also installs `zig-out/bin/fola-wasi.wasm`, the interpreter built

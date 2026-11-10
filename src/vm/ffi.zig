@@ -2,8 +2,11 @@
 //! @cImport; each Library owns its handles and stable, prepared signatures.
 const std = @import("std");
 const builtin = @import("builtin");
-/// Whether the host can load C libraries (not WASI).
-pub const supported = builtin.os.tag != .wasi;
+/// Whether the host can load C libraries: not on WASI, nor in a program
+/// whose root declares `fola_ffi = false` (the native runtime, which
+/// doesn't link libffi so that standalone executables need nothing but
+/// libc).
+pub const supported = builtin.os.tag != .wasi and !(@hasDecl(@import("root"), "fola_ffi") and !@import("root").fola_ffi);
 pub const c = if (supported) @cImport({
     @cInclude("ffi.h");
 }) else @import("ffi_none.zig");

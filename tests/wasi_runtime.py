@@ -266,8 +266,8 @@ end
     assert "bad.fola:" in result.stderr and not (root / "bad.wasm").exists(), result.stderr
     check("fola build rejects a syntax error")
 
-    result = build(hello, root / "x.wasm", "--target", "x86_64-linux", code=1)
-    assert "unsupported target 'x86_64-linux'" in result.stderr, result.stderr
+    result = build(hello, root / "x.wasm", "--target", "riscv64-plan9", code=1)
+    assert "unsupported target 'riscv64-plan9'" in result.stderr, result.stderr
     result = build(hello, root / "x.wasm", "--runtime", str(root / "missing.wasm"), code=1)
     assert "can't read the WASI runtime" in result.stderr, result.stderr
     result = build(hello, root / "x.wasm", "--runtime", str(sandbox / "hello.wasm"), code=1)

@@ -1,39 +1,68 @@
-//! `fola build`: compile a Fola program into a standalone WebAssembly
-//! module (see `compiler/wasm.zig` for how the module is assembled), for a
-//! WASI host or, with `--target web`, for a web page.
+//! `folac` (also `fola build`): compile a Fola program into a standalone
+//! native executable for Linux or macOS (see `compiler/native.zig`), or
+//! into a WebAssembly module (see `compiler/wasm.zig`) for a WASI host or,
+//! with `--target web`, for a web page.
 const std = @import("std");
 const fola = @import("fola");
 
 const wasm = fola.wasm;
+const native = fola.native;
 
 pub const usage =
-    \\Usage: fola build [--target wasm32-wasi|web] [-o OUTPUT] [--runtime PATH] SCRIPT
+    \\Usage: folac [--target TARGET] [--release] [--static] [--upx]
+    \\             [-o OUTPUT] [--runtime PATH] SCRIPT
+    \\       fola build [options] SCRIPT    (the same, targeting wasm32-wasi
+    \\                                      unless --target says otherwise)
     \\
-    \\Compiles SCRIPT into a standalone WebAssembly module that runs on any
-    \\WASI preview 1 host:
+    \\Compiles SCRIPT into a standalone executable: a single file that runs
+    \\without Fola installed.
     \\
-    \\  fola build --target wasm32-wasi -o app.wasm app.fola
-    \\  wasmtime --dir . app.wasm [args...]
+    \\  folac --target x86_64-linux --release --static -o myapp myapp.fola
+    \\  folac --target aarch64-macos --release -o myapp-mac myapp.fola
+    \\  folac --target wasm32-wasi -o myapp.wasm myapp.fola
     \\
-    \\or, with --target web, in a web page, where the `JS` module reaches the
-    \\page's JavaScript and DOM:
-    \\
-    \\  fola build --target web -o site/app.html app.fola
-    \\  # writes site/app.html, site/app.wasm and site/fola.mjs
+    \\Targets:
+    \\  native            This machine (the default for folac).
+    \\  x86_64-linux, aarch64-linux
+    \\                    Linux; links glibc dynamically, or nothing at all
+    \\                    with --static (musl). Full triples such as
+    \\                    x86_64-linux-musl work too.
+    \\  x86_64-macos, aarch64-macos
+    \\                    macOS; links only libSystem (it can't be static).
+    \\  wasm32-wasi       A WebAssembly module for any WASI preview 1 host
+    \\                    (the default for `fola build`; also wasm32-wasip1):
+    \\                      wasmtime --dir . myapp.wasm [args...]
+    \\  web               A module and loader for web pages (also wasm32-web);
+    \\                    an .html OUTPUT also gets a page that runs it, and
+    \\                    the loader fola.mjs is written beside it.
     \\
     \\Options:
-    \\  --target TARGET   wasm32-wasi (the default; also wasm32-wasip1), or
-    \\                    web (also wasm32-web) for browsers.
-    \\  -o OUTPUT         Where to write the module (default: SCRIPT with a
-    \\                    .wasm extension). For the web target, an .html
-    \\                    OUTPUT also gets a page that runs the module; the
-    \\                    loader fola.mjs is always written beside it.
-    \\  --runtime PATH    The runtime to build on (default: $FOLA_WASM_RUNTIME
-    \\                    or $FOLA_WEB_RUNTIME, else fola-wasi.wasm or
-    \\                    fola-web.wasm next to the fola executable; build them
-    \\                    with `zig build wasm` and `zig build web`).
+    \\  --release         Build on the optimized, stripped runtime (ReleaseFast,
+    \\                    no symbols) instead of the debug one (safety checks
+    \\                    and symbols, for stack traces).
+    \\  --static          Link statically: the executable needs no libc or any
+    \\                    other shared library (Linux only).
+    \\  --upx             Compress the executable with UPX ($FOLA_UPX, else
+    \\                    `upx` on PATH; Linux targets only).
+    \\  -o OUTPUT         Where to write the result (default: SCRIPT without
+    \\                    its extension, or with .wasm for WebAssembly).
+    \\  --runtime PATH    The runtime to build on. Native runtimes otherwise
+    \\                    come from $FOLA_RUNTIME_DIR/TRIPLE/, else
+    \\                    lib/fola/runtime/TRIPLE/ beside the bin directory
+    \\                    folac is in (build them with `zig build runtimes`);
+    \\                    WebAssembly ones from $FOLA_WASM_RUNTIME or
+    \\                    $FOLA_WEB_RUNTIME, else fola-wasi.wasm or
+    \\                    fola-web.wasm next to the executable (`zig build
+    \\                    wasm`, `zig build web`).
     \\
 ;
+
+/// Which command is running: the messages name it, and they differ in the
+/// default target.
+pub const Program = enum { build, folac };
+
+/// The name messages start with.
+var prog: []const u8 = "fola build";
 
 pub const Target = enum {
     wasi,
@@ -64,12 +93,32 @@ pub const supported_targets = [_]struct { []const u8, Target }{
 /// The browser loader, written next to every module built for the web.
 pub const web_loader = @embedFile("fola_web_loader");
 
+/// How to build a native executable.
+pub const NativeOptions = struct {
+    release: bool = false,
+    static: bool = false,
+    upx: bool = false,
+};
+
+/// `fola build ARGS`.
 pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    return runAs(.build, init, allocator, args, stdout, stderr);
+}
+
+pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Allocator, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+    prog = switch (program) {
+        .build => "fola build",
+        .folac => "folac",
+    };
     const io = init.io;
-    var target: []const u8 = "wasm32-wasi";
+    var target: []const u8 = switch (program) {
+        .build => "wasm32-wasi",
+        .folac => "native",
+    };
     var output: ?[]const u8 = null;
     var runtime_path: ?[]const u8 = null;
     var script: ?[]const u8 = null;
+    var options: NativeOptions = .{};
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -87,6 +136,12 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             if (std.mem.eql(u8, arg, "--target")) target = val else if (std.mem.eql(u8, arg, "-o")) output = val else runtime_path = val;
         } else if (std.mem.startsWith(u8, arg, "--target=")) {
             target = arg["--target=".len..];
+        } else if (std.mem.eql(u8, arg, "--release")) {
+            options.release = true;
+        } else if (std.mem.eql(u8, arg, "--static")) {
+            options.static = true;
+        } else if (std.mem.eql(u8, arg, "--upx")) {
+            options.upx = true;
         } else if (std.mem.startsWith(u8, arg, "-") and arg.len > 1) {
             return usageError(stderr, "unknown option '{s}'", .{arg});
         } else if (script == null) {
@@ -95,17 +150,30 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     }
     const script_path = script orelse return usageError(stderr, "missing SCRIPT", .{});
 
-    const kind: Target = for (supported_targets) |t| {
+    // A WebAssembly target, or else a native one.
+    const wasm_kind: ?Target = for (supported_targets) |t| {
         if (std.mem.eql(u8, t[0], target)) break t[1];
-    } else {
-        try stderr.print("fola build: unsupported target '{s}' (supported: wasm32-wasi, web)\n", .{target});
+    } else null;
+    const native_target: ?native.Target = if (wasm_kind != null) null else native.resolve(target, options.static) catch |err| {
+        switch (err) {
+            error.UnknownTarget => {
+                try stderr.print("{s}: unsupported target '{s}' (supported: native, x86_64-linux, aarch64-linux, x86_64-macos, aarch64-macos, wasm32-wasi, web)\n", .{ prog, target });
+            },
+            error.StaticUnsupported => {
+                try stderr.print("{s}: macOS executables can't be fully static (every program links libSystem); drop --static for '{s}'\n", .{ prog, target });
+            },
+        }
         try stderr.flush();
         return error.InvalidUsage;
+    };
+    if (wasm_kind != null and options.upx) return usageError(stderr, "--upx compresses native executables only, not '{s}' modules", .{target});
+    if (native_target) |t| if (options.upx and std.mem.indexOf(u8, t.triple, "-macos") != null) {
+        return usageError(stderr, "--upx can't compress macOS executables (UPX doesn't support current macOS)", .{});
     };
 
     const cwd = std.Io.Dir.cwd();
     const source = cwd.readFileAlloc(io, script_path, allocator, .limited(64 * 1024 * 1024)) catch |err| {
-        try stderr.print("fola build: can't read '{s}': {s}\n", .{ script_path, @errorName(err) });
+        try stderr.print("{s}: can't read '{s}': {s}\n", .{ prog, script_path, @errorName(err) });
         try stderr.flush();
         return err;
     };
@@ -124,10 +192,13 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
         .parsed => |p| p.release(p.context),
     }
 
+    if (native_target) |t| return buildNative(init, allocator, t, options, script_path, source, output, runtime_path, stdout, stderr);
+    const kind = wasm_kind.?;
+
     const runtime_file = try findRuntime(init, allocator, kind, runtime_path);
     defer allocator.free(runtime_file);
     const runtime = cwd.readFileAlloc(io, runtime_file, allocator, .limited(256 * 1024 * 1024)) catch |err| {
-        try stderr.print("fola build: can't read the {s} runtime '{s}': {s}\n", .{ if (kind == .web) "browser" else "WASI", runtime_file, @errorName(err) });
+        try stderr.print("{s}: can't read the {s} runtime '{s}': {s}\n", .{ prog, if (kind == .web) "browser" else "WASI", runtime_file, @errorName(err) });
         if (runtime_path == null) try stderr.print("Build it with `zig build {s}`, or pass --runtime PATH.\n", .{if (kind == .web) "web" else "wasm"});
         try stderr.flush();
         return err;
@@ -142,7 +213,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
             error.PayloadTooLarge => "the script is too large",
             error.OutOfMemory => "out of memory",
         };
-        try stderr.print("fola build: can't build on '{s}': {s}\n", .{ runtime_file, why });
+        try stderr.print("{s}: can't build on '{s}': {s}\n", .{ prog, runtime_file, why });
         try stderr.flush();
         return error.CompilationFailed;
     };
@@ -156,7 +227,7 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     const wasm_path = if (html_path) |page| try defaultOutput(allocator, page) else try allocator.dupe(u8, requested);
     defer allocator.free(wasm_path);
 
-    try writeOutput(io, wasm_path, module, stderr);
+    try writeOutput(io, wasm_path, module, .default_file, stderr);
     if (kind == .wasi) {
         try stdout.print("Built {s} ({d} KiB, wasm32-wasi). Run it with: wasmtime --dir . {s}\n", .{ wasm_path, (module.len + 1023) / 1024, wasm_path });
         try stdout.flush();
@@ -166,11 +237,11 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     const dir = std.fs.path.dirname(wasm_path);
     const loader_path = try std.fs.path.join(allocator, &.{ dir orelse ".", "fola.mjs" });
     defer allocator.free(loader_path);
-    try writeOutput(io, loader_path, web_loader, stderr);
+    try writeOutput(io, loader_path, web_loader, .default_file, stderr);
     if (html_path) |page| {
         const html = try webPage(allocator, std.fs.path.basename(script_path), std.fs.path.basename(wasm_path));
         defer allocator.free(html);
-        try writeOutput(io, page, html, stderr);
+        try writeOutput(io, page, html, .default_file, stderr);
     }
     try stdout.print("Built {s} ({d} KiB, web) and {s}", .{ wasm_path, (module.len + 1023) / 1024, loader_path });
     if (html_path) |page| try stdout.print(", with the page {s}", .{page});
@@ -178,16 +249,133 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, args: []const [
     try stdout.flush();
 }
 
-/// Write `data` to `path`, creating the directories it goes in.
-fn writeOutput(io: std.Io, path: []const u8, data: []const u8, stderr: *std.Io.Writer) !void {
+/// Build a standalone native executable for `t`: the runtime for it, with
+/// the program appended (`native.bundle`), compressed with UPX first when
+/// asked.
+fn buildNative(
+    init: std.process.Init,
+    allocator: std.mem.Allocator,
+    t: native.Target,
+    options: NativeOptions,
+    script_path: []const u8,
+    source: []const u8,
+    output: ?[]const u8,
+    runtime_path: ?[]const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !void {
+    const io = init.io;
     const cwd = std.Io.Dir.cwd();
-    if (std.fs.path.dirname(path)) |dir| cwd.createDirPath(io, dir) catch |err| {
-        try stderr.print("fola build: can't create '{s}': {s}\n", .{ dir, @errorName(err) });
+    const runtime_file = try findNativeRuntime(init, allocator, t, options.release, runtime_path);
+    defer allocator.free(runtime_file);
+    const runtime = cwd.readFileAlloc(io, runtime_file, allocator, .limited(512 * 1024 * 1024)) catch |err| {
+        try stderr.print("{s}: can't read the {s} runtime '{s}': {s}\n", .{ prog, t.triple, runtime_file, @errorName(err) });
+        if (runtime_path == null) try stderr.print("Build it with `zig build runtimes -Druntime-targets={s}`, or pass --runtime PATH.\n", .{t.triple});
         try stderr.flush();
         return err;
     };
-    cwd.writeFile(io, .{ .sub_path = path, .data = data }) catch |err| {
-        try stderr.print("fola build: can't write '{s}': {s}\n", .{ path, @errorName(err) });
+    defer allocator.free(runtime);
+
+    // The runtime must be a bare one for this target's OS.
+    const why: ?[]const u8 = if (native.Format.detect(runtime)) |format|
+        if (format != t.format()) "it is an executable for another operating system" else if (native.hasTrailer(runtime)) "it already contains a program; use a bare fola-runtime" else null
+    else
+        "it is not a native executable";
+    if (why) |reason| {
+        try stderr.print("{s}: can't build on '{s}': {s}\n", .{ prog, runtime_file, reason });
+        try stderr.flush();
+        return error.CompilationFailed;
+    }
+
+    const default_output = try defaultNativeOutput(allocator, script_path, t);
+    defer allocator.free(default_output);
+    const out_path = output orelse default_output;
+    const name = std.fs.path.basename(script_path);
+
+    var size: usize = undefined;
+    if (options.upx) {
+        // Compress the bare runtime, then append the program: the trailer
+        // must stay the file's last bytes, outside what UPX rewrites.
+        try writeOutput(io, out_path, runtime, .executable_file, stderr);
+        try compressWithUpx(init, allocator, out_path, stderr);
+        const packed_runtime = cwd.readFileAlloc(io, out_path, allocator, .limited(512 * 1024 * 1024)) catch |err| {
+            try stderr.print("{s}: can't read back '{s}': {s}\n", .{ prog, out_path, @errorName(err) });
+            try stderr.flush();
+            return err;
+        };
+        defer allocator.free(packed_runtime);
+        const tail = try native.trailer(allocator, name, source);
+        defer allocator.free(tail);
+        const exe = try std.mem.concat(allocator, u8, &.{ packed_runtime, tail });
+        defer allocator.free(exe);
+        try writeOutput(io, out_path, exe, .executable_file, stderr);
+        size = exe.len;
+    } else {
+        const exe = native.bundle(allocator, runtime, name, source) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            // Ruled out above.
+            error.NotAnExecutable, error.AlreadyBundled => unreachable,
+        };
+        defer allocator.free(exe);
+        try writeOutput(io, out_path, exe, .executable_file, stderr);
+        size = exe.len;
+    }
+
+    const run_hint = if (std.fs.path.dirname(out_path) == null) "./" else "";
+    try stdout.print("Built {s} ({d} KiB, {s}{s}{s}{s}). Run it with: {s}{s}\n", .{
+        out_path,
+        (size + 1023) / 1024,
+        t.triple,
+        if (t.static) ", static" else "",
+        if (options.release) ", release" else ", debug",
+        if (options.upx) ", UPX" else "",
+        run_hint,
+        out_path,
+    });
+    try stdout.flush();
+}
+
+/// Run UPX on `path` in place.
+fn compressWithUpx(init: std.process.Init, allocator: std.mem.Allocator, path: []const u8, stderr: *std.Io.Writer) !void {
+    const upx = init.environ_map.get("FOLA_UPX") orelse "upx";
+    const result = std.process.run(allocator, init.io, .{ .argv = &.{ upx, "--best", "-q", path } }) catch |err| {
+        try stderr.print("{s}: can't run UPX ('{s}'): {s}. Install it (https://upx.github.io) or point $FOLA_UPX at it.\n", .{ prog, upx, @errorName(err) });
+        try stderr.flush();
+        return error.CompilationFailed;
+    };
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    const ok = switch (result.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        try stderr.print("{s}: UPX failed to compress '{s}':\n{s}", .{ prog, path, result.stderr });
+        try stderr.flush();
+        return error.CompilationFailed;
+    }
+}
+
+/// Write `data` to `path`, creating the directories it goes in. An
+/// existing file is replaced rather than rewritten, so its old permissions
+/// don't stick and a running copy of it isn't disturbed.
+fn writeOutput(io: std.Io, path: []const u8, data: []const u8, permissions: std.Io.File.Permissions, stderr: *std.Io.Writer) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(path)) |dir| cwd.createDirPath(io, dir) catch |err| {
+        try stderr.print("{s}: can't create '{s}': {s}\n", .{ prog, dir, @errorName(err) });
+        try stderr.flush();
+        return err;
+    };
+    cwd.deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => {
+            try stderr.print("{s}: can't replace '{s}': {s}\n", .{ prog, path, @errorName(err) });
+            try stderr.flush();
+            return err;
+        },
+    };
+    cwd.writeFile(io, .{ .sub_path = path, .data = data, .flags = .{ .permissions = permissions } }) catch |err| {
+        try stderr.print("{s}: can't write '{s}': {s}\n", .{ prog, path, @errorName(err) });
         try stderr.flush();
         return err;
     };
@@ -274,7 +462,8 @@ fn writeJsString(w: *std.Io.Writer, text: []const u8) !void {
 }
 
 fn usageError(stderr: *std.Io.Writer, comptime fmt: []const u8, args: anytype) error{ InvalidUsage, WriteFailed } {
-    try stderr.print("fola build: " ++ fmt ++ "\n\n", args);
+    try stderr.print("{s}: ", .{prog});
+    try stderr.print(fmt ++ "\n\n", args);
     try stderr.writeAll(usage);
     try stderr.flush();
     return error.InvalidUsage;
@@ -289,6 +478,29 @@ fn findRuntime(init: std.process.Init, allocator: std.mem.Allocator, target: Tar
     const dir = try std.process.executableDirPathAlloc(init.io, allocator);
     defer allocator.free(dir);
     return std.fs.path.join(allocator, &.{ dir, target.runtimeName() });
+}
+
+/// The native runtime for `t`: `--runtime`, else
+/// `$FOLA_RUNTIME_DIR/TRIPLE/fola-runtime[-debug]`, else the same under
+/// `lib/fola/runtime/` in the prefix the running executable is installed
+/// in (`bin/folac` -> `lib/fola/runtime/`), where `zig build` puts them.
+fn findNativeRuntime(init: std.process.Init, allocator: std.mem.Allocator, t: native.Target, release: bool, explicit: ?[]const u8) ![]u8 {
+    if (explicit) |path| return allocator.dupe(u8, path);
+    const file = try std.fmt.allocPrint(allocator, "{s}{s}", .{ native.runtimeName(release), t.exe_suffix });
+    defer allocator.free(file);
+    if (init.environ_map.get("FOLA_RUNTIME_DIR")) |dir| return std.fs.path.join(allocator, &.{ dir, t.triple, file });
+    const bin = try std.process.executableDirPathAlloc(init.io, allocator);
+    defer allocator.free(bin);
+    const prefix = std.fs.path.dirname(bin) orelse bin;
+    return std.fs.path.join(allocator, &.{ prefix, "lib", "fola", "runtime", t.triple, file });
+}
+
+/// `app.fola` -> `app` (`app.fola.out` for a script without an extension,
+/// so it isn't overwritten), in the same directory.
+fn defaultNativeOutput(allocator: std.mem.Allocator, script_path: []const u8, t: native.Target) ![]u8 {
+    const ext = std.fs.path.extension(script_path);
+    if (ext.len == 0) return std.fmt.allocPrint(allocator, "{s}.out{s}", .{ script_path, t.exe_suffix });
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ script_path[0 .. script_path.len - ext.len], t.exe_suffix });
 }
 
 /// `app.fola` -> `app.wasm`, in the same directory.
@@ -306,6 +518,17 @@ test "build CLI: default output swaps the extension" {
     const b = try defaultOutput(gpa, "noext");
     defer gpa.free(b);
     try std.testing.expectEqualStrings("noext.wasm", b);
+}
+
+test "build CLI: native output drops the extension" {
+    const gpa = std.testing.allocator;
+    const linux = try native.resolve("x86_64-linux", true);
+    const a = try defaultNativeOutput(gpa, "dir/app.fola", linux);
+    defer gpa.free(a);
+    try std.testing.expectEqualStrings("dir/app", a);
+    const b = try defaultNativeOutput(gpa, "app", linux);
+    defer gpa.free(b);
+    try std.testing.expectEqualStrings("app.out", b);
 }
 
 test "build CLI: the web page loads the module beside it, escaped" {

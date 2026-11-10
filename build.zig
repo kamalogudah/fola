@@ -909,6 +909,58 @@ pub fn build(b: *std.Build) void {
     test_wasi.dependOn(&wasi_tests.step);
     test_step.dependOn(&wasi_tests.step);
 
+    // `folac`, the compiler: `fola build` defaulting to native executables.
+    const folac = b.addExecutable(.{
+        .name = "folac",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/folac_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "fola", .module = mod }},
+        }),
+    });
+    folac.root_module.addAnonymousImport("fola_web_loader", .{ .root_source_file = b.path("web/fola.mjs") });
+    b.installArtifact(folac);
+
+    // The native runtimes folac builds executables on. `zig build` installs
+    // this machine's debug ones (a quick compile); `zig build runtimes`
+    // builds release and debug ones for every -Druntime-targets triple,
+    // cross-compiling as needed.
+    const runtime_targets = b.option([]const u8, "runtime-targets", "Targets `zig build runtimes` builds native runtimes for: Zig triples (x86_64-linux-musl, aarch64-macos, ...), `native` or `all`, comma-separated (default: native)") orelse "native";
+    const runtimes = b.step("runtimes", "Build the native runtimes folac compiles programs onto, in zig-out/lib/fola/runtime (see -Druntime-targets)");
+    // One install step per runtime, however many steps want it, so two
+    // never write the same file.
+    var installed: std.StringHashMapUnmanaged(*std.Build.Step.InstallArtifact) = .empty;
+    const Runtimes = struct {
+        fn get(owner: *std.Build, map: *std.StringHashMapUnmanaged(*std.Build.Step.InstallArtifact), triple: []const u8, release: bool) *std.Build.Step {
+            const key = owner.fmt("{s}/{}", .{ triple, release });
+            const entry = map.getOrPut(owner.allocator, key) catch @panic("OOM");
+            if (!entry.found_existing) entry.value_ptr.* = addNativeRuntime(owner, triple, release);
+            return &entry.value_ptr.*.step;
+        }
+    };
+    for (runtimeTriples(b, runtime_targets)) |triple| {
+        runtimes.dependOn(Runtimes.get(b, &installed, triple, true));
+        runtimes.dependOn(Runtimes.get(b, &installed, triple, false));
+    }
+    if (b.option(bool, "runtimes", "Install this machine's debug native runtimes with the default step (default: true)") orelse true) {
+        for (runtimeTriples(b, "native")) |triple| b.getInstallStep().dependOn(Runtimes.get(b, &installed, triple, false));
+    }
+
+    // Compiles programs with folac and runs them, from the install prefix
+    // (where folac finds the runtimes), after `zig build runtimes`.
+    const folac_tests = b.addSystemCommand(&.{"python3"});
+    folac_tests.addFileArg(b.path("tests/native_build.py"));
+    folac_tests.addArg(b.getInstallPath(.bin, "folac"));
+    folac_tests.addArg(b.getInstallPath(.prefix, "lib/fola/runtime"));
+    folac_tests.addFileArg(b.path("scripts/install.sh"));
+    folac_tests.step.dependOn(b.getInstallStep());
+    folac_tests.step.dependOn(runtimes);
+    folac_tests.has_side_effects = true;
+    const test_native = b.step("test-native", "Compile Fola programs into standalone native executables with folac and run them (builds this machine's release runtimes)");
+    test_native.dependOn(&folac_tests.step);
+
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
     // The Zig build system is entirely implemented in userland, which means
@@ -934,37 +986,7 @@ fn addWasmRuntime(b: *std.Build, optimize: std.builtin.OptimizeMode, browser: bo
     const target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
     const wasm_optimize: std.builtin.OptimizeMode = if (optimize == .Debug) .ReleaseSmall else optimize;
 
-    const prism_mod = b.createModule(.{ .target = target, .optimize = wasm_optimize, .link_libc = true });
-    prism_mod.addCSourceFiles(.{ .files = prism_sources, .flags = prism_cflags });
-    prism_mod.addIncludePath(b.path("vendor/prism/include"));
-    const prism_lib = b.addLibrary(.{ .linkage = .static, .name = "prism-wasm", .root_module = prism_mod });
-
-    const ast_mod = b.createModule(.{ .root_source_file = b.path("src/compiler/ast.zig"), .target = target });
-    const value_mod = b.createModule(.{
-        .root_source_file = b.path("src/vm/value.zig"),
-        .target = target,
-        .imports = &.{.{ .name = "ast", .module = ast_mod }},
-    });
-    const instructions_mod = b.createModule(.{ .root_source_file = b.path("src/vm/instructions.zig"), .target = target });
-    const constant_pool_mod = b.createModule(.{
-        .root_source_file = b.path("src/vm/constant_pool.zig"),
-        .target = target,
-        .imports = &.{.{ .name = "value", .module = value_mod }},
-    });
-    const fola_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = wasm_optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "ast", .module = ast_mod },
-            .{ .name = "value", .module = value_mod },
-            .{ .name = "instructions", .module = instructions_mod },
-            .{ .name = "constant_pool", .module = constant_pool_mod },
-        },
-    });
-    fola_mod.linkLibrary(prism_lib);
-    fola_mod.addIncludePath(b.path("vendor/prism/include"));
+    const fola_mod = addFolaModule(b, target, wasm_optimize);
 
     const options = b.addOptions();
     options.addOption(bool, "js", browser);
@@ -994,4 +1016,91 @@ fn addWasmRuntime(b: *std.Build, optimize: std.builtin.OptimizeMode, browser: bo
         b.step("wasm", "Build the WebAssembly (WASI) runtime, zig-out/bin/fola-wasi.wasm");
     wasm_step.dependOn(&install.step);
     return runtime;
+}
+
+/// The interpreter (`src/root.zig` and the modules it shares by name) for
+/// a runtime: compiled for `target`, with Prism but no system libraries.
+fn addFolaModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const prism_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    prism_mod.addCSourceFiles(.{ .files = prism_sources, .flags = prism_cflags });
+    prism_mod.addIncludePath(b.path("vendor/prism/include"));
+    const prism_lib = b.addLibrary(.{ .linkage = .static, .name = "prism-runtime", .root_module = prism_mod });
+
+    const ast_mod = b.createModule(.{ .root_source_file = b.path("src/compiler/ast.zig"), .target = target });
+    const value_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/value.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "ast", .module = ast_mod }},
+    });
+    const instructions_mod = b.createModule(.{ .root_source_file = b.path("src/vm/instructions.zig"), .target = target });
+    const constant_pool_mod = b.createModule(.{
+        .root_source_file = b.path("src/vm/constant_pool.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "value", .module = value_mod }},
+    });
+    const fola_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "ast", .module = ast_mod },
+            .{ .name = "value", .module = value_mod },
+            .{ .name = "instructions", .module = instructions_mod },
+            .{ .name = "constant_pool", .module = constant_pool_mod },
+        },
+    });
+    fola_mod.linkLibrary(prism_lib);
+    fola_mod.addIncludePath(b.path("vendor/prism/include"));
+    return fola_mod;
+}
+
+/// A native runtime, `fola-runtime`, for `triple` (see `src/native_main.zig`):
+/// the interpreter `folac` copies into standalone executables. The release
+/// flavour is ReleaseFast with its symbols stripped; the debug one keeps
+/// them and Zig's safety checks. musl targets link fully statically. It is
+/// installed as `lib/fola/runtime/<triple>/fola-runtime[-debug]`.
+fn addNativeRuntime(b: *std.Build, triple: []const u8, release: bool) *std.Build.Step.InstallArtifact {
+    const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch |err|
+        std.debug.panic("-Druntime-targets: bad target '{s}': {t}", .{ triple, err });
+    const target = b.resolveTargetQuery(query);
+    const optimize: std.builtin.OptimizeMode = if (release) .ReleaseFast else .Debug;
+    const runtime = b.addExecutable(.{
+        .name = "fola-runtime",
+        .linkage = if (target.result.abi.isMusl()) .static else null,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/native_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .strip = release,
+            .imports = &.{.{ .name = "fola", .module = addFolaModule(b, target, optimize) }},
+        }),
+    });
+    const ext = if (target.result.os.tag == .windows) ".exe" else "";
+    return b.addInstallArtifact(runtime, .{
+        .dest_dir = .{ .override = .{ .custom = b.fmt("lib/fola/runtime/{s}", .{triple}) } },
+        .dest_sub_path = b.fmt("{s}{s}", .{ if (release) "fola-runtime" else "fola-runtime-debug", ext }),
+        .pdb_dir = .disabled,
+    });
+}
+
+/// The runtime triples `-Druntime-targets` names: a comma-separated list
+/// of Zig triples, where `native` is this machine (with both libcs on
+/// Linux) and `all` every target `folac` knows (`src/compiler/native.zig`).
+fn runtimeTriples(b: *std.Build, spec: []const u8) []const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, spec, ", ");
+    while (it.next()) |name| {
+        if (std.mem.eql(u8, name, "all")) {
+            list.appendSlice(b.allocator, &.{ "x86_64-linux-gnu", "x86_64-linux-musl", "aarch64-linux-gnu", "aarch64-linux-musl", "x86_64-macos", "aarch64-macos" }) catch @panic("OOM");
+        } else if (std.mem.eql(u8, name, "native")) {
+            const host = b.graph.host.result;
+            const base = b.fmt("{t}-{t}", .{ host.cpu.arch, host.os.tag });
+            if (host.os.tag == .linux) {
+                list.appendSlice(b.allocator, &.{ b.fmt("{s}-gnu", .{base}), b.fmt("{s}-musl", .{base}) }) catch @panic("OOM");
+            } else list.append(b.allocator, base) catch @panic("OOM");
+        } else list.append(b.allocator, name) catch @panic("OOM");
+    }
+    return list.items;
 }

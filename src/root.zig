@@ -17,6 +17,7 @@ test {
     _ = js;
     _ = profiler;
     _ = wasm;
+    _ = native;
     _ = doc_parser;
     _ = doc_generator;
 }
@@ -94,6 +95,8 @@ pub const js = @import("vm/js.zig");
 
 /// WebAssembly binary reading/writing and `fola build`'s WASI bundler.
 pub const wasm = @import("compiler/wasm.zig");
+/// Standalone native executables: a prebuilt runtime plus the program.
+pub const native = @import("compiler/native.zig");
 
 /// Tree-walking evaluator for the Fola AST.
 pub const eval = @import("vm/eval.zig");

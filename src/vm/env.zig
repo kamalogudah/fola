@@ -301,6 +301,10 @@ pub const Environment = struct {
     /// Byte offset of the text after the main script's `__END__` line, which
     /// `DATA` reads from. Set by the embedder; `null` leaves `DATA` undefined.
     data_offset: ?usize = null,
+    /// The text after `__END__`, for a main script that isn't a file on
+    /// disk (a program embedded in an executable). `DATA` then reads it from
+    /// an anonymous file instead of reopening `script_path`.
+    data_text: ?[]const u8 = null,
     /// The `DATA` File, opened on first use.
     data_object: ?*value.Object = null,
     /// A block's scope, which assignments see through to the scopes it

@@ -15,8 +15,9 @@ const builtin = @import("builtin");
 pub const RawDb = opaque {};
 pub const RawStmt = opaque {};
 
-/// `SQLITE_TRANSIENT`: SQLite copies bound text/blobs before returning.
-const transient: ?*const fn (?*anyopaque) callconv(.c) void = @ptrFromInt(std.math.maxInt(usize));
+/// `SQLITE_TRANSIENT`: SQLite copies bound text/blobs before returning. It
+/// is the address -1, which isn't aligned for a function, hence `align(1)`.
+const transient: ?*align(1) const fn (?*anyopaque) callconv(.c) void = @ptrFromInt(std.math.maxInt(usize));
 
 const open_readonly: c_int = 0x01;
 const open_readwrite: c_int = 0x02;
@@ -56,8 +57,8 @@ pub const Api = struct {
     bind_null: *const fn (*RawStmt, c_int) callconv(.c) c_int,
     bind_int64: *const fn (*RawStmt, c_int, i64) callconv(.c) c_int,
     bind_double: *const fn (*RawStmt, c_int, f64) callconv(.c) c_int,
-    bind_text: *const fn (*RawStmt, c_int, [*]const u8, c_int, ?*const fn (?*anyopaque) callconv(.c) void) callconv(.c) c_int,
-    bind_blob: *const fn (*RawStmt, c_int, ?*const anyopaque, c_int, ?*const fn (?*anyopaque) callconv(.c) void) callconv(.c) c_int,
+    bind_text: *const fn (*RawStmt, c_int, [*]const u8, c_int, ?*align(1) const fn (?*anyopaque) callconv(.c) void) callconv(.c) c_int,
+    bind_blob: *const fn (*RawStmt, c_int, ?*const anyopaque, c_int, ?*align(1) const fn (?*anyopaque) callconv(.c) void) callconv(.c) c_int,
 };
 
 /// Where `dlopen` looks for the library, in order.

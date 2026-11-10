@@ -17,6 +17,7 @@
 //! statement forms surface as `error.UnsupportedNode`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ast = @import("ast");
 const value = @import("value");
 const array = @import("array.zig");
@@ -7991,10 +7992,39 @@ fn dataObject(env: *Environment, allocator: std.mem.Allocator) EvalError!?*value
     if (root.data_object) |object| return object;
     const offset = root.data_offset orelse return null;
     const path = root.script_path orelse return null;
+    if (root.data_text) |text| {
+        const handle = anonymousFile(env, text) catch |err| return fileError(env, allocator, err, path);
+        const object = try specialObject(root, allocator, "File");
+        try setFileObjectHandle(object, allocator, path, handle, .{ .read = true, .write = false, .append = false, .create = false, .truncate = false });
+        root.data_object = object;
+        return object;
+    }
     const object = try openFileObject(env, allocator, path, "r");
     try specialIvar(object, allocator, "pos", .{ .integer = @intCast(offset) });
     root.data_object = object;
     return object;
+}
+
+extern "c" fn mkstemp(template: [*:0]u8) c_int;
+
+/// A readable file holding `text` that no path names: a `memfd` on Linux,
+/// else a temporary file unlinked as soon as it's open.
+fn anonymousFile(env: *Environment, text: []const u8) !std.Io.File {
+    if (builtin.os.tag == .wasi or !builtin.link_libc) return error.Unsupported;
+    const fd: c_int = if (builtin.os.tag == .linux) std.c.memfd_create("fola-DATA", 0) else fd: {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const template = std.fmt.bufPrintZ(&buf, "{s}/fola-DATA-XXXXXX", .{env.root().tmp_dir orelse "/tmp"}) catch return error.NameTooLong;
+        const fd = mkstemp(template.ptr);
+        if (fd >= 0) _ = std.c.unlink(template.ptr);
+        break :fd fd;
+    };
+    if (fd < 0) return error.Unexpected;
+    const handle = file.fromHandle(fd);
+    handle.writePositionalAll(fileIo(env), text, 0) catch |err| {
+        handle.close(fileIo(env));
+        return err;
+    };
+    return handle;
 }
 
 /// Dispatch a method call on an explicit receiver value. Class receivers

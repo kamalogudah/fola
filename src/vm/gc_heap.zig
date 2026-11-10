@@ -564,7 +564,37 @@ extern "c" fn getcontext(context: *align(16) RegisterSpill) c_int;
 /// a caller's callee-saved register holds get scanned too. (Caller-saved
 /// registers live across a call are on the stack already.) Unlike `setjmp`,
 /// `getcontext` stores them as they are, without glibc's pointer mangling.
+///
+/// musl has no `getcontext`, so on musl the callee-saved registers are
+/// stored directly (those are the only ones a caller can't have spilled).
 fn spillRegisters(spill: *align(16) RegisterSpill) void {
+    if (comptime builtin.abi.isMusl()) {
+        const words: *[16]usize = @ptrCast(spill);
+        switch (builtin.cpu.arch) {
+            .x86_64 => asm volatile (
+                \\movq %%rbx, 0(%%rdi)
+                \\movq %%rbp, 8(%%rdi)
+                \\movq %%r12, 16(%%rdi)
+                \\movq %%r13, 24(%%rdi)
+                \\movq %%r14, 32(%%rdi)
+                \\movq %%r15, 40(%%rdi)
+                :
+                : [w] "{rdi}" (words),
+                : .{ .memory = true }),
+            .aarch64 => asm volatile (
+                \\stp x19, x20, [x9, #0]
+                \\stp x21, x22, [x9, #16]
+                \\stp x23, x24, [x9, #32]
+                \\stp x25, x26, [x9, #48]
+                \\stp x27, x28, [x9, #64]
+                \\stp x29, x30, [x9, #80]
+                :
+                : [w] "{x9}" (words),
+                : .{ .memory = true }),
+            else => @compileError("spillRegisters: no register spill for musl on " ++ @tagName(builtin.cpu.arch)),
+        }
+        return;
+    }
     _ = getcontext(spill);
 }
 

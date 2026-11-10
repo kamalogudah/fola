@@ -272,7 +272,7 @@ await test('fola build --target web writes a module, the loader and a page', asy
 });
 
 await test('fola build rejects unknown targets', async () => {
-  assert.throws(() => execFileSync(folaBin, ['build', '--target', 'wasm64', join(work, 'app.fola')], { env, stdio: 'pipe' }), /supported: wasm32-wasi, web/);
+  assert.throws(() => execFileSync(folaBin, ['build', '--target', 'wasm64', join(work, 'app.fola')], { env, stdio: 'pipe' }), /unsupported target 'wasm64' \(supported: .*wasm32-wasi, web\)/);
 });
 
 // ---------------------------------------------------------------------------

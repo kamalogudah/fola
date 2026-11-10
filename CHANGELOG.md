@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `folac`, which compiles a Fola program into a single standalone
+  executable (`folac --target x86_64-linux --release --static -o myapp
+  myapp.fola`). It copies a prebuilt runtime for the target and appends the
+  program, so cross-compiling needs no toolchain. Targets are
+  `x86_64`/`aarch64` on Linux and macOS, plus `wasm32-wasi` and `web`.
+  `--static` links nothing at all (musl), `--release` uses a ReleaseFast
+  runtime with its symbols stripped, and `--upx` compresses the executable
+  with UPX. `zig build runtimes -Druntime-targets=...` builds the runtimes
+  (`zig build` installs this machine's debug ones), `scripts/install.sh`
+  installs or uninstalls Fola with them, and `zig build test-native` runs the
+  integration tests. `fola build` accepts the same targets and flags.
 - Shell completion and terminal UI for `Fola::CLI`. `completion(shell)`
   returns a static bash, zsh, or fish completion script listing a CLI's
   commands, subcommands, switches, and `enum:` values, and

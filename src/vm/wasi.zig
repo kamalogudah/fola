@@ -201,6 +201,11 @@ pub fn randomBytes(buffer: []u8) Error!void {
         if (wasi.random_get(buffer.ptr, buffer.len) != .SUCCESS) return error.Unexpected;
         return;
     }
+    // Darwin has no `getrandom`; `arc4random_buf` can't fail.
+    if (comptime builtin.os.tag.isDarwin()) {
+        std.c.arc4random_buf(buffer.ptr, buffer.len);
+        return;
+    }
     var filled: usize = 0;
     while (filled < buffer.len) {
         const rc = std.posix.system.getrandom(buffer[filled..].ptr, buffer.len - filled, 0);
