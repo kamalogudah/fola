@@ -1,0 +1,16 @@
+# TLS termination for registry.fola.dev. Caddy obtains and renews certificates
+# automatically once DNS points at this host.
+registry.fola.dev {
+	encode zstd gzip
+	request_body {
+		max_size 16MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+	reverse_proxy 127.0.0.1:8080 {
+		# Buffer uploads so slow clients never hold a registry connection open.
+		request_buffers 17MB
+	}
+}

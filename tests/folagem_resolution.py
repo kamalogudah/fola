@@ -1,5 +1,6 @@
 """Resolution and HTTP registry integration: python3 tests/folagem_resolution.py FOLAGEM."""
 import base64
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -9,6 +10,21 @@ import sys
 import tempfile
 import threading
 from urllib.parse import parse_qs, urlsplit
+
+
+def checksum(bundle):
+    """Folagem v1 bundle checksum: length-prefixed manifest and sorted files."""
+    digest = hashlib.sha256(b"folagem-bundle-v1\n")
+
+    def field(data):
+        digest.update(len(data).to_bytes(8, "little"))
+        digest.update(data)
+
+    field(bundle["gemspec"].encode())
+    for entry in bundle["files"]:
+        field(entry["path"].encode())
+        field(base64.b64decode(entry["content_base64"]))
+    return digest.hexdigest()
 
 
 def main():
@@ -100,6 +116,7 @@ def main():
                 key = spec["name"], spec["version"]
                 if key in bundles:
                     return self.respond(409, {})
+                assert bundle["sha256"] == checksum(bundle)
                 bundles[key] = bundle
                 self.respond(201, {})
 
@@ -159,6 +176,10 @@ def main():
             bundles["evil", "1.0.0"]["files"] = []
             evil_spec["name"] = "different"
             bundles["evil", "1.0.0"]["gemspec"] = json.dumps(evil_spec)
+            assert "MissingPackageChecksum" in run("install", "evil", cwd=consumer, ok=False).stderr
+            bundles["evil", "1.0.0"]["sha256"] = "0" * 64
+            assert "PackageChecksumMismatch" in run("install", "evil", cwd=consumer, ok=False).stderr
+            bundles["evil", "1.0.0"]["sha256"] = checksum(bundles["evil", "1.0.0"])
             assert "PackageIdentityMismatch" in run("install", "evil", cwd=consumer, ok=False).stderr
             package(remote, "remote", "1.0.0", [dict(name="leaf", version="1", path="../leaf")])
             count = len(requests)

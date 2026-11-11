@@ -63,13 +63,27 @@ pub fn build(b: *std.Build) void {
     const folagem = b.addExecutable(.{ .name = "folagem", .root_module = folagem_module });
     b.installArtifact(folagem);
     const folagem_tests = b.addTest(.{ .root_module = folagem_module });
-    const test_folagem = b.step("test-folagem", "Run package format, resolution, and lockfile unit tests");
+    const registry_server_module = b.createModule(.{
+        .root_source_file = b.path("src/folagem_registry_server.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const registry_server = b.addExecutable(.{ .name = "folagem-registry", .root_module = registry_server_module });
+    b.installArtifact(registry_server);
+    const registry_server_tests = b.addTest(.{ .root_module = registry_server_module });
+    const test_folagem = b.step("test-folagem", "Run package format, resolution, lockfile, and registry server unit tests");
     test_folagem.dependOn(&b.addRunArtifact(folagem_tests).step);
+    test_folagem.dependOn(&b.addRunArtifact(registry_server_tests).step);
     const registry_tests = b.addSystemCommand(&.{"python3"});
     registry_tests.addFileArg(b.path("tests/folagem_resolution.py"));
     registry_tests.addArtifactArg(folagem);
+    const registry_api_tests = b.addSystemCommand(&.{"python3"});
+    registry_api_tests.addFileArg(b.path("tests/folagem_registry.py"));
+    registry_api_tests.addArtifactArg(registry_server);
+    registry_api_tests.addArtifactArg(folagem);
     const test_registry = b.step("test-folagem-registry", "Run dependency and HTTP registry integration tests (Python 3)");
     test_registry.dependOn(&registry_tests.step);
+    test_registry.dependOn(&registry_api_tests.step);
     // It's also possible to define more custom flags to toggle optional features
     // of this build script using `b.option()`. All defined flags (including
     // target and optimize options) will be listed when running `zig build --help`
@@ -847,6 +861,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_doc_tests.step);
     test_step.dependOn(&run_generator_tests.step);
     test_step.dependOn(&b.addRunArtifact(folagem_tests).step);
+    test_step.dependOn(&b.addRunArtifact(registry_server_tests).step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_prism_tests.step);

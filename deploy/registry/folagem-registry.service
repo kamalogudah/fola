@@ -1,0 +1,32 @@
+# systemd unit for running folagem-registry behind Caddy on a single host.
+# Install the binary to /usr/local/bin and this file to /etc/systemd/system/,
+# after: useradd --system --home /var/lib/folagem-registry --shell /usr/sbin/nologin folagem-registry
+[Unit]
+Description=Folagem package registry
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/folagem-registry serve --root /var/lib/folagem-registry --listen 127.0.0.1:8080
+User=folagem-registry
+Group=folagem-registry
+StateDirectory=folagem-registry
+StateDirectoryMode=0700
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

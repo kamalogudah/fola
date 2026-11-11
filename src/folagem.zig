@@ -5,59 +5,12 @@ const Allocator = std.mem.Allocator;
 const constraints = @import("folagem_version.zig");
 const Registry = @import("folagem_registry.zig").Client;
 
-const Dependency = struct {
-    name: []const u8,
-    version: []const u8,
-    path: ?[]const u8 = null,
-};
-const Spec = struct {
-    format_version: u32,
-    name: []const u8,
-    version: []const u8,
-    summary: []const u8,
-    authors: []const []const u8 = &.{},
-    license: ?[]const u8 = null,
-    dependencies: []const Dependency = &.{},
-};
-
-fn validName(name: []const u8) bool {
-    if (name.len == 0 or name.len > 64 or !std.ascii.isLower(name[0])) return false;
-    for (name) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '_' and c != '-') return false;
-    return true;
-}
-
-fn validVersion(version: []const u8) bool {
-    var parts = std.mem.splitScalar(u8, version, '.');
-    var count: usize = 0;
-    while (parts.next()) |part| {
-        if (part.len == 0 or (part.len > 1 and part[0] == '0')) return false;
-        for (part) |c| if (!std.ascii.isDigit(c)) return false;
-        _ = std.fmt.parseInt(u32, part, 10) catch return false;
-        count += 1;
-    }
-    return count == 3;
-}
-
-fn parseSpec(a: Allocator, bytes: []const u8) !std.json.Parsed(Spec) {
-    const parsed = try std.json.parseFromSlice(Spec, a, bytes, .{ .allocate = .alloc_always });
-    errdefer parsed.deinit();
-    const spec = parsed.value;
-    if (spec.format_version != 1) return error.UnsupportedFormatVersion;
-    if (!validName(spec.name)) return error.InvalidPackageName;
-    if (!validVersion(spec.version)) return error.InvalidVersion;
-    if (std.mem.trim(u8, spec.summary, " \t\r\n").len == 0) return error.EmptySummary;
-    for (spec.dependencies, 0..) |dep, i| {
-        if (!validName(dep.name)) return error.InvalidPackageName;
-        _ = try constraints.matches(dep.version, "0.0.0");
-        if (dep.path) |path| {
-            if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidDependencyPath;
-        }
-        for (spec.dependencies[0..i]) |prior| {
-            if (std.mem.eql(u8, prior.name, dep.name)) return error.DuplicateDependency;
-        }
-    }
-    return parsed;
-}
+const package = @import("folagem_package.zig");
+const Dependency = package.Dependency;
+const Spec = package.Spec;
+const validName = package.validName;
+const validVersion = package.validVersion;
+const parseSpec = package.parseSpec;
 
 fn readSpec(a: Allocator, io: std.Io, dir: Dir) !std.json.Parsed(Spec) {
     const bytes = try dir.readFileAlloc(io, "fola.gemspec", a, .limited(1024 * 1024));
@@ -448,11 +401,14 @@ const usage =
     "       folagem install [name]\n" ++
     "       folagem update [name]\n" ++
     "       folagem search <query>\n" ++
-    "       folagem publish\n\n" ++
+    "       folagem publish\n" ++
+    "       folagem keygen\n\n" ++
     "init creates a new package directory (default: my_package).\n" ++
     "install installs all dependencies, or one named package and its graph.\n" ++
     "update refreshes locked versions; publish uploads the current package.\n" ++
-    "Use dependency paths, FOLAGEM_PATH, or FOLAGEM_REGISTRY (HTTP API).\n";
+    "keygen prints a new Ed25519 signing key and its public key.\n" ++
+    "Use dependency paths, FOLAGEM_PATH, or FOLAGEM_REGISTRY (HTTP API).\n" ++
+    "FOLAGEM_SIGNING_KEY signs publishes; FOLAGEM_REQUIRE_SIGNATURES=1 rejects unsigned downloads.\n";
 
 pub fn main(init: std.process.Init) void {
     run(init) catch |err| {
@@ -470,8 +426,24 @@ fn run(init: std.process.Init) !void {
         return std.Io.File.stdout().writeStreamingAll(init.io, usage);
     }
     if (args.len < 2 or args.len > 3) return error.InvalidUsage;
-    const registry: ?Registry = if (init.environ_map.get("FOLAGEM_REGISTRY")) |url| .{ .a = a, .io = init.io, .url = url, .token = init.environ_map.get("FOLAGEM_TOKEN") } else null;
-    if (std.mem.eql(u8, args[1], "search")) {
+    const env = init.environ_map;
+    const registry: ?Registry = if (env.get("FOLAGEM_REGISTRY")) |url| .{
+        .a = a,
+        .io = init.io,
+        .url = url,
+        .token = env.get("FOLAGEM_TOKEN"),
+        .signing_key = if (env.get("FOLAGEM_SIGNING_KEY")) |seed| try package.keyPairFromSeedHex(seed) else null,
+        .require_signatures = if (env.get("FOLAGEM_REQUIRE_SIGNATURES")) |v| std.mem.eql(u8, v, "1") else false,
+    } else null;
+    if (std.mem.eql(u8, args[1], "keygen")) {
+        if (args.len != 2) return error.InvalidUsage;
+        const pair = std.crypto.sign.Ed25519.KeyPair.generate(init.io);
+        const text = try std.fmt.allocPrint(a, "FOLAGEM_SIGNING_KEY={s}\npublic_key={s}\n", .{
+            &std.fmt.bytesToHex(pair.secret_key.seed(), .lower),
+            &std.fmt.bytesToHex(pair.public_key.toBytes(), .lower),
+        });
+        try std.Io.File.stdout().writeStreamingAll(init.io, text);
+    } else if (std.mem.eql(u8, args[1], "search")) {
         if (args.len != 3) return error.InvalidUsage;
         const client = registry orelse return error.RegistryNotConfigured;
         const response = try client.search(args[2]);
@@ -498,17 +470,6 @@ fn run(init: std.process.Init) !void {
         try installer.install(.cwd(), if (args.len == 3) args[2] else null);
         try std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.allocPrint(a, "Installed {d} package(s) in .folagem/packages\n", .{installer.packages.items.len}));
     } else return error.InvalidUsage;
-}
-
-test "package format validates metadata and exact versions" {
-    const a = std.testing.allocator;
-    const good = try parseSpec(a, "{\"format_version\":1,\"name\":\"hello-world\",\"version\":\"1.2.3\",\"summary\":\"Hello\"}");
-    defer good.deinit();
-    try std.testing.expectEqualStrings("hello-world", good.value.name);
-    for ([_][]const u8{ "", "../bad", "Foo", "a/b", "a\\b" }) |name| try std.testing.expect(!validName(name));
-    for ([_][]const u8{ "1", "1.2", "01.2.3", "1.2.3.4", ">=1.0.0", "1.0.0-beta" }) |version| try std.testing.expect(!validVersion(version));
-    try std.testing.expectError(error.UnsupportedFormatVersion, parseSpec(a, "{\"format_version\":2,\"name\":\"a\",\"version\":\"1.0.0\",\"summary\":\"A\"}"));
-    try std.testing.expectError(error.DuplicateDependency, parseSpec(a, "{\"format_version\":1,\"name\":\"a\",\"version\":\"1.0.0\",\"summary\":\"A\",\"dependencies\":[{\"name\":\"b\",\"version\":\"1.0.0\"},{\"name\":\"b\",\"version\":\"2.0.0\"}]}"));
 }
 
 test "init creates a valid scaffold and refuses to overwrite" {
@@ -632,6 +593,7 @@ test "install reads a local store and cleans staging after an invalid payload" {
 test {
     _ = constraints;
     _ = @import("folagem_registry.zig");
+    _ = @import("folagem_package.zig");
 }
 
 fn versionFixture(parent: Dir, name: []const u8, version: []const u8, dependencies: []const Dependency) !void {

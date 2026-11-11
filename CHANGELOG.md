@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `folagem-registry`, the package registry server for registry.fola.dev: package
+  upload API with token authentication and name ownership, full manifest
+  validation, SHA-256 content checksums, Ed25519 publisher signatures, semantic
+  versioning enforcement per compatibility line, search, and a `verify` command
+  that audits stored packages. Deployment files are in `deploy/registry/`
+  (systemd, Caddy, Docker).
+- `folagem publish` sends a content checksum and, with `FOLAGEM_SIGNING_KEY`,
+  a signature; `folagem keygen` creates a signing key. `folagem install` verifies
+  checksums and signatures of every download, and `FOLAGEM_REQUIRE_SIGNATURES=1`
+  rejects unsigned packages. Downloads without a checksum are now rejected.
+  Registry rejections are printed with their reason.
 - Standard library reference in `docs/stdlib/`: Kernel and Object, numbers,
   String, Array, Hash, collections, files, processes, time, data formats,
   networking and `Fola::Web`, each listing what is implemented and where

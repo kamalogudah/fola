@@ -1,17 +1,25 @@
-//! Folagem registry v1: bounded JSON requests, base64 library payloads, no hooks.
+//! Folagem registry v1 client: bounded JSON requests, base64 library payloads,
+//! SHA-256 content checksums, optional Ed25519 publisher signatures, no hooks.
 const std = @import("std");
 const Dir = std.Io.Dir;
 const Allocator = std.mem.Allocator;
-const limit = 16 * 1024 * 1024;
-const File = struct { path: []const u8, content_base64: []const u8 };
+const package = @import("folagem_package.zig");
+const limit = package.max_bundle_bytes;
+const File = package.File;
+const Bundle = package.Bundle;
+const safePath = package.safePath;
 const Versions = struct { versions: []const []const u8 };
-const Bundle = struct { gemspec: []const u8, files: []const File };
+const ErrorBody = struct { @"error": []const u8 = "", message: []const u8 = "" };
 
 pub const Client = struct {
     a: Allocator,
     io: std.Io,
     url: []const u8,
     token: ?[]const u8 = null,
+    /// Signs published checksums when set (from FOLAGEM_SIGNING_KEY).
+    signing_key: ?std.crypto.sign.Ed25519.KeyPair = null,
+    /// Rejects downloads that carry no publisher signature.
+    require_signatures: bool = false,
 
     pub fn request(self: Client, endpoint: []const u8, payload: ?[]const u8) ![]u8 {
         const uri = try std.Uri.parse(self.url);
@@ -40,14 +48,30 @@ pub const Client = struct {
                 .authorization = if (authorization) |value| .{ .override = value } else .omit,
             },
         });
-        switch (@intFromEnum(response.status)) {
+        const status = @intFromEnum(response.status);
+        if (status < 200 or status > 299) self.reportError(writer.buffered());
+        switch (status) {
             200...299 => {},
             401, 403 => return error.RegistryUnauthorized,
             404 => return error.PackageNotFound,
             409 => return error.PackageAlreadyPublished,
+            400, 413, 422 => return error.PackageRejected,
             else => return error.RegistryRequestFailed,
         }
         return self.a.dupe(u8, writer.buffered());
+    }
+
+    /// Prints a registry's `{"error":..,"message":..}` diagnostic to stderr.
+    fn reportError(self: Client, body: []const u8) void {
+        const parsed = std.json.parseFromSlice(ErrorBody, self.a, body, .{ .ignore_unknown_fields = true }) catch return;
+        defer parsed.deinit();
+        if (parsed.value.@"error".len == 0 and parsed.value.message.len == 0) return;
+        var buffer: [1024]u8 = undefined;
+        const line = std.fmt.bufPrint(&buffer, "folagem: registry: {s}: {s}\n", .{ parsed.value.@"error", parsed.value.message }) catch return;
+        for (line[0 .. line.len - 1]) |*c| if (c.* < 32 or c.* == 127) {
+            c.* = '?';
+        };
+        std.Io.File.stderr().writeStreamingAll(self.io, line) catch {};
     }
 
     pub fn search(self: Client, query: []const u8) ![]u8 {
@@ -80,17 +104,22 @@ pub const Client = struct {
         defer self.a.free(endpoint);
         const bytes = try self.request(endpoint, null);
         defer self.a.free(bytes);
-        const parsed = try std.json.parseFromSlice(Bundle, self.a, bytes, .{});
+        const parsed = try std.json.parseFromSlice(Bundle, self.a, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
-        if (parsed.value.gemspec.len > 1024 * 1024) return error.PackageTooLarge;
-        try target.writeFile(self.io, .{ .sub_path = "fola.gemspec", .data = parsed.value.gemspec });
+        const bundle = parsed.value;
+        if (bundle.gemspec.len > package.max_spec_bytes) return error.PackageTooLarge;
+        // Verify integrity and provenance before writing anything to disk.
+        const actual = try package.bundleChecksum(self.a, bundle.gemspec, bundle.files);
+        const expected = bundle.sha256 orelse return error.MissingPackageChecksum;
+        if (!std.mem.eql(u8, expected, &actual)) return error.PackageChecksumMismatch;
+        if (bundle.signature) |signature| {
+            try package.verify(bundle.public_key orelse return error.SignatureVerificationFailed, &actual, signature);
+        } else if (self.require_signatures) return error.UnsignedPackage;
+        try target.writeFile(self.io, .{ .sub_path = "fola.gemspec", .data = bundle.gemspec });
         try target.createDir(self.io, "lib", .default_dir);
-        for (parsed.value.files) |file| {
-            if (!safePath(file.path)) return error.InvalidPackagePath;
-            const decoder = std.base64.standard.Decoder;
-            const data = try self.a.alloc(u8, try decoder.calcSizeForSlice(file.content_base64));
+        for (bundle.files) |file| {
+            const data = try package.decodeBase64(self.a, file.content_base64);
             defer self.a.free(data);
-            try decoder.decode(data, file.content_base64);
             if (std.fs.path.dirname(file.path)) |parent| try target.createDirPath(self.io, parent);
             const out = try target.createFile(self.io, file.path, .{ .exclusive = true });
             defer out.close(self.io);
@@ -107,23 +136,16 @@ pub const Client = struct {
         defer library.close(self.io);
         var total: usize = gemspec.len;
         try collect(a, self.io, library, "lib", &files, &total, 0);
-        const body = try std.json.Stringify.valueAlloc(a, Bundle{ .gemspec = gemspec, .files = files.items }, .{});
+        std.mem.sort(File, files.items, {}, package.pathLess);
+        const sum = try package.bundleChecksum(a, gemspec, files.items);
+        const signature = if (self.signing_key) |key| try package.sign(key, &sum) else null;
+        const bundle: Bundle = .{ .gemspec = gemspec, .files = files.items, .sha256 = &sum, .signature = if (signature) |*sig| sig else null };
+        const body = try std.json.Stringify.valueAlloc(a, bundle, .{ .emit_null_optional_fields = false });
         if (body.len > limit) return error.PackageTooLarge;
         const response = try self.request("/api/v1/packages", body);
         self.a.free(response);
     }
 };
-
-fn safePath(path: []const u8) bool {
-    if (!std.mem.startsWith(u8, path, "lib/") or std.mem.indexOfScalar(u8, path, '\\') != null or std.mem.indexOfScalar(u8, path, 0) != null) return false;
-    var parts = std.mem.splitScalar(u8, path, '/');
-    var depth: usize = 0;
-    while (parts.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
-        depth += 1;
-    }
-    return depth <= 66;
-}
 
 fn collect(a: Allocator, io: std.Io, dir: Dir, prefix: []const u8, files: *std.ArrayList(File), total: *usize, depth: usize) anyerror!void {
     if (depth > 64) return error.PackageTooDeep;
@@ -149,14 +171,4 @@ fn collect(a: Allocator, io: std.Io, dir: Dir, prefix: []const u8, files: *std.A
             else => return error.UnsupportedPackageFile,
         }
     }
-    std.mem.sort(File, files.items, {}, struct {
-        fn less(_: void, lhs: File, rhs: File) bool {
-            return std.mem.lessThan(u8, lhs.path, rhs.path);
-        }
-    }.less);
-}
-
-test "registry payload paths stay inside lib" {
-    try std.testing.expect(safePath("lib/a/data.bin"));
-    for ([_][]const u8{ "../x", "/lib/x", "lib/../x", "lib//x", "lib/./x", "lib/a\\b", "lib/", "fola.gemspec" }) |path| try std.testing.expect(!safePath(path));
 }

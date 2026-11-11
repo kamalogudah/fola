@@ -145,12 +145,14 @@ sources allow moving a project together with its cache without upgrading it.
 
 ## Registry API v1
 
-No public registry is assumed or bundled. Configure a service implementing this
-protocol, for example:
+`zig build` also installs `folagem-registry`, the reference server deployed at
+`https://registry.fola.dev` (see `deploy/registry/`). Clients never assume a
+registry; configure one explicitly:
 
 ```sh
-export FOLAGEM_REGISTRY=https://packages.example.org
-export FOLAGEM_TOKEN=your-token
+export FOLAGEM_REGISTRY=https://registry.fola.dev
+export FOLAGEM_TOKEN=fgm_...                 # issued by the registry operator
+export FOLAGEM_SIGNING_KEY=...               # from `folagem keygen`, if your account has a key
 folagem search strings
 folagem publish
 folagem install
@@ -165,10 +167,11 @@ followed. URLs must not contain credentials, queries, or fragments.
 
 | Method and path | Request / response |
 | --- | --- |
-| `GET /api/v1/search?q=<percent-encoded-query>` | Returns JSON search results, printed by the CLI. |
+| `GET /api/v1/search?q=<percent-encoded-query>` | Returns `{"packages":[{"name","version","summary"}]}`; the CLI prints it. |
 | `GET /api/v1/packages/<name>` | Returns `{"versions":["1.0.0","1.1.0"]}`. |
 | `GET /api/v1/packages/<name>/<version>` | Returns the package bundle below. |
 | `POST /api/v1/packages` | Accepts a package bundle; any 2xx response means success. |
+| `GET /health` | Returns `{"status":"ok"}` (reference server). |
 
 A bundle is JSON with `gemspec` containing the UTF-8 manifest as a **string** and
 `files` containing library files, including binary assets encoded as standard
@@ -177,27 +180,91 @@ base64:
 ```json
 {
   "gemspec": "{\"format_version\":1,\"name\":\"hello\",\"version\":\"1.0.0\",\"summary\":\"Hello\"}",
-  "files": [{"path":"lib/hello.fola","content_base64":"cHV0cyAiaGkiCg=="}]
+  "files": [{"path":"lib/hello.fola","content_base64":"cHV0cyAiaGkiCg=="}],
+  "sha256": "<64 lowercase hex digits>",
+  "signature": "<128 lowercase hex digits, optional>"
 }
 ```
+
+Downloads additionally carry `public_key` (the publisher's registered Ed25519
+key, when signed), `publisher`, and `published_at` (Unix seconds); clients ignore
+unknown bundle fields.
 
 Responses and published bundles are limited to 16 MiB; metadata remains limited
 to 1 MiB. Downloaded file paths must be unique, relative paths below `lib/`,
 without empty, `.` or `..` components, NULs, or backslashes. Downloaded metadata
 must match the requested name/version and cannot declare local paths. Downloads
-are staged and validated before entering the cache. Registry versions are
-assumed immutable; there are no signatures or content integrity hashes yet.
+are staged and validated before entering the cache.
+
+### Checksums and signatures
+
+`sha256` is the SHA-256 of the decoded content, independent of JSON and base64
+encoding. Every field is prefixed by its byte length as an unsigned 64-bit
+little-endian integer:
+
+```text
+SHA-256( "folagem-bundle-v1\n"
+         || len(gemspec) || gemspec
+         || for each file, sorted by path bytes: len(path) || path || len(data) || data )
+```
+
+Files must be sorted strictly ascending by path (which also forbids duplicates).
+`folagem publish` computes the checksum, and the registry recomputes it and
+rejects mismatches. `folagem install` recomputes it for every download and fails
+with `PackageChecksumMismatch` before anything is written, so tampered storage or
+transport is detected. A download without `sha256` fails with
+`MissingPackageChecksum`.
+
+A signature is an Ed25519 signature over the bytes
+`"folagem-signature-v1\n" || <sha256 hex>`, hex-encoded. `folagem keygen` prints
+a new secret seed (`FOLAGEM_SIGNING_KEY`) and public key; the secret never leaves
+the publisher's machine. When `FOLAGEM_SIGNING_KEY` is set, `publish` signs.
+Clients verify any signature present against the bundle's `public_key`, and
+`FOLAGEM_REQUIRE_SIGNATURES=1` makes unsigned downloads fail with
+`UnsignedPackage`. The public key is served by the same registry, so a signature
+proves the upload came from the key registered for that account; it does not yet
+protect against a compromised registry that also replaces keys. Client-side key
+pinning is planned.
+
+### Publishing rules (reference server)
+
+`folagem-registry` validates a publish completely before storing anything:
+
+- **Authentication:** a token issued by `folagem-registry add-user`; only its
+  SHA-256 is stored. The first publisher of a name owns it; other publishers get
+  403 `NotPackageOwner`.
+- **Manifest:** the `fola.gemspec` rules above, plus no path dependencies, no
+  self-dependency, and every dependency constraint must be satisfied by a version
+  already on the registry (`UnresolvableDependency`).
+- **Payload:** at most 16 MiB and 10,000 files, safe sorted paths below `lib/`,
+  valid base64, and an entry point `lib/<name>.fola`.
+- **Integrity:** `sha256` must match. If the publisher's account has a public
+  key, a valid signature is required; a signature from an account without a key
+  is rejected.
+- **Semantic versioning:** versions are immutable (409). A new version must be
+  greater than every published version in its compatibility line, meaning the
+  same major version or, before 1.0, the same `0.minor`. Maintenance releases to
+  older lines remain possible: after `1.0.0`, `2.0.0`, `1.1.0` is accepted but
+  after `1.1.0`, `1.0.5` is not (`VersionNotIncreasing`).
+
+Rejections return `{"error":"<Name>","message":"<explanation>"}`, which the
+CLI prints as `folagem: registry: <Name>: <explanation>`. Malformed requests and
+integrity failures use 400, policy violations 422, and oversized uploads 413.
+Stored records are written once by atomic, non-replacing rename.
+`folagem-registry verify --root DIR` re-checks every stored checksum, signature,
+and identity.
 
 HTTP 401/403 reports `RegistryUnauthorized`, 404 reports `PackageNotFound`,
-409 reports `PackageAlreadyPublished`, and other non-2xx statuses report
-`RegistryRequestFailed`. Transport and malformed payload errors fail the command.
-No package code or lifecycle hooks execute during registry operations.
+409 reports `PackageAlreadyPublished`, 400/413/422 report `PackageRejected`, and
+other non-2xx statuses report `RegistryRequestFailed`. Transport and malformed
+payload errors fail the command. No package code or lifecycle hooks execute
+during registry operations.
 
 ## Verification
 
 ```sh
 zig build test-folagem
-zig build test-folagem-registry  # Python 3; uses a temporary loopback HTTP server
+zig build test-folagem-registry  # Python 3; runs folagem-registry on a loopback port
 zig build
 python3 tests/folagem_cli.py zig-out/bin/folagem zig-out/bin/fola
 python3 tests/folagem_resolution.py zig-out/bin/folagem
