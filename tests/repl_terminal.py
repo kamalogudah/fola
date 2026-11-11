@@ -43,6 +43,25 @@ class Shell:
         self.expect(expected)
         self.expect(b"fola> ")
 
+    def wait(self, timeout=5):
+        # Keep reading while the process exits: on macOS a process closing
+        # its terminal blocks until the master has read pending output (such
+        # as readline's echo of `exit`), so an unread pty never lets it go.
+        deadline = time.monotonic() + timeout
+        while self.process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(self.process.args, timeout)
+            if select.select([self.master], [], [], min(remaining, 0.1))[0]:
+                try:
+                    data = os.read(self.master, 65536)
+                except OSError:  # EIO once the slave side is fully closed
+                    data = b""
+                self.pending += data
+                if not data:
+                    time.sleep(0.01)
+        return self.process.returncode
+
     def close(self):
         if self.process.poll() is None:
             self.process.kill()
@@ -79,7 +98,7 @@ def main():
             # Up-arrow recall within this session.
             shell.command(b"\x1b[A", b"=> 42")
             shell.send(b"\x04")
-            assert shell.process.wait(timeout=5) == 0
+            assert shell.wait() == 0
         finally:
             shell.close()
         assert "6 * 7" in history.read_text()
@@ -90,7 +109,7 @@ def main():
             shell.command(b"\x1b[A", b"=> 42")
             shell.command(b"12345", b"=> 12345")
             shell.send(b"exit\n")
-            assert shell.process.wait(timeout=5) == 0
+            assert shell.wait() == 0
         finally:
             shell.close()
         assert history.read_text().splitlines()[-2:] == ["12345", "exit"]
