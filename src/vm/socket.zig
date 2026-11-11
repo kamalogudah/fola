@@ -207,7 +207,16 @@ pub fn close(io: Io, handle: Handle) void {
 /// `BasicSocket#shutdown`/`close_read`/`close_write`: stop reading, writing
 /// or both, while keeping the descriptor open.
 pub fn shutdown(io: Io, handle: Handle, how: net.ShutdownHow) net.ShutdownError!void {
-    return io.vtable.netShutdown(io.userdata, handle, how);
+    io.vtable.netShutdown(io.userdata, handle, how) catch |err| switch (err) {
+        // macOS (XNU) refuses `SHUT_RDWR` with ENOTCONN once the peer's FIN
+        // has already closed the read side; shut the write side, which is
+        // all that is left, so `shutdown` behaves as on Linux.
+        error.SocketUnconnected => if (how == .both)
+            io.vtable.netShutdown(io.userdata, handle, .send) catch return err
+        else
+            return err,
+        else => return err,
+    };
 }
 
 /// Read whatever is available (blocking until something is) into `buffer`;

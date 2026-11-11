@@ -10880,6 +10880,10 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
     // Ruby's numeric tower, rather than chaining straight to `Object`.
     if (std.mem.eql(u8, name, "FFI::NotFoundError")) {
         c.superclass = try getBuiltinClass(root, allocator, "LoadError");
+    } else if (std.mem.startsWith(u8, name, "Errno::")) {
+        // `Errno::ENOENT` and friends are `SystemCallError`s, so a bare
+        // `rescue` (StandardError) catches them as in Ruby.
+        c.superclass = try getBuiltinClass(root, allocator, "SystemCallError");
     } else if (std.mem.eql(u8, name, "JS::Error")) {
         c.superclass = try getBuiltinClass(root, allocator, "StandardError");
     } else if (std.mem.eql(u8, name, "Integer") or std.mem.eql(u8, name, "Float") or std.mem.eql(u8, name, "Complex") or std.mem.eql(u8, name, "Rational")) {

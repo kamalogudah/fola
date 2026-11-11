@@ -246,7 +246,7 @@ const Installer = struct {
                 defer spec.deinit();
                 if (!std.mem.eql(u8, spec.value.name, name) or !std.mem.eql(u8, spec.value.version, version)) return error.PackageIdentityMismatch;
                 for (spec.value.dependencies) |dep| if (dep.path != null) return error.RegistryPathDependency;
-                try Dir.cwd().renamePreserve(stage, .cwd(), path, self.io);
+                try renameDirNoReplace(self.io, Dir.cwd(), stage, Dir.cwd(), path);
                 return path;
             },
             else => return err,
@@ -362,7 +362,7 @@ const Installer = struct {
         for (self.packages.items) |pkg| {
             const key = try std.fmt.allocPrint(self.a, "{s}-{s}", .{ pkg.spec.value.name, pkg.spec.value.version });
             defer self.a.free(key);
-            staging.renamePreserve(key, destination, key, self.io) catch |err| switch (err) {
+            renameDirNoReplace(self.io, staging, key, destination, key) catch |err| switch (err) {
                 // Versions are immutable. Reinstalling is a no-op after checking
                 // the existing metadata; never overwrite user files.
                 error.PathAlreadyExists => {
@@ -378,6 +378,29 @@ const Installer = struct {
         try self.writeLock(project, request);
     }
 };
+
+/// Move the directory `old` to `new` without replacing an existing entry
+/// (`error.PathAlreadyExists`). `Dir.renamePreserve` hard-links on platforms
+/// without `renameat2` (macOS), which directories refuse with EPERM; there,
+/// check for the target and fall back to `rename`, which still refuses to
+/// replace a non-empty directory.
+fn renameDirNoReplace(io: std.Io, old_dir: Dir, old: []const u8, new_dir: Dir, new: []const u8) !void {
+    old_dir.renamePreserve(old, new_dir, new, io) catch |err| switch (err) {
+        error.PermissionDenied, error.OperationUnsupported => {
+            if (new_dir.access(io, new, .{ .follow_symlinks = false })) |_| {
+                return error.PathAlreadyExists;
+            } else |access_err| switch (access_err) {
+                error.FileNotFound => {},
+                else => return access_err,
+            }
+            old_dir.rename(old, new_dir, new, io) catch |rename_err| switch (rename_err) {
+                error.DirNotEmpty => return error.PathAlreadyExists,
+                else => return rename_err,
+            };
+        },
+        else => return err,
+    };
+}
 
 fn copyLibrary(io: std.Io, source: Dir, target: Dir, depth: usize) anyerror!void {
     if (depth > 64) return error.PackageTooDeep;
