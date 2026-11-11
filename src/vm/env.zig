@@ -347,6 +347,10 @@ pub const Environment = struct {
     /// Set by `markEscaped()`: a closure that may outlive this scope's frame
     /// captured it, so `release()` leaves it alive.
     escaped: bool = false,
+    /// A scope on the host stack (a `case`/`in` clause's pattern variables
+    /// while its guard runs), which can't escape: `Kernel#binding` taken in
+    /// one copies its locals instead of capturing it.
+    transient: bool = false,
     /// The interpreter's threads (`thread.zig`'s `Scheduler`), created on
     /// the root scope by the first use of `Thread` or `Mutex`.
     threads: ?*anyopaque = null,
@@ -374,8 +378,15 @@ pub const Environment = struct {
     pub fn release(self: *Environment) void {
         if (self.escaped) {
             // An escaped lexical scope may outlive the call sites that were
-            // active when it was captured.
+            // active when it was captured, and everything else its frame
+            // pointed into on the host stack: the return slot, the caller's
+            // argument slice and block. Code run in it later (a `Binding`'s
+            // `eval`, a `Thread`'s block) then sees a finished frame — no
+            // `return` target, no block to `yield` to.
             self.call_frame = null;
+            self.return_slot = null;
+            self.current_block = null;
+            self.current_args = &.{};
             return;
         }
         const allocator = self.allocator;
@@ -462,6 +473,18 @@ pub const Environment = struct {
             scope = scope.parent orelse break;
         }
         try self.set(name, val);
+    }
+
+    /// The scope holding the local `name` as visible from this one — this
+    /// scope or one it sees through as a block (the scopes `assign()`
+    /// searches) — or `null` if no such local is defined.
+    pub fn findLocalScope(self: *Environment, name: []const u8) ?*Environment {
+        var scope = self;
+        while (true) {
+            if (scope.vars.contains(name)) return scope;
+            if (!scope.is_block) return null;
+            scope = scope.parent orelse return null;
+        }
     }
 
     /// Look up `name`, walking up the parent chain if not found locally.

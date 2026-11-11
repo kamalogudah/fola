@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Kernel#eval(code, binding = nil, file = "(eval)", line = 1)` runs code in the
+  caller's scope or a binding's, raising `SyntaxError` for code that doesn't
+  parse. `Kernel#open` opens files as `File.open` does, or calls `to_open`.
+  `Binding` gains `local_variable_get`, `local_variable_set`,
+  `local_variable_defined?` and `source_location`.
 - `folagem-registry`, the package registry server for registry.fola.dev: package
   upload API with token authentication and name ownership, full manifest
   validation, SHA-256 content checksums, Ed25519 publisher signatures, semantic
@@ -663,6 +668,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Integer#times` without a block returns the Array `[0, ..., n - 1]`
 
 ### Changed
+- `Kernel#binding` captures the scope live instead of copying its locals:
+  changes on either side are visible on the other, including after the
+  capturing method returns. `Binding#local_variables` now includes the locals a
+  block closes over.
 - In a WASI build, threads, fibers, ractors, `fork`/`spawn`/`kill`/`wait`,
   signals, FFI, native extensions and SQLite raise Ruby exceptions
   (`ThreadError`, `NotImplementedError`, `LoadError`, ...) instead of failing
@@ -696,6 +705,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file interleaves correctly with what spawned or forked children write
 
 ### Fixed
+- A scope kept alive past its frame (by a `Thread` block or a `Binding`) no
+  longer keeps pointers to that frame's return slot, arguments and block, so
+  `return`/`yield`/`super` run in it later can't touch freed stack memory.
 - A Float beyond the 64-bit range no longer crashes `to_i`, `round`,
   `floor`, `ceil`, `truncate`, or `divmod`; the result is a big Integer
   (`1e20.to_i # => 100000000000000000000`).

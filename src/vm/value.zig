@@ -236,6 +236,9 @@ pub const MethodObject = struct {
 /// `@ptrCast`/`@alignCast`.
 pub const BindingObject = struct {
     env: *anyopaque,
+    /// Where `binding` was called, for `Binding#source_location`.
+    path: []const u8 = "(eval)",
+    line: u32 = 0,
 };
 
 /// Heap-allocated array element storage. Arrays are reference types: a

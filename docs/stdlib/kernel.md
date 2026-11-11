@@ -18,7 +18,9 @@ Functions available everywhere:
 | `exit(status = true)`, `abort(message = nil)` | End the program after running `ensure` blocks; `abort` prints `message` and exits with status 1. |
 | `exec(command, *args)` | Replace the process with a program. |
 | `trap(signal, command)`, `trap(signal) { }` | As `Signal.trap` (see [processes](process.md)). |
-| `binding` | A `Binding` of the current scope. |
+| `binding` | A `Binding` of the current scope. It's live: later changes to the scope's locals show through it, and changes made through it (`eval`, `local_variable_set`) are seen by the scope — even after the method that called `binding` has returned. |
+| `eval(code, binding = nil, file = "(eval)", line = 1)` | Parse and run `code` in the calling scope (its locals and `self`), or in `binding`'s. Raises `SyntaxError` if `code` doesn't parse, and `SecurityError` for tainted code under taint checking. `line` is accepted but positions in `code` are reported from line 1. A method named `eval` defined in scope takes precedence. |
+| `open(path, mode = "r", perm = nil) { \|file\| }` | As `File.open` (same sandbox and taint checks). An object with a `to_open` method is opened by calling it. A path starting with `\|` is a file name; `open` never runs commands. A method named `open` defined in scope takes precedence. |
 | `caller`, `caller_locations` | The call stack, as Strings or location objects (`path`, `lineno`, `label`, `base_label`, `absolute_path`). |
 | `breakpoint`, `debugger` | Return a `Binding` of the current scope; under `fola run` this also opens a REPL in that scope (like `binding.irb`). |
 | `Rational(n, d)`, `Complex(re, im)`, `URI(text)`, `Pathname(path)` | Conversion functions. |
@@ -51,7 +53,11 @@ Classes and modules also answer `name`, `superclass`, `ancestors`,
 
 A `Method` has `call(*args)`, `name`, `owner`, `receiver`, `unbind`, and
 `bind(object)` (on an `UnboundMethod`). A `Binding` has `local_variables`,
-`receiver`, `eval(code)`, and `irb` (a REPL in that scope).
+`local_variable_get(name)`, `local_variable_set(name, value)`,
+`local_variable_defined?(name)`, `receiver`, `source_location`,
+`eval(code, file = "(eval)", line = 1)`, and `irb` (a REPL in that scope).
+`return` in code evaluated through a binding whose method has returned
+raises `LocalJumpError`.
 
 ## Range
 

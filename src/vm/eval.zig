@@ -445,6 +445,7 @@ fn evalCaseMatch(n: *ast.CaseMatchNode, env: *Environment, allocator: std.mem.Al
     for (n.clauses) |clause| {
         var bindings = Environment.init(allocator, env);
         defer bindings.deinit();
+        bindings.transient = true;
         if (try matchPattern(clause.pattern, subject, &bindings, env, allocator, writer)) {
             if (clause.guard) |guard| {
                 if (!(try eval(guard, &bindings, allocator, writer)).isTruthy()) continue;
@@ -812,6 +813,9 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
     if (std.mem.eql(u8, m, "catch")) return try evalCatch(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "throw")) return try evalThrow(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "binding")) return try evalKernelBinding(env, allocator);
+    // `eval` and `open` are common method names, so a user-defined one wins.
+    if (std.mem.eql(u8, m, "eval") and !definesMethod(env, m)) return try evalKernelEval(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "open") and !definesMethod(env, m)) return try evalKernelOpen(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "caller")) return try evalCaller(n, env, allocator, writer, false);
     if (std.mem.eql(u8, m, "caller_locations")) return try evalCaller(n, env, allocator, writer, true);
     if (std.mem.eql(u8, m, "debugger") or std.mem.eql(u8, m, "breakpoint")) {
@@ -844,6 +848,31 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
         return try pathnameFromArgs(args, env, allocator);
     }
     return null;
+}
+
+/// `Kernel#open(path, mode = "r", perm = nil) { |file| ... }`: as
+/// `File.open`, with the same sandbox, capability and taint checks. An object
+/// that responds to `to_open` is opened by calling it instead (with any
+/// further arguments), as in Ruby. A path starting with `|` names a file, not
+/// a command: like Ruby 4, `open` never spawns processes.
+fn evalKernelOpen(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    var closure: value.Closure = undefined;
+    const block: ?*value.Closure = if (n.block) |block_node| blk: {
+        if (block_node != .block) return error.UnsupportedNode;
+        closure = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
+        break :blk &closure;
+    } else null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 1, 3);
+    if (args[0] == .object) {
+        if (findMethod(args[0].object.class, "to_open")) |to_open| {
+            const opened = try invokeFunctionValues(to_open, args[1..], null, args[0], env, allocator, writer);
+            const b = block orelse return opened;
+            return invokeClosureValues(b, &.{opened}, allocator, writer);
+        }
+    }
+    return fileClassCall(.open, args, block, env, allocator, writer);
 }
 
 fn formatFrame(allocator: std.mem.Allocator, frame: *const env_mod.CallFrame) ![]const u8 {
@@ -10618,80 +10647,179 @@ fn evalMethodObjectCall(m: *value.MethodObject, n: *ast.CallNode, block: ?*value
     return error.UnknownMethod;
 }
 
-/// `Kernel#binding`: captures the current scope into a new `Binding` value.
-/// A `Binding` is meant to escape its capturing call (returned, stored, used
-/// later) — but a method call's `Environment` (`invokeFunctionValues`'s
-/// `call_env`) lives on that call's stack frame and is destroyed the moment
-/// the call returns, so capturing a live pointer to it would dangle the
-/// instant `binding`'s enclosing method returns. Instead this snapshots the
-/// local variable names/values and `self` into a fresh, heap-allocated
-/// `Environment` that outlives the call — a deliberate simplification
-/// (mutations to locals after the snapshot aren't reflected back).
+/// `Kernel#binding`: a `Binding` holding a live reference to the current
+/// scope, so later reads see the scope's current locals and writes through it
+/// (`local_variable_set`, `eval("x = 1")`) change them. The scope (and every
+/// one it's nested in) is marked escaped so its frame ending doesn't free it;
+/// see `Environment.release()` for what a finished frame's scope gives up.
+///
+/// The one scope that can't escape is a `case`/`in` guard's (on the host
+/// stack): there the pattern variables are copied into a block scope over
+/// the enclosing one, which is still captured live.
 fn evalKernelBinding(env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
-    const snapshot = allocator.create(Environment) catch return error.OutOfMemory;
-    snapshot.* = Environment.init(allocator, env.root());
-    var it = env.vars.iterator();
-    while (it.next()) |entry| snapshot.set(entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
-    snapshot.current_self = env.findSelf();
-    snapshot.source_parser = env.root().source_parser;
-    snapshot.script_path = env.root().script_path;
-    snapshot.active_path = env.root().active_path;
-    snapshot.debugger_hook = env.root().debugger_hook;
+    const scope = if (env.transient) blk: {
+        const copy = Environment.create(allocator, env.parent) catch return error.OutOfMemory;
+        copy.is_block = true;
+        var it = env.vars.iterator();
+        while (it.next()) |entry| copy.set(entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
+        break :blk copy;
+    } else env;
+    scope.markEscaped();
 
     const b = allocator.create(value.BindingObject) catch return error.OutOfMemory;
-    b.* = .{ .env = @ptrCast(snapshot) };
+    b.* = .{ .env = @ptrCast(scope) };
+    if (env.call_frame) |site| {
+        b.path = site.path;
+        b.line = site.line;
+    }
     return .{ .binding = b };
 }
 
-/// Dispatch a method call on a `Binding` value: `local_variables` (the names
-/// defined directly in the captured scope — not the full lexical parent
-/// chain, since method-call scopes are parented on the root rather than the
-/// caller's scope, so walking it would leak unrelated top-level variables
-/// into a binding captured inside a method; a deliberate simplification) and
-/// `receiver` (`self` at the point `binding` was called). Returns
-/// `error.UnknownMethod` for anything else, falling back to
+/// The name a `Binding#local_variable_*` call is given: a Symbol or String.
+fn localVariableName(env: *Environment, allocator: std.mem.Allocator, arg: Value) EvalError![]const u8 {
+    return switch (arg) {
+        .symbol, .string => |s| s,
+        else => raiseNamed(env, allocator, "TypeError", "is not a symbol nor a string", null),
+    };
+}
+
+/// Dispatch a method call on a `Binding` value:
+///
+/// * `local_variables` — the locals visible in the captured scope (its own,
+///   then those of the scopes it sees through as a block), innermost first;
+/// * `local_variable_get(name)`, `local_variable_set(name, value)`,
+///   `local_variable_defined?(name)` — on those same locals; `set` assigns
+///   the visible one, or defines a new local in the captured scope;
+/// * `receiver` — `self` where `binding` was called;
+/// * `eval(code, file = "(eval)", line = 1)` — run `code` in the scope;
+/// * `source_location` — `[path, line]` of the `binding` call;
+/// * `irb` — hand the binding to the debugger hook.
+///
+/// Returns `error.UnknownMethod` for anything else, falling back to
 /// `evalObjectBuiltin`.
 fn evalBindingCall(b: *value.BindingObject, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const captured: *Environment = @ptrCast(@alignCast(b.env));
-    if (std.mem.eql(u8, n.method, "local_variables")) {
+    const m = n.method;
+    if (std.mem.eql(u8, m, "local_variables")) {
+        if (n.args.len != 0) return error.ArgumentError;
         const list = array.create(allocator) catch return error.OutOfMemory;
-        var it = captured.vars.keyIterator();
-        while (it.next()) |k| list.append(allocator, .{ .symbol = k.* }) catch return error.OutOfMemory;
+        var scope: ?*Environment = captured;
+        while (scope) |s| : (scope = if (s.is_block) s.parent else null) {
+            var it = s.vars.keyIterator();
+            names: while (it.next()) |k| {
+                for (list.items) |seen| if (std.mem.eql(u8, seen.symbol, k.*)) continue :names;
+                list.append(allocator, .{ .symbol = k.* }) catch return error.OutOfMemory;
+            }
+        }
         return .{ .array = list };
     }
-    if (std.mem.eql(u8, n.method, "receiver")) return captured.findSelf() orelse .{ .nil = {} };
-    if (std.mem.eql(u8, n.method, "eval")) {
+    if (std.mem.eql(u8, m, "local_variable_get") or std.mem.eql(u8, m, "local_variable_defined?")) {
         if (n.args.len != 1) return error.ArgumentError;
-        const source = try eval(n.args[0], env, allocator, writer);
-        if (source != .string) return error.TypeMismatch;
-        try checkTainted(env, allocator, &.{source}, "eval");
-        return evalBindingSource(b, source.string, allocator, writer);
+        const name = try localVariableName(env, allocator, try eval(n.args[0], env, allocator, writer));
+        const holder = captured.findLocalScope(name);
+        if (m[m.len - 1] == '?') return .{ .boolean = holder != null };
+        const s = holder orelse {
+            const message = std.fmt.allocPrint(allocator, "local variable '{s}' is not defined for {s}", .{ name, "#<Binding>" }) catch return error.OutOfMemory;
+            return raiseNamed(env, allocator, "NameError", message, null);
+        };
+        return s.vars.get(name).?;
     }
-    if (std.mem.eql(u8, n.method, "irb")) {
+    if (std.mem.eql(u8, m, "local_variable_set")) {
+        if (n.args.len != 2) return error.ArgumentError;
+        const name = try localVariableName(env, allocator, try eval(n.args[0], env, allocator, writer));
+        const val = try eval(n.args[1], env, allocator, writer);
+        captured.assign(name, val) catch return error.OutOfMemory;
+        return val;
+    }
+    if (std.mem.eql(u8, m, "receiver")) {
         if (n.args.len != 0) return error.ArgumentError;
-        if (captured.debugger_hook) |hook| hook(b, writer);
+        return captured.findSelf() orelse .{ .nil = {} };
+    }
+    if (std.mem.eql(u8, m, "source_location")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return .{ .array = array.copy(allocator, &.{ .{ .string = b.path }, .{ .integer = b.line } }) catch return error.OutOfMemory };
+    }
+    if (std.mem.eql(u8, m, "eval")) {
+        if (n.args.len < 1 or n.args.len > 3) return error.ArgumentError;
+        const args = try evalArguments(n.args, env, allocator, writer);
+        defer allocator.free(args);
+        const source = switch (args[0]) {
+            .string => |s| s,
+            else => return error.TypeMismatch,
+        };
+        try checkTainted(env, allocator, args[0..1], "eval");
+        const path = if (args.len >= 2) switch (args[1]) {
+            .string => |s| s,
+            else => return error.TypeMismatch,
+        } else "(eval)";
+        return evalSourceIn(captured, path, source, allocator, writer);
+    }
+    if (std.mem.eql(u8, m, "irb")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        if (captured.debugger_hook orelse captured.root().debugger_hook) |hook| hook(b, writer);
         return .{ .binding = b };
     }
     return error.UnknownMethod;
 }
 
-/// Evaluate a line in a captured scope; embedders can use this to build a
-/// debugger UI without importing the parser into the evaluator's module.
-pub fn evalBindingSource(b: *value.BindingObject, source: []const u8, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    const captured: *Environment = @ptrCast(@alignCast(b.env));
-    const parser = captured.root().source_parser orelse return error.UnsupportedNode;
-    const parsed = switch (parser(allocator, "(irb)", source) catch return error.OutOfMemory) {
-        .parsed => |unit| unit,
-        .syntax_error => |message| return raiseNamed(captured, allocator, "SyntaxError", message, null),
+/// `Kernel#eval(code, binding = nil, file = "(eval)", line = 1)`: parse
+/// `code` and run it in the caller's scope — reading and assigning its
+/// locals, with its `self` — or in `binding`'s scope when one is given. A
+/// syntax error raises `SyntaxError`. A tainted `code` is refused under
+/// taint checking. (`line` is accepted, but positions within `code` are
+/// reported from line 1.)
+fn evalKernelEval(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 1, 4);
+    const source = switch (args[0]) {
+        .string => |s| s,
+        else => return raiseNamed(env, allocator, "TypeError", "no implicit conversion into String", null),
     };
-    captured.parsed_sources.append(allocator, parsed) catch {
+    try checkTainted(env, allocator, args[0..1], "eval");
+    const scope: *Environment = if (args.len >= 2) switch (args[1]) {
+        .nil => env,
+        .binding => |b| @ptrCast(@alignCast(b.env)),
+        else => return raiseNamed(env, allocator, "TypeError", "wrong argument type (expected binding)", null),
+    } else env;
+    const path = if (args.len >= 3) switch (args[2]) {
+        .string => |s| s,
+        else => return raiseNamed(env, allocator, "TypeError", "no implicit conversion into String", null),
+    } else "(eval)";
+    if (args.len == 4 and args[3] != .integer) return raiseNamed(env, allocator, "TypeError", "no implicit conversion into Integer", null);
+    return evalSourceIn(scope, path, source, allocator, writer);
+}
+
+/// Parse `source` (named `path` in errors and backtraces) and evaluate it in
+/// `scope`. The parsed unit is kept until the interpreter ends, since values
+/// the code creates (method bodies, strings) may borrow from it.
+fn evalSourceIn(scope: *Environment, path: []const u8, source: []const u8, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const root = scope.root();
+    const parser = root.source_parser orelse return raiseNamed(scope, allocator, "NotImplementedError", "eval is not available in this interpreter (no source parser installed)", null);
+    const parsed = switch (parser(allocator, path, source) catch return error.OutOfMemory) {
+        .parsed => |unit| unit,
+        .syntax_error => |message| return raiseNamed(scope, allocator, "SyntaxError", message, null),
+    };
+    root.parsed_sources.append(root.allocator, parsed) catch {
         parsed.release(parsed.context);
         return error.OutOfMemory;
     };
-    const old_path = captured.active_path;
-    captured.active_path = "(irb)";
-    defer captured.active_path = old_path;
-    return eval(parsed.root, captured, allocator, writer);
+    const old_path = scope.active_path;
+    scope.active_path = path;
+    defer scope.active_path = old_path;
+    return eval(parsed.root, scope, allocator, writer) catch |err| {
+        // `return` in a binding whose method has already returned has
+        // nowhere to go (`Environment.release()` dropped the return slot).
+        if (err == error.Return and scope != root and scope.findReturnSlot() == null)
+            return raiseNamed(scope, allocator, "LocalJumpError", "unexpected return", null);
+        return err;
+    };
+}
+
+/// Evaluate a line in a captured scope; embedders can use this to build a
+/// debugger UI without importing the parser into the evaluator's module.
+pub fn evalBindingSource(b: *value.BindingObject, source: []const u8, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    return evalSourceIn(@ptrCast(@alignCast(b.env)), "(irb)", source, allocator, writer);
 }
 
 /// The command-line debugger's small line-oriented REPL. A hook remains

@@ -17,6 +17,7 @@ const compiler = @import("../compiler/compiler.zig");
 const vm_mod = @import("vm.zig");
 const eval_mod = @import("eval.zig");
 const env_mod = @import("env.zig");
+const loader = @import("../compiler/loader.zig");
 
 const Value = value.Value;
 const VM = vm_mod.VM;
@@ -39,6 +40,195 @@ test "caller and caller_locations expose source call sites" {
     try testing.expectEqualStrings("(eval):7:in `outer'", parts[1].array.items[0].string);
     try testing.expectEqual(@as(i64, 5), parts[2].integer);
     try testing.expectEqualStrings("inner", parts[3].string);
+}
+
+/// Like `runTreeWalker`, with a source parser installed so `eval` and
+/// `Binding#eval` can parse code at run time.
+fn runTreeWalkerWithParser(gpa: std.mem.Allocator, source: [:0]const u8) !struct { value: Value, output: []u8 } {
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const fola_node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var env = env_mod.Environment.init(gpa, null);
+    defer env.deinit();
+    loader.install(&env);
+    const result = try eval_mod.eval(fola_node, &env, gpa, &out.writer);
+    return .{ .value = result, .output = try gpa.dupe(u8, out.written()) };
+}
+
+test "Kernel#eval runs code in the caller's scope, or in a binding's" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalkerWithParser(arena.allocator(),
+        \\x = 1
+        \\a = eval("x + 1")
+        \\eval("x = 10")
+        \\class Foo
+        \\  def initialize
+        \\    @secret = 7
+        \\  end
+        \\  def scope
+        \\    local = 3
+        \\    binding
+        \\  end
+        \\end
+        \\b = Foo.new.scope
+        \\[a, x, eval("@secret + local", b)]
+    );
+    const parts = result.value.array.items;
+    try testing.expectEqual(@as(i64, 2), parts[0].integer);
+    try testing.expectEqual(@as(i64, 10), parts[1].integer);
+    try testing.expectEqual(@as(i64, 10), parts[2].integer);
+}
+
+test "Kernel#eval raises SyntaxError for code that doesn't parse" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalkerWithParser(arena.allocator(),
+        \\begin
+        \\  eval("1 +")
+        \\  :parsed
+        \\rescue SyntaxError
+        \\  :syntax_error
+        \\end
+    );
+    try testing.expectEqualStrings("syntax_error", result.value.symbol);
+}
+
+test "binding captures the scope live, in both directions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalkerWithParser(arena.allocator(),
+        \\x = 1
+        \\b = binding
+        \\x = 5
+        \\seen = b.eval("x")
+        \\b.eval("x = 9")
+        \\after_eval = x
+        \\b.local_variable_set(:x, 42)
+        \\[seen, after_eval, x, b.local_variable_get(:x), b.local_variable_defined?(:x), b.local_variable_defined?(:nope)]
+    );
+    const parts = result.value.array.items;
+    try testing.expectEqual(@as(i64, 5), parts[0].integer);
+    try testing.expectEqual(@as(i64, 9), parts[1].integer);
+    try testing.expectEqual(@as(i64, 42), parts[2].integer);
+    try testing.expectEqual(@as(i64, 42), parts[3].integer);
+    try testing.expect(parts[4].boolean);
+    try testing.expect(!parts[5].boolean);
+}
+
+test "binding outlives the method that captured it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalkerWithParser(arena.allocator(),
+        \\def capture(a)
+        \\  y = a * 2
+        \\  binding
+        \\end
+        \\b = capture(3)
+        \\b.local_variable_set(:y, b.local_variable_get(:y) + 1)
+        \\returned = begin
+        \\  b.eval("return 1")
+        \\  :returned
+        \\rescue LocalJumpError
+        \\  :local_jump_error
+        \\end
+        \\[b.eval("y"), b.local_variables, returned]
+    );
+    const parts = result.value.array.items;
+    try testing.expectEqual(@as(i64, 7), parts[0].integer);
+    try testing.expectEqual(@as(usize, 2), parts[1].array.items.len);
+    try testing.expectEqualStrings("a", parts[1].array.items[0].symbol);
+    try testing.expectEqualStrings("y", parts[1].array.items[1].symbol);
+    try testing.expectEqualStrings("local_jump_error", parts[2].symbol);
+}
+
+test "a block's binding sees the locals the block closes over" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalkerWithParser(arena.allocator(),
+        \\outer = 1
+        \\captured = nil
+        \\[10].each { |item| inner = 2; captured = binding }
+        \\captured.local_variable_set(:outer, 5)
+        \\[captured.local_variables, outer, captured.eval("item + inner")]
+    );
+    const parts = result.value.array.items;
+    const names = parts[0].array.items;
+    try testing.expectEqual(@as(usize, 4), names.len);
+    try testing.expectEqualStrings("item", names[0].symbol);
+    try testing.expectEqualStrings("inner", names[1].symbol);
+    try testing.expectEqual(@as(i64, 5), parts[1].integer);
+    try testing.expectEqual(@as(i64, 12), parts[2].integer);
+}
+
+test "binding in a case/in guard copies the pattern variables" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalkerWithParser(arena.allocator(),
+        \\outer = 0
+        \\b = nil
+        \\case [1, 2]
+        \\in [first, second] if (b = binding)
+        \\  :matched
+        \\end
+        \\b.local_variable_set(:outer, 3)
+        \\[b.local_variable_get(:first), b.local_variable_get(:second), outer]
+    );
+    const parts = result.value.array.items;
+    try testing.expectEqual(@as(i64, 1), parts[0].integer);
+    try testing.expectEqual(@as(i64, 2), parts[1].integer);
+    try testing.expectEqual(@as(i64, 3), parts[2].integer);
+}
+
+test "Kernel#open opens files like File.open, and defers to to_open" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalkerWithParser(arena.allocator(),
+        \\class Source
+        \\  def to_open
+        \\    "opened"
+        \\  end
+        \\end
+        \\first_line = open("build.zig") { |f| f.gets }
+        \\handle = open("build.zig")
+        \\closed_after = handle.closed?
+        \\handle.close
+        \\[first_line.size > 0, closed_after, open(Source.new), open(Source.new) { |s| s.upcase }]
+    );
+    const parts = result.value.array.items;
+    try testing.expect(parts[0].boolean);
+    try testing.expect(!parts[1].boolean);
+    try testing.expectEqualStrings("opened", parts[2].string);
+    try testing.expectEqualStrings("OPENED", parts[3].string);
+}
+
+test "user-defined eval and open methods take precedence over Kernel's" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalkerWithParser(arena.allocator(),
+        \\class Door
+        \\  def open
+        \\    :door_open
+        \\  end
+        \\  def eval(x)
+        \\    :door_eval
+        \\  end
+        \\  def run
+        \\    [open, eval("1")]
+        \\  end
+        \\end
+        \\Door.new.run
+    );
+    const parts = result.value.array.items;
+    try testing.expectEqualStrings("door_open", parts[0].symbol);
+    try testing.expectEqualStrings("door_eval", parts[1].symbol);
 }
 
 test "raised exception retains file and line backtrace after unwinding" {
