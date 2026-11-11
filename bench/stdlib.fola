@@ -1,0 +1,191 @@
+# Standard library micro-benchmarks: the cost of one call to each common
+# builtin method, in nanoseconds. Runs unchanged under `fola run` and `ruby`;
+# bench/stdlib.sh runs both and compares them.
+#
+#   fola run bench/stdlib.fola [ITER] [NAME]
+#
+# Each case runs its block ITER times (default 20000, after a short warm-up)
+# and prints
+#   <name> <ns per call>
+# The time includes the loop and block call around the method, which is the
+# same for every case, so `empty block` is printed first as the baseline.
+# With NAME, only that case runs (bench/stdlib.sh -l uses this to check each
+# method for memory growth on its own).
+#
+# NOTE: Fola doesn't translate constant assignment or string interpolation
+# yet, so the settings are globals and strings are built with `+`.
+#
+# NOTE: these methods aren't implemented yet, so they have no case here
+# (see the "Not implemented" notes in docs/stdlib/*.md):
+#   String#index #hash #scan #chars #center #ljust #count #lines,
+#   Array#sort_by #each_with_index #min #max #min_by #each_slice #tally
+#   #partition #each_with_object #take #hash #inspect, Array#+ (TypeMismatch),
+#   Hash#map #select #sort_by #to_s, Comparable#between?, Object#inspect.
+
+require "json"
+
+$iter = (ARGV[0] || "20000").to_i
+$only = ARGV[1]
+
+def bench(name)
+  return if $only && $only != name
+  i = 0
+  while i < 200
+    yield
+    i += 1
+  end
+  t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+  i = 0
+  while i < $iter
+    yield
+    i += 1
+  end
+  t1 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+  puts name + " " + ((t1 - t0) / $iter).to_s
+end
+
+small = [5, 3, 9, 1, 7, 2, 8, 4, 6, 0]
+big = []
+k = 0
+while k < 1000
+  big << (k * 7919) % 1000
+  k += 1
+end
+words = ["pear", "apple", "fig", "kiwi", "banana", "cherry", "date", "grape"]
+h = {}
+k = 0
+while k < 100
+  h["key" + k.to_s] = k
+  k += 1
+end
+str = "The quick brown fox jumps over the lazy dog"
+long = str * 20
+csv_line = "alpha,beta,gamma,delta,epsilon,zeta,eta,theta"
+json_text = "{\"name\":\"fola\",\"tags\":[\"a\",\"b\",\"c\"],\"n\":42,\"ok\":true}"
+data = { "name" => "fola", "tags" => ["a", "b", "c"], "n" => 42, "ok" => true }
+re = /(\w+)@(\w+)\.com/
+
+bench("empty block") { }
+
+# Integer and Float
+bench("Integer#+") { 12345 + 678 }
+bench("Integer#*") { 12345 * 678 }
+bench("Integer#/") { 12345 / 678 }
+bench("Integer#abs") { -5.abs }
+bench("Integer#gcd") { 1071.gcd(462) }
+bench("Integer#to_s") { 1234567.to_s }
+bench("Integer#to_f") { 12345.to_f }
+bench("Integer#** bignum") { 3 ** 100 }
+bench("Float#*") { 3.14159 * 2.71828 }
+bench("Float#round") { 3.14159.round(2) }
+bench("Float#floor") { 3.7.floor }
+bench("Float#to_s") { 3.14159.to_s }
+bench("String#to_i") { "1234567".to_i }
+bench("String#to_f") { "3.14159".to_f }
+bench("Math.sqrt") { Math.sqrt(12345.0) }
+
+# String
+bench("String#+") { str + "!" }
+bench("String concat") { "n=" + k.to_s + " s=" + str }
+bench("String#length") { str.length }
+bench("String#upcase") { str.upcase }
+bench("String#downcase") { str.downcase }
+bench("String#capitalize") { str.capitalize }
+bench("String#reverse") { str.reverse }
+bench("String#include?") { long.include?("lazy cat") }
+bench("String#split") { csv_line.split(",") }
+bench("String#sub") { str.sub("fox", "cat") }
+bench("String#gsub") { str.gsub("o", "0") }
+bench("String#tr") { str.tr("o", "0") }
+bench("String#strip") { "   padded   ".strip }
+bench("String#start_with?") { str.start_with?("The") }
+bench("String#end_with?") { str.end_with?("dog") }
+bench("String#*") { "ab" * 50 }
+bench("String#==") { str == "The quick brown fox jumps over the lazy dog" }
+bench("String#to_sym") { "symbol_name".to_sym }
+bench("String#=~") { "mail me at bob@example.com" =~ re }
+bench("String#bytes") { str.bytes }
+
+# Array
+bench("Array#[]") { big[500] }
+bench("Array#<<") { [] << 1 }
+bench("Array#push/pop") { small.push(1); small.pop }
+bench("Array#first") { big.first(3) }
+bench("Array#last") { big.last(3) }
+bench("Array#count") { big.count }
+bench("Array#include?") { big.include?(-1) }
+bench("Array#index") { big.index(-1) }
+bench("Array#find") { small.find { |x| x == 0 } }
+bench("Array#any?") { small.any? { |x| x > 8 } }
+bench("Array#all?") { small.all? { |x| x >= 0 } }
+bench("Array#sort small") { small.sort }
+bench("Array#sort 1000") { big.sort }
+bench("Array#map") { small.map { |x| x * 2 } }
+bench("Array#select") { small.select { |x| x > 4 } }
+bench("Array#each") { small.each { |x| x } }
+bench("Array#reduce") { small.reduce(0) { |a, b| a + b } }
+bench("Array#sum") { big.sum }
+bench("Array#uniq") { big.uniq }
+bench("Array#reverse") { big.reverse }
+bench("Array#compact") { [1, nil, 2, nil].compact }
+bench("Array#join") { words.join(",") }
+bench("Array#flatten") { [[1, 2], [3, [4, 5]], 6].flatten }
+bench("Array#dup") { big.dup }
+bench("Array#==") { small == [5, 3, 9, 1, 7, 2, 8, 4, 6, 0] }
+bench("Array#group_by") { small.group_by { |x| x % 3 } }
+bench("Array#zip") { small.zip(small) }
+
+# Hash
+bench("Hash#[] hit") { h["key50"] }
+bench("Hash#[] miss") { h["nope"] }
+bench("Hash#[]=") { h["key50"] = 50 }
+bench("Hash#fetch") { h.fetch("key50") }
+bench("Hash#delete/[]=") { h.delete("key1"); h["key1"] = 1 }
+bench("Hash literal") { { "a" => 1, "b" => 2, "c" => 3 } }
+bench("Hash#key?") { h.key?("key99") }
+bench("Hash#size") { h.size }
+bench("Hash#each") { h.each { |kk, v| v } }
+bench("Hash#keys") { h.keys }
+bench("Hash#values") { h.values }
+bench("Hash#merge") { h.merge({ "x" => 1 }) }
+bench("Hash#dup") { h.dup }
+bench("Hash#to_a") { h.to_a }
+bench("Hash symbol keys") { { a: 1, b: 2 }[:b] }
+
+# Range, Symbol
+bench("Range#each") { (1..10).each { |x| x } }
+bench("Range#to_a") { (1..100).to_a }
+bench("Range#include?") { (1..1000).include?(500) }
+bench("Range#map") { (1..10).map { |x| x + 1 } }
+bench("Integer#times") { 10.times { |x| x } }
+bench("Symbol#to_s") { :symbol_name.to_s }
+bench("Symbol#to_proc") { words.map(&:length) }
+
+# Objects
+bench("Object#==") { small == small }
+bench("Object#class") { str.class }
+bench("Object#nil?") { str.nil? }
+bench("Object#dup") { str.dup }
+bench("Object#frozen?") { str.frozen? }
+bench("Object#is_a?") { str.is_a?(String) }
+bench("Object#respond_to?") { str.respond_to?(:upcase) }
+bench("Object#send") { str.send(:length) }
+
+# Data formats
+bench("JSON.parse") { JSON.parse(json_text) }
+bench("JSON.generate") { JSON.generate(data) }
+bench("Hash#to_json") { data.to_json }
+
+# Regexp
+bench("Regexp#match") { re.match("mail me at bob@example.com") }
+bench("Regexp#match?") { re.match?("mail me at bob@example.com") }
+bench("Regexp.new") { Regexp.new("a+b*") }
+
+# Time
+bench("Time.now") { Time.now }
+bench("Time#strftime") { Time.at(0).utc.strftime("%Y-%m-%d %H:%M:%S") }
+bench("Time#+") { Time.at(0) + 60 }
+
+# Kernel
+bench("format") { format("%05d %.2f %s", 42, 3.14159, "x") }
+bench("rand") { rand(100) }

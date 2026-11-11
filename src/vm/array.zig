@@ -30,7 +30,9 @@ pub fn create(allocator: std.mem.Allocator) Error!*List {
 /// A new list holding copies of `items`.
 pub fn copy(allocator: std.mem.Allocator, items: []const Value) Error!*List {
     const list = try create(allocator);
-    list.appendSlice(allocator, items) catch return error.OutOfMemory;
+    // Exactly as much room as needed: a copy is usually not appended to.
+    list.ensureTotalCapacityPrecise(allocator, items.len) catch return error.OutOfMemory;
+    list.appendSliceAssumeCapacity(items);
     return list;
 }
 
@@ -80,29 +82,81 @@ pub fn includes(items: []const Value, needle: Value) bool {
     return indexOf(items, needle) != null;
 }
 
-/// In-place insertion sort by `Value.compare` order (numeric or string).
+/// In-place stable sort by `Value.compare` order (numeric or string).
 /// Mixed or non-comparable element types are a `TypeMismatch`.
 pub fn sort(items: []Value) error{TypeMismatch}!void {
-    var i: usize = 1;
-    while (i < items.len) : (i += 1) {
-        const key = items[i];
-        var j = i;
-        while (j > 0 and (items[j - 1].compare(key) catch return error.TypeMismatch) == .gt) {
-            items[j] = items[j - 1];
-            j -= 1;
+    const Context = struct {
+        failed: bool = false,
+        fn lessThan(ctx: *@This(), a: Value, b: Value) bool {
+            if (ctx.failed) return false;
+            const order = a.compare(b) catch {
+                ctx.failed = true;
+                return false;
+            };
+            return order == .lt;
         }
-        items[j] = key;
-    }
+    };
+    var ctx: Context = .{};
+    std.sort.block(Value, items, &ctx, Context.lessThan);
+    if (ctx.failed) return error.TypeMismatch;
 }
+
+/// A hash consistent with `Value.equals`: values it calls equal hash the
+/// same. Numbers compare equal across Integer, big Integer and Float
+/// (`1 == 1.0`), so any number with an exact `i64` value hashes as that
+/// Integer and every other number shares one hash. Arrays, Hashes and other
+/// values all share another (comparing those stays linear, as before).
+const EqualsContext = struct {
+    pub fn hash(_: EqualsContext, v: Value) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        switch (v) {
+            .integer => |i| hashInteger(&hasher, i),
+            .big_integer => |b| if (b.managed.toConst().toInt(i64)) |i| hashInteger(&hasher, i) else |_| hasher.update("n"),
+            .float => |f| if (exactInteger(f)) |i| hashInteger(&hasher, i) else hasher.update("n"),
+            .string => |bytes| {
+                hasher.update("s");
+                hasher.update(bytes);
+            },
+            .symbol => |bytes| {
+                hasher.update("y");
+                hasher.update(bytes);
+            },
+            .boolean => |b| hasher.update(if (b) "t" else "f"),
+            .nil => hasher.update("0"),
+            else => hasher.update("o"),
+        }
+        return hasher.final();
+    }
+    pub fn eql(_: EqualsContext, a: Value, b: Value) bool {
+        return a.equals(b);
+    }
+    fn hashInteger(hasher: *std.hash.Wyhash, i: i64) void {
+        hasher.update("i");
+        hasher.update(std.mem.asBytes(&i));
+    }
+    fn exactInteger(f: f64) ?i64 {
+        if (!(f >= -0x1p63 and f < 0x1p63) or @trunc(f) != f) return null;
+        return @intFromFloat(f);
+    }
+};
 
 /// `array.uniq`: a new list keeping the first occurrence of each element
 /// (by structural equality).
 pub fn uniq(allocator: std.mem.Allocator, items: []const Value) Error!*List {
     const result = try create(allocator);
-    for (items) |item| {
-        if (!includes(result.items, item)) {
-            result.append(allocator, item) catch return error.OutOfMemory;
+    // A linear scan beats setting up a hash set for short arrays.
+    if (items.len <= 16) {
+        for (items) |item| {
+            if (!includes(result.items, item)) result.append(allocator, item) catch return error.OutOfMemory;
         }
+        return result;
+    }
+    var seen: std.HashMapUnmanaged(Value, void, EqualsContext, std.hash_map.default_max_load_percentage) = .empty;
+    defer seen.deinit(allocator);
+    seen.ensureTotalCapacity(allocator, @intCast(items.len)) catch return error.OutOfMemory;
+    for (items) |item| {
+        if (seen.getOrPutAssumeCapacity(item).found_existing) continue;
+        result.append(allocator, item) catch return error.OutOfMemory;
     }
     return result;
 }
@@ -722,4 +776,61 @@ test "writeToS: big integers, floats and other values" {
     try writeToS(&w, .{ .big_integer = &big_value }, std.testing.allocator);
     try writeToS(&w, .{ .float = 1.5 }, std.testing.allocator);
     try std.testing.expectEqualStrings("92233720368547758081.5", w.buffered());
+}
+
+test "sort and uniq on long arrays agree with the simple quadratic versions" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(1);
+    const random = prng.random();
+    const nested_a = try create(alloc);
+    defer alloc.destroy(nested_a);
+    const nested_b = try create(alloc);
+    defer alloc.destroy(nested_b);
+    // Both empty, so equal to each other: uniq keeps only the first.
+    const pool = [_]Value{
+        .{ .integer = 1 },      .{ .float = 1.0 },      .{ .integer = -3 },  .{ .float = 2.5 },
+        .{ .float = 0x1p70 },   .{ .string = "a" },     .{ .symbol = "a" },  .{ .string = "b" },
+        .{ .boolean = true },   .{ .nil = {} },         .{ .array = nested_a }, .{ .array = nested_b },
+        .{ .integer = 0 },      .{ .float = -0.0 },
+    };
+    for (0..200) |_| {
+        var items: [64]Value = undefined;
+        const len = random.uintLessThan(usize, items.len);
+        for (items[0..len]) |*item| item.* = pool[random.uintLessThan(usize, pool.len)];
+
+        const fast = try uniq(alloc, items[0..len]);
+        defer {
+            fast.deinit(alloc);
+            alloc.destroy(fast);
+        }
+        var slow: List = .empty;
+        defer slow.deinit(alloc);
+        for (items[0..len]) |item| if (!includes(slow.items, item)) try slow.append(alloc, item);
+        try std.testing.expectEqual(slow.items.len, fast.items.len);
+        for (slow.items, fast.items) |a, b| try std.testing.expect(std.meta.eql(a, b));
+
+        // `1` and `1.0` compare equal, so a stable sort must keep each run of
+        // equal numbers in its original Integer/Float order.
+        var mixed: [64]Value = undefined;
+        for (mixed[0..len]) |*item| {
+            const n: i64 = random.intRangeAtMost(i64, -3, 3);
+            item.* = if (random.boolean()) .{ .integer = n } else .{ .float = @floatFromInt(n) };
+        }
+        var expected: [64]Value = undefined;
+        @memcpy(expected[0..len], mixed[0..len]);
+        // Reference: insertion sort, which is stable.
+        var i: usize = 1;
+        while (i < len) : (i += 1) {
+            const key = expected[i];
+            var j = i;
+            while (j > 0 and (try expected[j - 1].compare(key)) == .gt) : (j -= 1) expected[j] = expected[j - 1];
+            expected[j] = key;
+        }
+        try sort(mixed[0..len]);
+        for (expected[0..len], mixed[0..len]) |a, b| try std.testing.expect(std.meta.eql(a, b));
+    }
+    var big: [1000]Value = undefined;
+    for (&big, 0..) |*item, i| item.* = .{ .integer = @intCast((i * 7919) % 1000) };
+    try sort(&big);
+    for (&big, 0..) |item, i| try std.testing.expectEqual(@as(i64, @intCast(i)), item.integer);
 }

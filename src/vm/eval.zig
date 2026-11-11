@@ -11732,7 +11732,23 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .sum => {
             if (n.args.len > 1) return error.ArgumentError;
             var total: Value = if (n.args.len == 1) try eval(n.args[0], env, allocator, writer) else .{ .integer = 0 };
-            for (list.items) |item| {
+            // Fast path for the common all-Integer case, until an element
+            // isn't an Integer or the total overflows into a big Integer.
+            var start: usize = 0;
+            if (block == null and total == .integer) {
+                var acc = total.integer;
+                while (start < list.items.len) : (start += 1) {
+                    const term = switch (list.items[start]) {
+                        .integer => |x| x,
+                        else => break,
+                    };
+                    const sum, const overflow = @addWithOverflow(acc, term);
+                    if (overflow != 0) break;
+                    acc = sum;
+                }
+                total = .{ .integer = acc };
+            }
+            for (list.items[start..]) |item| {
                 const term = if (block) |b| try invokeClosureValues(b, &.{item}, allocator, writer) else item;
                 total = total.add(term, allocator) catch return error.TypeMismatch;
             }
@@ -11775,23 +11791,33 @@ fn evalArrayFirstLast(list: *value.Array, n: *ast.CallNode, comptime is_first: b
 
 /// Insertion sort using the block as a `<=>` comparator: it must return an
 /// integer whose sign orders its two arguments.
+/// `sort { |a, b| ... }`: a stable sort by the block's `<=>`-style result.
+/// The first error the block raises stops it (later comparisons are skipped)
+/// and is returned once the sort unwinds.
 fn sortWithBlock(items: []Value, closure: *value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
-    var i: usize = 1;
-    while (i < items.len) : (i += 1) {
-        const key = items[i];
-        var j = i;
-        while (j > 0) {
-            const order = try invokeClosureValues(closure, &.{ items[j - 1], key }, allocator, writer);
-            const cmp = switch (order) {
-                .integer => |v| v,
-                else => return error.TypeMismatch,
+    const Context = struct {
+        closure: *value.Closure,
+        allocator: std.mem.Allocator,
+        writer: *std.Io.Writer,
+        failure: ?EvalError = null,
+        fn lessThan(ctx: *@This(), a: Value, b: Value) bool {
+            if (ctx.failure != null) return false;
+            const order = invokeClosureValues(ctx.closure, &.{ a, b }, ctx.allocator, ctx.writer) catch |err| {
+                ctx.failure = err;
+                return false;
             };
-            if (cmp <= 0) break;
-            items[j] = items[j - 1];
-            j -= 1;
+            return switch (order) {
+                .integer => |v| v < 0,
+                else => {
+                    ctx.failure = error.TypeMismatch;
+                    return false;
+                },
+            };
         }
-        items[j] = key;
-    }
+    };
+    var ctx: Context = .{ .closure = closure, .allocator = allocator, .writer = writer };
+    std.sort.block(Value, items, &ctx, Context.lessThan);
+    if (ctx.failure) |err| return err;
 }
 
 //------------------------------------------------------------------------------

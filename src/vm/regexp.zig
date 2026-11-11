@@ -41,20 +41,25 @@ pub const Regexp = struct {
     /// when matching exceeds the backtracking budget at every start position.
     pub fn matchFrom(self: Regexp, input: []const u8, offset: usize) ?MatchData {
         if (offset > input.len) return null;
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        // Most patterns and inputs fit in this buffer, which saves a pair of
+        // mmap/munmap syscalls per match.
+        var fallback = std.heap.stackFallback(32 * 1024, std.heap.page_allocator);
+        var arena = std.heap.ArenaAllocator.init(fallback.get());
         defer arena.deinit();
         const allocator = arena.allocator();
         var parser = Parser{ .allocator = allocator, .pattern = self.pattern };
         const nfa = parser.compile() catch return null;
+        // `walk` clears every entry it sets before returning, so this needs
+        // zeroing only once, not before each start position.
         const visiting = allocator.alloc(bool, nfa.states.len * (input.len + 1)) catch return null;
+        @memset(visiting, false);
+        // A failed `walk` leaves `data` as it found it, so only the start of
+        // the match changes from one start position to the next.
+        var data = MatchData{ .input = input, .count = parser.capture_count, .names = parser.names };
         for (offset..input.len + 1) |start| {
-            @memset(visiting, false);
-            var data = MatchData{ .input = input, .count = parser.capture_count, .names = parser.names };
             data.spans[0] = .{ .start = start, .end = start };
             var budget: usize = 100_000;
-            if (walk(nfa.states, nfa.start, nfa.accept, input, start, data, visiting, &budget, null)) |matched| {
-                return matched.data;
-            }
+            if (walk(nfa.states, nfa.start, nfa.accept, input, start, &data, visiting, &budget, null)) return data;
         }
         return null;
     }
@@ -109,7 +114,9 @@ const State = struct {
     out1: ?usize = null,
     out2: ?usize = null,
     byte: u8 = 0,
-    bytes: [256]bool = @splat(false),
+    /// The bytes a `.class` state accepts. A bit set keeps `State` small;
+    /// patterns compile on every match, so its size matters.
+    bytes: std.StaticBitSet(256) = .initEmpty(),
     slot: usize = 0,
     assertion_start: usize = 0,
     assertion_end: usize = 0,
@@ -407,7 +414,7 @@ const Parser = struct {
             if (c == ']' and count > 0) {
                 self.pos += 1;
                 if (negated) {
-                    for (&value.bytes) |*included| included.* = !included.*;
+                    value.bytes.toggleAll();
                 }
                 return value;
             }
@@ -417,9 +424,7 @@ const Parser = struct {
                 first = self.peek() orelse return error.InvalidPattern;
                 self.pos += 1;
                 if (shorthand(first)) |class| {
-                    for (class.bytes, 0..) |included, i| {
-                        if (included) value.bytes[i] = true;
-                    }
+                    value.bytes.setUnion(class.bytes);
                     count += 1;
                     continue;
                 }
@@ -433,8 +438,8 @@ const Parser = struct {
                     self.pos += 1;
                 }
                 if (last < first) return error.InvalidPattern;
-                for (first..@as(usize, last) + 1) |i| value.bytes[i] = true;
-            } else value.bytes[first] = true;
+                value.bytes.setRangeValue(.{ .start = first, .end = @as(usize, last) + 1 }, true);
+            } else value.bytes.set(first);
             count += 1;
         }
         return error.InvalidPattern;
@@ -445,24 +450,33 @@ const Parser = struct {
     }
 };
 
-fn shorthand(c: u8) ?State {
-    if (std.mem.indexOfScalar(u8, "dDwWsShH", c) == null) return null;
-    var value: State = .{ .kind = .class };
-    for (0..256) |i| {
-        const b: u8 = @intCast(i);
-        const matches = switch (std.ascii.toLower(c)) {
-            'd' => std.ascii.isDigit(b),
-            'w' => std.ascii.isAlphanumeric(b) or b == '_',
-            's' => std.ascii.isWhitespace(b),
-            'h' => std.ascii.isHex(b),
-            else => unreachable,
-        };
-        value.bytes[i] = if (std.ascii.isUpper(c)) !matches else matches;
+const shorthand_letters = "dDwWsShH";
+/// The byte sets of `\d`, `\D`, `\w`, ... in `shorthand_letters` order,
+/// computed once at compile time rather than on every match.
+const shorthand_sets = blk: {
+    @setEvalBranchQuota(100_000);
+    var sets: [shorthand_letters.len]std.StaticBitSet(256) = undefined;
+    for (shorthand_letters, &sets) |c, *set| {
+        set.* = .initEmpty();
+        for (0..256) |i| {
+            const b: u8 = @intCast(i);
+            const matches = switch (std.ascii.toLower(c)) {
+                'd' => std.ascii.isDigit(b),
+                'w' => std.ascii.isAlphanumeric(b) or b == '_',
+                's' => std.ascii.isWhitespace(b),
+                'h' => std.ascii.isHex(b),
+                else => unreachable,
+            };
+            set.setValue(i, if (std.ascii.isUpper(c)) !matches else matches);
+        }
     }
-    return value;
-}
+    break :blk sets;
+};
 
-const Result = struct { pos: usize, data: MatchData };
+fn shorthand(c: u8) ?State {
+    const index = std.mem.indexOfScalar(u8, shorthand_letters, c) orelse return null;
+    return .{ .kind = .class, .bytes = shorthand_sets[index] };
+}
 
 fn isWordByte(b: u8) bool {
     return std.ascii.isAlphanumeric(b) or b == '_';
@@ -475,76 +489,82 @@ fn atWordBoundary(input: []const u8, pos: usize) bool {
     return before != after;
 }
 
-fn walk(states: []const State, index: usize, accept: usize, input: []const u8, pos: usize, original: MatchData, visiting: []bool, budget: *usize, required_end: ?usize) ?Result {
-    if (budget.* == 0) return null;
+/// Try to match from state `index` at `pos`, updating `data` in place. On
+/// success `data` holds the whole match; on failure it is left exactly as it
+/// was, so a caller can try its next alternative without copying `data`
+/// first. (Copying the ~1 KiB MatchData at every step used to dominate the
+/// cost of a match.)
+fn walk(states: []const State, index: usize, accept: usize, input: []const u8, pos: usize, data: *MatchData, visiting: []bool, budget: *usize, required_end: ?usize) bool {
+    if (budget.* == 0) return false;
     budget.* -= 1;
     const key = index * (input.len + 1) + pos;
-    if (visiting[key]) return null;
+    if (visiting[key]) return false;
     visiting[key] = true;
     defer visiting[key] = false;
     if (index == accept) {
-        if (required_end) |end| if (pos != end) return null;
-        var data = original;
+        if (required_end) |end| if (pos != end) return false;
         data.spans[0].?.end = pos;
-        return .{ .pos = pos, .data = data };
+        return true;
     }
-    const state = states[index];
-    var data = original;
+    const state = &states[index];
     var next_pos = pos;
     switch (state.kind) {
         .epsilon => {
             if (state.out1) |out| {
-                if (walk(states, out, accept, input, pos, data, visiting, budget, required_end)) |result| return result;
+                if (walk(states, out, accept, input, pos, data, visiting, budget, required_end)) return true;
             }
             if (state.out2) |out| return walk(states, out, accept, input, pos, data, visiting, budget, required_end);
-            return null;
+            return false;
         },
-        .begin => if (pos != 0) return null,
-        .end => if (pos != input.len) return null,
-        .end_before_newline => if (pos != input.len and !(pos + 1 == input.len and input[pos] == '\n')) return null,
-        .word_boundary => if (!atWordBoundary(input, pos)) return null,
-        .non_word_boundary => if (atWordBoundary(input, pos)) return null,
+        .begin => if (pos != 0) return false,
+        .end => if (pos != input.len) return false,
+        .end_before_newline => if (pos != input.len and !(pos + 1 == input.len and input[pos] == '\n')) return false,
+        .word_boundary => if (!atWordBoundary(input, pos)) return false,
+        .non_word_boundary => if (atWordBoundary(input, pos)) return false,
         .literal => {
-            if (pos == input.len or input[pos] != state.byte) return null;
+            if (pos == input.len or input[pos] != state.byte) return false;
             next_pos += 1;
         },
         .any => {
-            if (pos == input.len or input[pos] == '\n') return null;
+            if (pos == input.len or input[pos] == '\n') return false;
             next_pos += 1;
         },
         .class => {
-            if (pos == input.len or !state.bytes[input[pos]]) return null;
+            if (pos == input.len or !state.bytes.isSet(input[pos])) return false;
             next_pos += 1;
         },
-        .capture_start => data.spans[state.slot] = .{ .start = pos, .end = pos },
-        .capture_end => {
-            if (data.spans[state.slot]) |*span| span.end = pos;
+        .capture_start, .capture_end => {
+            const saved = data.spans[state.slot];
+            if (state.kind == .capture_start) {
+                data.spans[state.slot] = .{ .start = pos, .end = pos };
+            } else if (data.spans[state.slot]) |*span| span.end = pos;
+            if (walk(states, state.out1 orelse return false, accept, input, pos, data, visiting, budget, required_end)) return true;
+            data.spans[state.slot] = saved;
+            return false;
         },
         .backref => {
-            const span = data.spans[state.slot] orelse return null;
+            const span = data.spans[state.slot] orelse return false;
             const captured = input[span.start..span.end];
-            if (!std.mem.startsWith(u8, input[pos..], captured)) return null;
+            if (!std.mem.startsWith(u8, input[pos..], captured)) return false;
             next_pos += captured.len;
         },
-        .lookahead => {
-            const result = walk(states, state.assertion_start, state.assertion_end, input, pos, data, visiting, budget, null) orelse return null;
-            data = result.data;
-            data.spans[0] = original.spans[0];
+        .lookahead, .lookbehind => {
+            // Rare enough that a full copy to restore from is fine.
+            const saved = data.*;
+            const found = if (state.kind == .lookahead)
+                walk(states, state.assertion_start, state.assertion_end, input, pos, data, visiting, budget, null)
+            else for (0..pos + 1) |start| {
+                if (walk(states, state.assertion_start, state.assertion_end, input, start, data, visiting, budget, pos)) break true;
+            } else false;
+            if (!found) return false;
+            data.spans[0] = saved.spans[0];
+            if (walk(states, state.out1 orelse return false, accept, input, pos, data, visiting, budget, required_end)) return true;
+            data.* = saved;
+            return false;
         },
-        .lookbehind => {
-            var found: ?Result = null;
-            for (0..pos + 1) |start| {
-                if (walk(states, state.assertion_start, state.assertion_end, input, start, data, visiting, budget, pos)) |result| {
-                    found = result;
-                    break;
-                }
-            }
-            data = (found orelse return null).data;
-            data.spans[0] = original.spans[0];
-        },
-        .accept => return null,
+        .accept => return false,
     }
-    return walk(states, state.out1 orelse return null, accept, input, next_pos, data, visiting, budget, required_end);
+    return walk(states, state.out1 orelse return false, accept, input, next_pos, data, visiting, budget, required_end);
 }
 
 test "Thompson NFA quantifiers and alternation" {
@@ -592,6 +612,19 @@ test "captures, named groups, lookaround, and backreferences" {
     try std.testing.expectEqualStrings("catcat", Regexp.init("(cat)\\1").match("catcat").?);
     try std.testing.expectEqualStrings("catcat", Regexp.init("(?<word>cat)\\k<word>").match("catcat").?);
     try std.testing.expect(Regexp.init("(?<=foo)bar").match("bar") == null);
+}
+
+test "a failed branch leaves no captures behind" {
+    // `walk` updates captures in place, so every failure must undo them.
+    try std.testing.expect(Regexp.init("(a)b|ac").matchData("ac").?.get(1) == null);
+    try std.testing.expect(Regexp.init("(?=(a))ab|ac").matchData("ac").?.get(1) == null);
+    try std.testing.expect(Regexp.init("(?<=(a))b|xc").matchData("xc").?.get(1) == null);
+    const nested = Regexp.init("(a+)+b|(a)c").matchData("aac").?;
+    try std.testing.expect(nested.get(1) == null);
+    try std.testing.expectEqualStrings("a", nested.get(2).?);
+    const mail = Regexp.init("(\\w+)@(\\w+)\\.com").matchData("mail me at bob@example.com").?;
+    try std.testing.expectEqualStrings("bob", mail.get(1).?);
+    try std.testing.expectEqualStrings("example", mail.get(2).?);
 }
 
 test "string anchors, word boundaries, and hex digits" {

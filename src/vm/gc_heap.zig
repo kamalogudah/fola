@@ -33,9 +33,9 @@
 //! `chunk_size`-aligned chunks, each split into equal blocks of one size
 //! class, with an allocated bit and a mark bit per block; a pointer's chunk is
 //! found by masking off its low bits. Larger allocations get their own pages
-//! and are found by binary search. Blocks the collector frees are zeroed, as
-//! is the slack past each allocation's length, so stale pointers in unused
-//! capacity don't keep garbage alive. (A block freed explicitly is reused as
+//! and are found by binary search. Blocks the collector frees are zeroed
+//! when they're next allocated, as is the slack past each allocation's
+//! length, so stale pointers in unused capacity don't keep garbage alive. (A block freed explicitly is reused as
 //! it is: zeroing every scope a call frees would cost more than it saves.)
 
 const std = @import("std");
@@ -109,6 +109,11 @@ const Chunk = struct {
     live: u32 = 0,
     allocated: [bit_words]u64 = @splat(0),
     marked: [bit_words]u64 = @splat(0),
+    /// Blocks a collection freed, which still hold their old contents. Each
+    /// is zeroed when it's next allocated, rather than during the sweep:
+    /// that skips blocks never reused, and the memory is then about to be
+    /// written anyway.
+    dirty: [bit_words]u64 = @splat(0),
 
     /// `ceil(2^40 / block_size)`: multiplying an offset below `chunk_size`
     /// by it and shifting right 40 divides by `block_size` exactly (the
@@ -354,9 +359,14 @@ pub const Heap = struct {
         chunk.live += 1;
         self.noteAllocated(chunk.block_size);
         const bytes: [*]u8 = @ptrCast(block);
-        // The caller writes the first `len` bytes; clear the slack after
-        // them, which would otherwise keep stale pointers.
-        zeroWords(bytes, len, chunk.block_size);
+        // A block the collector freed is cleared whole, so stale pointers in
+        // bytes the caller never writes (an ArrayList's spare capacity) can't
+        // keep garbage alive. Otherwise the caller writes the first `len`
+        // bytes; clear the slack after them.
+        if (Chunk.isSet(&chunk.dirty, index)) {
+            Chunk.clear(&chunk.dirty, index);
+            zeroWords(bytes, 0, chunk.block_size);
+        } else zeroWords(bytes, len, chunk.block_size);
         return bytes;
     }
 
@@ -496,44 +506,45 @@ pub const Heap = struct {
 
     fn sweep(self: *Heap) void {
         self.free_lists = @splat(null);
-        var empty: std.ArrayList(*Chunk) = .empty;
-        defer empty.deinit(self.backing);
+        // Count what survives first: that sets the next threshold, and so
+        // how many empty chunks are worth keeping.
+        var live_bytes: usize = 0;
         for (self.chunks.items) |chunk| {
             var live: u32 = 0;
-            for (&chunk.allocated, &chunk.marked, 0..) |*allocated, *marked, word| {
-                var dead = allocated.* & ~marked.*;
+            for (&chunk.allocated, &chunk.marked) |allocated, marked| live += @popCount(allocated & marked);
+            chunk.live = live;
+            live_bytes += @as(usize, live) * chunk.block_size;
+        }
+        for (self.large.items) |large| {
+            if (large.marked) live_bytes += large.len;
+        }
+        // The heap grows to the next threshold before collecting again, so
+        // keeping empty chunks up to that much saves unmapping them now only
+        // to map (and page-fault in) the same amount again before then. It
+        // doesn't raise the peak, which the heap reaches either way.
+        const reuse_budget = @max(min_threshold, 2 * live_bytes) - live_bytes;
+        var kept_bytes: usize = 0;
+
+        var i: usize = 0;
+        while (i < self.chunks.items.len) {
+            const chunk = self.chunks.items[i];
+            const keep = chunk.live > 0 or kept_bytes + chunk_size <= reuse_budget;
+            if (chunk.live == 0 and keep) kept_bytes += chunk_size;
+            for (&chunk.allocated, &chunk.marked, &chunk.dirty) |*allocated, *marked, *dirty| {
+                const dead = allocated.* & ~marked.*;
                 self.bytes_allocated -= @popCount(dead) * @as(usize, chunk.block_size);
-                // Clear what's freed, so stale pointers in a recycled block's
-                // unwritten bytes can't keep other garbage alive.
-                while (dead != 0) : (dead &= dead - 1) {
-                    const index = word * 64 + @ctz(dead);
-                    zeroWords(@ptrFromInt(chunk.base + index * chunk.block_size), 0, chunk.block_size);
-                }
+                // `allocSmall` clears these before reusing them.
+                dirty.* |= dead;
                 allocated.* &= marked.*;
                 marked.* = 0;
-                live += @popCount(allocated.*);
             }
-            chunk.live = live;
-            if (live == 0) {
-                empty.append(self.backing, chunk) catch self.pushFreeBlocks(chunk);
-            } else {
+            if (keep) {
                 self.pushFreeBlocks(chunk);
-            }
-        }
-        // Hand wholly empty chunks back to the system, keeping one per class
-        // so a steady allocation rate doesn't map and unmap a chunk each time.
-        var kept: [size_classes.len]bool = @splat(false);
-        for (empty.items) |chunk| {
-            if (!kept[chunk.class]) {
-                kept[chunk.class] = true;
-                self.pushFreeBlocks(chunk);
+                i += 1;
                 continue;
             }
             self.chunk_map.put(self.backing, chunk.base, null) catch unreachable;
-            for (self.chunks.items, 0..) |candidate, i| if (candidate == chunk) {
-                _ = self.chunks.swapRemove(i);
-                break;
-            };
+            _ = self.chunks.swapRemove(i);
             std.heap.page_allocator.rawFree(@as([*]u8, @ptrFromInt(chunk.base))[0..chunk_size], .fromByteUnits(chunk_size), @returnAddress());
             self.backing.destroy(chunk);
         }
@@ -682,7 +693,18 @@ noinline fn collectClean(heap: *Heap) void {
     heap.collect();
 }
 
+/// Allocate `len` bytes of garbage and return the block hidden. This runs
+/// well below its caller, so the pointers the allocator leaves in dead stack
+/// slots sit below where `collectClean` and `collect` later have their frames
+/// (whose unwritten slots the scan would see), in the range `wipeStack`
+/// clears.
 noinline fn hiddenGarbage(a: std.mem.Allocator, len: usize) !Hidden {
+    var pad: [8 * 1024]u8 = undefined;
+    std.mem.doNotOptimizeAway(&pad);
+    return hiddenGarbageHere(a, len);
+}
+
+noinline fn hiddenGarbageHere(a: std.mem.Allocator, len: usize) !Hidden {
     const memory = try a.alloc(u8, len);
     @memset(memory, 0x5a);
     return .hide(memory.ptr);
@@ -822,6 +844,34 @@ test "a disabled heap never collects" {
     const dead = try hiddenGarbage(heap.allocator(), 8);
     collectClean(heap);
     try testing.expect(isLive(heap, dead));
+}
+
+test "collect keeps empty chunks for reuse up to the next threshold" {
+    if (!supported) return error.SkipZigTest;
+    const heap = try testHeap();
+    defer heap.destroy();
+    const a = heap.allocator();
+
+    // About 4 MiB of 40 KiB blocks: garbage spread over a few dozen chunks.
+    var dead: [100]Hidden = undefined;
+    for (&dead) |*hidden| hidden.* = try hiddenGarbage(a, 40_000);
+    const chunks = heap.chunks.items.len;
+    collectClean(heap);
+    // All of them fit under the next threshold, so none were unmapped, and
+    // allocating as much again maps no new chunks and gets memory the sweep
+    // zeroed (past the first word, which holds the free list's link until the
+    // caller writes it).
+    try testing.expectEqual(chunks, heap.chunks.items.len);
+    for (0..100) |_| {
+        const block = a.rawAlloc(40_000, .@"1", @returnAddress()).?;
+        for (block[@sizeOf(usize)..40_000]) |byte| try testing.expectEqual(@as(u8, 0), byte);
+    }
+    try testing.expectEqual(chunks, heap.chunks.items.len);
+
+    // Past the threshold's worth, empty chunks go back to the system.
+    for (0..600) |_| _ = try hiddenGarbage(a, 40_000);
+    collectClean(heap);
+    try testing.expect(heap.chunks.items.len * chunk_size <= 2 * min_threshold);
 }
 
 test "allocation collects at the threshold, keeping memory bounded" {

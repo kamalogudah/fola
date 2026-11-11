@@ -229,12 +229,8 @@ pub fn toArray(allocator: std.mem.Allocator, table: *const Table) Error!*List {
 /// `other`'s (other wins on conflict). Neither input is modified. Keys are
 /// deep-copied so the result owns its storage independently.
 pub fn merge(allocator: std.mem.Allocator, table: *const Table, other: *const Table) Error!*Table {
-    const result = try create(allocator);
-    var iter = table.entries.iterator();
-    while (iter.next()) |entry| {
-        const key_copy = try cloneKey(allocator, entry.key_ptr.*);
-        result.entries.put(allocator, key_copy, entry.value_ptr.*) catch return error.OutOfMemory;
-    }
+    const result = try copy(allocator, table);
+    result.entries.ensureUnusedCapacity(allocator, other.entries.count()) catch return error.OutOfMemory;
     var other_iter = other.entries.iterator();
     while (other_iter.next()) |entry| {
         // An existing match reuses the stored key buffer, so a fresh copy
@@ -253,11 +249,11 @@ pub fn merge(allocator: std.mem.Allocator, table: *const Table, other: *const Ta
 /// independent of `table` — mutating one afterward doesn't affect the other.
 pub fn copy(allocator: std.mem.Allocator, table: *const Table) Error!*Table {
     const result = try create(allocator);
-    var iter = table.entries.iterator();
-    while (iter.next()) |entry| {
-        const key_copy = try cloneKey(allocator, entry.key_ptr.*);
-        result.entries.put(allocator, key_copy, entry.value_ptr.*) catch return error.OutOfMemory;
-    }
+    // Cloning copies the entries and their index in one go, with no
+    // rehashing; each key then gets its own buffer. A copy has the same
+    // bytes, so it hashes the same and the index stays valid.
+    result.entries = table.entries.clone(allocator) catch return error.OutOfMemory;
+    for (result.entries.keys()) |*key| key.* = try cloneKey(allocator, key.*);
     return result;
 }
 
