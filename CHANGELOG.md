@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Enumerable methods for Array (#206): `min`, `max`, `min(n)`, `max(n)`,
+  `minmax`, `min_by`, `max_by`, `sort_by`, `partition`, `tally`,
+  `chunk_while`, `slice_when`, `filter_map`, `flat_map`, `grep`, `grep_v`,
+  `take`, `drop`, `take_while`, `drop_while`, `each_slice`, `each_cons`,
+  `each_with_index`, `each_with_object`, `each_index`, `reverse_each`,
+  `cycle`, `each_entry`, `to_a`, `entries`, `to_h`, `to_set`, `inspect`,
+  `to_s`, and the aliases `filter`, `find_all`, `detect`, `collect` and
+  `collect_concat`. Hash gains `select`/`filter`/`reject` (returning a Hash),
+  `each_pair`, `inspect`/`to_s`, `to_h` with a block, and answers `map`,
+  `find`, `sum`, `sort_by`, `min_by`, `reduce`, `each_with_index`,
+  `each_slice`, `tally` and the rest of Enumerable through its
+  `[key, value]` pairs. Finite Ranges pick these up too.
+- Iteration methods called without a block return an `Enumerator`, with
+  `each`, `with_index`, `with_object`, `next`/`peek`/`rewind`, `to_a`,
+  `first`, `size`, `lazy` and the Array methods:
+  `[1, 2].map.with_index { |x, i| x * i }`, `(1..4).each_slice(2).to_a`.
+- Unary minus (`-x`) and Integer complement (`~x`) on expressions.
 - `Kernel#eval(code, binding = nil, file = "(eval)", line = 1)` runs code in the
   caller's scope or a binding's, raising `SyntaxError` for code that doesn't
   parse. `Kernel#open` opens files as `File.open` does, or calls `to_open`.
@@ -668,6 +685,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Integer#times` without a block returns the Array `[0, ..., n - 1]`
 
 ### Changed
+- A block with two or more parameters spreads a yielded Array across them,
+  as in Ruby (`[[1, :a]].each { |n, s| }`), and a Hash block with a single
+  parameter now receives the `[key, value]` pair instead of the key.
 - `Kernel#binding` captures the scope live instead of copying its locals:
   changes on either side are visible on the other, including after the
   capturing method returns. `Binding#local_variables` now includes the locals a

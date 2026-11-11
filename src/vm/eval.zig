@@ -542,12 +542,20 @@ fn evalWhile(n: *ast.WhileNode, env: *Environment, allocator: std.mem.Allocator,
     return .{ .nil = {} };
 }
 
-/// Only `not` (used by `until`'s while-not desugaring) is currently
-/// evaluated; `neg`/`bitwise_not` are not yet supported.
+/// `not`/`!`, numeric negation (`-x`), and Integer complement (`~x`).
 fn evalUnary(n: *ast.UnaryNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const operand = try eval(n.operand, env, allocator, writer);
     return switch (n.op) {
-        .not => .{ .boolean = !(try eval(n.operand, env, allocator, writer)).isTruthy() },
-        else => error.UnsupportedNode,
+        .not => .{ .boolean = !operand.isTruthy() },
+        .neg => switch (operand) {
+            .float => |f| .{ .float = -f },
+            .integer, .big_integer => (Value{ .integer = 0 }).sub(operand, allocator) catch |err| mapOpError(err),
+            else => try callWithValues(operand, "-@", &.{}, null, env, allocator, writer),
+        },
+        .bitwise_not => switch (operand) {
+            .integer => |i| .{ .integer = ~i },
+            else => try callWithValues(operand, "~", &.{}, null, env, allocator, writer),
+        },
     };
 }
 
@@ -8421,6 +8429,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             return error.UnknownMethod;
         },
         .object => |obj| {
+            if (try evalEnumeratorCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalJsObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (evalFfiObjectCall(obj, n, env, allocator, writer) catch |err| return ffiCallError(err, env, allocator)) |result| return result;
             if (try regexpObjectCall(obj, n, env, allocator, writer)) |result| return result;
@@ -10060,12 +10069,13 @@ fn rangeCovers(range: value.Range, v: Value) bool {
 /// The Enumerable methods a finite Range answers by acting as the Array of
 /// its Integers (`(1..4).map`, `.all?`, `.sum`, ...).
 const range_enumerable_methods = [_][]const u8{
-    "all?",           "any?",    "none?",       "one?",       "map",       "collect",   "flat_map",     "collect_concat",
-    "select",         "filter",  "reject",      "find",       "detect",    "find_all",  "find_index",   "filter_map",
-    "reduce",         "inject",  "sum",         "min",        "max",       "min_by",    "max_by",       "minmax",
-    "sort",           "sort_by", "group_by",    "partition",  "tally",     "uniq",      "zip",          "each_slice",
-    "each_cons",      "take",    "take_while",  "drop",       "drop_while", "each_with_index", "each_with_object", "to_h",
-    "reverse_each",   "to_set",  "chunk_while", "slice_when", "sample",    "shuffle",   "count",
+    "all?",         "any?",    "none?",       "one?",       "map",        "collect",         "flat_map",         "collect_concat",
+    "select",       "filter",  "reject",      "find",       "detect",     "find_all",        "find_index",       "filter_map",
+    "reduce",       "inject",  "sum",         "min",        "max",        "min_by",          "max_by",           "minmax",
+    "sort",         "sort_by", "group_by",    "partition",  "tally",      "uniq",            "zip",              "each_slice",
+    "each_cons",    "take",    "take_while",  "drop",       "drop_while", "each_with_index", "each_with_object", "to_h",
+    "reverse_each", "to_set",  "chunk_while", "slice_when", "sample",     "shuffle",         "count",            "grep",
+    "grep_v",       "cycle",   "each_entry",  "minmax",
 };
 
 /// Range's own methods (bounds, membership, iteration, `step`, `to_a`),
@@ -10093,7 +10103,10 @@ fn evalRangeCall(object: *value.Object, range: value.Range, n: *ast.CallNode, bl
     }
     if (std.mem.eql(u8, m, "each")) {
         if (!no_args) return error.ArgumentError;
-        const b = block orelse return error.NoBlockGiven;
+        const b = block orelse {
+            if (range.end == null) return try makeLazy(env, allocator, .{ .source = .{ .object = object } });
+            return try makeEnumerator(env, allocator, .{ .array = try rangeToArray(range, env, allocator) }, "each", &.{});
+        };
         var current = range.start;
         while (true) {
             if (range.end) |end| if (current > end or (!range.inclusive and current == end)) break;
@@ -11137,7 +11150,8 @@ const array_method_surface_names: []const []const u8 = &.{
     "find_index",   "sort",     "sort!",   "reverse",  "reverse!",  "clear",   "uniq",        "join",        "split",
     "first",        "last",     "compact", "compact!", "reduce",    "inject",  "flatten",     "flatten!",    "uniq!",
     "intersection", "union",    "&",       "|",        "zip",       "product", "permutation", "combination", "sample",
-    "shuffle",      "shuffle!", "rotate",  "rotate!",  "transpose", "sum",     "pack",
+    "shuffle",      "shuffle!", "rotate",  "rotate!",  "transpose", "sum",     "pack",        "filter",      "find_all",
+    "collect",      "detect",
 };
 const hash_method_surface_names: []const []const u8 = &.{
     "[]",       "[]=",        "keys",     "values",   "each",
@@ -11145,7 +11159,8 @@ const hash_method_surface_names: []const []const u8 = &.{
     "value?",   "delete",     "clear",    "merge",    "merge!",
     "to_a",     "to_h",       "length",   "size",     "empty?",
     "fetch",    "dig",        "except",   "all?",     "any?",
-    "none?",    "one?",       "count",    "group_by",
+    "none?",    "one?",       "count",    "group_by", "each_pair",
+    "select",   "filter",     "reject",   "inspect",  "to_s",
 };
 const string_method_surface_names: []const []const u8 = &.{
     "[]",          "[]=",       "length", "size",     "empty?",
@@ -11187,8 +11202,10 @@ pub fn evalMethodsList(receiver: Value, allocator: std.mem.Allocator) EvalError!
             var it = c.singleton_methods.keyIterator();
             while (it.next()) |k| names.put(allocator, k.*, {}) catch return error.OutOfMemory;
         },
-        .array => for (array_method_surface_names) |nm| {
-            names.put(allocator, nm, {}) catch return error.OutOfMemory;
+        .array => {
+            for (array_method_surface_names) |nm| names.put(allocator, nm, {}) catch return error.OutOfMemory;
+            for (std.meta.fieldNames(ArrayEnumMethod)) |nm| names.put(allocator, nm, {}) catch return error.OutOfMemory;
+            names.put(allocator, "collect_concat", {}) catch return error.OutOfMemory;
         },
         .hash => for (hash_method_surface_names) |nm| {
             names.put(allocator, nm, {}) catch return error.OutOfMemory;
@@ -11289,8 +11306,8 @@ fn evalRespondTo(receiver: Value, n: *ast.CallNode, env: *Environment, allocator
             std.mem.eql(u8, name, "instance_method") or
             std.mem.eql(u8, name, "instance_methods") or
             std.mem.eql(u8, name, "method_defined?"),
-        .array => arrayMethod(name) != null,
-        .hash => hashMethod(name) != null,
+        .array => arrayMethod(name) != null or arrayEnumMethod(name) != null,
+        .hash => hashMethod(name) != null or hashDelegatesToPairs(name),
         .string => stringMethod(name) != null,
         else => false,
     };
@@ -11375,6 +11392,10 @@ fn arrayMethod(name: []const u8) ?ArrayMethod {
         .{ "each", ArrayMethod.each },
         .{ "map", ArrayMethod.map },
         .{ "select", ArrayMethod.select },
+        .{ "filter", ArrayMethod.select },
+        .{ "find_all", ArrayMethod.select },
+        .{ "collect", ArrayMethod.map },
+        .{ "detect", ArrayMethod.find },
         .{ "reject", ArrayMethod.reject },
         .{ "find", ArrayMethod.find },
         .{ "include?", ArrayMethod.includes },
@@ -11454,7 +11475,11 @@ fn evalArrayLists(nodes: []ast.Node, env: *Environment, allocator: std.mem.Alloc
 /// return freshly allocated arrays. Blocks arrive as closures captured at
 /// the call site and are invoked per element via `invokeClosureValues`.
 fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    const method = arrayMethod(n.method) orelse return error.UnknownMethod;
+    if (block == null and returnsEnumerator(n.method, n.args.len)) return makeCallEnumerator(env, allocator, .{ .array = list }, n, writer);
+    const method = arrayMethod(n.method) orelse {
+        const extra = arrayEnumMethod(n.method) orelse return error.UnknownMethod;
+        return evalArrayEnumerable(list, extra, n, block, env, allocator, writer);
+    };
     switch (method) {
         .index_read => {
             if (n.args.len != 1) return error.ArgumentError;
@@ -11513,7 +11538,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .each => {
             const b = block orelse return error.NoBlockGiven;
             for (list.items) |item| {
-                _ = try invokeClosureValues(b, &.{item}, allocator, writer);
+                _ = try yieldItem(b, item, allocator, writer);
             }
             return .{ .array = list };
         },
@@ -11521,7 +11546,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             const b = block orelse return error.NoBlockGiven;
             const result = array.create(allocator) catch return error.OutOfMemory;
             for (list.items) |item| {
-                const mapped = try invokeClosureValues(b, &.{item}, allocator, writer);
+                const mapped = try yieldItem(b, item, allocator, writer);
                 result.append(allocator, mapped) catch return error.OutOfMemory;
             }
             return .{ .array = result };
@@ -11530,7 +11555,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             const b = block orelse return error.NoBlockGiven;
             const result = array.create(allocator) catch return error.OutOfMemory;
             for (list.items) |item| {
-                const keep = try invokeClosureValues(b, &.{item}, allocator, writer);
+                const keep = try yieldItem(b, item, allocator, writer);
                 if (keep.isTruthy()) result.append(allocator, item) catch return error.OutOfMemory;
             }
             return .{ .array = result };
@@ -11539,7 +11564,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             const b = block orelse return error.NoBlockGiven;
             const result = array.create(allocator) catch return error.OutOfMemory;
             for (list.items) |item| {
-                const drop = try invokeClosureValues(b, &.{item}, allocator, writer);
+                const drop = try yieldItem(b, item, allocator, writer);
                 if (!drop.isTruthy()) result.append(allocator, item) catch return error.OutOfMemory;
             }
             return .{ .array = result };
@@ -11547,7 +11572,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .find => {
             const b = block orelse return error.NoBlockGiven;
             for (list.items) |item| {
-                const found = try invokeClosureValues(b, &.{item}, allocator, writer);
+                const found = try yieldItem(b, item, allocator, writer);
                 if (found.isTruthy()) return item;
             }
             return .{ .nil = {} };
@@ -11560,7 +11585,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .index => {
             if (block) |b| {
                 for (list.items, 0..) |item, i| {
-                    const matches = try invokeClosureValues(b, &.{item}, allocator, writer);
+                    const matches = try yieldItem(b, item, allocator, writer);
                     if (matches.isTruthy()) return .{ .integer = @intCast(i) };
                 }
                 return .{ .nil = {} };
@@ -11573,7 +11598,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .find_index => {
             if (block) |b| {
                 for (list.items, 0..) |item, i| {
-                    const matches = try invokeClosureValues(b, &.{item}, allocator, writer);
+                    const matches = try yieldItem(b, item, allocator, writer);
                     if (matches.isTruthy()) return .{ .integer = @intCast(i) };
                 }
                 return .{ .nil = {} };
@@ -11623,7 +11648,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
                 const result = array.create(allocator) catch return error.OutOfMemory;
                 const keys = array.create(allocator) catch return error.OutOfMemory;
                 for (list.items) |item| {
-                    const key = try invokeClosureValues(b, &.{item}, allocator, writer);
+                    const key = try yieldItem(b, item, allocator, writer);
                     if (!array.includes(keys.items, key)) {
                         keys.append(allocator, key) catch return error.OutOfMemory;
                         result.append(allocator, item) catch return error.OutOfMemory;
@@ -11692,7 +11717,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .all => {
             if (n.args.len != 0) return error.ArgumentError;
             if (block) |b| {
-                for (list.items) |item| if (!(try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) return .{ .boolean = false };
+                for (list.items) |item| if (!(try yieldItem(b, item, allocator, writer)).isTruthy()) return .{ .boolean = false };
             } else {
                 for (list.items) |item| if (!item.isTruthy()) return .{ .boolean = false };
             }
@@ -11701,7 +11726,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .any => {
             if (n.args.len != 0) return error.ArgumentError;
             if (block) |b| {
-                for (list.items) |item| if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) return .{ .boolean = true };
+                for (list.items) |item| if ((try yieldItem(b, item, allocator, writer)).isTruthy()) return .{ .boolean = true };
             } else {
                 for (list.items) |item| if (item.isTruthy()) return .{ .boolean = true };
             }
@@ -11710,7 +11735,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .none => {
             if (n.args.len != 0) return error.ArgumentError;
             if (block) |b| {
-                for (list.items) |item| if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) return .{ .boolean = false };
+                for (list.items) |item| if ((try yieldItem(b, item, allocator, writer)).isTruthy()) return .{ .boolean = false };
             } else {
                 for (list.items) |item| if (item.isTruthy()) return .{ .boolean = false };
             }
@@ -11721,7 +11746,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             var matches: usize = 0;
             if (block) |b| {
                 for (list.items) |item| {
-                    if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) matches += 1;
+                    if ((try yieldItem(b, item, allocator, writer)).isTruthy()) matches += 1;
                 }
             } else {
                 for (list.items) |item| {
@@ -11735,7 +11760,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             if (block) |b| {
                 var matches: i64 = 0;
                 for (list.items) |item| {
-                    if ((try invokeClosureValues(b, &.{item}, allocator, writer)).isTruthy()) matches += 1;
+                    if ((try yieldItem(b, item, allocator, writer)).isTruthy()) matches += 1;
                 }
                 return .{ .integer = matches };
             }
@@ -11752,7 +11777,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             if (n.args.len != 0) return error.ArgumentError;
             const result = hash.create(allocator) catch return error.OutOfMemory;
             for (list.items) |item| {
-                const key = try invokeClosureValues(b, &.{item}, allocator, writer);
+                const key = try yieldItem(b, item, allocator, writer);
                 if (hash.get(result, allocator, key) catch |err| return mapHashError(err)) |existing| {
                     existing.array.append(allocator, item) catch return error.OutOfMemory;
                 } else {
@@ -11877,7 +11902,7 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
                 total = .{ .integer = acc };
             }
             for (list.items[start..]) |item| {
-                const term = if (block) |b| try invokeClosureValues(b, &.{item}, allocator, writer) else item;
+                const term = if (block) |b| try yieldItem(b, item, allocator, writer) else item;
                 total = total.add(term, allocator) catch return error.TypeMismatch;
             }
             return total;
@@ -11981,6 +12006,9 @@ const HashMethod = enum {
     one,
     count,
     group_by,
+    select, // select / filter
+    reject,
+    inspect, // inspect / to_s
 };
 
 fn hashMethod(name: []const u8) ?HashMethod {
@@ -12014,6 +12042,12 @@ fn hashMethod(name: []const u8) ?HashMethod {
         .{ "one?", HashMethod.one },
         .{ "count", HashMethod.count },
         .{ "group_by", HashMethod.group_by },
+        .{ "each_pair", HashMethod.each },
+        .{ "select", HashMethod.select },
+        .{ "filter", HashMethod.select },
+        .{ "reject", HashMethod.reject },
+        .{ "inspect", HashMethod.inspect },
+        .{ "to_s", HashMethod.inspect },
     };
     inline for (map) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
@@ -12040,7 +12074,14 @@ fn mapHashError(err: hash.Error) EvalError {
 /// return freshly allocated values. Blocks arrive as closures captured at the
 /// call site and are invoked per entry via `invokeClosureValues`.
 fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    const method = hashMethod(n.method) orelse return error.UnknownMethod;
+    const method = hashMethod(n.method) orelse {
+        // The rest of Enumerable acts on the `[key, value]` pairs.
+        if (!hashDelegatesToPairs(n.method)) return error.UnknownMethod;
+        return evalArrayCall(hash.toArray(allocator, table) catch return error.OutOfMemory, n, block, env, allocator, writer);
+    };
+    if (block == null and n.args.len == 0 and (method == .each or method == .select or method == .reject or method == .group_by)) {
+        return makeCallEnumerator(env, allocator, .{ .hash = table }, n, writer);
+    }
     switch (method) {
         .index_read => {
             if (n.args.len != 1) return error.ArgumentError;
@@ -12065,7 +12106,7 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
         .each => {
             const b = block orelse return error.NoBlockGiven;
             for (table.entries.keys(), table.entries.values()) |encoded, val| {
-                _ = try invokeClosureValues(b, &.{ hash.decodeKey(encoded), val }, allocator, writer);
+                _ = try yieldPair(b, hash.decodeKey(encoded), val, allocator, writer);
             }
             return .{ .hash = table };
         },
@@ -12146,7 +12187,26 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
         },
         .to_h => {
             if (n.args.len != 0) return error.ArgumentError;
+            if (block != null) return evalArrayCall(hash.toArray(allocator, table) catch return error.OutOfMemory, n, block, env, allocator, writer);
             return .{ .hash = table };
+        },
+        .select, .reject => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 0) return error.ArgumentError;
+            const result = hash.create(allocator) catch return error.OutOfMemory;
+            for (table.entries.keys(), table.entries.values()) |encoded, val| {
+                const key = hash.decodeKey(encoded);
+                if ((try yieldPair(b, key, val, allocator, writer)).isTruthy() == (method == .select)) {
+                    _ = hash.set(result, allocator, key, val) catch |err| return mapHashError(err);
+                }
+            }
+            return .{ .hash = result };
+        },
+        .inspect => {
+            if (n.args.len != 0) return error.ArgumentError;
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            writeHashValue(&out.writer, table, allocator) catch return error.OutOfMemory;
+            return .{ .string = out.toOwnedSlice() catch return error.OutOfMemory };
         },
         .length => {
             if (n.args.len != 0) return error.ArgumentError;
@@ -12185,7 +12245,7 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
             if (block) |b| {
                 var matches: usize = 0;
                 for (table.entries.keys(), table.entries.values()) |encoded, val| {
-                    if ((try invokeClosureValues(b, &.{ hash.decodeKey(encoded), val }, allocator, writer)).isTruthy()) matches += 1;
+                    if ((try yieldPair(b, hash.decodeKey(encoded), val, allocator, writer)).isTruthy()) matches += 1;
                 }
                 return .{ .boolean = switch (method) {
                     .all => matches == table.entries.count(),
@@ -12208,7 +12268,7 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
             if (block) |b| {
                 var matches: i64 = 0;
                 for (table.entries.keys(), table.entries.values()) |encoded, val| {
-                    if ((try invokeClosureValues(b, &.{ hash.decodeKey(encoded), val }, allocator, writer)).isTruthy()) matches += 1;
+                    if ((try yieldPair(b, hash.decodeKey(encoded), val, allocator, writer)).isTruthy()) matches += 1;
                 }
                 return .{ .integer = matches };
             }
@@ -12219,7 +12279,7 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
             if (n.args.len != 0) return error.ArgumentError;
             const result = hash.create(allocator) catch return error.OutOfMemory;
             for (table.entries.keys(), table.entries.values()) |encoded, val| {
-                const key = try invokeClosureValues(b, &.{ hash.decodeKey(encoded), val }, allocator, writer);
+                const key = try yieldPair(b, hash.decodeKey(encoded), val, allocator, writer);
                 if (hash.get(result, allocator, key) catch |err| return mapHashError(err)) |existing| {
                     existing.array.append(allocator, .{ .array = try array.copy(allocator, &.{ hash.decodeKey(encoded), val }) }) catch return error.OutOfMemory;
                 } else {
@@ -12277,6 +12337,828 @@ fn hashMergeInPlaceWithBlock(table: *value.Hash, other_node: ast.Node, b: *value
         const merged = if (oldval) |o| try invokeClosureValues(b, &.{ key, o, entry.value_ptr.* }, allocator, writer) else entry.value_ptr.*;
         _ = hash.set(table, allocator, key, merged) catch |err| return mapHashError(err);
     }
+}
+
+//------------------------------------------------------------------------------
+// Enumerable: the Array methods beyond the core set, Hash's pair-yielding
+// ones, and the `Enumerator` an iteration method returns without a block
+//------------------------------------------------------------------------------
+
+/// Whether a block spreads a yielded Array across its parameters, as Ruby's
+/// procs do: only when it takes two or more (`|x, i|`, `|k, v|`).
+fn splatsArray(b: *const value.Closure) bool {
+    var positional: usize = 0;
+    for (b.params) |param| {
+        if (param.kind == .positional) positional += 1;
+    }
+    return positional >= 2;
+}
+
+/// Yield one element to a block the way Ruby's `yield` does: an Array
+/// element fills a multi-parameter block's parameters
+/// (`each_with_index.map { |x, i| ... }`, `[[1, 2]].each { |a, b| ... }`).
+fn yieldItem(b: *value.Closure, item: Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (item == .array and splatsArray(b)) return invokeClosureValues(b, item.array.items, allocator, writer);
+    return invokeClosureValues(b, &.{item}, allocator, writer);
+}
+
+/// Yield a Hash entry: `|k, v|` gets the key and value, `|pair|` the
+/// `[key, value]` Array.
+fn yieldPair(b: *value.Closure, key: Value, val: Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (b.params.len == 0 or splatsArray(b)) return invokeClosureValues(b, &.{ key, val }, allocator, writer);
+    return invokeClosureValues(b, &.{try pairValue(allocator, key, val)}, allocator, writer);
+}
+
+fn pairValue(allocator: std.mem.Allocator, a: Value, b: Value) EvalError!Value {
+    return .{ .array = array.copy(allocator, &.{ a, b }) catch return error.OutOfMemory };
+}
+
+/// Call `receiver.method(*args)` with already-evaluated arguments, and with
+/// `block` when given (only Arrays and Hashes take a native block here). The
+/// arguments reach the method as local variables of a scratch scope, read by
+/// a synthetic call.
+fn callWithValues(receiver: Value, method: []const u8, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const names = [_][]const u8{ "__fola_arg0", "__fola_arg1", "__fola_arg2", "__fola_arg3" };
+    if (args.len > names.len) return error.ArgumentError;
+    const scope = Environment.create(allocator, env) catch return error.OutOfMemory;
+    defer scope.release();
+    var reads: [names.len]ast.LocalVariableReadNode = undefined;
+    var nodes: [names.len]ast.Node = undefined;
+    for (args, 0..) |arg, i| {
+        scope.set(names[i], arg) catch return error.OutOfMemory;
+        reads[i] = .{ .loc = ast.Location.none(), .name = names[i] };
+        nodes[i] = .{ .local_variable_read = &reads[i] };
+    }
+    var call: ast.CallNode = .{ .loc = ast.Location.none(), .receiver = null, .method = method, .args = nodes[0..args.len], .block = null };
+    const b = block orelse return evalReceiverCall(receiver, &call, scope, allocator, writer);
+    return switch (receiver) {
+        .array => |list| evalArrayCall(list, &call, b, scope, allocator, writer),
+        .hash => |table| evalHashCall(table, &call, b, scope, allocator, writer),
+        else => error.TypeMismatch,
+    };
+}
+
+/// `pattern === item`, as `grep` tests it: a Class matches its instances, a
+/// Range the values it covers, a Regexp the Strings it matches, and
+/// anything else what it `==`s.
+fn caseEquals(pattern: Value, item: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!bool {
+    switch (pattern) {
+        .class => |target| {
+            const own = switch (item) {
+                .object => |o| o.class,
+                else => (try evalClassOf(item, env, allocator)).class,
+            };
+            return classIsA(own, target);
+        },
+        .object => |o| {
+            if (o.native_range) |range| return rangeCovers(range, item);
+            if (isBuiltinClass(env, o.class, "Regexp")) {
+                if (item != .string and item != .symbol) return false;
+                const input = if (item == .string) item.string else item.symbol;
+                return regexp.Regexp.init((try specialGet(o, "source")).string).matchData(input) != null;
+            }
+        },
+        else => {},
+    }
+    return pattern.equals(item);
+}
+
+/// `a <=> b`, or the `{ |a, b| ... }` comparison block's verdict.
+fn compareValues(a: Value, b: Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!std.math.Order {
+    if (block) |blk| {
+        return switch (try invokeClosureValues(blk, &.{ a, b }, allocator, writer)) {
+            .integer => |v| std.math.order(v, 0),
+            else => error.TypeMismatch,
+        };
+    }
+    return a.compare(b) catch return comparisonFailed(env, allocator, a, b);
+}
+
+/// Stable-sort `items` by `<=>` (or a comparison block), greatest first when
+/// `descending`. The first error stops the sort and is returned.
+fn sortValues(items: []Value, block: ?*value.Closure, descending: bool, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const Context = struct {
+        block: ?*value.Closure,
+        descending: bool,
+        env: *Environment,
+        allocator: std.mem.Allocator,
+        writer: *std.Io.Writer,
+        failure: ?EvalError = null,
+        fn lessThan(ctx: *@This(), a: Value, b: Value) bool {
+            if (ctx.failure != null) return false;
+            const order = compareValues(a, b, ctx.block, ctx.env, ctx.allocator, ctx.writer) catch |err| {
+                ctx.failure = err;
+                return false;
+            };
+            return order == if (ctx.descending) std.math.Order.gt else std.math.Order.lt;
+        }
+    };
+    var ctx: Context = .{ .block = block, .descending = descending, .env = env, .allocator = allocator, .writer = writer };
+    std.sort.block(Value, items, &ctx, Context.lessThan);
+    if (ctx.failure) |err| return err;
+}
+
+/// A new Array of `items` stably ordered by their `keys` (`sort_by`,
+/// `min_by(n)`, `max_by(n)`).
+fn sortByKeys(items: []const Value, keys: []const Value, descending: bool, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!*value.Array {
+    const order = allocator.alloc(usize, items.len) catch return error.OutOfMemory;
+    defer allocator.free(order);
+    for (order, 0..) |*slot, i| slot.* = i;
+    const Context = struct {
+        keys: []const Value,
+        descending: bool,
+        env: *Environment,
+        allocator: std.mem.Allocator,
+        writer: *std.Io.Writer,
+        failure: ?EvalError = null,
+        fn lessThan(ctx: *@This(), a: usize, b: usize) bool {
+            if (ctx.failure != null) return false;
+            const ord = compareValues(ctx.keys[a], ctx.keys[b], null, ctx.env, ctx.allocator, ctx.writer) catch |err| {
+                ctx.failure = err;
+                return false;
+            };
+            return ord == if (ctx.descending) std.math.Order.gt else std.math.Order.lt;
+        }
+    };
+    var ctx: Context = .{ .keys = keys, .descending = descending, .env = env, .allocator = allocator, .writer = writer };
+    std.sort.block(usize, order, &ctx, Context.lessThan);
+    if (ctx.failure) |err| return err;
+    const result = array.create(allocator) catch return error.OutOfMemory;
+    result.ensureTotalCapacity(allocator, items.len) catch return error.OutOfMemory;
+    for (order) |i| result.appendAssumeCapacity(items[i]);
+    return result;
+}
+
+/// The least (`.lt`) or greatest (`.gt`) of `items`, the first one on ties;
+/// `nil` when empty.
+fn extremum(items: []const Value, block: ?*value.Closure, want: std.math.Order, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (items.len == 0) return .{ .nil = {} };
+    var best = items[0];
+    for (items[1..]) |item| {
+        if ((try compareValues(item, best, block, env, allocator, writer)) == want) best = item;
+    }
+    return best;
+}
+
+/// The element of `items` whose `keys` entry is least or greatest.
+fn extremumByKeys(items: []const Value, keys: []const Value, want: std.math.Order, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (items.len == 0) return .{ .nil = {} };
+    var best: usize = 0;
+    for (keys[1..], 1..) |key, i| {
+        if ((try compareValues(key, keys[best], null, env, allocator, writer)) == want) best = i;
+    }
+    return items[best];
+}
+
+/// The block's result for each of `items`.
+fn blockKeys(items: []const Value, b: *value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!*value.Array {
+    const keys = array.create(allocator) catch return error.OutOfMemory;
+    for (items) |item| keys.append(allocator, try yieldItem(b, item, allocator, writer)) catch return error.OutOfMemory;
+    return keys;
+}
+
+/// A non-negative count argument (`take(n)`, `min(n)`, ...).
+fn countArg(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!usize {
+    const count = try evalInt(node, env, allocator, writer);
+    if (count < 0) return raiseNamed(env, allocator, "ArgumentError", "negative size", null);
+    return @intCast(count);
+}
+
+/// `each_slice(size)`'s consecutive groups, or `each_cons(size)`'s sliding
+/// windows.
+fn sliceGroups(items: []const Value, size: i64, cons: bool, env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Array {
+    if (size <= 0) return raiseNamed(env, allocator, "ArgumentError", if (cons) "invalid size" else "invalid slice size", null);
+    const step: usize = std.math.cast(usize, size) orelse return error.ArgumentError;
+    const result = array.create(allocator) catch return error.OutOfMemory;
+    var i: usize = 0;
+    if (cons) {
+        while (i + step <= items.len) : (i += 1) {
+            result.append(allocator, .{ .array = array.copy(allocator, items[i .. i + step]) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+        }
+    } else {
+        while (i < items.len) : (i += step) {
+            const end = @min(i + step, items.len);
+            result.append(allocator, .{ .array = array.copy(allocator, items[i..end]) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+        }
+    }
+    return result;
+}
+
+/// The iteration methods that return an `Enumerator` when called without a
+/// block (given `argc` arguments).
+fn returnsEnumerator(name: []const u8, argc: usize) bool {
+    const no_args = [_][]const u8{
+        "each",       "each_entry", "each_pair", "map",             "collect",    "flat_map",     "collect_concat",
+        "select",     "filter",     "find_all",  "filter_map",      "reject",     "find",         "detect",
+        "group_by",   "partition",  "sort_by",   "each_with_index", "each_index", "reverse_each", "take_while",
+        "drop_while", "find_index", "index",
+    };
+    const one_arg = [_][]const u8{ "each_slice", "each_cons", "each_with_object" };
+    for (no_args) |candidate| if (std.mem.eql(u8, name, candidate)) return argc == 0;
+    for (one_arg) |candidate| if (std.mem.eql(u8, name, candidate)) return argc == 1;
+    if (std.mem.eql(u8, name, "min_by") or std.mem.eql(u8, name, "max_by") or std.mem.eql(u8, name, "cycle")) return argc <= 1;
+    return false;
+}
+
+/// The Array methods dispatched by `evalArrayEnumerable` (beyond
+/// `ArrayMethod`'s core set).
+const ArrayEnumMethod = enum {
+    min,
+    max,
+    minmax,
+    min_by,
+    max_by,
+    sort_by,
+    partition,
+    tally,
+    chunk_while,
+    slice_when,
+    filter_map,
+    flat_map,
+    grep,
+    grep_v,
+    take,
+    drop,
+    take_while,
+    drop_while,
+    each_slice,
+    each_cons,
+    each_with_index,
+    each_with_object,
+    each_index,
+    reverse_each,
+    cycle,
+    each_entry,
+    to_a,
+    entries,
+    to_h,
+    to_set,
+    inspect,
+    to_s,
+};
+
+fn arrayEnumMethod(name: []const u8) ?ArrayEnumMethod {
+    if (std.mem.eql(u8, name, "collect_concat")) return .flat_map;
+    return std.meta.stringToEnum(ArrayEnumMethod, name);
+}
+
+/// Dispatch one of `ArrayEnumMethod`'s Array methods. Block-taking ones are
+/// only reached with a block when they'd otherwise return an `Enumerator`
+/// (see `evalArrayCall`).
+fn evalArrayEnumerable(list: *value.Array, method: ArrayEnumMethod, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const items = list.items;
+    switch (method) {
+        .min, .max => {
+            if (n.args.len > 1) return error.ArgumentError;
+            const want: std.math.Order = if (method == .min) .lt else .gt;
+            if (n.args.len == 0) return extremum(items, block, want, env, allocator, writer);
+            const count = try countArg(n.args[0], env, allocator, writer);
+            const result = array.copy(allocator, items) catch return error.OutOfMemory;
+            try sortValues(result.items, block, method == .max, env, allocator, writer);
+            result.items.len = @min(count, result.items.len);
+            return .{ .array = result };
+        },
+        .minmax => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return pairValue(allocator, try extremum(items, block, .lt, env, allocator, writer), try extremum(items, block, .gt, env, allocator, writer));
+        },
+        .min_by, .max_by => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len > 1) return error.ArgumentError;
+            const want: std.math.Order = if (method == .min_by) .lt else .gt;
+            const keys = try blockKeys(items, b, allocator, writer);
+            if (n.args.len == 0) return extremumByKeys(items, keys.items, want, env, allocator, writer);
+            const count = try countArg(n.args[0], env, allocator, writer);
+            const result = try sortByKeys(items, keys.items, want == .gt, env, allocator, writer);
+            result.items.len = @min(count, result.items.len);
+            return .{ .array = result };
+        },
+        .sort_by => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 0) return error.ArgumentError;
+            const keys = try blockKeys(items, b, allocator, writer);
+            return .{ .array = try sortByKeys(items, keys.items, false, env, allocator, writer) };
+        },
+        .partition => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 0) return error.ArgumentError;
+            const kept = array.create(allocator) catch return error.OutOfMemory;
+            const rest = array.create(allocator) catch return error.OutOfMemory;
+            for (items) |item| {
+                const target = if ((try yieldItem(b, item, allocator, writer)).isTruthy()) kept else rest;
+                target.append(allocator, item) catch return error.OutOfMemory;
+            }
+            return pairValue(allocator, .{ .array = kept }, .{ .array = rest });
+        },
+        .tally => {
+            if (n.args.len != 0) return error.ArgumentError;
+            const result = hash.create(allocator) catch return error.OutOfMemory;
+            for (items) |item| {
+                const seen = hash.get(result, allocator, item) catch |err| return mapHashError(err);
+                const count: i64 = if (seen) |s| s.integer + 1 else 1;
+                _ = hash.set(result, allocator, item, .{ .integer = count }) catch |err| return mapHashError(err);
+            }
+            return .{ .hash = result };
+        },
+        .chunk_while, .slice_when => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 0) return error.ArgumentError;
+            const result = array.create(allocator) catch return error.OutOfMemory;
+            if (items.len == 0) return .{ .array = result };
+            var current = array.create(allocator) catch return error.OutOfMemory;
+            current.append(allocator, items[0]) catch return error.OutOfMemory;
+            for (items[1..], 0..) |item, i| {
+                const verdict = (try invokeClosureValues(b, &.{ items[i], item }, allocator, writer)).isTruthy();
+                if (verdict == (method == .slice_when)) {
+                    result.append(allocator, .{ .array = current }) catch return error.OutOfMemory;
+                    current = array.create(allocator) catch return error.OutOfMemory;
+                }
+                current.append(allocator, item) catch return error.OutOfMemory;
+            }
+            result.append(allocator, .{ .array = current }) catch return error.OutOfMemory;
+            return .{ .array = result };
+        },
+        .filter_map, .flat_map => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 0) return error.ArgumentError;
+            const result = array.create(allocator) catch return error.OutOfMemory;
+            for (items) |item| {
+                const mapped = try yieldItem(b, item, allocator, writer);
+                if (method == .filter_map) {
+                    if (mapped.isTruthy()) result.append(allocator, mapped) catch return error.OutOfMemory;
+                } else if (mapped == .array) {
+                    result.appendSlice(allocator, mapped.array.items) catch return error.OutOfMemory;
+                } else result.append(allocator, mapped) catch return error.OutOfMemory;
+            }
+            return .{ .array = result };
+        },
+        .grep, .grep_v => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const pattern = try eval(n.args[0], env, allocator, writer);
+            const result = array.create(allocator) catch return error.OutOfMemory;
+            for (items) |item| {
+                if ((try caseEquals(pattern, item, env, allocator)) != (method == .grep)) continue;
+                const kept = if (block) |b| try yieldItem(b, item, allocator, writer) else item;
+                result.append(allocator, kept) catch return error.OutOfMemory;
+            }
+            return .{ .array = result };
+        },
+        .take, .drop => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const count = @min(try countArg(n.args[0], env, allocator, writer), items.len);
+            const slice = if (method == .take) items[0..count] else items[count..];
+            return .{ .array = array.copy(allocator, slice) catch return error.OutOfMemory };
+        },
+        .take_while, .drop_while => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 0) return error.ArgumentError;
+            var i: usize = 0;
+            while (i < items.len and (try yieldItem(b, items[i], allocator, writer)).isTruthy()) i += 1;
+            const slice = if (method == .take_while) items[0..i] else items[i..];
+            return .{ .array = array.copy(allocator, slice) catch return error.OutOfMemory };
+        },
+        .each_slice, .each_cons => {
+            if (n.args.len != 1) return error.ArgumentError;
+            const groups = try sliceGroups(items, try evalInt(n.args[0], env, allocator, writer), method == .each_cons, env, allocator);
+            const b = block orelse return .{ .array = groups };
+            for (groups.items) |group| _ = try yieldItem(b, group, allocator, writer);
+            return .{ .array = list };
+        },
+        .each_with_index => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 0) return error.ArgumentError;
+            var i: usize = 0;
+            while (i < list.items.len) : (i += 1) {
+                _ = try invokeClosureValues(b, &.{ list.items[i], .{ .integer = @intCast(i) } }, allocator, writer);
+            }
+            return .{ .array = list };
+        },
+        .each_with_object => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 1) return error.ArgumentError;
+            const memo = try eval(n.args[0], env, allocator, writer);
+            var i: usize = 0;
+            while (i < list.items.len) : (i += 1) _ = try invokeClosureValues(b, &.{ list.items[i], memo }, allocator, writer);
+            return memo;
+        },
+        .each_index => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 0) return error.ArgumentError;
+            var i: usize = 0;
+            while (i < list.items.len) : (i += 1) _ = try invokeClosureValues(b, &.{.{ .integer = @intCast(i) }}, allocator, writer);
+            return .{ .array = list };
+        },
+        .reverse_each => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 0) return error.ArgumentError;
+            const snapshot = array.copy(allocator, items) catch return error.OutOfMemory;
+            var i = snapshot.items.len;
+            while (i > 0) {
+                i -= 1;
+                _ = try yieldItem(b, snapshot.items[i], allocator, writer);
+            }
+            return .{ .array = list };
+        },
+        .cycle => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len > 1) return error.ArgumentError;
+            const rounds: ?i64 = if (n.args.len == 0) null else switch (try eval(n.args[0], env, allocator, writer)) {
+                .nil => null,
+                .integer => |t| t,
+                else => return error.TypeMismatch,
+            };
+            var round: i64 = 0;
+            while (rounds == null or round < rounds.?) : (round += 1) {
+                if (list.items.len == 0) break;
+                var i: usize = 0;
+                while (i < list.items.len) : (i += 1) _ = try yieldItem(b, list.items[i], allocator, writer);
+            }
+            return .{ .nil = {} };
+        },
+        .each_entry => {
+            const b = block orelse return error.NoBlockGiven;
+            if (n.args.len != 0) return error.ArgumentError;
+            var i: usize = 0;
+            while (i < list.items.len) : (i += 1) _ = try yieldItem(b, list.items[i], allocator, writer);
+            return .{ .array = list };
+        },
+        .to_a => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .array = list };
+        },
+        .entries => {
+            if (n.args.len != 0) return error.ArgumentError;
+            return .{ .array = array.copy(allocator, items) catch return error.OutOfMemory };
+        },
+        .to_h => {
+            if (n.args.len != 0) return error.ArgumentError;
+            const result = hash.create(allocator) catch return error.OutOfMemory;
+            for (items) |item| {
+                const pair = if (block) |b| try yieldItem(b, item, allocator, writer) else item;
+                if (pair != .array or pair.array.items.len != 2) {
+                    const message = std.fmt.allocPrint(allocator, "wrong element type {s} (expected array of [key, value])", .{pair.typeName()}) catch return error.OutOfMemory;
+                    return raiseNamed(env, allocator, "TypeError", message, null);
+                }
+                _ = hash.set(result, allocator, pair.array.items[0], pair.array.items[1]) catch |err| return mapHashError(err);
+            }
+            return .{ .hash = result };
+        },
+        .to_set => {
+            // There is no unordered `Set`; `SortedSet` is the runtime's set.
+            if (n.args.len != 0) return error.ArgumentError;
+            const object = try newCollection(env, allocator, "SortedSet", .{ .sorted_set = .{} });
+            const set = &object.native_collection.?.data.sorted_set;
+            const ctx: ValueOrder = .{ .env = env, .allocator = allocator };
+            for (items) |item| _ = try set.add(allocator, item, ctx);
+            return .{ .object = object };
+        },
+        .inspect, .to_s => {
+            if (n.args.len != 0) return error.ArgumentError;
+            var out: std.Io.Writer.Allocating = .init(allocator);
+            writeArrayValue(&out.writer, items, allocator) catch return error.OutOfMemory;
+            return .{ .string = out.toOwnedSlice() catch return error.OutOfMemory };
+        },
+    }
+}
+
+/// Hash methods answered by the Array of the Hash's `[key, value]` pairs.
+fn hashDelegatesToPairs(name: []const u8) bool {
+    const names = [_][]const u8{
+        "map",        "collect",    "flat_map",     "collect_concat",   "filter_map", "find",        "detect",
+        "find_all",   "find_index", "sum",          "min",              "max",        "minmax",      "min_by",
+        "max_by",     "sort",       "sort_by",      "partition",        "reduce",     "inject",      "each_with_index",
+        "each_slice", "each_cons",  "each_entry",   "each_with_object", "tally",      "take",        "drop",
+        "take_while", "drop_while", "first",        "zip",              "uniq",       "chunk_while", "slice_when",
+        "to_set",     "cycle",      "reverse_each", "grep",             "grep_v",     "entries",
+    };
+    for (names) |candidate| if (std.mem.eql(u8, name, candidate)) return true;
+    return false;
+}
+
+//------------------------------------------------------------------------------
+// Enumerator
+//
+// `[1, 2].each_slice(2)` and the like, called without a block, return an
+// `Enumerator`: the receiver, the method, and its evaluated arguments, kept
+// in ivars (so the collector sees them). Its elements are what that method
+// would yield; `each { ... }` calls the method again with the block, and
+// `with_index`/`with_object` run the block with the extra argument and then
+// finish the way the method would (`map` collects, `select` filters, ...).
+// Other Enumerable calls are answered by the Array of its elements.
+//------------------------------------------------------------------------------
+
+const enumerator_source_ivar = "@__enum_source";
+const enumerator_method_ivar = "@__enum_method";
+const enumerator_args_ivar = "@__enum_args";
+const enumerator_pos_ivar = "@__enum_pos";
+
+const EnumeratorState = struct {
+    object: *value.Object,
+    source: Value,
+    method: []const u8,
+    args: []const Value,
+};
+
+fn makeEnumerator(env: *Environment, allocator: std.mem.Allocator, source: Value, method: []const u8, args: []const Value) EvalError!Value {
+    const object = try specialObject(env.root(), allocator, "Enumerator");
+    const name = allocator.dupe(u8, method) catch return error.OutOfMemory;
+    try specialIvar(object, allocator, enumerator_source_ivar, source);
+    try specialIvar(object, allocator, enumerator_method_ivar, .{ .symbol = name });
+    try specialIvar(object, allocator, enumerator_args_ivar, .{ .array = array.copy(allocator, args) catch return error.OutOfMemory });
+    return .{ .object = object };
+}
+
+/// An Enumerator for a block-less call on `source`, with its arguments
+/// still to evaluate.
+fn makeCallEnumerator(env: *Environment, allocator: std.mem.Allocator, source: Value, n: *ast.CallNode, writer: *std.Io.Writer) EvalError!Value {
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    return makeEnumerator(env, allocator, source, n.method, args);
+}
+
+fn enumeratorOf(object: *value.Object) ?EnumeratorState {
+    if (!std.mem.eql(u8, object.class.name, "Enumerator")) return null;
+    const source = object.ivars.get(enumerator_source_ivar) orelse return null;
+    const method = object.ivars.get(enumerator_method_ivar) orelse return null;
+    const args = object.ivars.get(enumerator_args_ivar) orelse return null;
+    if (method != .symbol or args != .array) return null;
+    return .{ .object = object, .source = source, .method = method.symbol, .args = args.array.items };
+}
+
+fn isMethod(name: []const u8, comptime candidates: []const []const u8) bool {
+    inline for (candidates) |candidate| if (std.mem.eql(u8, name, candidate)) return true;
+    return false;
+}
+
+/// The values an Enumerator's source holds: an Array's elements, a Hash's
+/// `[key, value]` pairs, or a wrapped Enumerator's elements.
+fn enumeratorBase(source: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!*value.Array {
+    return switch (source) {
+        .array => |list| list,
+        .hash => |table| hash.toArray(allocator, table) catch return error.OutOfMemory,
+        .object => |object| try enumeratorItems(enumeratorOf(object) orelse return error.TypeMismatch, null, env, allocator, writer),
+        else => error.TypeMismatch,
+    };
+}
+
+/// Whether the Enumerator never ends (`cycle` with no count).
+fn enumeratorEndless(e: EnumeratorState) bool {
+    if (std.mem.eql(u8, e.method, "cycle")) return e.args.len == 0 or e.args[0] == .nil;
+    if (e.source == .object) if (enumeratorOf(e.source.object)) |inner| return enumeratorEndless(inner);
+    return false;
+}
+
+/// The values the Enumerator yields, in a new Array, up to `limit` of them
+/// (needed for an endless `cycle`).
+fn enumeratorItems(e: EnumeratorState, limit: ?usize, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!*value.Array {
+    const base = (try enumeratorBase(e.source, env, allocator, writer)).items;
+    const m = e.method;
+    var result = array.create(allocator) catch return error.OutOfMemory;
+    if (isMethod(m, &.{ "each_with_index", "with_index" })) {
+        const offset: i64 = if (e.args.len == 0) 0 else switch (e.args[0]) {
+            .nil => 0,
+            .integer => |i| i,
+            else => return error.TypeMismatch,
+        };
+        for (base, 0..) |item, i| result.append(allocator, try pairValue(allocator, item, .{ .integer = offset + @as(i64, @intCast(i)) })) catch return error.OutOfMemory;
+    } else if (isMethod(m, &.{ "each_with_object", "with_object" })) {
+        if (e.args.len != 1) return error.ArgumentError;
+        for (base) |item| result.append(allocator, try pairValue(allocator, item, e.args[0])) catch return error.OutOfMemory;
+    } else if (isMethod(m, &.{ "each_slice", "each_cons" })) {
+        if (e.args.len != 1 or e.args[0] != .integer) return error.ArgumentError;
+        result = try sliceGroups(base, e.args[0].integer, std.mem.eql(u8, m, "each_cons"), env, allocator);
+    } else if (std.mem.eql(u8, m, "each_index")) {
+        for (0..base.len) |i| result.append(allocator, .{ .integer = @intCast(i) }) catch return error.OutOfMemory;
+    } else if (std.mem.eql(u8, m, "reverse_each")) {
+        var i = base.len;
+        while (i > 0) {
+            i -= 1;
+            result.append(allocator, base[i]) catch return error.OutOfMemory;
+        }
+    } else if (std.mem.eql(u8, m, "cycle")) {
+        if (base.len > 0) {
+            if (enumeratorEndless(e)) {
+                const cap = limit orelse return raiseNamed(env, allocator, "RangeError", "cannot convert an endless cycle to an array", null);
+                while (result.items.len < cap) result.append(allocator, base[result.items.len % base.len]) catch return error.OutOfMemory;
+            } else {
+                const rounds = switch (e.args[0]) {
+                    .integer => |t| t,
+                    else => return error.TypeMismatch,
+                };
+                var round: i64 = 0;
+                while (round < rounds) : (round += 1) result.appendSlice(allocator, base) catch return error.OutOfMemory;
+            }
+        }
+    } else {
+        result.appendSlice(allocator, base) catch return error.OutOfMemory;
+    }
+    if (limit) |cap| result.items.len = @min(cap, result.items.len);
+    return result;
+}
+
+/// `enum.each { ... }`: run the method the Enumerator was made from, now
+/// with the block (or, for `with_index`/`with_object`, the wrapped
+/// Enumerator with the extra block argument).
+fn enumeratorEach(e: EnumeratorState, b: *value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (e.source == .object) if (enumeratorOf(e.source.object)) |inner| {
+        if (std.mem.eql(u8, e.method, "with_index")) {
+            const offset: i64 = if (e.args.len > 0 and e.args[0] == .integer) e.args[0].integer else 0;
+            return enumeratorRun(inner, b, .{ .index = offset }, env, allocator, writer);
+        }
+        if (std.mem.eql(u8, e.method, "with_object")) return enumeratorRun(inner, b, .{ .memo = e.args[0] }, env, allocator, writer);
+        return error.TypeMismatch;
+    };
+    return callWithValues(e.source, e.method, e.args, b, env, allocator, writer);
+}
+
+/// What `with_index`/`with_object` pass as the block's second argument.
+const EnumeratorExtra = union(enum) { index: i64, memo: Value };
+
+/// Run the block over the Enumerator's elements with an index or memo as a
+/// second argument, then finish as the underlying method would: `map`
+/// collects the results, `select` keeps the elements they accept, and so on.
+/// `with_object` returns the memo.
+fn enumeratorRun(e: EnumeratorState, b: *value.Closure, extra: EnumeratorExtra, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const items = try enumeratorItems(e, null, env, allocator, writer);
+    const results = array.create(allocator) catch return error.OutOfMemory;
+    for (items.items, 0..) |item, i| {
+        const second: Value = switch (extra) {
+            .index => |offset| .{ .integer = offset + @as(i64, @intCast(i)) },
+            .memo => |memo| memo,
+        };
+        results.append(allocator, try invokeClosureValues(b, &.{ item, second }, allocator, writer)) catch return error.OutOfMemory;
+    }
+    if (extra == .memo) return extra.memo;
+    return enumeratorFinish(e, items.items, results.items, env, allocator, writer);
+}
+
+fn enumeratorFinish(e: EnumeratorState, items: []const Value, results: []const Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const m = e.method;
+    if (isMethod(m, &.{ "map", "collect" })) return .{ .array = array.copy(allocator, results) catch return error.OutOfMemory };
+    if (isMethod(m, &.{ "flat_map", "collect_concat", "filter_map" })) {
+        const result = array.create(allocator) catch return error.OutOfMemory;
+        for (results) |r| {
+            if (std.mem.eql(u8, m, "filter_map")) {
+                if (r.isTruthy()) result.append(allocator, r) catch return error.OutOfMemory;
+            } else if (r == .array) {
+                result.appendSlice(allocator, r.array.items) catch return error.OutOfMemory;
+            } else result.append(allocator, r) catch return error.OutOfMemory;
+        }
+        return .{ .array = result };
+    }
+    if (isMethod(m, &.{ "select", "filter", "find_all", "reject" })) {
+        const keep_truthy = !std.mem.eql(u8, m, "reject");
+        if (e.source == .hash and !std.mem.eql(u8, m, "find_all")) {
+            const result = hash.create(allocator) catch return error.OutOfMemory;
+            for (items, results) |pair, r| {
+                if (r.isTruthy() == keep_truthy) _ = hash.set(result, allocator, pair.array.items[0], pair.array.items[1]) catch |err| return mapHashError(err);
+            }
+            return .{ .hash = result };
+        }
+        const result = array.create(allocator) catch return error.OutOfMemory;
+        for (items, results) |item, r| {
+            if (r.isTruthy() == keep_truthy) result.append(allocator, item) catch return error.OutOfMemory;
+        }
+        return .{ .array = result };
+    }
+    if (isMethod(m, &.{ "find", "detect" })) {
+        for (items, results) |item, r| if (r.isTruthy()) return item;
+        return .{ .nil = {} };
+    }
+    if (isMethod(m, &.{ "find_index", "index" })) {
+        for (results, 0..) |r, i| if (r.isTruthy()) return .{ .integer = @intCast(i) };
+        return .{ .nil = {} };
+    }
+    if (isMethod(m, &.{ "take_while", "drop_while" })) {
+        var i: usize = 0;
+        while (i < results.len and results[i].isTruthy()) i += 1;
+        const slice = if (std.mem.eql(u8, m, "take_while")) items[0..i] else items[i..];
+        return .{ .array = array.copy(allocator, slice) catch return error.OutOfMemory };
+    }
+    if (std.mem.eql(u8, m, "partition")) {
+        const kept = array.create(allocator) catch return error.OutOfMemory;
+        const rest = array.create(allocator) catch return error.OutOfMemory;
+        for (items, results) |item, r| (if (r.isTruthy()) kept else rest).append(allocator, item) catch return error.OutOfMemory;
+        return pairValue(allocator, .{ .array = kept }, .{ .array = rest });
+    }
+    if (std.mem.eql(u8, m, "group_by")) {
+        const result = hash.create(allocator) catch return error.OutOfMemory;
+        for (items, results) |item, key| {
+            if (hash.get(result, allocator, key) catch |err| return mapHashError(err)) |bucket| {
+                bucket.array.append(allocator, item) catch return error.OutOfMemory;
+            } else {
+                _ = hash.set(result, allocator, key, .{ .array = array.copy(allocator, &.{item}) catch return error.OutOfMemory }) catch |err| return mapHashError(err);
+            }
+        }
+        return .{ .hash = result };
+    }
+    if (std.mem.eql(u8, m, "sort_by")) return .{ .array = try sortByKeys(items, results, false, env, allocator, writer) };
+    if (isMethod(m, &.{ "min_by", "max_by" })) {
+        const want: std.math.Order = if (std.mem.eql(u8, m, "min_by")) .lt else .gt;
+        if (e.args.len == 0 or e.args[0] == .nil) return extremumByKeys(items, results, want, env, allocator, writer);
+        if (e.args[0] != .integer or e.args[0].integer < 0) return error.ArgumentError;
+        const result = try sortByKeys(items, results, want == .gt, env, allocator, writer);
+        result.items.len = @min(@as(usize, @intCast(e.args[0].integer)), result.items.len);
+        return .{ .array = result };
+    }
+    if (std.mem.eql(u8, m, "each_with_object")) return e.args[0];
+    if (std.mem.startsWith(u8, m, "each") or isMethod(m, &.{ "reverse_each", "cycle", "with_index", "with_object" })) return e.source;
+    const message = std.fmt.allocPrint(allocator, "with_index/with_object is not supported on an Enumerator for `{s}`", .{m}) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "NotImplementedError", message, null);
+}
+
+/// `#<Enumerator: [1, 2]:each_slice(2)>`.
+fn writeEnumerator(writer: *std.Io.Writer, e: EnumeratorState, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
+    try writer.writeAll("#<Enumerator: ");
+    try writeInspectValue(writer, e.source, allocator);
+    try writer.print(":{s}", .{e.method});
+    if (e.args.len > 0) {
+        try writer.writeAll("(");
+        for (e.args, 0..) |arg, i| {
+            if (i > 0) try writer.writeAll(", ");
+            try writeInspectValue(writer, arg, allocator);
+        }
+        try writer.writeAll(")");
+    }
+    try writer.writeAll(">");
+}
+
+fn enumeratorPosition(object: *value.Object) usize {
+    const pos = object.ivars.get(enumerator_pos_ivar) orelse return 0;
+    return if (pos == .integer and pos.integer >= 0) @intCast(pos.integer) else 0;
+}
+
+/// Dispatch a method on an `Enumerator`; `null` for any other object, or for
+/// a method neither Enumerator nor Array answers (left to `Object`'s).
+fn evalEnumeratorCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const e = enumeratorOf(object) orelse return null;
+    const m = n.method;
+    const self: Value = .{ .object = object };
+    if (std.mem.eql(u8, m, "each")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        const b = block orelse return self;
+        return try enumeratorEach(e, b, env, allocator, writer);
+    }
+    if (isMethod(m, &.{ "with_index", "each_with_index" })) {
+        const max_args: usize = if (std.mem.eql(u8, m, "with_index")) 1 else 0;
+        if (n.args.len > max_args) return error.ArgumentError;
+        const offset: i64 = if (n.args.len == 0) 0 else switch (try eval(n.args[0], env, allocator, writer)) {
+            .nil => 0,
+            .integer => |i| i,
+            else => return error.TypeMismatch,
+        };
+        const b = block orelse return try makeEnumerator(env, allocator, self, "with_index", &.{.{ .integer = offset }});
+        return try enumeratorRun(e, b, .{ .index = offset }, env, allocator, writer);
+    }
+    if (isMethod(m, &.{ "with_object", "each_with_object" })) {
+        if (n.args.len != 1) return error.ArgumentError;
+        const memo = try eval(n.args[0], env, allocator, writer);
+        const b = block orelse return try makeEnumerator(env, allocator, self, "with_object", &.{memo});
+        return try enumeratorRun(e, b, .{ .memo = memo }, env, allocator, writer);
+    }
+    if (isMethod(m, &.{ "next", "peek" })) {
+        if (n.args.len != 0) return error.ArgumentError;
+        const pos = enumeratorPosition(object);
+        const items = try enumeratorItems(e, pos + 1, env, allocator, writer);
+        if (pos >= items.items.len) return raiseNamed(env, allocator, "StopIteration", "iteration reached an end", null);
+        if (std.mem.eql(u8, m, "next")) try specialIvar(object, allocator, enumerator_pos_ivar, .{ .integer = @intCast(pos + 1) });
+        return items.items[pos];
+    }
+    if (std.mem.eql(u8, m, "rewind")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        try specialIvar(object, allocator, enumerator_pos_ivar, .{ .integer = 0 });
+        return self;
+    }
+    if (std.mem.eql(u8, m, "size")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        if (enumeratorEndless(e)) return .{ .float = std.math.inf(f64) };
+        return .{ .integer = @intCast((try enumeratorItems(e, null, env, allocator, writer)).items.len) };
+    }
+    if (isMethod(m, &.{ "to_a", "entries", "force" })) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return .{ .array = try enumeratorItems(e, null, env, allocator, writer) };
+    }
+    if (isMethod(m, &.{ "first", "take" }) and block == null) {
+        if (n.args.len == 0 and std.mem.eql(u8, m, "first")) {
+            const items = try enumeratorItems(e, 1, env, allocator, writer);
+            return if (items.items.len == 0) .{ .nil = {} } else items.items[0];
+        }
+        if (n.args.len != 1) return error.ArgumentError;
+        return .{ .array = try enumeratorItems(e, try countArg(n.args[0], env, allocator, writer), env, allocator, writer) };
+    }
+    if (isMethod(m, &.{ "inspect", "to_s" })) {
+        if (n.args.len != 0) return error.ArgumentError;
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        writeEnumerator(&out.writer, e, allocator) catch return error.OutOfMemory;
+        return .{ .string = out.toOwnedSlice() catch return error.OutOfMemory };
+    }
+    if (std.mem.eql(u8, m, "lazy")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return try makeLazy(env, allocator, .{ .source = .{ .array = try enumeratorItems(e, null, env, allocator, writer) } });
+    }
+    // The rest of Enumerable, answered by the Array of the yielded values.
+    if (arrayMethod(m) == null and arrayEnumMethod(m) == null) return null;
+    return try evalArrayCall(try enumeratorItems(e, null, env, allocator, writer), n, block, env, allocator, writer);
 }
 
 //------------------------------------------------------------------------------
@@ -13665,6 +14547,8 @@ pub fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.
             try writer.print("#<Process::Status: {s}>", .{status.describe(&status_buf)})
         else if (envTableOf(o)) |table|
             try writeHashValue(writer, table, allocator)
+        else if (enumeratorOf(o)) |e|
+            try writeEnumerator(writer, e, allocator)
         else if (try writeCollection(writer, o, allocator)) {} else try writeValue(writer, val, allocator),
         else => try writeValue(writer, val, allocator),
     }

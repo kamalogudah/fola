@@ -71,13 +71,34 @@ bound works with `lazy`: `(1..Float::INFINITY).lazy`.
 | `begin`, `first`, `end`, `last`, `exclude_end?` | Bounds; `first(n)`/`last(n)` and `take(n)` give the first or last `n` elements. |
 | `min`, `max`, `size`, `count`, `sum` | Computed without building the elements. |
 | `include?(x)`, `member?(x)`, `===`, `cover?(x)` | Whether `x` falls within the bounds (`cover?` accepts Floats). |
-| `each { \|i\| }`, `step(n) { \|i\| }` | Iterate, every `n`th element for `step`. |
+| `each { \|i\| }`, `step(n) { \|i\| }` | Iterate, every `n`th element for `step`. Without a block, `each` returns an Enumerator (an `Enumerator::Lazy` for an endless Range). |
 | `to_a`, `entries` | The elements. |
 | `lazy` | An `Enumerator::Lazy` (below). |
 | `to_s`, `inspect` | `1..4`. |
 
 Ranges also answer the [Array](array.md) methods by acting as the Array of
 their elements: `(1..4).map { |i| i * i } # => [1, 4, 9, 16]`.
+
+### Enumerator
+
+An iteration method called without a block (`[1, 2].each`,
+`(1..4).each_slice(2)`, `{a: 1}.select`) returns an `Enumerator` over what
+it would yield.
+
+| Method | Description |
+|---|---|
+| `each { \|x\| }` | Run the original method with the block: `[1, 2].map.each { \|x\| x * 2 } # => [2, 4]`. |
+| `with_index(offset = 0) { \|x, i\| }`, `each_with_index { \|x, i\| }` | Run it with each element's index as a second block argument: `[1, 2].map.with_index { \|x, i\| x * i } # => [0, 2]`. Supported for the each-style methods, `map`, `flat_map`, `filter_map`, `select`, `reject`, `find`, `find_index`, `partition`, `group_by`, `sort_by`, `min_by`, `max_by`, `take_while` and `drop_while`. |
+| `with_object(memo) { \|x, memo\| }`, `each_with_object(memo)` | Yield each element with `memo`; returns `memo`. |
+| `next`, `peek`, `rewind` | External iteration; `next` past the end raises `StopIteration`. |
+| `to_a`, `entries`, `force` | The yielded values: `[1, 2].each_with_index.to_a # => [[1, 0], [2, 1]]`. |
+| `first`, `first(n)`, `take(n)` | The first value(s); works on an endless `cycle`. |
+| `size` | The number of values (`Float::INFINITY` for an endless `cycle`). |
+| `lazy` | An `Enumerator::Lazy` over the values. |
+| `to_s`, `inspect` | `#<Enumerator: [1, 2]:each_slice(2)>`. |
+
+Every other [Array](array.md) method answers through the Array of the
+yielded values: `[1, 2, 3].each_slice(2).map(&:sum) # => [3, 3]`.
 
 ### Enumerator::Lazy
 

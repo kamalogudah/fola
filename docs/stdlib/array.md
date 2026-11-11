@@ -22,12 +22,13 @@ Differences from Ruby to be aware of:
   Use `push(x, y)` or `flatten(1)` to concatenate (`[a, b].flatten(1)`),
   `reject { |x| other.include?(x) }` for difference, and the
   `intersection`/`union` methods. `a.&(b)` and `a.|(b)` also work.
-- Iterators need a block: `map`, `select` and friends don't return an
-  Enumerator without one. Enumerable methods not listed on this page
-  (`each_with_index`, `each_slice`, `min`/`max`, `sort_by`, `take`/`drop`,
-  `tally`, ...) aren't implemented for Arrays yet.
-- A block's parameters aren't destructured from an Array element:
-  `[[1, :a]].each { |n, s| }` binds `n` to `[1, :a]` and `s` to `nil`.
+- A block with two or more parameters spreads an Array element across
+  them (`[[1, :a]].each { |n, s| }`), but nested destructuring like
+  `|(a, b), i|` isn't supported.
+- `to_set` returns a `SortedSet` (there is no unordered `Set`), so the
+  elements must be comparable with `<=>`.
+- `chunk_while` and `slice_when` return an Array of the chunks rather than
+  an Enumerator.
 - `a[start, length]` and `a[range]` slices aren't supported; use
   `first(n)`, `last(n)` or `split`.
 - Splat arguments (`push(*other)`) aren't supported yet.
@@ -70,8 +71,21 @@ change the receiver.
 
 | Method | Description |
 |---|---|
-| `map { \|x\| }` | The block's result for each element. |
-| `select { \|x\| }`, `reject { \|x\| }` | The elements the block accepts (or rejects). |
+| `map { \|x\| }`, `collect` | The block's result for each element. |
+| `select { \|x\| }`, `filter`, `find_all`, `reject { \|x\| }` | The elements the block accepts (or rejects). |
+| `filter_map { \|x\| }` | The block's truthy results. |
+| `flat_map { \|x\| }`, `collect_concat` | The block's results, with Array results spliced in. |
+| `grep(pattern)`, `grep(pattern) { \|x\| }`, `grep_v(pattern)` | The elements `pattern` matches as `case`/`when` would (a Class its instances, a Range what it covers, a Regexp the Strings it matches, otherwise `==`), mapped through the block if given; `grep_v` keeps the rest. |
+| `sort_by { \|x\| }` | Sorted by the block's results (stable). |
+| `take(n)`, `drop(n)` | The first `n` elements, or all but them. |
+| `take_while { \|x\| }`, `drop_while { \|x\| }` | The leading elements the block accepts, or the rest after them. |
+| `partition { \|x\| }` | `[accepted, rejected]`. |
+| `tally` | A Hash from each element to how often it occurs: `%w[a b a].tally # => {"a"=>2, "b"=>1}`. |
+| `chunk_while { \|a, b\| }`, `slice_when { \|a, b\| }` | Runs of consecutive elements, split where the block rejects (or, for `slice_when`, accepts) a neighbouring pair: `[1, 2, 4].chunk_while { \|a, b\| b == a + 1 } # => [[1, 2], [4]]`. |
+| `to_a`, `entries` | The Array itself, or a copy. |
+| `to_h`, `to_h { \|x\| }` | A Hash from `[key, value]` elements, or from the block's pairs. |
+| `to_set` | A `SortedSet` of the elements. |
+| `to_s`, `inspect` | The `p` form as a String: `[1, :a].inspect # => "[1, :a]"`. |
 | `compact` | Without `nil`s. |
 | `flatten`, `flatten(depth)` | Nested Arrays spliced in, all the way down or `depth` levels. |
 | `uniq` | Without duplicates (by `==`), first occurrences in order. |
@@ -94,12 +108,36 @@ change the receiver.
 
 | Method | Description |
 |---|---|
-| `each { \|x\| }` | Yield each element; returns the Array. |
-| `find { \|x\| }` | The first element the block accepts, or `nil`. |
+| `each { \|x\| }`, `each_entry` | Yield each element; returns the Array. |
+| `each_with_index { \|x, i\| }` | Yield each element and its index. |
+| `each_index { \|i\| }` | Yield each index. |
+| `reverse_each { \|x\| }` | Yield the elements last to first. |
+| `each_with_object(memo) { \|x, memo\| }` | Yield each element with `memo`; returns `memo`. |
+| `each_slice(n) { \|slice\| }`, `each_cons(n) { \|window\| }` | Yield consecutive groups of `n` (the last may be shorter), or every run of `n` neighbours. |
+| `cycle { \|x\| }`, `cycle(n) { \|x\| }` | Yield the elements over and over (forever, or `n` times); returns `nil`. |
+| `find { \|x\| }`, `detect` | The first element the block accepts, or `nil`. |
+| `min`, `max`, `min(n)`, `max(n)` (with an optional `{ \|a, b\| }` comparison block) | The least or greatest element (`nil` when empty), or the `n` least/greatest in order. |
+| `minmax` | `[min, max]`. |
+| `min_by { \|x\| }`, `max_by { \|x\| }`, `min_by(n) { ... }`, `max_by(n) { ... }` | The element with the least or greatest block result, or the `n` of them. |
 | `all?`, `any?`, `none?`, `one?` (with or without a block) | Whether all, any, none, or exactly one element is truthy (or accepted by the block). |
 | `inject(initial = nil) { \|acc, x\| }`, `reduce(...)` | Fold the elements with the block, or with a method named by a Symbol: `[1, 2, 3].inject(:+) # => 6`. |
 | `sum(initial = 0)`, `sum { \|x\| }` | The sum of the elements (or block results). |
 | `group_by { \|x\| }` | A Hash from each block result to the elements that gave it. |
+
+### Enumerators
+
+Called without a block, the iteration methods (`each`, `map`, `select`,
+`reject`, `find`, `find_index`, `filter_map`, `flat_map`, `group_by`,
+`partition`, `sort_by`, `min_by`, `max_by`, `each_with_index`,
+`each_slice`, `each_cons`, `each_with_object`, `each_index`,
+`reverse_each`, `cycle`, `take_while`, `drop_while` and their aliases)
+return an [Enumerator](kernel.md#enumerator):
+
+```ruby
+[1, 2].each_with_index.to_a            # => [[1, 0], [2, 1]]
+[1, 2].map.with_index { |x, i| x * i } # => [0, 2]
+[1, 2, 3, 4].each_slice(2).map(&:sum)  # => [3, 7]
+```
 
 Comparison: `==` and `!=` compare element by element. Every Array also
 answers the [Object methods](kernel.md#object) (`dup`, `frozen?`,

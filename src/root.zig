@@ -1464,6 +1464,266 @@ test "e2e: lazy stages defer blocks and pull only requested values" {
     try std.testing.expectEqualStrings("[]\n[3, 4]\n[1, 2, 3, 4]\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }
 
+test "e2e: Enumerable acceptance criteria for Array, Hash and Range" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\p [3, 1, 2].min == 1 && [3, 1, 2].sort_by { |x| -x } == [3, 2, 1]
+        \\p({a: 1, b: 2}.select { |k, v| v > 1 } == {b: 2})
+        \\p [1, 2].each_with_index.to_a == [[1, 0], [2, 1]]
+        \\p (1..4).each_slice(2).to_a == [[1, 2], [3, 4]]
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("true\ntrue\ntrue\ntrue\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Array min, max, sorting, grouping and selection" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\a = [3, 1, 2]
+        \\p a.min, a.max, a.min(2), a.max(2), a.minmax, [].min
+        \\p a.max { |x, y| y <=> x }, a.min_by { |x| -x }, a.max_by(2) { |x| -x }
+        \\p %w[bb a ccc].sort_by { |s| s.size }, [1, 2, 3, 4].partition { |x| x.even? }
+        \\p %w[a b a].tally
+        \\p [1, 2, 4, 9, 10].chunk_while { |x, y| y == x + 1 }, [1, 2, 4].slice_when { |x, y| y > x + 1 }
+        \\p a.filter { |x| x > 1 }, a.find_all { |x| x > 1 }, a.detect { |x| x < 3 }, a.collect { |x| x * 2 }
+        \\p a.filter_map { |x| x * 10 if x.odd? }, a.flat_map { |x| [x, x] }, a.collect_concat { |x| [x] }
+        \\p [1, "a", :b, 2.5].grep(Integer), %w[apple kiwi].grep(/pp/), (1..9).grep(3..4) { |x| x * 2 }, [1, "a"].grep_v(String)
+        \\p a.take(2), a.drop(2), a.take_while { |x| x > 1 }, a.drop_while { |x| x > 1 }
+        \\p a.to_a, a.entries, [[1, :x]].to_h, a.to_h { |x| [x, x * x] }, a.inspect, a.to_s
+        \\p a.to_set.to_a, -a.first, -(2.5)
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\1
+        \\3
+        \\[1, 2]
+        \\[3, 2]
+        \\[1, 3]
+        \\nil
+        \\1
+        \\3
+        \\[1, 2]
+        \\["a", "bb", "ccc"]
+        \\[[2, 4], [1, 3]]
+        \\{"a"=>2, "b"=>1}
+        \\[[1, 2], [4], [9, 10]]
+        \\[[1, 2], [4]]
+        \\[3, 2]
+        \\[3, 2]
+        \\1
+        \\[6, 2, 4]
+        \\[30, 10]
+        \\[3, 3, 1, 1, 2, 2]
+        \\[3, 1, 2]
+        \\[1]
+        \\["apple"]
+        \\[6, 8]
+        \\[1]
+        \\[3, 1]
+        \\[2]
+        \\[3]
+        \\[1, 2]
+        \\[3, 1, 2]
+        \\[3, 1, 2]
+        \\{1=>:x}
+        \\{3=>9, 1=>1, 2=>4}
+        \\"[3, 1, 2]"
+        \\"[3, 1, 2]"
+        \\[1, 2, 3]
+        \\-3
+        \\-2.5
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Array iteration methods and block destructuring" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\out = []
+        \\[:a, :b].each_with_index { |x, i| out << [x, i] }
+        \\[1, 2, 3].each_slice(2) { |s| out << s }
+        \\[1, 2, 3].each_cons(2) { |x, y| out << x + y }
+        \\[7, 8].each_index { |i| out << i }
+        \\[1, 2].reverse_each { |x| out << x }
+        \\[1, 2].each_entry { |x| out << x }
+        \\p [1, 2].cycle(2) { |x| out << x }
+        \\p out
+        \\p [1, 2].each_with_object([]) { |x, memo| memo << x * 3 }
+        \\[[1, :a], [2, :b]].each { |n, s| print n, s, " " }
+        \\puts
+        \\p [[1, 2], [3, 4]].map { |x, y| x * y }, [[1, 2]].map { |pair| pair }
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\nil
+        \\[[:a, 0], [:b, 1], [1, 2], [3], 3, 5, 0, 1, 2, 1, 1, 2, 1, 2, 1, 2]
+        \\[3, 6]
+        \\1a 2b 
+        \\[2, 12]
+        \\[[1, 2]]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: block-less iteration methods return Enumerators" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\p [1, 2].each.to_a, [1, 2].each_with_index.to_a
+        \\p [1, 2].map.with_index { |x, i| [x, i] }, [1, 2].map.with_index(1).to_a
+        \\p [1, 2].each_slice(2).to_a, [1, 2, 3].each_cons(2).to_a, [1, 2].each_slice(2)
+        \\p [1, 2, 3].each_with_index.map { |x, i| x * i }, [1, 2, 3].each_slice(2).map(&:sum)
+        \\p [1, 2].map.each { |x| x * 2 }, [1, 2, 3].select.with_index { |x, i| i > 0 }
+        \\p [5, 6].each.with_object([]) { |x, memo| memo << x }, [1, 2].cycle.first(5), [1, 2].cycle.size
+        \\p [1, 2, 3].reverse_each.to_a, [4, 5].each_index.to_a, [3, 1].sort_by.with_index { |x, i| -i }
+        \\e = [1, 2].each
+        \\p e.next, e.peek, e.next, e.size, e.class == Enumerator
+        \\begin
+        \\  e.next
+        \\rescue StopIteration => err
+        \\  p err.message
+        \\end
+        \\e.rewind
+        \\p e.next, e.lazy.map { |x| x * 3 }.to_a
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\[1, 2]
+        \\[[1, 0], [2, 1]]
+        \\[[1, 0], [2, 1]]
+        \\[[1, 1], [2, 2]]
+        \\[[1, 2]]
+        \\[[1, 2], [2, 3]]
+        \\#<Enumerator: [1, 2]:each_slice(2)>
+        \\[0, 2, 6]
+        \\[3, 3]
+        \\[2, 4]
+        \\[2, 3]
+        \\[5, 6]
+        \\[1, 2, 1, 2, 1]
+        \\inf
+        \\[3, 2, 1]
+        \\[0, 1]
+        \\[1, 3]
+        \\1
+        \\2
+        \\2
+        \\2
+        \\true
+        \\"iteration reached an end"
+        \\1
+        \\[3, 6]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Hash Enumerable methods yield key and value" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\h = {a: 1, b: 2, c: 3}
+        \\p h.select { |k, v| v.odd? }, h.filter { |k, v| k == :b }, h.reject { |k, v| v.odd? }
+        \\p h.map { |k, v| [k, v * 2] }, h.flat_map { |k, v| [k] }, h.filter_map { |k, v| k if v > 1 }
+        \\p h.find { |k, v| v == 2 }, h.detect { |k, v| v > 5 }, h.sum { |k, v| v }
+        \\p h.min_by { |k, v| -v }, h.max_by { |k, v| -v }, h.sort_by { |k, v| -v }, h.partition { |k, v| v > 1 }
+        \\p h.reduce(0) { |sum, pair| sum + pair[1] }, h.inject { |memo, pair| memo }
+        \\h.each_with_index { |pair, i| print pair, i, " " }
+        \\puts
+        \\p h.each_with_object([]) { |pair, keys| keys << pair[0] }, h.each_slice(2).to_a, {x: 1, y: 1}.map { |k, v| v }.tally
+        \\p h.inspect, h.to_s, h.to_h { |k, v| [v, k] }
+        \\h.each { |pair| print pair }
+        \\h.each_pair { |k, v| print k, v }
+        \\puts
+        \\p h.each.to_a, h.select.with_index { |pair, i| i > 0 }, h.map.with_index { |pair, i| i }
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\{:a=>1, :c=>3}
+        \\{:b=>2}
+        \\{:b=>2}
+        \\[[:a, 2], [:b, 4], [:c, 6]]
+        \\[:a, :b, :c]
+        \\[:b, :c]
+        \\[:b, 2]
+        \\nil
+        \\6
+        \\[:c, 3]
+        \\[:a, 1]
+        \\[[:c, 3], [:b, 2], [:a, 1]]
+        \\[[[:b, 2], [:c, 3]], [[:a, 1]]]
+        \\6
+        \\[:a, 1]
+        \\[:a, 1]0 [:b, 2]1 [:c, 3]2 
+        \\[:a, :b, :c]
+        \\[[[:a, 1], [:b, 2]], [[:c, 3]]]
+        \\{1=>2}
+        \\"{:a=>1, :b=>2, :c=>3}"
+        \\"{:a=>1, :b=>2, :c=>3}"
+        \\{1=>:a, 2=>:b, 3=>:c}
+        \\[:a, 1][:b, 2][:c, 3]a1b2c3
+        \\[[:a, 1], [:b, 2], [:c, 3]]
+        \\{:b=>2, :c=>3}
+        \\[0, 1, 2]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: finite Ranges answer the new Enumerable methods" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\r = (1..4)
+        \\p r.each.to_a, r.map.with_index { |x, i| x * i }, r.each_cons(3).to_a, r.each_with_index.to_a.last
+        \\p r.min, r.max { |a, b| b <=> a }, r.minmax, r.min_by { |x| -x }, r.sort_by { |x| -x }
+        \\p r.partition(&:even?), r.tally.size, r.take(2), r.drop(3), r.take_while { |x| x < 3 }
+        \\p r.each_with_object([]) { |x, memo| memo << x }, r.reverse_each.to_a, r.grep(2..3), r.filter_map { |x| x if x.odd? }
+        \\p r.to_h { |x| [x, x] }.size, r.cycle.first(6), r.chunk_while { |a, b| b == a + 1 }, r.to_set.to_a
+        \\p (1..Float::INFINITY).each.first(2)
+        \\
+    ;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\[1, 2, 3, 4]
+        \\[0, 2, 6, 12]
+        \\[[1, 2, 3], [2, 3, 4]]
+        \\[4, 3]
+        \\1
+        \\1
+        \\[1, 4]
+        \\4
+        \\[4, 3, 2, 1]
+        \\[[2, 4], [1, 3]]
+        \\4
+        \\[1, 2]
+        \\[4]
+        \\[1, 2]
+        \\[1, 2, 3, 4]
+        \\[4, 3, 2, 1]
+        \\[2, 3]
+        \\[1, 3]
+        \\4
+        \\[1, 2, 3, 4, 1, 2]
+        \\[[1, 2, 3, 4]]
+        \\[1, 2, 3, 4]
+        \\[1, 2]
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
 test "e2e: min, max, and block-ordered heaps" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);

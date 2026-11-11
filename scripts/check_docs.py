@@ -36,6 +36,7 @@ PAGES = {
     "FloatMethod": "docs/stdlib/numeric.md",
     "StringMethod": "docs/stdlib/string.md",
     "ArrayMethod": "docs/stdlib/array.md",
+    "ArrayEnumMethod": "docs/stdlib/array.md",
     "HashMethod": "docs/stdlib/hash.md",
     # Files and I/O
     "FileClassMethod": "docs/stdlib/io.md",
