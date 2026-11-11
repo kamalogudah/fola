@@ -22,6 +22,7 @@ pub const Spec = struct {
     name: []const u8,
     version: []const u8,
     summary: []const u8,
+    tags: []const []const u8 = &.{},
     authors: []const []const u8 = &.{},
     license: ?[]const u8 = null,
     dependencies: []const Dependency = &.{},

@@ -136,9 +136,15 @@ def main():
 
             # Search and discovery.
             hits = json.loads(run("search", "LEAF", cwd=root).stdout)["packages"]
-            assert hits == [dict(name="leaf", version="2.0.0", summary="The leaf package")], hits
+            assert hits == [dict(name="leaf", version="2.0.0", summary="The leaf package", downloads=0)], hits
             names = [hit["name"] for hit in http("GET", "/api/v1/search?q=package")[1]["packages"]]
-            assert names == ["leaf", "remote", "signed"], names
+            assert set(names) == {"leaf", "remote", "signed"}, names
+
+            # Successful bundle downloads update persistent per-version statistics.
+            stats = http("GET", "/api/v1/packages/signed/stats")[1]
+            assert stats["total_downloads"] == 1 and stats["versions"] == [
+                {"version": "1.0.0", "downloads": 1}
+            ], stats
 
             # Clients install verified packages and can insist on signatures.
             consumer = package(root / "consumer", "consumer", "1.0.0", [dict(name="remote", version="1.0.0")])

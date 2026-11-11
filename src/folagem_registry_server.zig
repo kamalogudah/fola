@@ -44,7 +44,11 @@ pub const Request = struct {
     body: []const u8 = "",
 };
 
-pub const Response = struct { status: Status, body: []const u8 };
+pub const Response = struct {
+    status: Status,
+    body: []const u8,
+    content_type: []const u8 = "application/json",
+};
 
 pub const Registry = struct {
     io: std.Io,
@@ -70,6 +74,10 @@ pub const Registry = struct {
             if (!read) return error.MethodNotAllowed;
             return self.search(a, query);
         }
+        if (std.mem.eql(u8, path, "/")) {
+            if (!read) return error.MethodNotAllowed;
+            return .{ .status = .ok, .body = discovery_page, .content_type = "text/html; charset=utf-8" };
+        }
         if (std.mem.eql(u8, path, "/api/v1/packages")) {
             if (req.method != .POST) return error.MethodNotAllowed;
             return self.publish(a, req);
@@ -79,8 +87,11 @@ pub const Registry = struct {
         var parts = std.mem.splitScalar(u8, path[prefix.len..], '/');
         const name = parts.next().?;
         const version = parts.next();
-        if (parts.next() != null or !package.validName(name)) return error.NotFound;
+        const suffix = parts.next();
+        if (!package.validName(name)) return error.NotFound;
         if (!read) return error.MethodNotAllowed;
+        if (version != null and std.mem.eql(u8, version.?, "stats") and suffix == null) return self.stats(a, name);
+        if (suffix != null) return error.NotFound;
         if (version) |v| {
             if (!package.validVersion(v)) return error.NotFound;
             const record_path = try std.fmt.allocPrint(a, "packages/{s}/{s}.json", .{ name, v });
@@ -88,6 +99,7 @@ pub const Registry = struct {
                 error.FileNotFound => return error.PackageNotFound,
                 else => return err,
             };
+            if (req.method == .GET) try self.recordDownload(a, name, v);
             return .{ .status = .ok, .body = bytes };
         }
         const versions = try self.versionsOf(a, name);
@@ -127,7 +139,7 @@ pub const Registry = struct {
             std.mem.replaceScalar(u8, value, '+', ' ');
             needle = std.mem.trim(u8, std.Uri.percentDecodeInPlace(value), " ");
         }
-        const Hit = struct { name: []const u8, version: []const u8, summary: []const u8 };
+        const Hit = struct { name: []const u8, version: []const u8, summary: []const u8, downloads: u64 };
         var hits: std.ArrayList(Hit) = .empty;
         var dir = self.root.openDir(self.io, "packages", .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return .{ .status = .ok, .body = "{\"packages\":[]}" },
@@ -144,16 +156,55 @@ pub const Registry = struct {
             const record = try self.readRecord(a, name, latest);
             const spec = try std.json.parseFromSliceLeaky(package.Spec, a, record.gemspec, .{});
             if (needle.len != 0 and std.ascii.indexOfIgnoreCase(name, needle) == null and
-                std.ascii.indexOfIgnoreCase(spec.summary, needle) == null) continue;
-            try hits.append(a, .{ .name = name, .version = latest, .summary = spec.summary });
+                std.ascii.indexOfIgnoreCase(spec.summary, needle) == null and !tagMatches(spec.tags, needle)) continue;
+            var downloads: u64 = 0;
+            for (versions) |version| downloads +|= try self.downloadCount(a, name, version);
+            try hits.append(a, .{ .name = name, .version = latest, .summary = spec.summary, .downloads = downloads });
         }
         std.mem.sort(Hit, hits.items, {}, struct {
             fn less(_: void, lhs: Hit, rhs: Hit) bool {
+                if (lhs.downloads != rhs.downloads) return lhs.downloads > rhs.downloads;
                 return std.mem.lessThan(u8, lhs.name, rhs.name);
             }
         }.less);
         const shown = hits.items[0..@min(hits.items.len, max_search_results)];
         return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(a, .{ .packages = shown }, .{}) };
+    }
+
+    fn downloadPath(a: Allocator, name: []const u8, version: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "downloads/{s}/{s}.txt", .{ name, version });
+    }
+
+    fn downloadCount(self: *Registry, a: Allocator, name: []const u8, version: []const u8) !u64 {
+        const path = try downloadPath(a, name, version);
+        const bytes = self.root.readFileAlloc(self.io, path, a, .limited(32)) catch |err| switch (err) {
+            error.FileNotFound => return 0,
+            else => return err,
+        };
+        return std.fmt.parseInt(u64, bytes, 10) catch 0;
+    }
+
+    fn recordDownload(self: *Registry, a: Allocator, name: []const u8, version: []const u8) !void {
+        try self.publish_lock.lock(self.io);
+        defer self.publish_lock.unlock(self.io);
+        const count = (try self.downloadCount(a, name, version)) +| 1;
+        const path = try downloadPath(a, name, version);
+        const data = try std.fmt.allocPrint(a, "{d}", .{count});
+        try self.root.createDirPath(self.io, try std.fmt.allocPrint(a, "downloads/{s}", .{name}));
+        try self.root.writeFile(self.io, .{ .sub_path = path, .data = data });
+    }
+
+    fn stats(self: *Registry, a: Allocator, name: []const u8) !Response {
+        const versions = try self.versionsOf(a, name);
+        if (versions.len == 0) return error.PackageNotFound;
+        var total: u64 = 0;
+        var entries: std.ArrayList(struct { version: []const u8, downloads: u64 }) = .empty;
+        for (versions) |v| {
+            const count = try self.downloadCount(a, name, v);
+            total +|= count;
+            try entries.append(a, .{ .version = v, .downloads = count });
+        }
+        return .{ .status = .ok, .body = try std.json.Stringify.valueAlloc(a, .{ .name = name, .total_downloads = total, .versions = entries.items }, .{}) };
     }
 
     fn readRecord(self: *Registry, a: Allocator, name: []const u8, version: []const u8) !Record {
@@ -192,6 +243,10 @@ pub const Registry = struct {
 
         // Payload validation and checksum (also enforces safe, sorted, unique paths).
         if (bundle.files.len > max_files) return error.TooManyFiles;
+        for (bundle.files) |file| {
+            const content = try package.decodeBase64(a, file.content_base64);
+            if (hasSuspiciousCode(content)) return error.SuspiciousCode;
+        }
         const sum = try package.bundleChecksum(a, bundle.gemspec, bundle.files);
         const entry_point = try std.fmt.allocPrint(a, "lib/{s}.fola", .{spec.name});
         for (bundle.files) |file| {
@@ -268,6 +323,27 @@ fn stagingPath(a: Allocator, io: std.Io) ![]const u8 {
     var nonce: [16]u8 = undefined;
     io.random(&nonce);
     return std.fmt.allocPrint(a, "tmp/{s}.json", .{&std.fmt.bytesToHex(nonce, .lower)});
+}
+
+const discovery_page = "<!doctype html><meta charset=utf-8><title>Folagem packages</title>" ++
+    "<h1>Folagem packages</h1><form><input id=q placeholder='Search packages'><button>Search</button></form>" ++
+    "<ol id=results></ol><script>const f=document.querySelector('form'),q=document.querySelector('#q'),r=document.querySelector('#results');" ++
+    "f.onsubmit=async e=>{e.preventDefault();const d=await(await fetch('/api/v1/search?q='+encodeURIComponent(q.value))).json();" ++
+    "r.replaceChildren(...d.packages.map(p=>{const li=document.createElement('li'),a=document.createElement('a'),s=document.createElement('span');" ++
+    "a.href='/api/v1/packages/'+encodeURIComponent(p.name);a.textContent=p.name;s.textContent=` ${p.version} — ${p.summary} (${p.downloads} downloads)`;" ++
+    "li.append(a,s);return li}))}</script>";
+
+fn tagMatches(tags: []const []const u8, needle: []const u8) bool {
+    for (tags) |tag| if (std.ascii.eqlIgnoreCase(tag, needle)) return true;
+    return false;
+}
+
+/// A conservative scanner for direct process execution primitives in source.
+/// It is intentionally a narrow warning gate, not a substitute for review.
+fn hasSuspiciousCode(source: []const u8) bool {
+    const patterns = [_][]const u8{ "std.process.Child", "process.Child.init", "@system(", "@exec(" };
+    for (patterns) |pattern| if (std.mem.indexOf(u8, source, pattern) != null) return true;
+    return false;
 }
 
 /// A new version must be strictly greater than every published version in its
@@ -375,6 +451,7 @@ fn failure(a: Allocator, err: anyerror) Response {
         error.SelfDependency => .{ .unprocessable_entity, "a package cannot depend on itself" },
         error.RegistryPathDependency => .{ .unprocessable_entity, "path dependencies cannot be published" },
         error.MissingEntryPoint => .{ .unprocessable_entity, "bundle must contain lib/<name>.fola" },
+        error.SuspiciousCode => .{ .unprocessable_entity, "package contains a blocked process execution primitive" },
         error.TooManyFiles => .{ .unprocessable_entity, "bundles are limited to 10000 files" },
         error.InvalidPackagePath => .{ .unprocessable_entity, "file paths must be unique relative paths below lib/" },
         error.UnsortedPackageFiles => .{ .unprocessable_entity, "files must be sorted by path without duplicates" },
@@ -448,7 +525,7 @@ fn connection(registry: *Registry, stream: std.Io.net.Stream) void {
         .status = result.status,
         .keep_alive = false,
         .extra_headers = &.{
-            .{ .name = "content-type", .value = "application/json" },
+            .{ .name = "content-type", .value = result.content_type },
             .{ .name = "x-content-type-options", .value = "nosniff" },
         },
     }) catch {};
@@ -558,11 +635,14 @@ const Fixture = struct {
         key: ?std.crypto.sign.Ed25519.KeyPair = null,
         tamper: bool = false,
         entry: bool = true,
+        suspicious: bool = false,
+        tags: []const u8 = "[]",
     }) !Response {
         const a = self.arena.allocator();
-        const gemspec = try std.fmt.allocPrint(a, "{{\"format_version\":1,\"name\":\"{s}\",\"version\":\"{s}\",\"summary\":\"The {s} package\",\"dependencies\":{s}}}", .{ name, version, name, deps });
+        const gemspec = try std.fmt.allocPrint(a, "{{\"format_version\":1,\"name\":\"{s}\",\"version\":\"{s}\",\"summary\":\"The {s} package\",\"tags\":{s},\"dependencies\":{s}}}", .{ name, version, name, options.tags, deps });
         const path = if (options.entry) try std.fmt.allocPrint(a, "lib/{s}.fola", .{name}) else "lib/other.fola";
-        const files = try a.dupe(package.File, &.{.{ .path = path, .content_base64 = "cHV0cyAxCg==" }});
+        const content = if (options.suspicious) "c3RkLnByb2Nlc3MuQ2hpbGQ=" else "cHV0cyAxCg==";
+        const files = try a.dupe(package.File, &.{.{ .path = path, .content_base64 = content }});
         var sum = try package.bundleChecksum(a, gemspec, files);
         const signature = if (options.key) |key| try a.dupe(u8, &try package.sign(key, &sum)) else null;
         if (options.tamper) sum[0] = if (sum[0] == 'f') '0' else 'f';
@@ -601,6 +681,33 @@ test "publish stores verified bundles that clients can list, search, and downloa
     try expectError(f.get("/api/v1/packages/../users.json"), .not_found, "NotFound");
     try expectError(f.get("/api/v1/packages/strings/..%2f..%2fusers"), .not_found, "NotFound");
     try testing.expectEqual(Status.ok, f.get("/health").status);
+    try testing.expectEqual(Status.ok, f.get("/").status);
+}
+
+test "download counts persist and stats endpoint reports package popularity" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const alice = try f.user("alice", null);
+    try testing.expectEqual(Status.created, (try f.publish(alice, "popular", "1.0.0", "[]", .{})).status);
+    _ = f.get("/api/v1/packages/popular/1.0.0");
+    _ = f.get("/api/v1/packages/popular/1.0.0");
+    const stats_response = f.get("/api/v1/packages/popular/stats");
+    try testing.expectEqual(Status.ok, stats_response.status);
+    try testing.expect(std.mem.indexOf(u8, stats_response.body, "\"total_downloads\":2") != null);
+    const hits = f.get("/api/v1/search?q=popular");
+    try testing.expect(std.mem.indexOf(u8, hits.body, "\"downloads\":2") != null);
+}
+
+test "search matches manifest tags and publish blocks process execution primitives" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const alice = try f.user("alice", null);
+    try expectError(try f.publish(alice, "unsafe", "1.0.0", "[]", .{ .suspicious = true }), .unprocessable_entity, "SuspiciousCode");
+    try testing.expectEqual(Status.created, (try f.publish(alice, "imagekit", "1.0.0", "[]", .{ .tags = "[\"graphics\",\"image\"]" })).status);
+    const hits = f.get("/api/v1/search?q=graphics");
+    try testing.expect(std.mem.indexOf(u8, hits.body, "\"name\":\"imagekit\"") != null);
 }
 
 test "publish requires a token and package ownership" {

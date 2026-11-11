@@ -70,5 +70,11 @@ add-user --root /var/lib/folagem-registry alice`.
 - **Limits:** bundles are capped at 16 MiB and 10,000 files. Each connection is
   handled concurrently; publishes are serialized by an in-process lock, so run a
   single registry process per data directory.
-- **Not yet implemented** (later Week 46 tasks): security scanning, download
-  statistics, yanking, and web UI.
+- **Discovery:** `/` serves a small package search page. `GET /api/v1/search?q=...`
+  searches names, summaries, and exact tags, and ranks results by downloads.
+- **Statistics:** each successful bundle GET increments a persistent per-version
+  counter; `GET /api/v1/packages/<name>/stats` returns version and package totals.
+- **Security scan:** publishing rejects source containing the registry's narrow
+  process-execution denylist. This is a basic heuristic, not general vulnerability
+  analysis; package signatures and `verify` continue to protect integrity.
+- **Not yet implemented:** yanking and a comprehensive web UI.
