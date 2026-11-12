@@ -53,6 +53,31 @@ direction. If you are not sure about this, open an issue first so we can discuss
   `scripts/check_docs.py`.
 - `zig build check-docs` (run by `zig build test`) enforces both.
 
+## Changelog
+
+- Every change that users can notice (a new method, a behavior change, a
+  bug fix, a removal, a security fix) adds an entry to the
+  `## [Unreleased]` section of [CHANGELOG.md](CHANGELOG.md) in the same
+  commit or PR. Put it under the matching heading: `Added`, `Changed`,
+  `Deprecated`, `Removed`, `Fixed`, or `Security`
+  ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/)).
+- Describe the change from the user's side and reference the PR or issue
+  number where there is one, e.g. `` `Array#tally` (#206) ``.
+- CI fails a pull request that doesn't touch `CHANGELOG.md`. For changes
+  with nothing to tell users (CI, refactors, typo fixes), add the
+  `skip-changelog` label to the PR.
+
+## Releases
+
+1. Rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`, add a fresh
+   empty `## [Unreleased]` above it, and update the compare links at the
+   bottom of `CHANGELOG.md`.
+2. Set `.version` in `build.zig.zon` to `X.Y.Z`.
+3. Merge to `main`, then tag it: `git tag -a X.Y.Z -m "vX.Y.Z"` and
+   `git push origin X.Y.Z`. The release workflow publishes a GitHub
+   release named `vX.Y.Z` whose notes are that version's changelog
+   section.
+
 ## Code submission policy
 
 - Split your changes into separate, atomic commits (i.e. A commit per feature or fix, where the
