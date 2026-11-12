@@ -106,7 +106,7 @@ evaluator (`src/vm/eval.zig`).
 | 3. Fola AST | `src/compiler/ast.zig` | **Implemented** — full node set, arena wrapper, pretty-printer |
 | 4. Type checker | `src/compiler/type_checker.zig` | **Partial** — checker exists; no source syntax for annotations yet |
 | 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Partial** — literals, binary/unary operators (except `~`), array and hash literals, local variables, method calls, blocks with positional params (closing over enclosing locals), `yield`, `block_given?`, `if`/`unless`/`while`, `def` with every parameter kind (optionals, `*rest`, posts, keywords, `**kwrest`, `&block`; bound by `src/vm/args.zig`, shared with the tree-walker) and `return`, `class`/`module` (superclass, `include`, `def self.`), ivars, globals, `self`, constant reads, `Foo.new(...)` with `initialize`, `raise`, and `begin`/`rescue`/`else`/`ensure`/`retry`; `super`, `next`/`break`, and `return` from a block compile to `error.UnsupportedNode` for now |
-| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc.zig`, `intern.zig` | **Partial** — runs all opcodes; `*` and `<<` handle numeric operands only; errors it detects itself (e.g. division by zero) aren't rescuable Ruby exceptions yet; not yet wired into `fola run` |
+| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc.zig`, `intern.zig` | **Partial** — runs all opcodes, with arrays, hashes and ranges but few of their methods yet; errors it detects itself (e.g. division by zero) aren't rescuable Ruby exceptions yet; not yet wired into `fola run` |
 
 ---
 
@@ -248,7 +248,7 @@ fola/
     └── prism/                    # Prism parser (git submodule, pinned)
 ```
 
-### Bytecode instruction set (47 opcodes)
+### Bytecode instruction set (63 opcodes)
 
 Defined in `src/vm/instructions.zig` (`OpCode` enum, 1-byte opcode + `u8`/`u16`
 operands per instruction; see `operands()` for the per-opcode layout and
@@ -263,6 +263,14 @@ operands per instruction; see `operands()` for the per-opcode layout and
 - **Variables**: `set_local`, `set_global`, `get_ivar`, `set_ivar`
 - **Calls**: `call`, `call_method`, `yield_op`, `return_block`
 - **Exceptions**: `raise`, `push_handler`, `pop_handler`, `retry_op`
+- **Classes & modules**: `define_class`, `define_module`, `exec_class_body`, `define_method`, `push_constant`
+- **Blocks & exceptions from source**: `call_method_block`, `push_upvalue`, `set_upvalue`, `block_given`, `match_exception`, `build_exception`
+- **Method parameters**: `jump_if_arg_given`, `build_array`, `build_hash`
+- **Collections**: `build_range`, `append_splat`
+
+Indexing (`x[i]`, `x[i] = v`) has no opcode of its own: it compiles to
+`call_method` of `[]`/`[]=`, which the VM answers natively for Arrays,
+Hashes and Strings and dispatches normally for objects that define them.
 
 ---
 

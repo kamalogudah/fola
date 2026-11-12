@@ -332,12 +332,26 @@ fn translateArrayNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const elements = ctx.arena.alloc(ast.Node, body.size);
     var i: usize = 0;
     while (i < body.size) : (i += 1) {
-        elements[i] = translateNode(ctx, body.nodes.?[i]);
+        elements[i] = translateArrayElement(ctx, body.nodes.?[i]);
     }
     return ast.makeNode(ctx.arena, ast.ArrayLiteralNode{
         .loc = locationFromPrism(ctx.source, node.location),
         .elements = elements,
     });
+}
+
+/// An array literal element: `*value` becomes a `SplatNode`; anything else
+/// translates as usual. An anonymous `*` (only valid when forwarding a
+/// method's rest parameter) is unsupported.
+fn translateArrayElement(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    if (node.type != prism.PM_SPLAT_NODE) return translateNode(ctx, node);
+    const loc = locationFromPrism(ctx.source, node.location);
+    const splat = @as(*prism.pm_splat_node_t, @ptrCast(@alignCast(node)));
+    const expression = splat.expression orelse {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: anonymous splat", .{});
+        return ast.makeNode(ctx.arena, ast.NoOpNode{ .loc = loc });
+    };
+    return ast.makeNode(ctx.arena, ast.SplatNode{ .loc = loc, .value = translateNode(ctx, expression) });
 }
 
 fn translateHashNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {

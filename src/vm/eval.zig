@@ -257,10 +257,34 @@ fn evalStatements(statements: []ast.Node, env: *Environment, allocator: std.mem.
 fn evalArrayLiteral(n: *ast.ArrayLiteralNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const list = array.create(allocator) catch return error.OutOfMemory;
     for (n.elements) |element| {
+        if (element == .splat) {
+            try appendSplat(list, try eval(element.splat.value, env, allocator, writer), env, allocator);
+            continue;
+        }
         const val = try eval(element, env, allocator, writer);
         list.append(allocator, val) catch return error.OutOfMemory;
     }
     return .{ .array = list };
+}
+
+/// Append what `*val` spreads to inside an array literal: an Array's
+/// elements, a Hash's `[key, value]` pairs, a finite Range's Integers,
+/// nothing for `nil`, and any other value as itself. The bytecode VM's
+/// `append_splat` opcode follows the same rules.
+fn appendSplat(list: *value.Array, val: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    switch (val) {
+        .array => |items| list.appendSlice(allocator, items.items) catch return error.OutOfMemory,
+        .hash => |table| {
+            const pairs = hash.toArray(allocator, table) catch return error.OutOfMemory;
+            list.appendSlice(allocator, pairs.items) catch return error.OutOfMemory;
+        },
+        .nil => {},
+        .object => |o| if (o.native_range) |range| {
+            const items = try rangeToArray(range, env, allocator);
+            list.appendSlice(allocator, items.items) catch return error.OutOfMemory;
+        } else list.append(allocator, val) catch return error.OutOfMemory,
+        else => list.append(allocator, val) catch return error.OutOfMemory,
+    }
 }
 
 /// Evaluate a hash literal (e.g. `{a: 1, "b" => 2}`): a fresh heap-allocated

@@ -4,7 +4,8 @@
 //! set defined in `vm/instructions.zig` into a `Chunk` (bytecode buffer +
 //! constant pool), which `vm/vm.zig` executes.
 //!
-//! Scope: literals (including array and hash literals), binary/unary
+//! Scope: literals (including array and hash literals, with `*splat`
+//! elements, and ranges), indexing (`x[i]`, `x[i] = v`), binary/unary
 //! operators (except `~`), local variables, method calls, blocks
 //! (`do ... end` / `{ ... }` with positional params, closing over
 //! enclosing locals), `yield` and `block_given?`, `if`/`unless`/`while`
@@ -289,6 +290,15 @@ pub const Compiler = struct {
             },
             .unary => |n| try self.countNewLocals(n.operand, names),
             .array_literal => |n| for (n.elements) |e| try self.countNewLocals(e, names),
+            .splat => |n| try self.countNewLocals(n.value, names),
+            .range => |n| {
+                try self.countNewLocals(n.start, names);
+                try self.countNewLocals(n.end, names);
+            },
+            .index => |n| {
+                try self.countNewLocals(n.object, names);
+                try self.countNewLocals(n.index, names);
+            },
             .hash_literal => |n| for (n.elements) |pair| {
                 try self.countNewLocals(pair.key, names);
                 try self.countNewLocals(pair.value, names);
@@ -382,12 +392,7 @@ pub const Compiler = struct {
             .true_literal => try self.emitOp(.push_true),
             .false_literal => try self.emitOp(.push_false),
             .nil_literal => try self.emitOp(.push_nil),
-            .array_literal => |n| {
-                if (n.elements.len > std.math.maxInt(u16)) return error.UnsupportedNode;
-                for (n.elements) |e| try self.compileNode(e);
-                try self.emitOp(.build_array);
-                try self.emitU16(@intCast(n.elements.len));
-            },
+            .array_literal => |n| try self.compileArrayLiteral(n.elements),
             .hash_literal => |n| {
                 if (n.elements.len > std.math.maxInt(u16)) return error.UnsupportedNode;
                 for (n.elements) |pair| {
@@ -396,6 +401,21 @@ pub const Compiler = struct {
                 }
                 try self.emitOp(.build_hash);
                 try self.emitU16(@intCast(n.elements.len));
+            },
+
+            .range => |n| {
+                try self.compileNode(n.start);
+                try self.compileNode(n.end);
+                try self.emitOp(.build_range);
+                try self.emitByte(@intFromBool(!n.inclusive));
+            },
+            // `x[i]` is a call of `[]`, as the translator produces it.
+            .index => |n| {
+                try self.compileNode(n.object);
+                try self.compileNode(n.index);
+                try self.emitOp(.call_method);
+                try self.emitU16(try self.addConstant(.{ .symbol = "[]" }));
+                try self.emitByte(1);
             },
 
             .binary => |n| try self.compileBinary(n),
@@ -580,6 +600,40 @@ pub const Compiler = struct {
 
         try self.emitOp(.exec_class_body);
         try self.emitU16(body_idx);
+    }
+
+    /// Compiles an array literal. Without a splat it's one `build_array`.
+    /// With one, the elements before the first splat are built into the
+    /// array (`build_array`, possibly of 0), then each splat is compiled
+    /// and spread in with `append_splat`, as is each run of plain elements
+    /// after one, gathered into its own `build_array` first.
+    fn compileArrayLiteral(self: *Compiler, elements: []const ast.Node) CompileError!void {
+        var i: usize = 0;
+        var started = false;
+        while (i < elements.len or !started) {
+            if (i < elements.len and elements[i] == .splat) {
+                if (!started) try self.emitBuildArray(0);
+                try self.compileNode(elements[i].splat.value);
+                i += 1;
+            } else {
+                const run_start = i;
+                while (i < elements.len and elements[i] != .splat) i += 1;
+                for (elements[run_start..i]) |e| try self.compileNode(e);
+                try self.emitBuildArray(i - run_start);
+                if (!started) {
+                    started = true;
+                    continue;
+                }
+            }
+            started = true;
+            try self.emitOp(.append_splat);
+        }
+    }
+
+    fn emitBuildArray(self: *Compiler, count: usize) CompileError!void {
+        if (count > std.math.maxInt(u16)) return error.UnsupportedNode;
+        try self.emitOp(.build_array);
+        try self.emitU16(@intCast(count));
     }
 
     fn compileBinary(self: *Compiler, n: *ast.BinaryNode) CompileError!void {
@@ -1629,6 +1683,78 @@ test "def self. compiles at the top level, and every parameter kind is accepted"
     try compileSource(gpa, &fola_ast, &c, "def self.f(a, o = 1, *r, z, k:, j: 2, **opts, &b)\n  a\nend\nf(1, 2, k: 3)\n");
     try testing.expect(c.top_level_functions.get("f") != null);
     try testing.expect(containsOp(c.chunk.code.items, .build_hash));
+}
+
+test "an array literal with splats builds its plain runs and spreads each splat in" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    // `[1, *a, 2, 3, *b]` with `a`/`b` as nil literals.
+    const elements = arena.alloc(ast.Node, 5);
+    elements[0] = ast.makeInteger(arena, 1);
+    elements[1] = ast.makeSplat(arena, ast.makeNil(arena));
+    elements[2] = ast.makeInteger(arena, 2);
+    elements[3] = ast.makeInteger(arena, 3);
+    elements[4] = ast.makeSplat(arena, ast.makeNil(arena));
+    try c.compileProgram(ast.makeNode(arena, ast.ArrayLiteralNode{ .loc = ast.Location.none(), .elements = elements }));
+
+    const B = @intFromEnum(OpCode.build_array);
+    const S = @intFromEnum(OpCode.append_splat);
+    const C = @intFromEnum(OpCode.push_const);
+    const N = @intFromEnum(OpCode.push_nil);
+    try testing.expectEqualSlices(u8, &.{
+        C, 0, 0, B, 0, 1, // [1]
+        N, S, // *nil
+        C, 0, 1, C, 0, 2, B, 0, 2, S, // 2, 3
+        N, S, // *nil
+    }, c.chunk.code.items);
+}
+
+test "a leading splat starts from an empty array; no splat is a single build_array" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    const elements = arena.alloc(ast.Node, 1);
+    elements[0] = ast.makeSplat(arena, ast.makeNil(arena));
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(ast.makeNode(arena, ast.ArrayLiteralNode{ .loc = ast.Location.none(), .elements = elements }));
+    const B = @intFromEnum(OpCode.build_array);
+    try testing.expectEqualSlices(u8, &.{ B, 0, 0, @intFromEnum(OpCode.push_nil), @intFromEnum(OpCode.append_splat) }, c.chunk.code.items);
+
+    var plain = Compiler.init(gpa);
+    defer plain.deinit();
+    try plain.compileProgram(ast.makeNode(arena, ast.ArrayLiteralNode{ .loc = ast.Location.none(), .elements = &.{} }));
+    try testing.expectEqualSlices(u8, &.{ B, 0, 0 }, plain.chunk.code.items);
+}
+
+test "ranges compile to build_range with an exclusive flag; an index node to call_method []" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    const statements = arena.alloc(ast.Node, 3);
+    statements[0] = ast.makeRange(arena, ast.makeInteger(arena, 1), ast.makeInteger(arena, 2), true);
+    statements[1] = ast.makeRange(arena, ast.makeInteger(arena, 1), ast.makeInteger(arena, 2), false);
+    statements[2] = ast.makeIndex(arena, ast.makeNil(arena), ast.makeInteger(arena, 0));
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(ast.makeProgram(arena, statements));
+
+    const code = c.chunk.code.items;
+    const R = @intFromEnum(OpCode.build_range);
+    try testing.expect(std.mem.indexOf(u8, code, &.{ R, 0 }) != null);
+    try testing.expect(std.mem.indexOf(u8, code, &.{ R, 1 }) != null);
+    try testing.expectEqual(@as(usize, 1), countOp(code, .call_method));
+    const name_idx = std.mem.readInt(u16, code[code.len - 3 ..][0..2], .big);
+    try testing.expectEqualStrings("[]", c.chunk.constants.get(name_idx).symbol);
 }
 
 /// How many times `op` occurs as an instruction in `code`.

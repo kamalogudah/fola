@@ -48,8 +48,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binds arguments in the new `src/vm/args.zig`, reports `MissingKeyword`
   and `UnknownKeyword`, and gains the `jump_if_arg_given` opcode for
   defaults.
+- The bytecode compiler and VM support ranges, indexing and splats (#215):
+  `a..b` and `a...b` build a Range (new `build_range` opcode) answering
+  `begin`, `end`, `exclude_end?`, `size`, `to_a`, `include?` and `to_s`;
+  `x[i]` and `x[i] = v` read and write Arrays, Hashes and Strings, and
+  still call a class's own `[]`/`[]=`; and `[*a, b]` spreads Arrays, Hashes,
+  Ranges and `nil` into an array literal (new `append_splat` opcode). The
+  VM's `puts`/`print` show arrays, hashes and ranges as the tree-walker does
+  (`[1, "a"]`, `{:a=>1}`, `1..3`), and an array or hash that contains itself
+  prints as `[...]`/`{...}`.
+- Splats in array literals (`[*a, b]`) work on the tree-walker too; the
+  translator used to reject them.
 
 ### Fixed
+- The VM's garbage collector no longer recurses forever on an array or hash
+  that contains itself (`a << a`, `h[:k] = h`), and walks each one once per
+  collection.
 - The bytecode VM's binary operators now match the tree-walker (#213):
   `"ab" * 3` repeats a string (a negative count is an `ArgumentError`),
   `array << x` appends in place and returns the array, and `"a" << "b"`

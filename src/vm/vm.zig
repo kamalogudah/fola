@@ -24,6 +24,13 @@
 //! operand type the VM can produce, including `"ab" * 3` (repeat),
 //! `array << x` (append in place) and `"a" << "b"` (concatenate).
 //!
+//! Arrays, hashes and ranges come from `build_array`, `build_hash`,
+//! `append_splat` and `build_range`. A range is an `Object` of the builtin
+//! `Range` class carrying `native_range`, the same representation the
+//! tree-walker uses. `x[i]` and `x[i] = v` are `call_method`s of `[]`/`[]=`
+//! that `execCallMethod` answers natively for Arrays, Hashes and Strings
+//! (see `execCollectionBuiltin`), along with Range's own methods.
+//!
 //! Locals for every in-flight call live in the same operand stack (see
 //! `stack.zig`), each call claiming a window starting at its `CallFrame.bp`
 //! (base pointer). `pushFrame`/`popFrame` open and close that window:
@@ -713,6 +720,8 @@ pub const VM = struct {
             return;
         }
 
+        if (try self.execCollectionBuiltin(receiver, method_name, receiver_idx, has_block)) return;
+
         const class_obj: *value.Class = switch (receiver) {
             .object => |obj| obj.class,
             .class => |cls| cls,
@@ -991,6 +1000,209 @@ pub const VM = struct {
         try self.stack.push(self.allocator, .{ .hash = table });
     }
 
+    /// Execute `build_range exclusive`: pop `end` and `start` and push a
+    /// new Range of them, as the tree-walker's `evalRange` does.
+    fn execBuildRange(self: *VM) Error!void {
+        const exclusive = self.readByte() != 0;
+        const finish = try self.stack.pop();
+        const start = try self.stack.pop();
+        if (start != .integer) return error.TypeMismatch;
+        const end: ?i64 = switch (finish) {
+            .integer => |v| v,
+            .float => |v| if (std.math.isInf(v) and v > 0) null else return error.TypeMismatch,
+            else => return error.TypeMismatch,
+        };
+        const obj = try self.allocateObject(try self.builtinClass("Range"));
+        obj.native_range = .{ .start = start.integer, .end = end, .inclusive = !exclusive };
+        try self.stack.push(self.allocator, .{ .object = obj });
+    }
+
+    /// Execute `append_splat`: pop a value and spread it into the Array
+    /// beneath it, following the tree-walker's `appendSplat` (`eval.zig`).
+    fn execAppendSplat(self: *VM) Error!void {
+        const val = try self.stack.pop();
+        const list = switch (try self.stack.peek()) {
+            .array => |l| l,
+            else => return error.TypeMismatch,
+        };
+        switch (val) {
+            .array => |items| list.appendSlice(self.allocator, items.items) catch return error.OutOfMemory,
+            .hash => |table| {
+                list.ensureUnusedCapacity(self.allocator, table.entries.count()) catch return error.OutOfMemory;
+                for (table.entries.keys(), table.entries.values()) |encoded, item| {
+                    const pair = array_mod.copy(self.allocator, &.{ hash_mod.decodeKey(encoded), item }) catch return error.OutOfMemory;
+                    try self.trackArray(pair);
+                    list.appendAssumeCapacity(.{ .array = pair });
+                }
+            },
+            .nil => {},
+            .object => |o| if (o.native_range) |range| {
+                if (range.end == null) return self.raiseNamed("RangeError", endless_to_a_message);
+                try appendRangeItems(self.allocator, list, range);
+            } else list.append(self.allocator, val) catch return error.OutOfMemory,
+            else => list.append(self.allocator, val) catch return error.OutOfMemory,
+        }
+    }
+
+    const endless_to_a_message = "cannot convert endless range to an array";
+
+    /// Append the Integers of finite `range` to `list`.
+    fn appendRangeItems(allocator: std.mem.Allocator, list: *value.Array, range: value.Range) Error!void {
+        const count = rangeCount(range).?;
+        const len = std.math.cast(usize, count) orelse return error.OutOfMemory;
+        list.ensureUnusedCapacity(allocator, len) catch return error.OutOfMemory;
+        var i: i128 = 0;
+        while (i < count) : (i += 1) list.appendAssumeCapacity(.{ .integer = @intCast(range.start + i) });
+    }
+
+    /// How many Integers `range` holds, or `null` when it's endless.
+    fn rangeCount(range: value.Range) ?i128 {
+        const end = range.end orelse return null;
+        return @max(0, @as(i128, end) - range.start + @intFromBool(range.inclusive));
+    }
+
+    /// Raise a new instance of builtin exception class `class_name` with
+    /// `message`, as a Ruby exception that `rescue` can catch (unlike a
+    /// Zig error such as `error.TypeMismatch`).
+    fn raiseNamed(self: *VM, class_name: []const u8, message: []const u8) Error!void {
+        const exc = try self.newException(try self.builtinClass(class_name), .{ .string = message });
+        try self.stack.push(self.allocator, exc);
+        try self.execRaise();
+    }
+
+    /// The Integer argument of an index method, as the tree-walker's
+    /// `evalInt`.
+    fn intArg(v: Value) Error!i64 {
+        return switch (v) {
+            .integer => |i| i,
+            else => error.TypeMismatch,
+        };
+    }
+
+    fn mapHashError(err: hash_mod.Error) Error {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TypeMismatch => error.TypeMismatch,
+            error.ArgumentError => error.ArgumentError,
+            error.IndexError, error.KeyError => error.IndexError,
+        };
+    }
+
+    /// The builtin methods `call_method` answers on Arrays, Hashes,
+    /// Strings and Ranges, each following the tree-walker (`evalArrayCall`,
+    /// `evalHashCall`, `evalStringCall`, `evalRangeCall` in `eval.zig`):
+    /// `[]` and `[]=` on the first three, and on a Range `begin`/`first`,
+    /// `end`, `exclude_end?`, `size`/`count`, `to_a`/`entries`,
+    /// `include?`/`member?`/`cover?`/`===` and `to_s`/`inspect`. Returns
+    /// `false`, leaving the stack alone, if `method_name` isn't one of
+    /// them; otherwise replaces the receiver and arguments with the result.
+    fn execCollectionBuiltin(self: *VM, receiver: Value, method_name: []const u8, receiver_idx: usize, has_block: bool) Error!bool {
+        const args = self.stack.items.items[receiver_idx + 1 ..];
+        const is_read = std.mem.eql(u8, method_name, "[]");
+        const is_write = std.mem.eql(u8, method_name, "[]=");
+        const result: Value = switch (receiver) {
+            .array => |list| if (is_read) blk: {
+                if (args.len != 1) return error.ArgumentError;
+                break :blk array_mod.at(list.items, try intArg(args[0]));
+            } else if (is_write) blk: {
+                if (args.len != 2) return error.ArgumentError;
+                break :blk array_mod.set(list, self.allocator, try intArg(args[0]), args[1]) catch |err| return mapStringError(err);
+            } else return false,
+            .hash => |table| if (is_read) blk: {
+                if (args.len != 1) return error.ArgumentError;
+                const found = hash_mod.get(table, self.allocator, args[0]) catch |err| return mapHashError(err);
+                break :blk found orelse .{ .nil = {} };
+            } else if (is_write) blk: {
+                if (args.len != 2) return error.ArgumentError;
+                break :blk hash_mod.set(table, self.allocator, args[0], args[1]) catch |err| return mapHashError(err);
+            } else return false,
+            .string => |s| if (is_read) switch (args.len) {
+                1 => if (string.charAt(s, try intArg(args[0]))) |ch| Value{ .string = ch } else Value{ .nil = {} },
+                2 => if (string.slice(s, try intArg(args[0]), try intArg(args[1]))) |region| Value{ .string = region } else Value{ .nil = {} },
+                else => return error.ArgumentError,
+            } else if (is_write) blk: {
+                // `s[i] = v` / `s[start, len] = v`: strings are immutable,
+                // so, as on the tree-walker, the rebuilt string is
+                // discarded (after checking the index) and the expression
+                // is the assigned value.
+                if (args.len != 2 and args.len != 3) return error.ArgumentError;
+                const start = try intArg(args[0]);
+                const count: i64 = if (args.len == 3) try intArg(args[1]) else 1;
+                const replacement = args[args.len - 1];
+                if (replacement != .string) return error.TypeMismatch;
+                const buf = string.sliceSet(self.allocator, s, start, count, replacement.string) catch |err| return mapStringError(err);
+                self.allocator.free(buf);
+                break :blk replacement;
+            } else return false,
+            .object => |o| blk: {
+                const range = o.native_range orelse return false;
+                if (args.len == 0 and range.end == null and
+                    (std.mem.eql(u8, method_name, "to_a") or std.mem.eql(u8, method_name, "entries")))
+                {
+                    try self.raiseNamed("RangeError", endless_to_a_message);
+                    return true;
+                }
+                break :blk try self.rangeMethod(range, method_name, args, has_block) orelse return false;
+            },
+            else => return false,
+        };
+        self.stack.items.shrinkRetainingCapacity(receiver_idx);
+        try self.stack.push(self.allocator, result);
+        return true;
+    }
+
+    /// A Range builtin's result (see `execCollectionBuiltin`), or `null`
+    /// if `method_name` isn't one. The caller has already raised for
+    /// `to_a` on an endless range.
+    fn rangeMethod(self: *VM, range: value.Range, method_name: []const u8, args: []const Value, has_block: bool) Error!?Value {
+        const m = method_name;
+        const no_args = args.len == 0;
+        const eql = std.mem.eql;
+        if (no_args and (eql(u8, m, "begin") or (eql(u8, m, "first") and !has_block))) return .{ .integer = range.start };
+        if (no_args and eql(u8, m, "end")) return if (range.end) |end| .{ .integer = end } else .{ .nil = {} };
+        if (no_args and eql(u8, m, "exclude_end?")) return .{ .boolean = !range.inclusive };
+        if (no_args and !has_block and (eql(u8, m, "size") or eql(u8, m, "count"))) {
+            const count = rangeCount(range) orelse return .{ .float = std.math.inf(f64) };
+            return .{ .integer = std.math.cast(i64, count) orelse return error.TypeMismatch };
+        }
+        if (no_args and (eql(u8, m, "to_a") or eql(u8, m, "entries"))) {
+            const list = array_mod.create(self.allocator) catch return error.OutOfMemory;
+            try self.trackArray(list);
+            try appendRangeItems(self.allocator, list, range);
+            return .{ .array = list };
+        }
+        if (eql(u8, m, "include?") or eql(u8, m, "member?") or eql(u8, m, "cover?") or eql(u8, m, "===")) {
+            if (args.len != 1) return error.ArgumentError;
+            return .{ .boolean = rangeCovers(range, args[0]) };
+        }
+        if (no_args and (eql(u8, m, "to_s") or eql(u8, m, "inspect"))) {
+            var out: std.Io.Writer.Allocating = .init(self.allocator);
+            defer out.deinit();
+            writeRange(&out.writer, range) catch return error.OutOfMemory;
+            return .{ .string = try self.internString(out.written()) };
+        }
+        return null;
+    }
+
+    /// Whether `v` lies within `range`'s bounds (Integers and Floats), as
+    /// the tree-walker's `rangeCovers`.
+    fn rangeCovers(range: value.Range, v: Value) bool {
+        const x: f64 = switch (v) {
+            .integer => |i| @floatFromInt(i),
+            .float => |f| f,
+            else => return false,
+        };
+        if (x < @as(f64, @floatFromInt(range.start))) return false;
+        const end: f64 = @floatFromInt(range.end orelse return true);
+        return if (range.inclusive) x <= end else x < end;
+    }
+
+    /// `1..4`, `1...4`, or `1..` for an endless Range.
+    fn writeRange(writer: *std.Io.Writer, range: value.Range) error{WriteFailed}!void {
+        try writer.print("{d}{s}", .{ range.start, if (range.inclusive) ".." else "..." });
+        if (range.end) |end| try writer.print("{d}", .{end});
+    }
+
     /// Execute `match_exception`: pop a class and test the exception left
     /// beneath it against it (see `instructions.zig`).
     fn execMatchException(self: *VM) Error!void {
@@ -1052,10 +1264,11 @@ pub const VM = struct {
         return exceptionMatches(.{ .class = class }, exception);
     }
 
-    /// Core exception classes the VM creates on first reference, each
-    /// listed after its superclass, matching the tree-walker's hierarchy
-    /// (`eval.zig`'s `getBuiltinClass`).
-    const builtin_exception_classes = [_]struct { name: []const u8, superclass: ?[]const u8 }{
+    /// Core classes the VM creates on first reference: `Range`, and the
+    /// exception classes, each listed after its superclass, matching the
+    /// tree-walker's hierarchy (`eval.zig`'s `getBuiltinClass`).
+    const builtin_classes = [_]struct { name: []const u8, superclass: ?[]const u8 }{
+        .{ .name = "Range", .superclass = null },
         .{ .name = "Exception", .superclass = null },
         .{ .name = "ScriptError", .superclass = "Exception" },
         .{ .name = "LoadError", .superclass = "ScriptError" },
@@ -1080,24 +1293,23 @@ pub const VM = struct {
     };
 
     /// The named constant, creating it first if it's one of
-    /// `builtin_exception_classes`. `null` if there's no such constant.
+    /// `builtin_classes`. `null` if there's no such constant.
     fn lookupConstant(self: *VM, name: []const u8) Error!?Value {
         if (self.named_constants.get(name)) |v| return v;
-        for (builtin_exception_classes) |entry| {
+        for (builtin_classes) |entry| {
             if (std.mem.eql(u8, entry.name, name)) return .{ .class = try self.builtinClass(name) };
         }
         return null;
     }
 
     /// The builtin exception class `name` (one of
-    /// `builtin_exception_classes`), creating it and its superclasses on
-    /// first use.
+    /// `builtin_classes`), creating it and its superclasses on first use.
     fn builtinClass(self: *VM, name: []const u8) Error!*value.Class {
         if (self.named_constants.get(name)) |v| switch (v) {
             .class => |c| return c,
             else => return error.TypeMismatch,
         };
-        const entry = for (builtin_exception_classes) |e| {
+        const entry = for (builtin_classes) |e| {
             if (std.mem.eql(u8, e.name, name)) break e;
         } else unreachable;
         const superclass: ?*value.Class = if (entry.superclass) |sc| try self.builtinClass(sc) else null;
@@ -1211,18 +1423,68 @@ pub const VM = struct {
         return null;
     }
 
-    /// Ruby-ish rendering of `puts`/`print` output. Deliberately minimal
-    /// (scalars only) — this ISA slice has no array/hash opcodes yet, so
-    /// there's nothing richer to render.
+    /// A container being rendered by `writeValue`/`writeInspect`, linked to
+    /// the one it's nested in, so a container that holds itself prints as
+    /// `[...]`/`{...}` (as in Ruby) instead of recursing forever.
+    const Rendering = struct { ptr: *const anyopaque, outer: ?*const Rendering };
+
+    fn isRendering(chain: ?*const Rendering, ptr: *const anyopaque) bool {
+        var cur = chain;
+        while (cur) |r| : (cur = r.outer) if (r.ptr == ptr) return true;
+        return false;
+    }
+
+    /// Ruby-ish rendering of `puts`/`print` output, matching the
+    /// tree-walker's `writeValue` (`eval.zig`) for every value the VM
+    /// produces: arrays and hashes show their elements in `inspect` form
+    /// (`[1, "a", nil]`, `{:a=>1}`), and a Range shows as `1..4`.
     fn writeValue(self: *VM, val: Value) Error!void {
+        self.writeTo(self.writer, val, null) catch return error.WriteFailed;
+    }
+
+    fn writeTo(self: *VM, w: *std.Io.Writer, val: Value, chain: ?*const Rendering) error{WriteFailed}!void {
         switch (val) {
-            .integer => |v| self.writer.print("{d}", .{v}) catch return error.WriteFailed,
-            .float => |v| self.writer.print("{d}", .{v}) catch return error.WriteFailed,
-            .string => |v| self.writer.writeAll(v) catch return error.WriteFailed,
-            .symbol => |v| self.writer.writeAll(v) catch return error.WriteFailed,
-            .boolean => |v| self.writer.writeAll(if (v) "true" else "false") catch return error.WriteFailed,
+            .integer => |v| try w.print("{d}", .{v}),
+            .float => |v| try w.print("{d}", .{v}),
+            .string => |v| try w.writeAll(v),
+            .symbol => |v| try w.writeAll(v),
+            .boolean => |v| try w.writeAll(if (v) "true" else "false"),
             .nil => {},
-            else => self.writer.print("#<{s}>", .{val.typeName()}) catch return error.WriteFailed,
+            .array => |list| {
+                if (isRendering(chain, list)) return w.writeAll("[...]");
+                const link: Rendering = .{ .ptr = list, .outer = chain };
+                try w.writeAll("[");
+                for (list.items, 0..) |item, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try self.writeInspect(w, item, &link);
+                }
+                try w.writeAll("]");
+            },
+            .hash => |table| {
+                if (isRendering(chain, table)) return w.writeAll("{...}");
+                const link: Rendering = .{ .ptr = table, .outer = chain };
+                try w.writeAll("{");
+                for (table.entries.keys(), table.entries.values(), 0..) |encoded, item, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try self.writeInspect(w, hash_mod.decodeKey(encoded), &link);
+                    try w.writeAll("=>");
+                    try self.writeInspect(w, item, &link);
+                }
+                try w.writeAll("}");
+            },
+            .object => |o| if (o.native_range) |range| try writeRange(w, range) else try w.print("#<{s}>", .{val.typeName()}),
+            else => try w.print("#<{s}>", .{val.typeName()}),
+        }
+    }
+
+    /// `val` as `inspect` shows it inside an array or hash, matching the
+    /// tree-walker's `writeInspectValue`.
+    fn writeInspect(self: *VM, w: *std.Io.Writer, val: Value, chain: ?*const Rendering) error{WriteFailed}!void {
+        switch (val) {
+            .string => |v| try w.print("\"{s}\"", .{v}),
+            .symbol => |v| try w.print(":{s}", .{v}),
+            .nil => try w.writeAll("nil"),
+            else => try self.writeTo(w, val, chain),
         }
     }
 
@@ -1506,6 +1768,8 @@ pub const VM = struct {
                 },
                 .build_array => try self.execBuildArray(),
                 .build_hash => try self.execBuildHash(),
+                .build_range => try self.execBuildRange(),
+                .append_splat => try self.execAppendSplat(),
                 .set_global => try self.execSetGlobal(),
                 // Unconditional jump: needed at runtime so `call`-compiled
                 // function bodies (guarded by a `jump` over them; see

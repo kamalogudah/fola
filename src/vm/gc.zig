@@ -14,7 +14,11 @@
 //!      `gray_stack` — a worklist of objects known reachable but not yet
 //!      traced. `traceReferences` then drains that stack, and for each
 //!      object walks its `ivars`, marking (and pushing) any `.object`
-//!      values found there that aren't already marked. This is a DFS over
+//!      values found there that aren't already marked. Arrays and hashes
+//!      are traced the same way through a second worklist,
+//!      `gray_containers`, with `visited` standing in for the mark bit
+//!      they don't have — they can hold themselves (`a << a`, `h[:k] = h`),
+//!      so each is walked at most once per collection. This is a DFS over
 //!      the object graph using `gray_stack` as an explicit stack instead of
 //!      recursion, so a long chain of ivar references (`a.b.c.d...`) can't
 //!      overflow the call stack. Order doesn't affect correctness — a BFS
@@ -77,6 +81,13 @@ pub const GC = struct {
     byte_threshold: usize = initial_byte_threshold,
     /// Worklist of marked-but-not-yet-traced objects (mark phase).
     gray_stack: std.ArrayListUnmanaged(*Object) = .empty,
+    /// Worklist of reached-but-not-yet-traced arrays and hashes.
+    gray_containers: std.ArrayListUnmanaged(Value) = .empty,
+    /// Arrays and hashes already reached in the current collection. VM
+    /// arrays and hashes are never freed before `VM.deinit`, so this only
+    /// stops the mark phase from walking one twice (or forever, for one
+    /// that contains itself).
+    visited: std.AutoHashMapUnmanaged(*const anyopaque, void) = .empty,
     /// Allocation-profiling counters (see `Stats`).
     stats: Stats = .{},
 
@@ -93,6 +104,8 @@ pub const GC = struct {
     /// Free the gray stack.
     pub fn deinit(self: *GC, allocator: std.mem.Allocator) void {
         self.gray_stack.deinit(allocator);
+        self.gray_containers.deinit(allocator);
+        self.visited.deinit(allocator);
     }
 
     /// Record `object_size` bytes as newly live. Called by
@@ -111,6 +124,7 @@ pub const GC = struct {
 
     /// Run one full mark-and-sweep collection unconditionally.
     pub fn collect(self: *GC, vm: *VM) Error!void {
+        self.visited.clearRetainingCapacity();
         try self.markRoots(vm);
         try self.traceReferences(vm.allocator);
         self.sweep(vm);
@@ -127,12 +141,17 @@ pub const GC = struct {
         switch (v) {
             .object => |obj| try self.markObject(allocator, obj),
             // The VM's arrays and hashes are never freed before `deinit`,
-            // but the objects in them must survive too. The VM has no way
-            // to mutate one after creating it, so they can't hold cycles.
-            .array => |list| for (list.items) |item| try self.markValue(allocator, item),
-            .hash => |table| for (table.entries.values()) |item| try self.markValue(allocator, item),
+            // but the objects in them must survive too.
+            .array => |list| try self.markContainer(allocator, list, v),
+            .hash => |table| try self.markContainer(allocator, table, v),
             else => {},
         }
+    }
+
+    fn markContainer(self: *GC, allocator: std.mem.Allocator, ptr: *const anyopaque, v: Value) Error!void {
+        const gop = self.visited.getOrPut(allocator, ptr) catch return error.OutOfMemory;
+        if (gop.found_existing) return;
+        self.gray_containers.append(allocator, v) catch return error.OutOfMemory;
     }
 
     fn markObject(self: *GC, allocator: std.mem.Allocator, obj: *Object) Error!void {
@@ -141,13 +160,23 @@ pub const GC = struct {
         self.gray_stack.append(allocator, obj) catch return error.OutOfMemory;
     }
 
-    /// Drain `gray_stack`: for each object, mark whatever its ivars
-    /// reference, growing the stack with any newly-reached objects until
-    /// nothing's left to trace.
+    /// Drain `gray_stack` and `gray_containers`: for each object, mark
+    /// whatever its ivars reference, and for each array or hash, whatever
+    /// it holds (hash keys are always scalars), growing the worklists with
+    /// anything newly reached until nothing's left to trace.
     fn traceReferences(self: *GC, allocator: std.mem.Allocator) Error!void {
-        while (self.gray_stack.pop()) |obj| {
-            var it = obj.ivars.valueIterator();
-            while (it.next()) |v| try self.markValue(allocator, v.*);
+        while (true) {
+            if (self.gray_stack.pop()) |obj| {
+                var it = obj.ivars.valueIterator();
+                while (it.next()) |v| try self.markValue(allocator, v.*);
+            } else if (self.gray_containers.pop()) |container| {
+                const items = switch (container) {
+                    .array => |list| list.items,
+                    .hash => |table| table.entries.values(),
+                    else => unreachable,
+                };
+                for (items) |item| try self.markValue(allocator, item);
+            } else break;
         }
     }
 
@@ -199,6 +228,35 @@ test "collect: keeps objects only an array or hash on the stack holds" {
     try vm.gc.collect(&vm);
 
     try testing.expectEqual(@as(usize, 2), vm.allocated_objects.items.len);
+}
+
+test "collect: traces arrays and hashes that contain themselves" {
+    var chunk: compiler.Chunk = .{};
+    defer chunk.deinit(testing.allocator);
+    var discarding: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(testing.allocator, &chunk, &discarding.writer);
+    defer vm.deinit();
+
+    var class = value.Class{ .name = "Foo" };
+    defer class.deinit(testing.allocator);
+
+    var list: value.Array = .empty;
+    defer list.deinit(testing.allocator);
+    var table: value.Hash = .{};
+    defer table.entries.deinit(testing.allocator);
+    try list.append(testing.allocator, .{ .array = &list });
+    try list.append(testing.allocator, .{ .hash = &table });
+    try table.entries.put(testing.allocator, "\x00self", .{ .hash = &table });
+    try table.entries.put(testing.allocator, "\x00list", .{ .array = &list });
+    try table.entries.put(testing.allocator, "\x00obj", .{ .object = try vm.allocateObject(&class) });
+    _ = try vm.allocateObject(&class); // unreachable
+
+    try vm.stack.push(testing.allocator, .{ .array = &list });
+    try vm.gc.collect(&vm);
+    try testing.expectEqual(@as(usize, 1), vm.allocated_objects.items.len);
+    // A second collection starts with a fresh `visited` set.
+    try vm.gc.collect(&vm);
+    try testing.expectEqual(@as(usize, 1), vm.allocated_objects.items.len);
 }
 
 test "collect: frees an object no root references" {

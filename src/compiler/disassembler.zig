@@ -169,3 +169,30 @@ test "disassemble: no-operand and local-index opcodes format without a constant 
         \\
     , out.written());
 }
+
+test "disassemble: build_range prints its exclusive flag; append_splat has no operand" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+
+    const elements = arena.alloc(ast.Node, 1);
+    elements[0] = ast.makeSplat(arena, ast.makeRange(arena, ast.makeInteger(arena, 1), ast.makeInteger(arena, 3), false));
+    try c.compileProgram(ast.makeNode(arena, ast.ArrayLiteralNode{ .loc = ast.Location.none(), .elements = elements }));
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try disassemble(&c.chunk, &out.writer);
+
+    try testing.expectEqualStrings(
+        \\0000 build_array 0
+        \\0003 push_const 0 ; 1
+        \\0006 push_const 1 ; 3
+        \\0009 build_range 1
+        \\0011 append_splat
+        \\
+    , out.written());
+}

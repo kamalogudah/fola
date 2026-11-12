@@ -19,7 +19,7 @@
 //!
 //! **Expressions** — nodes that produce a value:
 //!   `BinaryNode`, `UnaryNode`, `CallNode`, `BlockNode`,
-//!   `AssignmentNode`, `IndexNode`, `RangeNode`,
+//!   `AssignmentNode`, `IndexNode`, `RangeNode`, `SplatNode`,
 //!   `LocalVariableReadNode`, `InstanceVariableReadNode`,
 //!   `ClassVariableReadNode`, `GlobalVariableReadNode`,
 //!   `ConstantReadNode`, `SelfNode`, `AndNode`, `OrNode`,
@@ -223,6 +223,7 @@ pub const Node = union(enum) {
     unary: *UnaryNode,
     index: *IndexNode,
     range: *RangeNode,
+    splat: *SplatNode,
 
     // --- Methods & Calls ---
     def: *DefNode,
@@ -359,6 +360,13 @@ pub const RangeNode = struct {
     start: Node,
     end: Node,
     inclusive: bool,
+};
+
+/// A splat (`*value`) inside an array literal: `[*a, b]` spreads `a`'s
+/// elements into the new array.
+pub const SplatNode = struct {
+    loc: Location,
+    value: Node,
 };
 
 /// Read the value of a local variable by name.
@@ -669,6 +677,7 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         UnaryNode => return .{ .unary = ptr },
         IndexNode => return .{ .index = ptr },
         RangeNode => return .{ .range = ptr },
+        SplatNode => return .{ .splat = ptr },
         DefNode => return .{ .def = ptr },
         ClassDefNode => return .{ .class_def = ptr },
         ModuleDefNode => return .{ .module_def = ptr },
@@ -768,6 +777,11 @@ pub fn makeUnary(arena: AstArena, op: UnOp, operand: Node) Node {
 /// Build an IndexNode and wrap it as a Node.
 pub fn makeIndex(arena: AstArena, object: Node, index: Node) Node {
     return makeNode(arena, IndexNode{ .loc = Location.none(), .object = object, .index = index });
+}
+
+/// Build a SplatNode (`*value`) and wrap it as a Node.
+pub fn makeSplat(arena: AstArena, val: Node) Node {
+    return makeNode(arena, SplatNode{ .loc = Location.none(), .value = val });
 }
 
 /// Build a RangeNode and wrap it as a Node.
@@ -1003,6 +1017,10 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
             try writer.print("Range({s})\n", .{delim});
             try print(n.start, writer, indent + 1);
             try print(n.end, writer, indent + 1);
+        },
+        .splat => |n| {
+            try writer.print("Splat\n", .{});
+            try print(n.value, writer, indent + 1);
         },
         .def => |n| {
             try writer.print("Def({s})\n", .{n.name});

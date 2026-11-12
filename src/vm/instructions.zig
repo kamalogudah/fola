@@ -274,6 +274,29 @@ pub const OpCode = enum(u8) {
     /// push a new Hash of them, in order (operand: u16 count). A non-scalar
     /// key reports `error.TypeMismatch`.
     build_hash,
+
+    // -- Collections --
+    //
+    // Added for issue #215 (arrays, hashes and ranges from source). Array
+    // and hash literals use `build_array`/`build_hash` above. An array
+    // literal with a splat (`[*a, b]`) starts from the elements before the
+    // first splat (`build_array`), then appends each splat with
+    // `append_splat`, and each run of plain elements after one as a
+    // `build_array` that `append_splat` spreads in. `x[i]` and `x[i] = v`
+    // are ordinary `call_method`s of `[]` and `[]=`, which the VM handles
+    // natively for Arrays, Hashes and Strings.
+
+    /// Pop `end` then `start` and push a new Range from `start` to `end`
+    /// (operand: u8 `exclusive`, set for `start...end`). `start` must be an
+    /// Integer and `end` an Integer or `Float::INFINITY` (an endless
+    /// range), as on the tree-walker; anything else reports
+    /// `error.TypeMismatch`.
+    build_range,
+    /// Pop a value and spread it into the Array beneath it, which stays on
+    /// the stack (no operand): an Array adds its elements, a Hash its
+    /// `[key, value]` pairs, a Range its Integers, `nil` nothing, and any
+    /// other value adds itself.
+    append_splat,
 };
 
 /// `push_handler` class-pool index meaning "matches any exception", used
@@ -302,6 +325,7 @@ pub fn operands(op: OpCode) []const OperandKind {
 
         .yield_op, .build_exception => &.{.u8},
         .build_array, .build_hash => &.{.u16},
+        .build_range => &.{.u8}, // exclusive
         .jump_if_arg_given => &.{ .u8, .u16 }, // param, target
 
         .call => &.{ .u8, .u8 }, // argc, has_block
@@ -353,6 +377,7 @@ pub fn operands(op: OpCode) []const OperandKind {
         .retry_op,
         .block_given,
         .match_exception,
+        .append_splat,
         => &.{},
     };
 }
@@ -403,23 +428,32 @@ test "opcode fits in one byte and every variant has an operand layout" {
 }
 
 test "instruction count: 43 opcodes transcribed from fola_plan.md's Week 9 spec" {
-    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 18);
+    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 20);
 }
 
 test "instruction count: 4 exception-handling opcodes added for Week 11" {
-    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 14);
+    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 16);
 }
 
 test "instruction count: 5 class/module opcodes added for issue #209" {
-    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 9);
+    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 11);
 }
 
 test "instruction count: 6 block/exception opcodes added for issue #211" {
-    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 3);
+    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 5);
 }
 
 test "instruction count: 3 parameter opcodes added for issue #212" {
-    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len);
+    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 2);
+}
+
+test "instruction count: 2 collection opcodes added for issue #215" {
+    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len);
+}
+
+test "operands: build_range takes a u8 exclusive flag; append_splat takes none" {
+    try std.testing.expectEqualSlices(OperandKind, &.{.u8}, operands(.build_range));
+    try std.testing.expectEqual(@as(usize, 0), operands(.append_splat).len);
 }
 
 test "operands: jump_if_arg_given takes a u8 param index and u16 target" {

@@ -1762,9 +1762,37 @@ fn expectSameValueWith(gpa: std.mem.Allocator, source: [:0]const u8) !void {
     const result = try machine.run();
 
     try testing.expectEqualStrings(walked.output, out.written());
-    if (!walked.value.equals(result)) {
+    if (!sameValue(walked.value, result)) {
         std.debug.print("tree-walker: {any}\nVM: {any}\n", .{ walked.value, result });
         return error.TestExpectedEqual;
+    }
+}
+
+/// Like `Value.equals`, but also compares Ranges (Objects, so `equals`
+/// compares them by identity) by their bounds, recursing into arrays and
+/// hashes (whose order must match too), so a value built by each engine
+/// can be cross-checked.
+fn sameValue(a: Value, b: Value) bool {
+    switch (a) {
+        .array => |x| {
+            if (b != .array or x.items.len != b.array.items.len) return false;
+            for (x.items, b.array.items) |p, q| if (!sameValue(p, q)) return false;
+            return true;
+        },
+        .hash => |x| {
+            if (b != .hash or x.entries.count() != b.hash.entries.count()) return false;
+            for (x.entries.keys(), x.entries.values(), b.hash.entries.keys(), b.hash.entries.values()) |pk, pv, qk, qv| {
+                if (!std.mem.eql(u8, pk, qk) or !sameValue(pv, qv)) return false;
+            }
+            return true;
+        },
+        .object => |x| {
+            const r = x.native_range orelse return a.equals(b);
+            if (b != .object) return false;
+            const other = b.object.native_range orelse return false;
+            return std.meta.eql(r, other);
+        },
+        else => return a.equals(b),
     }
 }
 
@@ -2101,4 +2129,156 @@ test "e2e VM: operand-type errors match the tree-walker (issue #213)" {
     }
     try testing.expectError(error.ArgumentError, runTreeWalker(arena.allocator(), "\"ab\" * -1\n"));
     try testing.expectError(error.ArgumentError, runVm(gpa, "\"ab\" * -1\n"));
+}
+
+test "e2e VM: ranges build and answer their own methods (issue #215)" {
+    try expectSameValue(
+        \\r = 1..5
+        \\e = 1...5
+        \\n = 2
+        \\[r, e, n..n + 2, 3..1, r.begin, r.first, r.end, r.exclude_end?, e.exclude_end?,
+        \\ r.size, e.size, (3..1).size, r.to_a, e.to_a, (3..1).to_a, r.include?(5), e.include?(5),
+        \\ e.cover?(2.5), r.member?(0), r.to_s, e.inspect]
+        \\
+    );
+}
+
+test "e2e VM: splats in array literals (issue #215)" {
+    try expectSameValue(
+        \\a = [1, 2]
+        \\h = {k: 1, "s" => [2]}
+        \\[[*a, 3], [0, *a, *a], [*a], [*nil], [*1..3], [*(1...4), *h, 5], [*"x", *:y, *a, 9, 8, *[]], []]
+        \\
+    );
+}
+
+test "e2e VM: a splat copies, so changing the result leaves the source alone (issue #215)" {
+    try expectSameValue(
+        \\a = [1, 2]
+        \\b = [*a]
+        \\b[0] = 9
+        \\[a, b]
+        \\
+    );
+}
+
+test "e2e VM: indexing and assigning arrays, hashes and strings (issue #215)" {
+    try expectSameValue(
+        \\a = [10, 20, 30]
+        \\reads = [a[0], a[2], a[-1], a[-3], a[3], a[-4]]
+        \\x = (a[1] = 99)
+        \\a[-1] = 7
+        \\a[5] = :far
+        \\h = {a: 1, "b" => 2, 3 => 4}
+        \\hreads = [h[:a], h["b"], h[3], h[:missing], h[nil]]
+        \\h[:a] = 5
+        \\h[:new] = [1]
+        \\h[:new][0] = 2
+        \\h[1.5] = true
+        \\s = "hello"
+        \\sreads = [s[0], s[-1], s[1, 3], s[9], s[5, 2], s[9, 1]]
+        \\sw = (s[0] = "J")
+        \\m = [[1, 2], [3, 4]]
+        \\m[1][0] = m[0][1] + 10
+        \\[reads, x, a, hreads, h, sreads, sw, s, m]
+        \\
+    );
+}
+
+test "e2e VM: collections built and modified across methods, blocks and objects (issue #215)" {
+    try expectSameValue(
+        \\class Grid
+        \\  def initialize
+        \\    @cells = {}
+        \\  end
+        \\  def [](key)
+        \\    @cells[key]
+        \\  end
+        \\  def []=(key, val)
+        \\    @cells[key] = val
+        \\  end
+        \\  def cells
+        \\    @cells
+        \\  end
+        \\end
+        \\def tally(words)
+        \\  counts = {}
+        \\  i = 0
+        \\  while words[i]
+        \\    w = words[i]
+        \\    if counts[w]
+        \\      counts[w] = counts[w] + 1
+        \\    else
+        \\      counts[w] = 1
+        \\    end
+        \\    i += 1
+        \\  end
+        \\  counts
+        \\end
+        \\def twice
+        \\  yield 0
+        \\  yield 1
+        \\end
+        \\g = Grid.new
+        \\g[:a] = 1
+        \\g[:b] = [g[:a], 2]
+        \\acc = [nil, nil]
+        \\twice { |i| acc[i] = (i * 10..i * 10 + 2).to_a }
+        \\$table = {}
+        \\$table[:list] = [*acc[1], *g[:b]]
+        \\[g.cells, g[:missing], tally(["a", "b", "a", :c, "a"]), acc, $table]
+        \\
+    );
+}
+
+test "e2e VM: puts and print render arrays, hashes and ranges (issue #215)" {
+    try expectSameValue(
+        \\puts [1, "a", :b, nil, true, [2.5, []], {a: 1, "b" => nil, 2 => [:x]}]
+        \\puts({})
+        \\puts 1..3
+        \\print 1...3, [1..2], "\n"
+        \\puts []
+        \\
+    );
+}
+
+test "e2e VM: collection errors match the tree-walker (issue #215)" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const type_cases = [_][:0]const u8{
+        "[1][\"a\"]\n", "{[1] => 2}\n", "h = {}\nh[[1]] = 2\n", "\"ab\"[0] = 1\n",
+        "1..\"a\"\n",   "\"a\"..2\n",   "[1][nil] = 2\n",
+    };
+    for (type_cases) |source| {
+        testing.expectError(error.TypeMismatch, runTreeWalker(arena.allocator(), source)) catch |err| {
+            std.debug.print("tree-walker mismatch for: {s}", .{source});
+            return err;
+        };
+        testing.expectError(error.TypeMismatch, runVm(gpa, source)) catch |err| {
+            std.debug.print("VM mismatch for: {s}", .{source});
+            return err;
+        };
+    }
+    const index_cases = [_][:0]const u8{ "a = [1]\na[-5] = 2\n", "\"ab\"[5] = \"x\"\n" };
+    for (index_cases) |source| {
+        try testing.expectError(error.IndexError, runTreeWalker(arena.allocator(), source));
+        try testing.expectError(error.IndexError, runVm(gpa, source));
+    }
+    try testing.expectError(error.ArgumentError, runTreeWalker(arena.allocator(), "[1][0, 1]\n"));
+    try testing.expectError(error.ArgumentError, runVm(gpa, "[1][0, 1]\n"));
+}
+
+test "e2e VM: an array or hash that contains itself prints as [...] / {...} (issue #215)" {
+    const result = try runVm(testing.allocator,
+        \\a = [1]
+        \\a << a
+        \\h = {k: a}
+        \\h[:me] = h
+        \\puts a
+        \\puts h
+        \\
+    );
+    defer testing.allocator.free(result.output);
+    try testing.expectEqualStrings("[1, [...]]\n{:k=>[1, [...]], :me=>{...}}\n", result.output);
 }
