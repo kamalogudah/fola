@@ -1723,3 +1723,311 @@ test "e2e VM: retry outside a rescue clause, and inside a block, is rejected" {
         \\
     ));
 }
+
+//------------------------------------------------------------------------------
+// Issue #212: full `def` parameter support
+//------------------------------------------------------------------------------
+
+/// Runs `source` on the tree-walker and the VM and asserts both produce an
+/// equal result value and the same output. Unlike `expectSameResult`, the
+/// result is compared while the VM is still alive, so it can be an Array
+/// or Hash the VM built (the VM frees those in `deinit`). The tree-walker
+/// runs on an arena, since its arrays and hashes are left for a collector.
+fn expectSameValue(source: [:0]const u8) !void {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const walked = try runTreeWalker(arena.allocator(), source);
+
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const fola_node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(fola_node);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var machine = VM.init(gpa, &c.chunk, &out.writer);
+    defer machine.deinit();
+    const result = try machine.run();
+
+    try testing.expectEqualStrings(walked.output, out.written());
+    if (!walked.value.equals(result)) {
+        std.debug.print("tree-walker: {any}\nVM: {any}\n", .{ walked.value, result });
+        return error.TestExpectedEqual;
+    }
+}
+
+test "e2e VM: array and hash literals" {
+    try expectSameValue("[1, [2, 3], {a: 1, \"b\" => [4]}, {}]\n");
+}
+
+test "e2e VM: optional parameters, with defaults that use earlier parameters" {
+    try expectSameValue(
+        \\def h(a, b = a + 1, c = b * 2)
+        \\  [a, b, c]
+        \\end
+        \\[h(1), h(1, 5), h(1, 5, 6)]
+        \\
+    );
+}
+
+test "e2e VM: a required parameter after an optional is filled first" {
+    try expectSameValue(
+        \\def i(a = 1, b)
+        \\  [a, b]
+        \\end
+        \\[i(9), i(8, 9)]
+        \\
+    );
+}
+
+test "e2e VM: a default can declare a local the body reads" {
+    try expectSameValue(
+        \\def d(a = (seen = :default))
+        \\  [a, seen]
+        \\end
+        \\d
+        \\
+    );
+}
+
+test "e2e VM: *rest collects the positionals left over, between pre and post requireds" {
+    try expectSameValue(
+        \\def b(*rest)
+        \\  rest
+        \\end
+        \\def c(a, *r, z)
+        \\  [a, r, z]
+        \\end
+        \\def o(a, opt = 2, *r)
+        \\  [a, opt, r]
+        \\end
+        \\[b, b(1), b(1, 2), c(1, 2), c(1, 2, 3, 4), o(1), o(1, 3, 5, 7)]
+        \\
+    );
+}
+
+test "e2e VM: required and optional keyword arguments, in any order" {
+    try expectSameValue(
+        \\def d(k:, j: k * 10)
+        \\  [k, j]
+        \\end
+        \\def p2(a, k: 2)
+        \\  [a, k]
+        \\end
+        \\[d(k: 1), d(j: 9, k: 2), p2(1), p2(1, k: 5)]
+        \\
+    );
+}
+
+test "e2e VM: **kwrest collects the keywords no parameter names" {
+    try expectSameValue(
+        \\def e(**opts)
+        \\  opts
+        \\end
+        \\def m(k: 1, **o)
+        \\  [k, o]
+        \\end
+        \\def l(a, **o)
+        \\  [a, o]
+        \\end
+        \\[e, e(a: 1, b: 2), m(k: 2, z: 3), m(z: 4), l(1, x: 2), l({x: 1})]
+        \\
+    );
+}
+
+test "e2e VM: &blk binds the block, or nil, and still allows yield" {
+    try expectSameValue(
+        \\def f(&blk)
+        \\  blk.call(5)
+        \\end
+        \\def g(&blk)
+        \\  blk
+        \\end
+        \\def y(a, &blk)
+        \\  [yield(a), blk.call(a + 1), block_given?]
+        \\end
+        \\t = 10
+        \\[f { |x| x + t }, g, y(1) { |x| x * t }]
+        \\
+    );
+}
+
+test "e2e VM: a &blk passed on as a block parameter's value reaches its own scope" {
+    try expectSameValue(
+        \\def run(&blk)
+        \\  inner(blk)
+        \\end
+        \\def inner(callable)
+        \\  callable.call(2)
+        \\end
+        \\base = 40
+        \\run { |x| base + x }
+        \\
+    );
+}
+
+test "e2e VM: every parameter kind in one method" {
+    try expectSameValue(
+        \\def all(a, o = 2, *rest, z, k:, j: 4, **opts, &b)
+        \\  [a, o, rest, z, k, j, opts, b ? b.call : nil]
+        \\end
+        \\[all(1, 9, k: 3), all(1, 2, 3, 4, 5, k: 6, j: 7, x: 8) { :blk }]
+        \\
+    );
+}
+
+test "e2e VM: anonymous *, ** and & parameters" {
+    try expectSameValue(
+        \\def f(a, *, **, &)
+        \\  a
+        \\end
+        \\f(1, 2, 3, b: 4) { }
+        \\
+    );
+}
+
+test "e2e VM: class methods and initialize take every parameter kind" {
+    try expectSameValue(
+        \\class Point
+        \\  def self.origin(scale = 1, *extra, label: "o")
+        \\    [scale, extra, label]
+        \\  end
+        \\  def initialize(x, y = 0, z: 0)
+        \\    @coords = [x, y, z]
+        \\  end
+        \\  def coords
+        \\    @coords
+        \\  end
+        \\end
+        \\module Util
+        \\  def self.pair(a, b: a)
+        \\    [a, b]
+        \\  end
+        \\end
+        \\[Point.origin, Point.origin(2, 3, label: "p"), Point.new(1).coords, Point.new(1, 2, z: 3).coords, Util.pair(5)]
+        \\
+    );
+}
+
+test "e2e VM: def self.foo at the top level defines a top-level method" {
+    try expectSameValue(
+        \\def self.twice(n = 2)
+        \\  n * 2
+        \\end
+        \\[twice, twice(5)]
+        \\
+    );
+}
+
+test "e2e VM: recursion through a defaulted parameter" {
+    try expectSameValue(
+        \\def fact(n, acc = 1)
+        \\  return acc if n <= 1
+        \\  fact(n - 1, acc * n)
+        \\end
+        \\fact(10)
+        \\
+    );
+}
+
+test "e2e VM: return leaves loops and begin blocks, running ensure code innermost first" {
+    try expectSameValue(
+        \\def f
+        \\  begin
+        \\    begin
+        \\      return 1
+        \\    ensure
+        \\      puts "inner"
+        \\    end
+        \\  ensure
+        \\    puts "outer"
+        \\  end
+        \\  2
+        \\end
+        \\def g
+        \\  begin
+        \\    return :early
+        \\  rescue
+        \\    :rescued
+        \\  end
+        \\end
+        \\def h(n)
+        \\  i = 0
+        \\  while true
+        \\    i += 1
+        \\    return i if i == n
+        \\  end
+        \\end
+        \\def w
+        \\  begin
+        \\    raise "x"
+        \\  rescue
+        \\    return :from_rescue
+        \\  ensure
+        \\    puts "cleanup"
+        \\  end
+        \\end
+        \\def none
+        \\  return
+        \\end
+        \\x = f
+        \\begin
+        \\  raise "boom"
+        \\rescue => e
+        \\  y = e.message
+        \\end
+        \\[x, g, y, h(4), w, none]
+        \\
+    );
+}
+
+test "e2e VM: return from a method called with a block, and from initialize" {
+    try expectSameValue(
+        \\def first_big(limit)
+        \\  return yield(limit) if limit > 2
+        \\  :small
+        \\end
+        \\class Box
+        \\  def initialize(v)
+        \\    @v = v
+        \\    return
+        \\  end
+        \\  def v
+        \\    @v
+        \\  end
+        \\end
+        \\[first_big(3) { |n| n * 2 }, first_big(1) { |n| n }, Box.new(7).v]
+        \\
+    );
+}
+
+test "e2e VM: return outside a method, or inside a block, is rejected" {
+    const gpa = testing.allocator;
+    try testing.expectError(error.UnsupportedNode, runVm(gpa, "return 1\n"));
+    try testing.expectError(error.UnsupportedNode, runVm(gpa, "class Foo\n  return\nend\n"));
+    try testing.expectError(error.UnsupportedNode, runVm(gpa,
+        \\def each_one
+        \\  yield 1
+        \\end
+        \\def find
+        \\  each_one { |x| return x }
+        \\end
+        \\
+    ));
+}
+
+test "e2e VM: bad arguments report arity and keyword errors" {
+    const gpa = testing.allocator;
+    try testing.expectError(error.ArityMismatch, runVm(gpa, "def f(a, b = 1)\n  a\nend\nf\n"));
+    try testing.expectError(error.ArityMismatch, runVm(gpa, "def f(a, b = 1)\n  a\nend\nf(1, 2, 3)\n"));
+    try testing.expectError(error.ArityMismatch, runVm(gpa, "def f(a, *r, z)\n  a\nend\nf(1)\n"));
+    try testing.expectError(error.MissingKeyword, runVm(gpa, "def f(k:)\n  k\nend\nf\n"));
+    try testing.expectError(error.UnknownKeyword, runVm(gpa, "def f(k: 1)\n  k\nend\nf(z: 2)\n"));
+}

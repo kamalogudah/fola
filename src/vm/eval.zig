@@ -22,6 +22,7 @@ const ast = @import("ast");
 const value = @import("value");
 const array = @import("array.zig");
 const hash = @import("hash.zig");
+const args_mod = @import("args.zig");
 const string = @import("string.zig");
 const regexp = @import("regexp.zig");
 const kernel = @import("kernel.zig");
@@ -14393,8 +14394,7 @@ fn installAccessorSetter(class_node: *value.Class, name: []const u8, allocator: 
 }
 
 /// Bind `arg_nodes` (evaluated against the caller's `env`) to `func`'s
-/// positional parameters — falling back to each parameter's default value
-/// when an argument is missing — then evaluate the method body in a fresh
+/// parameters (see `bindParams`), then evaluate the method body in a fresh
 /// scope parented on the root environment (methods don't close over the
 /// caller's locals). `self_value`, if given, is exposed to the body as `self`
 /// (enabling `@ivar` access). `block`, if given, is exposed to the method body
@@ -14424,7 +14424,7 @@ pub fn evalArguments(arg_nodes: []ast.Node, env: *Environment, allocator: std.me
 }
 
 fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?*value.Closure, self_value: ?Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    if (args.len > func.params.len) return error.ArgumentError;
+    if (args_mod.isSimple(func.params) and args.len != func.params.len) return error.ArgumentError;
     const profile_token = profiler.enter(@intFromPtr(func), ProfileFunctionLabel{ .func = func });
     defer profiler.exit(profile_token);
 
@@ -14439,16 +14439,7 @@ fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?
     call_env.current_args = args;
     if (self_value) |self_v| call_env.current_self = self_v;
 
-    for (func.params, 0..) |param, i| {
-        if (i < args.len) {
-            call_env.set(param.name, args[i]) catch return error.OutOfMemory;
-        } else if (param.default_value) |default| {
-            const val = try eval(default, call_env, allocator, writer);
-            call_env.set(param.name, val) catch return error.OutOfMemory;
-        } else {
-            return error.ArgumentError;
-        }
-    }
+    try bindParams(func.params, args, block, call_env, allocator, writer);
 
     if (eval(func.body, call_env, allocator, writer)) |v| {
         return v;
@@ -14461,6 +14452,41 @@ fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?
             }
         }
         return err;
+    }
+}
+
+/// Bind a method call's evaluated `args` and `block` to `params` in
+/// `call_env`, following Ruby's rules for optionals, `*rest`, keywords,
+/// `**kwrest` and `&block` (see `args.zig`, which the VM shares), then
+/// evaluate the defaults of parameters the call didn't supply, left to
+/// right, so each can use the parameters before it.
+fn bindParams(params: []const ast.ParameterNode, args: []const Value, block: ?*value.Closure, call_env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    if (args_mod.isSimple(params)) {
+        for (params, args) |param, arg| call_env.set(param.name, arg) catch return error.OutOfMemory;
+        return;
+    }
+    var buffer: [16]Value = undefined;
+    const bound = if (params.len <= buffer.len)
+        buffer[0..params.len]
+    else
+        allocator.alloc(Value, params.len) catch return error.OutOfMemory;
+    defer if (params.len > buffer.len) allocator.free(bound);
+
+    const missing = args_mod.bind(allocator, params, args, block, bound) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.ArityMismatch, error.TooManyParameters => error.ArgumentError,
+        error.MissingKeyword => raiseNamed(call_env, allocator, "ArgumentError", "missing keyword", null),
+        error.UnknownKeyword => raiseNamed(call_env, allocator, "ArgumentError", "unknown keyword", null),
+    };
+    // Anonymous `*`, `**` and `&` parameters bind nothing.
+    for (params, bound) |param, v| {
+        if (param.name.len > 0) call_env.set(param.name, v) catch return error.OutOfMemory;
+    }
+    for (params, 0..) |param, i| {
+        const default = param.default_value orelse continue;
+        if (missing & (@as(u64, 1) << @intCast(i)) == 0) continue;
+        const val = try eval(default, call_env, allocator, writer);
+        call_env.set(param.name, val) catch return error.OutOfMemory;
     }
 }
 

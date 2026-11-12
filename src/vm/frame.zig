@@ -48,6 +48,10 @@ pub const CallFrame = struct {
     /// `return_op` then hands back `self` (the new instance) instead of
     /// whatever `initialize`'s body evaluated to, as `Foo.new` does in Ruby.
     return_self: bool = false,
+    /// Parameters with a default that this call didn't supply: bit `i` is
+    /// set for `function.params[i]` (see `args.bind`). Read by
+    /// `jump_if_arg_given` in the method's prologue.
+    missing_args: u64 = 0,
 };
 
 //------------------------------------------------------------------------------

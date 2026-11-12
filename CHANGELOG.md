@@ -37,8 +37,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exception classes (`StandardError`, `RuntimeError`, `ArgumentError`, ...),
   `Exception#message`, and `SomeError.new("message")`.
 - `block_given?` works on the tree-walker (it was an unknown method).
+- The bytecode compiler compiles `def` with every parameter kind (#212):
+  optional parameters (whose defaults can use earlier parameters), `*rest`
+  and required parameters after it, required and optional keywords,
+  `**opts`, and `&blk`, which can be run with `blk.call(...)`. Keyword
+  arguments, and array and hash literals in general, compile to the new
+  `build_hash`/`build_array` opcodes. `return` works anywhere in a method
+  body outside a block, running the `ensure` code of every `begin` it
+  leaves. `def self.foo` at the top level defines a top-level method. The VM
+  binds arguments in the new `src/vm/args.zig`, reports `MissingKeyword`
+  and `UnknownKeyword`, and gains the `jump_if_arg_given` opcode for
+  defaults.
 
 ### Fixed
+- The tree-walker binds `*rest`, keyword, `**opts` and `&blk` parameters
+  as Ruby does. It used to bind every parameter by position, so
+  `def f(*args)` rejected `f(1, 2)`, a keyword parameter received the whole
+  keyword hash, and any method with `&blk` rejected calls with a block. A
+  missing or unknown keyword raises `ArgumentError`.
 - On the VM, a block is lenient about arity as in Ruby (missing arguments
   are `nil`, extra ones dropped) instead of failing with `ArityMismatch`,
   and runs with the `self` of the code that wrote it rather than the method

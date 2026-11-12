@@ -126,6 +126,11 @@ pub const GC = struct {
     fn markValue(self: *GC, allocator: std.mem.Allocator, v: Value) Error!void {
         switch (v) {
             .object => |obj| try self.markObject(allocator, obj),
+            // The VM's arrays and hashes are never freed before `deinit`,
+            // but the objects in them must survive too. The VM has no way
+            // to mutate one after creating it, so they can't hold cycles.
+            .array => |list| for (list.items) |item| try self.markValue(allocator, item),
+            .hash => |table| for (table.entries.values()) |item| try self.markValue(allocator, item),
             else => {},
         }
     }
@@ -170,6 +175,31 @@ pub const GC = struct {
 
 const testing = std.testing;
 const compiler = @import("../compiler/compiler.zig");
+
+test "collect: keeps objects only an array or hash on the stack holds" {
+    var chunk: compiler.Chunk = .{};
+    defer chunk.deinit(testing.allocator);
+    var discarding: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(testing.allocator, &chunk, &discarding.writer);
+    defer vm.deinit();
+
+    var class = value.Class{ .name = "Foo" };
+    defer class.deinit(testing.allocator);
+
+    var list: value.Array = .empty;
+    defer list.deinit(testing.allocator);
+    try list.append(testing.allocator, .{ .object = try vm.allocateObject(&class) });
+    var table: value.Hash = .{};
+    defer table.entries.deinit(testing.allocator);
+    try table.entries.put(testing.allocator, "\x00k", .{ .object = try vm.allocateObject(&class) });
+    _ = try vm.allocateObject(&class); // unreachable
+
+    try vm.stack.push(testing.allocator, .{ .array = &list });
+    try vm.stack.push(testing.allocator, .{ .hash = &table });
+    try vm.gc.collect(&vm);
+
+    try testing.expectEqual(@as(usize, 2), vm.allocated_objects.items.len);
+}
 
 test "collect: frees an object no root references" {
     var chunk: compiler.Chunk = .{};

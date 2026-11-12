@@ -249,6 +249,31 @@ pub const OpCode = enum(u8) {
     /// makes an instance with that message. With no arguments, pushes the
     /// exception currently being rescued, or a `RuntimeError` if none.
     build_exception,
+
+    // -- Method parameters --
+    //
+    // Added for issue #212 (full `def` parameter support). A call to a
+    // method whose parameters aren't all plain required positionals binds
+    // its arguments in the VM (see `args.zig`): optionals, `*rest`, posts,
+    // keywords, `**kwrest` and `&block` each get a local slot, in
+    // declaration order. A parameter with a default that the call didn't
+    // supply is left `nil` and flagged in the frame; the method body opens
+    // with one `jump_if_arg_given` per such parameter, skipping the code
+    // that evaluates and stores its default when the caller passed it.
+    // Keyword arguments reach the callee as a trailing Hash built by
+    // `build_hash`.
+
+    /// Jump if the current call supplied parameter `param` (operands: u8
+    /// index into the method's parameter list, u16 absolute bytecode
+    /// offset). Only parameters with a default can be missing.
+    jump_if_arg_given,
+    /// Pop `count` values and push a new Array of them, first-pushed first
+    /// (operand: u16 count).
+    build_array,
+    /// Pop `count` key/value pairs (each key pushed before its value) and
+    /// push a new Hash of them, in order (operand: u16 count). A non-scalar
+    /// key reports `error.TypeMismatch`.
+    build_hash,
 };
 
 /// `push_handler` class-pool index meaning "matches any exception", used
@@ -276,6 +301,8 @@ pub fn operands(op: OpCode) []const OperandKind {
         => &.{.u16},
 
         .yield_op, .build_exception => &.{.u8},
+        .build_array, .build_hash => &.{.u16},
+        .jump_if_arg_given => &.{ .u8, .u16 }, // param, target
 
         .call => &.{ .u8, .u8 }, // argc, has_block
         .call_method, .call_method_block => &.{ .u16, .u8 }, // name_idx, argc
@@ -376,19 +403,29 @@ test "opcode fits in one byte and every variant has an operand layout" {
 }
 
 test "instruction count: 43 opcodes transcribed from fola_plan.md's Week 9 spec" {
-    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 15);
+    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 18);
 }
 
 test "instruction count: 4 exception-handling opcodes added for Week 11" {
-    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 11);
+    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 14);
 }
 
 test "instruction count: 5 class/module opcodes added for issue #209" {
-    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 6);
+    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 9);
 }
 
 test "instruction count: 6 block/exception opcodes added for issue #211" {
-    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len);
+    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 3);
+}
+
+test "instruction count: 3 parameter opcodes added for issue #212" {
+    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len);
+}
+
+test "operands: jump_if_arg_given takes a u8 param index and u16 target" {
+    try std.testing.expectEqualSlices(OperandKind, &.{ .u8, .u16 }, operands(.jump_if_arg_given));
+    try std.testing.expectEqualSlices(OperandKind, &.{.u16}, operands(.build_array));
+    try std.testing.expectEqualSlices(OperandKind, &.{.u16}, operands(.build_hash));
 }
 
 test "operands: upvalue access takes a u8 depth and u16 slot" {

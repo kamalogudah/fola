@@ -4,16 +4,17 @@
 //! set defined in `vm/instructions.zig` into a `Chunk` (bytecode buffer +
 //! constant pool), which `vm/vm.zig` executes.
 //!
-//! Scope: literals, binary/unary operators (except `~`), local variables,
-//! method calls, blocks (`do ... end` / `{ ... }` with positional
-//! params, closing over enclosing locals), `yield` and `block_given?`,
-//! `if`/`unless`/`while` control flow, `def`s with required positional
-//! params, `class`/`module` definitions (with a superclass, `include`,
+//! Scope: literals (including array and hash literals), binary/unary
+//! operators (except `~`), local variables, method calls, blocks
+//! (`do ... end` / `{ ... }` with positional params, closing over
+//! enclosing locals), `yield` and `block_given?`, `if`/`unless`/`while`
+//! control flow, `def`s with every parameter kind (see `compileDef`) and
+//! `return`, `class`/`module` definitions (with a superclass, `include`,
 //! instance and `def self.` methods), ivar reads and writes, global reads
 //! and writes, `self`, constant reads, `raise`, and
 //! `begin`/`rescue`/`else`/`ensure`/`retry`. Everything else (`super`,
-//! `next`/`break`, `return`, multi-assignment, etc.) compiles to
-//! `error.UnsupportedNode`.
+//! `next`/`break`, `return` from a block, multi-assignment, etc.) compiles
+//! to `error.UnsupportedNode`.
 //!
 //! A class or module body compiles like a `def` body: a zero-argument
 //! function guarded by a `jump`, run by `exec_class_body` with the class as
@@ -37,6 +38,14 @@
 //! match; `ensure` adds an outer catch-all handler that runs the ensure
 //! code and re-raises, with a copy of that code on the normal path; `retry`
 //! jumps back to the `rescue` handler's `push_handler`. See `compileBegin`.
+//!
+//! A method's parameters take its first local slots, in declaration order
+//! (requireds, optionals, `*rest`, posts, keywords, `**kwrest`, `&block`);
+//! the VM binds a call's arguments into them (see `vm/args.zig`). The body
+//! opens with a prologue that evaluates each default the call didn't
+//! supply (see `compileFunctionBody`). `return` pops the handlers of the
+//! `begin` blocks it leaves and runs their `ensure` code on the way out
+//! (see `compileReturn`).
 
 const std = @import("std");
 const ast = @import("ast");
@@ -113,6 +122,16 @@ pub const Compiler = struct {
     /// `push_handler`, where `retry` jumps. `null` anywhere `retry` isn't
     /// allowed.
     retry_target: ?usize = null,
+    /// The exception handlers the code being compiled runs under, within
+    /// the current `def` body, outermost first: a `rescue` handler while
+    /// compiling its protected body, an `ensure` handler (with its code)
+    /// until the `ensure` code runs. `return` unwinds through them.
+    handler_scopes: std.ArrayListUnmanaged(HandlerScope) = .empty,
+
+    const HandlerScope = union(enum) {
+        rescue,
+        ensure: ast.Node,
+    };
 
     pub fn init(allocator: std.mem.Allocator) Compiler {
         return .{ .allocator = allocator };
@@ -124,6 +143,7 @@ pub const Compiler = struct {
         for (self.outer_scopes.items) |*scope| scope.deinit(self.allocator);
         self.outer_scopes.deinit(self.allocator);
         self.top_level_functions.deinit(self.allocator);
+        self.handler_scopes.deinit(self.allocator);
     }
 
     //--------------------------------------------------------------------
@@ -241,9 +261,15 @@ pub const Compiler = struct {
     /// each, so the scope's locals occupy `bp + 0 ..` before any temporary
     /// is pushed.
     fn reserveLocals(self: *Compiler, body: ast.Node) CompileError!void {
+        try self.reserveLocalsIn(&.{body});
+    }
+
+    /// `reserveLocals` for several nodes compiled in the same scope (a
+    /// method's parameter defaults and its body).
+    fn reserveLocalsIn(self: *Compiler, nodes: []const ast.Node) CompileError!void {
         var names: std.StringHashMapUnmanaged(void) = .empty;
         defer names.deinit(self.allocator);
-        try self.countNewLocals(body, &names);
+        for (nodes) |node| try self.countNewLocals(node, &names);
         self.reserved_locals = self.locals.items.len + names.count();
         for (0..names.count()) |_| try self.emitOp(.push_nil);
     }
@@ -262,6 +288,12 @@ pub const Compiler = struct {
                 try self.countNewLocals(n.right, names);
             },
             .unary => |n| try self.countNewLocals(n.operand, names),
+            .array_literal => |n| for (n.elements) |e| try self.countNewLocals(e, names),
+            .hash_literal => |n| for (n.elements) |pair| {
+                try self.countNewLocals(pair.key, names);
+                try self.countNewLocals(pair.value, names);
+            },
+            .return_node => |n| if (n.value) |v| try self.countNewLocals(v, names),
             .local_variable_write => |n| {
                 try self.countName(n.name, names);
                 try self.countNewLocals(n.value, names);
@@ -350,6 +382,21 @@ pub const Compiler = struct {
             .true_literal => try self.emitOp(.push_true),
             .false_literal => try self.emitOp(.push_false),
             .nil_literal => try self.emitOp(.push_nil),
+            .array_literal => |n| {
+                if (n.elements.len > std.math.maxInt(u16)) return error.UnsupportedNode;
+                for (n.elements) |e| try self.compileNode(e);
+                try self.emitOp(.build_array);
+                try self.emitU16(@intCast(n.elements.len));
+            },
+            .hash_literal => |n| {
+                if (n.elements.len > std.math.maxInt(u16)) return error.UnsupportedNode;
+                for (n.elements) |pair| {
+                    try self.compileNode(pair.key);
+                    try self.compileNode(pair.value);
+                }
+                try self.emitOp(.build_hash);
+                try self.emitU16(@intCast(n.elements.len));
+            },
 
             .binary => |n| try self.compileBinary(n),
             .unary => |n| try self.compileUnary(n),
@@ -389,6 +436,7 @@ pub const Compiler = struct {
                 try self.emitByte(@intCast(n.args.len));
             },
             .begin => |n| try self.compileBegin(n),
+            .return_node => |n| try self.compileReturn(n),
             .retry => {
                 const target = self.retry_target orelse return error.UnsupportedNode;
                 if (target > std.math.maxInt(u16)) return error.JumpTooFar;
@@ -440,28 +488,63 @@ pub const Compiler = struct {
         const saved_reserved = self.reserved_locals;
         const saved_retry = self.retry_target;
         const saved_in_def = self.in_def;
+        const saved_handlers = self.handler_scopes;
         self.locals = .empty;
         self.outer_scopes = .empty;
         self.retry_target = null;
         self.in_def = is_def;
+        self.handler_scopes = .empty;
         defer {
             self.locals.deinit(self.allocator);
             self.outer_scopes.deinit(self.allocator);
+            self.handler_scopes.deinit(self.allocator);
             self.locals = saved_locals;
             self.outer_scopes = saved_outer;
             self.reserved_locals = saved_reserved;
             self.retry_target = saved_retry;
             self.in_def = saved_in_def;
+            self.handler_scopes = saved_handlers;
         }
         self.reserved_locals = params.len;
-        for (params) |p| _ = try self.declareLocal(p.name);
-        try self.reserveLocals(body);
+        for (params) |p| _ = try self.declareLocal(paramSlotName(p));
+
+        var defaults: std.ArrayListUnmanaged(ast.Node) = .empty;
+        defer defaults.deinit(self.allocator);
+        for (params) |p| if (p.default_value) |d| try defaults.append(self.allocator, d);
+        try defaults.append(self.allocator, body);
+        try self.reserveLocalsIn(defaults.items);
+
+        // Prologue: evaluate each default the call didn't supply, left to
+        // right, so a default can use the parameters before it.
+        for (params, 0..) |p, i| {
+            const default = p.default_value orelse continue;
+            try self.emitOp(.jump_if_arg_given);
+            try self.emitByte(@intCast(i)); // `compileDef` checked it fits
+            const skip = self.chunk.code.items.len;
+            try self.emitU16(0);
+            try self.compileNode(default);
+            try self.emitOp(.set_local);
+            try self.emitU16(@intCast(i));
+            try self.patchJump(skip);
+        }
 
         try self.compileNode(body);
         try self.emitOp(.return_op);
 
         try self.patchJump(skip_jump);
         return func_idx;
+    }
+
+    /// The local a parameter binds. An anonymous `*`, `**` or `&` still
+    /// takes a slot, under a name no variable can have.
+    fn paramSlotName(p: ast.ParameterNode) []const u8 {
+        if (p.name.len > 0) return p.name;
+        return switch (p.kind) {
+            .rest => "*",
+            .keyword_rest => "**",
+            .block => "&",
+            else => p.name,
+        };
     }
 
     /// Compiles `class Name [< Super] ... end` or `module Name ... end`:
@@ -684,7 +767,11 @@ pub const Compiler = struct {
     /// the body's (or `else`'s, when given) or the matching clause's; the
     /// `ensure` code's is discarded.
     fn compileBegin(self: *Compiler, n: *ast.BeginNode) CompileError!void {
-        const ensure_handler: ?usize = if (n.ensure_branch != null) try self.emitCatchAllHandler() else null;
+        const ensure_handler: ?usize = if (n.ensure_branch) |ensure| blk: {
+            const offset = try self.emitCatchAllHandler();
+            try self.handler_scopes.append(self.allocator, .{ .ensure = ensure.body });
+            break :blk offset;
+        } else null;
 
         if (n.rescues.len == 0) {
             try self.compileWithoutRetry(n.body);
@@ -697,6 +784,7 @@ pub const Compiler = struct {
         }
 
         if (n.ensure_branch) |ensure| {
+            _ = self.handler_scopes.pop();
             try self.emitOp(.pop_handler);
             try self.compileWithoutRetry(ensure.body);
             try self.emitOp(.pop);
@@ -713,7 +801,9 @@ pub const Compiler = struct {
     fn compileRescue(self: *Compiler, n: *ast.BeginNode) CompileError!void {
         const retry_target = self.chunk.code.items.len;
         const rescue_handler = try self.emitCatchAllHandler();
+        try self.handler_scopes.append(self.allocator, .rescue);
         try self.compileWithoutRetry(n.body);
+        _ = self.handler_scopes.pop();
         try self.emitOp(.pop_handler);
         if (n.else_branch) |e| {
             try self.emitOp(.pop);
@@ -777,17 +867,19 @@ pub const Compiler = struct {
     /// remembered at compile time, so later bare calls to it from top-level
     /// code compile straight to `push_const` + `call`.
     ///
-    /// Only plain required (`positional`, no default) params are supported.
-    /// `def self.foo` is supported inside a class body only. Defaults,
-    /// splats, keywords, blocks and nested `def`s are out of scope for this
-    /// ISA revision.
+    /// Every parameter kind is supported: required and optional
+    /// positionals, `*rest`, required ones after it, required and optional
+    /// keywords, `**kwrest` and `&block`. The VM binds them (see
+    /// `vm/args.zig`) and the body's prologue evaluates missing defaults.
+    /// `def self.foo` defines a class method in a class or module body and
+    /// a top-level method at the top level. A `def` nested in another is
+    /// rejected, as is a default on a parameter past the 64th.
     fn compileDef(self: *Compiler, n: *ast.DefNode) CompileError!void {
         if (self.in_def) return error.UnsupportedNode;
-        if (n.kind == .singleton and !self.in_class_body) return error.UnsupportedNode;
-        for (n.params) |p| {
-            if (p.kind != .positional or p.default_value != null) return error.UnsupportedNode;
-        }
         if (n.params.len > std.math.maxInt(u8)) return error.UnsupportedNode;
+        for (n.params, 0..) |p, i| {
+            if (p.default_value != null and i >= 64) return error.UnsupportedNode;
+        }
 
         const top_level_name: ?[]const u8 = if (self.in_class_body) null else n.name;
         const func_idx = try self.compileFunctionBody(n.name, n.params, n.body, true, top_level_name);
@@ -799,6 +891,38 @@ pub const Compiler = struct {
         // `def` is itself an expression in Ruby, evaluating to a symbol of
         // the method name.
         try self.emitConstant(.{ .symbol = n.name });
+    }
+
+    /// Compiles `return [value]` inside a `def` body: on the way out, pops
+    /// the handler of each `begin` it leaves, innermost first, running the
+    /// `ensure` code of those that have one (with the return value kept
+    /// beneath it), then returns. The VM's `return_op` discards the frame's
+    /// other temporaries. `return` outside a method, or inside a block
+    /// (which would return from the method the block was written in), is
+    /// rejected.
+    fn compileReturn(self: *Compiler, n: *ast.ReturnNode) CompileError!void {
+        if (!self.in_def or self.outer_scopes.items.len > 0) return error.UnsupportedNode;
+        if (n.value) |v| try self.compileNode(v) else try self.emitOp(.push_nil);
+
+        var i = self.handler_scopes.items.len;
+        while (i > 0) {
+            i -= 1;
+            try self.emitOp(.pop_handler);
+            switch (self.handler_scopes.items[i]) {
+                .rescue => {},
+                .ensure => |body| {
+                    // The ensure code runs under the handlers outside its
+                    // `begin` only (a `return` in it unwinds just those).
+                    const inner = try self.allocator.dupe(HandlerScope, self.handler_scopes.items[i..]);
+                    defer self.allocator.free(inner);
+                    self.handler_scopes.shrinkRetainingCapacity(i);
+                    defer self.handler_scopes.appendSliceAssumeCapacity(inner);
+                    try self.compileWithoutRetry(body);
+                    try self.emitOp(.pop);
+                },
+            }
+        }
+        try self.emitOp(.return_op);
     }
 
     fn compileIf(self: *Compiler, n: *ast.IfNode) CompileError!void {
@@ -1301,7 +1425,7 @@ test "a top-level def is installed with define_method and still callable directl
     try testing.expectEqual(@as(u8, 0), code[10]);
 }
 
-test "def, class and module are rejected inside a def body; def self. outside a class" {
+test "def, class and module are rejected inside a def body" {
     const gpa = testing.allocator;
     var fola_ast = ast.Ast.init(gpa);
     defer fola_ast.deinit();
@@ -1315,12 +1439,6 @@ test "def, class and module are rejected inside a def body; def self. outside a 
         defer c.deinit();
         try testing.expectError(error.UnsupportedNode, c.compileProgram(ast.makeDef(arena, "outer", &.{}, inner)));
     }
-
-    var c = Compiler.init(gpa);
-    defer c.deinit();
-    const singleton = ast.makeDef(arena, "s", &.{}, ast.makeNil(arena));
-    singleton.def.kind = .singleton;
-    try testing.expectError(error.UnsupportedNode, c.compileProgram(singleton));
 }
 
 test "inside a class, a bare call goes through call_method even if a top-level def has that name" {
@@ -1442,4 +1560,89 @@ test "retry outside a rescue clause is unsupported" {
     var c = Compiler.init(gpa);
     defer c.deinit();
     try testing.expectError(error.UnsupportedNode, compileSource(gpa, &fola_ast, &c, "begin\n  retry\nensure\n  1\nend\n"));
+}
+
+test "a def with a default opens with jump_if_arg_given over the default's code" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "def f(a, b = 7, *r, k:, **o, &blk)\n  b\nend\n");
+
+    // jump over the body; then the prologue for `b` (param 1):
+    // jump_if_arg_given 1, after; push_const 7; set_local 1; after: ...
+    const code = c.chunk.code.items;
+    try testing.expectEqual(@intFromEnum(OpCode.jump_if_arg_given), code[3]);
+    try testing.expectEqual(@as(u8, 1), code[4]);
+    const after = (@as(u16, code[5]) << 8) | code[6];
+    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[7]);
+    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.set_local), 0, 1 }, code[10..13]);
+    try testing.expectEqual(@as(u16, 13), after);
+    // The body reads `b` from slot 1; params fill slots 0..5.
+    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.push_local), 0, 1, @intFromEnum(OpCode.return_op) }, code[13..17]);
+    try testing.expectEqual(@as(usize, 1), countOp(code, .jump_if_arg_given));
+}
+
+test "return inside begin/ensure pops the handlers it leaves and runs the ensure code" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c,
+        \\def f
+        \\  begin
+        \\    begin
+        \\      return 1
+        \\    rescue
+        \\      2
+        \\    end
+        \\  ensure
+        \\    :done
+        \\  end
+        \\end
+        \\
+    );
+    const code = c.chunk.code.items;
+    // Two `return_op`s: the `return` and the body's own.
+    try testing.expectEqual(@as(usize, 2), countOp(code, .return_op));
+    // pop_handler: the return pops the rescue's and the ensure's; the
+    // normal paths pop each once more.
+    try testing.expectEqual(@as(usize, 4), countOp(code, .pop_handler));
+    // The ensure code (`push_const :done`) is emitted three times: on the
+    // return path, the normal path and the exceptional path.
+    var done_idx: ?u16 = null;
+    for (c.chunk.constants.items.items, 0..) |v, idx| {
+        if (v == .symbol and std.mem.eql(u8, v.symbol, "done")) done_idx = @intCast(idx);
+    }
+    const push_done = [_]u8{ @intFromEnum(OpCode.push_const), @intCast(done_idx.? >> 8), @intCast(done_idx.? & 0xff) };
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, code, &push_done));
+}
+
+test "def self. compiles at the top level, and every parameter kind is accepted" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "def self.f(a, o = 1, *r, z, k:, j: 2, **opts, &b)\n  a\nend\nf(1, 2, k: 3)\n");
+    try testing.expect(c.top_level_functions.get("f") != null);
+    try testing.expect(containsOp(c.chunk.code.items, .build_hash));
+}
+
+/// How many times `op` occurs as an instruction in `code`.
+fn countOp(code: []const u8, op: OpCode) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < code.len) {
+        const here: OpCode = @enumFromInt(code[i]);
+        if (here == op) n += 1;
+        i += 1;
+        for (instructions.operands(here)) |kind| i += switch (kind) {
+            .u8 => 1,
+            .u16 => 2,
+        };
+    }
+    return n;
 }

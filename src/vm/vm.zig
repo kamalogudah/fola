@@ -55,6 +55,9 @@ const frame_mod = @import("frame.zig");
 const gc_mod = @import("gc.zig");
 const intern_mod = @import("intern.zig");
 const inline_cache_mod = @import("inline_cache.zig");
+const args_mod = @import("args.zig");
+const array_mod = @import("array.zig");
+const hash_mod = @import("hash.zig");
 
 const Value = value.Value;
 const OpCode = instructions.OpCode;
@@ -73,9 +76,17 @@ pub const Error = stack_mod.Error || error{
     FrameUnderflow,
     /// A local was accessed with no active call frame.
     NoActiveFrame,
-    /// A `call` supplied a different number of arguments than the callee's
-    /// declared parameter count.
+    /// A call supplied too few or too many positional arguments for the
+    /// callee's parameters.
     ArityMismatch,
+    /// A call left out a required keyword argument (`def f(k:)`).
+    MissingKeyword,
+    /// A call passed a keyword argument the callee doesn't declare and has
+    /// no `**kwrest` to collect.
+    UnknownKeyword,
+    /// A method has a parameter with a default past the first
+    /// `args.max_defaults` (64) parameters.
+    TooManyParameters,
     /// A builtin (e.g. `puts`) failed to write to the VM's output writer.
     WriteFailed,
     /// `call_method` found no matching method on the receiver's class (or
@@ -193,6 +204,12 @@ pub const VM = struct {
     /// `call_method` falls back to them when the receiver's own lookup
     /// misses, before trying `method_missing`.
     main_methods: std.StringHashMapUnmanaged(*value.UserFunction) = .empty,
+    /// Every Array and Hash the VM has created (`build_array`/`build_hash`,
+    /// and `*rest`/`**kwrest` parameters). Like `classes`, they live until
+    /// `deinit`: the collector traces through them to the objects they
+    /// hold, but doesn't free them.
+    allocated_arrays: std.ArrayListUnmanaged(*value.Array) = .empty,
+    allocated_hashes: std.ArrayListUnmanaged(*value.Hash) = .empty,
     /// Output sink for builtins (`puts`/`print`).
     writer: *std.Io.Writer,
 
@@ -226,6 +243,34 @@ pub const VM = struct {
         self.classes.deinit(self.allocator);
         self.named_constants.deinit(self.allocator);
         self.main_methods.deinit(self.allocator);
+        for (self.allocated_arrays.items) |list| {
+            list.deinit(self.allocator);
+            self.allocator.destroy(list);
+        }
+        self.allocated_arrays.deinit(self.allocator);
+        for (self.allocated_hashes.items) |table| {
+            hash_mod.clear(table, self.allocator);
+            self.allocator.destroy(table);
+        }
+        self.allocated_hashes.deinit(self.allocator);
+    }
+
+    /// Registers a new Array with the VM, which frees it in `deinit`.
+    fn trackArray(self: *VM, list: *value.Array) Error!void {
+        self.allocated_arrays.append(self.allocator, list) catch {
+            list.deinit(self.allocator);
+            self.allocator.destroy(list);
+            return error.OutOfMemory;
+        };
+    }
+
+    /// Registers a new Hash with the VM, which frees it in `deinit`.
+    fn trackHash(self: *VM, table: *value.Hash) Error!void {
+        self.allocated_hashes.append(self.allocator, table) catch {
+            hash_mod.clear(table, self.allocator);
+            self.allocator.destroy(table);
+            return error.OutOfMemory;
+        };
     }
 
     /// Free a VM-created class's tables, but not the `UserFunction`s they
@@ -471,22 +516,68 @@ pub const VM = struct {
 
     /// Invoke a resolved bytecode `UserFunction` whose `argc` arguments
     /// already sit on the operand stack directly above `slot_idx` (which
-    /// itself holds the callee/receiver value being replaced). Checks
-    /// arity, opens the callee's locals window in place of the removed
-    /// slot, saves the caller's resume point, and jumps `ip` to the
-    /// callee's bytecode. `block` (if any) becomes the new frame's block,
-    /// available there to `yield`.
+    /// itself holds the callee/receiver value being replaced). Binds the
+    /// arguments to the callee's parameters, opens its locals window in
+    /// place of the removed slot, saves the caller's resume point, and
+    /// jumps `ip` to the callee's bytecode. `block` (if any) becomes the
+    /// new frame's block, available there to `yield`.
+    ///
+    /// A method with only required positional parameters takes its
+    /// arguments as they are, after an exact arity check. Any other
+    /// parameter list goes through `bindArguments`.
     fn invokeBytecodeMethod(self: *VM, func: *value.UserFunction, argc: usize, slot_idx: usize, self_value: Value, block: ?*value.Closure) Error!void {
-        if (func.params.len != argc) return error.ArityMismatch;
         const start = func.bytecode_start orelse return error.TypeMismatch;
+        const simple = args_mod.isSimple(func.params);
+        if (simple and func.params.len != argc) return error.ArityMismatch;
 
         self.removeSlot(slot_idx);
+        const missing_args = if (simple) 0 else try self.bindArguments(func.params, slot_idx, argc, block);
         const caller_idx = self.frames.items.len - 1;
         self.frames.items[caller_idx].ip = self.ip;
         try self.pushFrameAt(self.allocator, slot_idx, func, block, self_value);
+        const frame = &self.frames.items[caller_idx + 1];
+        frame.missing_args = missing_args;
         // The block was written in the calling frame: `yield` runs it there.
-        if (block != null) self.frames.items[caller_idx + 1].block_env = caller_idx;
+        if (block != null) frame.block_env = caller_idx;
         self.ip = start;
+    }
+
+    /// Replace the `argc` arguments at `args_idx..` on the stack with one
+    /// value per parameter of `params`, in order, as `args.bind` lays them
+    /// out. Returns the mask of defaulted parameters the call didn't supply.
+    fn bindArguments(self: *VM, params: []const ast.ParameterNode, args_idx: usize, argc: usize, block: ?*value.Closure) Error!u64 {
+        var buffer: [16]Value = undefined;
+        const out = if (params.len <= buffer.len)
+            buffer[0..params.len]
+        else
+            self.allocator.alloc(Value, params.len) catch return error.OutOfMemory;
+        defer if (params.len > buffer.len) self.allocator.free(out);
+
+        const args = self.stack.items.items[args_idx .. args_idx + argc];
+        const missing = args_mod.bind(self.allocator, params, args, block, out) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ArityMismatch => error.ArityMismatch,
+            error.MissingKeyword => error.MissingKeyword,
+            error.UnknownKeyword => error.UnknownKeyword,
+            error.TooManyParameters => error.TooManyParameters,
+        };
+        // Track every new container first, so all are freed even if
+        // tracking one fails.
+        var track_error: ?Error = null;
+        for (params, out) |p, v| switch (p.kind) {
+            .rest => self.trackArray(v.array) catch |err| {
+                track_error = err;
+            },
+            .keyword_rest => self.trackHash(v.hash) catch |err| {
+                track_error = err;
+            },
+            else => {},
+        };
+        if (track_error) |err| return err;
+
+        self.stack.items.shrinkRetainingCapacity(args_idx);
+        for (out) |v| try self.stack.push(self.allocator, v);
+        return missing;
     }
 
     /// Execute `call_method name_idx argc`: dispatch a method call by name
@@ -608,6 +699,16 @@ pub const VM = struct {
             return;
         }
 
+        // `blk.call(args)` (also `blk.(args)`, `blk.yield(args)`,
+        // `blk[args]`) on a block taken with a `&blk` parameter.
+        if (receiver == .closure and (std.mem.eql(u8, method_name, "call") or std.mem.eql(u8, method_name, "()") or
+            std.mem.eql(u8, method_name, "yield") or std.mem.eql(u8, method_name, "[]")))
+        {
+            self.removeSlot(receiver_idx);
+            try self.invokeBlock(receiver.closure, self.blockEnvOf(receiver.closure), receiver_idx);
+            return;
+        }
+
         const class_obj: *value.Class = switch (receiver) {
             .object => |obj| obj.class,
             .class => |cls| cls,
@@ -720,7 +821,9 @@ pub const VM = struct {
         const singleton = self.readByte() != 0;
         const table = switch (self.currentFrame().?.self) {
             .class => |c| if (singleton) &c.singleton_methods else &c.methods,
-            .nil => if (singleton) return error.TypeMismatch else &self.main_methods,
+            // `def self.foo` at the top level defines `foo` on the main
+            // object, which is where every top-level method lives here.
+            .nil => &self.main_methods,
             else => return error.TypeMismatch,
         };
         table.put(self.allocator, func.name, func) catch return error.OutOfMemory;
@@ -777,14 +880,34 @@ pub const VM = struct {
     fn execYield(self: *VM) Error!void {
         const argc: usize = self.readByte();
         if (self.stack.len() < argc) return error.StackUnderflow;
-        const args_idx = self.stack.len() - argc;
-
         const frame = self.currentFrame().?;
         const block = frame.block orelse return error.NoBlockGiven;
+        try self.invokeBlock(block, frame.block_env, self.stack.len() - argc);
+    }
+
+    /// The frame `block` was written in, for running it outside a `yield`
+    /// (`blk.call`): the `block_env` of the innermost frame holding it as
+    /// its block. `null` if no frame does, e.g. once the method it was
+    /// passed to has returned.
+    fn blockEnvOf(self: *const VM, block: *value.Closure) ?usize {
+        var i = self.frames.items.len;
+        while (i > 0) {
+            i -= 1;
+            const frame = self.frames.items[i];
+            if (frame.block == block and frame.block_env != null) return frame.block_env;
+        }
+        return null;
+    }
+
+    /// Run `block` with the arguments sitting at `args_idx..` on top of the
+    /// stack, in the scope of frame `block_env` (see `execYield`).
+    fn invokeBlock(self: *VM, block: *value.Closure, block_env: ?usize, args_idx: usize) Error!void {
+        const argc = self.stack.len() - args_idx;
+        const frame = self.currentFrame().?;
         const start = block.bytecode_start orelse return error.TypeMismatch;
 
         var new_frame: CallFrame = .{ .closure = block, .bp = args_idx, .block = block, .self = frame.self };
-        if (frame.block_env) |env_idx| {
+        if (block_env) |env_idx| {
             const env = self.frames.items[env_idx];
             new_frame.self = env.self;
             new_frame.block = env.block;
@@ -832,6 +955,36 @@ pub const VM = struct {
         const v = try self.stack.pop();
         if (idx >= self.stack.len()) return error.StackUnderflow;
         self.stack.items.items[idx] = v;
+    }
+
+    /// Execute `build_array count`.
+    fn execBuildArray(self: *VM) Error!void {
+        const count = self.readU16();
+        if (self.stack.len() < count) return error.StackUnderflow;
+        const start = self.stack.len() - count;
+        const list = array_mod.copy(self.allocator, self.stack.items.items[start..]) catch return error.OutOfMemory;
+        try self.trackArray(list);
+        self.stack.items.shrinkRetainingCapacity(start);
+        try self.stack.push(self.allocator, .{ .array = list });
+    }
+
+    /// Execute `build_hash count`.
+    fn execBuildHash(self: *VM) Error!void {
+        const count = self.readU16();
+        if (self.stack.len() < @as(usize, count) * 2) return error.StackUnderflow;
+        const start = self.stack.len() - @as(usize, count) * 2;
+        const table = hash_mod.create(self.allocator) catch return error.OutOfMemory;
+        try self.trackHash(table);
+        const pairs = self.stack.items.items[start..];
+        var i: usize = 0;
+        while (i < pairs.len) : (i += 2) {
+            _ = hash_mod.set(table, self.allocator, pairs[i], pairs[i + 1]) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.TypeMismatch,
+            };
+        }
+        self.stack.items.shrinkRetainingCapacity(start);
+        try self.stack.push(self.allocator, .{ .hash = table });
     }
 
     /// Execute `match_exception`: pop a class and test the exception left
@@ -1280,6 +1433,14 @@ pub const VM = struct {
                 .define_method => try self.execDefineMethod(),
                 .push_constant => try self.execPushConstant(),
                 .push_global => try self.execPushGlobal(),
+                .jump_if_arg_given => {
+                    const param = self.readByte();
+                    const target = self.readU16();
+                    const missing = self.currentFrame().?.missing_args;
+                    if (param >= 64 or missing & (@as(u64, 1) << @intCast(param)) == 0) self.ip = target;
+                },
+                .build_array => try self.execBuildArray(),
+                .build_hash => try self.execBuildHash(),
                 .set_global => try self.execSetGlobal(),
                 // Unconditional jump: needed at runtime so `call`-compiled
                 // function bodies (guarded by a `jump` over them; see

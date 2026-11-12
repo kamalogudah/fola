@@ -422,14 +422,15 @@ More detail is in [docs/architecture.md](docs/architecture.md),
 
 **In progress or limited:**
 
-- **Bytecode VM.** The compiler handles literals, operators, locals,
-  globals, `if`/`unless`/`while`, method calls, blocks (closing over
-  enclosing locals) with `yield` and `block_given?`, `def` with required
-  positional params, classes and modules (inheritance, `include`, class
+- **Bytecode VM.** The compiler handles literals (including arrays and
+  hashes), operators, locals, globals, `if`/`unless`/`while`, method calls,
+  blocks (closing over enclosing locals) with `yield` and `block_given?`,
+  `def` with every parameter kind (defaults, `*rest`, keywords, `**opts`,
+  `&blk`) and `return`, classes and modules (inheritance, `include`, class
   methods), ivars, `Foo.new(...)` with `initialize`, and `raise` with
   `begin`/`rescue`/`else`/`ensure`/`retry`. It doesn't compile `super`,
-  `next`/`break`/`return`, or `&block` params yet, and errors the VM detects
-  itself (such as dividing by zero) can't be rescued yet. `fola run` still
+  `next`/`break`, or `return` from inside a block yet, and errors the VM
+  detects itself (such as dividing by zero) can't be rescued yet. `fola run` still
   uses the tree walker. `zig build bench` compares the two.
 - **Translator coverage.** Some Ruby syntax is rejected with
   `unsupported syntax`. Notably, string interpolation (`"#{x}"`) isn't
