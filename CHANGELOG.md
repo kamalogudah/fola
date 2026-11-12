@@ -115,6 +115,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plain values (it was an unknown method except on Ranges), and calls a
   user-defined `===`. `break` in a block ends the method call the block
   was passed to.
+- `case`/`in` pattern matching on the bytecode VM (#219), matching the
+  tree-walker: value patterns (literals, ranges, classes, constants),
+  array, find (`[*, x, *]`) and hash patterns with `*rest`, `**rest` and
+  `**nil`, `Const(...)`/`Const[...]`, bindings, captures (`Integer => n`),
+  pins (`^x`, `^@x`, `^(expr)`), alternatives (`|`), `if` and `unless`
+  guards, `deconstruct`/`deconstruct_keys` on your own classes, and the
+  one-line `value in pattern` (true or false) and `value => pattern`.
+  When nothing matches and there's no `else`, `NoMatchingPatternError`
+  is raised. The VM gains the `deconstruct`, `deconstruct_keys`,
+  `match_length`, `match_key`, `hash_except` and `slice_array` opcodes.
+- On the tree-walker too: pins, captures, `unless` guards, `Const(...)`
+  patterns, `deconstruct`/`deconstruct_keys`, `**rest`/`**nil`, and
+  `value in pattern` / `value => pattern` (all previously rejected).
+
+### Changed
+- `case`/`in` value patterns test with `===`, as in Ruby, so `in Integer`,
+  `in 1..5` and a class's own `===` work (they were compared with `==`).
+  A pattern's variables are assigned as it matches, as in Ruby, so a
+  clause that fails part-way (or whose guard fails) may leave some of them
+  assigned, and `in {}` matches only an empty Hash (it matched any Hash).
+  `NoMatchingPatternError` is a `StandardError`, so `rescue => e` catches
+  it.
 
 ### Fixed
 - On the tree-walker, `p` and `puts` print an array or hash that contains

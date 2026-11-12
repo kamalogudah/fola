@@ -483,89 +483,138 @@ fn evalIf(n: *ast.IfNode, env: *Environment, allocator: std.mem.Allocator, write
     return .{ .nil = {} };
 }
 
+/// `case subject in pattern [if|unless guard] ... end` (also the one-line
+/// `subject in pattern` and `subject => pattern`; see `ast.CaseMatchNode`).
+/// Bindings are assigned as the pattern is matched, so a clause that fails
+/// part-way (or whose guard fails) may leave some assigned, as in Ruby.
+/// Raises `NoMatchingPatternError` when no clause matches and there's no
+/// `else`.
 fn evalCaseMatch(n: *ast.CaseMatchNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const subject = try eval(n.expression, env, allocator, writer);
     for (n.clauses) |clause| {
-        var bindings = Environment.init(allocator, env);
-        defer bindings.deinit();
-        bindings.transient = true;
-        if (try matchPattern(clause.pattern, subject, &bindings, env, allocator, writer)) {
-            if (clause.guard) |guard| {
-                if (!(try eval(guard, &bindings, allocator, writer)).isTruthy()) continue;
-            }
-            var it = bindings.vars.iterator();
-            while (it.next()) |entry| env.set(entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
-            return eval(clause.body, env, allocator, writer);
+        if (!try matchPattern(clause.pattern, subject, env, allocator, writer)) continue;
+        if (clause.guard) |guard| {
+            if ((try eval(guard, env, allocator, writer)).isTruthy() == clause.guard_unless) continue;
         }
+        return eval(clause.body, env, allocator, writer);
     }
     if (n.else_branch) |other| return eval(other, env, allocator, writer);
     return raiseNamed(env, allocator, "NoMatchingPatternError", "no matching pattern", null);
 }
 
-fn matchPattern(pattern: ast.Pattern, subject: Value, bindings: *Environment, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!bool {
-    return switch (pattern) {
-        .literal => |expr| subject.equals(try eval(expr, env, allocator, writer)),
-        .binding => |name| blk: {
-            bindings.set(name, subject) catch return error.OutOfMemory;
-            break :blk true;
+fn matchPattern(pattern: ast.Pattern, subject: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!bool {
+    switch (pattern) {
+        .value => |expr| return patternValueMatches(expr, subject, env, allocator, writer),
+        .binding => |name| {
+            env.assign(name, subject) catch return error.OutOfMemory;
+            return true;
         },
-        .wildcard => true,
-        .array => |p| blk: {
-            if (subject != .array) break :blk false;
-            const items = subject.array.items;
+        .wildcard => return true,
+        .capture => |c| {
+            if (!try matchPattern(c.pattern.*, subject, env, allocator, writer)) return false;
+            env.assign(c.name, subject) catch return error.OutOfMemory;
+            return true;
+        },
+        .array => |p| {
+            if (p.constant) |c| if (!try patternValueMatches(c, subject, env, allocator, writer)) return false;
+            const items = (try deconstructForPattern(subject, env, allocator, writer)) orelse return false;
             const fixed = p.requireds.len + p.posts.len;
-            if (items.len < fixed or (!p.has_rest and items.len != fixed)) break :blk false;
+            if (items.len < fixed or (!p.has_rest and items.len != fixed)) return false;
             for (p.requireds, items[0..p.requireds.len]) |element, item| {
-                if (!try matchPattern(element, item, bindings, env, allocator, writer)) break :blk false;
+                if (!try matchPattern(element, item, env, allocator, writer)) return false;
             }
             for (p.posts, items[items.len - p.posts.len ..]) |element, item| {
-                if (!try matchPattern(element, item, bindings, env, allocator, writer)) break :blk false;
+                if (!try matchPattern(element, item, env, allocator, writer)) return false;
             }
-            if (p.rest) |name| bindings.set(name, .{ .array = array.copy(allocator, items[p.requireds.len .. items.len - p.posts.len]) catch return error.OutOfMemory }) catch return error.OutOfMemory;
-            break :blk true;
+            if (p.rest) |name| env.assign(name, .{ .array = array.copy(allocator, items[p.requireds.len .. items.len - p.posts.len]) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+            return true;
         },
-        .hash => |entries| blk: {
-            if (subject != .hash) break :blk false;
-            for (entries) |entry| {
-                const key = try eval(entry.key, env, allocator, writer);
-                const item = (hash.get(subject.hash, allocator, key) catch return error.OutOfMemory) orelse break :blk false;
-                if (!try matchPattern(entry.pattern, item, bindings, env, allocator, writer)) break :blk false;
+        .hash => |p| {
+            if (p.constant) |c| if (!try patternValueMatches(c, subject, env, allocator, writer)) return false;
+            const keys = allocator.alloc(Value, p.entries.len) catch return error.OutOfMemory;
+            defer allocator.free(keys);
+            for (p.entries, keys) |entry, *key| key.* = try eval(entry.key, env, allocator, writer);
+            const table = (try deconstructKeysForPattern(subject, keys, p.rest, env, allocator, writer)) orelse return false;
+            if (hashPatternExact(p) and table.entries.count() != p.entries.len) return false;
+            for (p.entries, keys) |entry, key| {
+                const item = (hash.get(table, allocator, key) catch return error.OutOfMemory) orelse return false;
+                if (!try matchPattern(entry.pattern, item, env, allocator, writer)) return false;
             }
-            break :blk true;
+            if (p.rest == .binding) {
+                const rest = hash.without(allocator, table, keys) catch return error.OutOfMemory;
+                env.assign(p.rest.binding, .{ .hash = rest }) catch return error.OutOfMemory;
+            }
+            return true;
         },
-        .find => |p| blk: {
-            if (subject != .array or subject.array.items.len < p.requireds.len) break :blk false;
-            const items = subject.array.items;
-            for (0..items.len - p.requireds.len + 1) |start| {
-                var candidate = Environment.init(allocator, bindings);
-                defer candidate.deinit();
-                var matched = true;
+        .find => |p| {
+            if (p.constant) |c| if (!try patternValueMatches(c, subject, env, allocator, writer)) return false;
+            const items = (try deconstructForPattern(subject, env, allocator, writer)) orelse return false;
+            if (items.len < p.requireds.len) return false;
+            window: for (0..items.len - p.requireds.len + 1) |start| {
                 for (p.requireds, items[start .. start + p.requireds.len]) |element, item| {
-                    if (!try matchPattern(element, item, &candidate, env, allocator, writer)) {
-                        matched = false;
-                        break;
-                    }
+                    if (!try matchPattern(element, item, env, allocator, writer)) continue :window;
                 }
-                if (!matched) continue;
-                if (p.left) |name| candidate.set(name, .{ .array = array.copy(allocator, items[0..start]) catch return error.OutOfMemory }) catch return error.OutOfMemory;
-                if (p.right) |name| candidate.set(name, .{ .array = array.copy(allocator, items[start + p.requireds.len ..]) catch return error.OutOfMemory }) catch return error.OutOfMemory;
-                var it = candidate.vars.iterator();
-                while (it.next()) |entry| bindings.set(entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
-                break :blk true;
+                if (p.left) |name| env.assign(name, .{ .array = array.copy(allocator, items[0..start]) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+                if (p.right) |name| env.assign(name, .{ .array = array.copy(allocator, items[start + p.requireds.len ..]) catch return error.OutOfMemory }) catch return error.OutOfMemory;
+                return true;
             }
-            break :blk false;
+            return false;
         },
-        .alternative => |alt| blk: {
-            var candidate = Environment.init(allocator, bindings);
-            defer candidate.deinit();
-            if (!try matchPattern(alt.left.*, subject, &candidate, env, allocator, writer) and
-                !try matchPattern(alt.right.*, subject, &candidate, env, allocator, writer)) break :blk false;
-            var it = candidate.vars.iterator();
-            while (it.next()) |entry| bindings.set(entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
-            break :blk true;
+        .alternative => |alt| return try matchPattern(alt.left.*, subject, env, allocator, writer) or
+            try matchPattern(alt.right.*, subject, env, allocator, writer),
+        .unsupported => return error.UnsupportedNode,
+    }
+}
+
+/// Whether a hash pattern allows only the keys it names: `**nil`, or a
+/// bare `{}`.
+fn hashPatternExact(p: anytype) bool {
+    return p.rest == .forbidden or (p.entries.len == 0 and p.rest == .none);
+}
+
+/// A value pattern (or an array/hash/find pattern's constant): `expr === subject`.
+fn patternValueMatches(expr: ast.Node, subject: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!bool {
+    const pattern = try eval(expr, env, allocator, writer);
+    return (try callWithValues(pattern, "===", &.{subject}, null, env, allocator, writer)).isTruthy();
+}
+
+/// The elements an array or find pattern matches `subject` against: an
+/// Array's own, or what its `deconstruct` method returns (which must be an
+/// Array). `null` when it's neither.
+fn deconstructForPattern(subject: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?[]const Value {
+    switch (subject) {
+        .array => |list| return list.items,
+        .object => |o| {
+            if (findMethod(o.class, "deconstruct") == null) return null;
+            return switch (try callWithValues(subject, "deconstruct", &.{}, null, env, allocator, writer)) {
+                .array => |list| list.items,
+                else => raiseNamed(env, allocator, "TypeError", "deconstruct must return Array", null),
+            };
         },
-        .unsupported => error.UnsupportedNode,
-    };
+        else => return null,
+    }
+}
+
+/// The Hash a hash pattern matches `subject` against: a Hash itself, or
+/// what its `deconstruct_keys` returns (which must be a Hash), passed the
+/// pattern's keys, or `nil` when the pattern has a `**rest`. `null` when
+/// it's neither.
+fn deconstructKeysForPattern(subject: Value, keys: []const Value, rest: ast.HashPatternRest, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?*value.Hash {
+    switch (subject) {
+        .hash => |table| return table,
+        .object => |o| {
+            if (findMethod(o.class, "deconstruct_keys") == null) return null;
+            const arg: Value = switch (rest) {
+                .any, .binding => .{ .nil = {} },
+                .none, .forbidden => .{ .array = array.copy(allocator, keys) catch return error.OutOfMemory },
+            };
+            return switch (try callWithValues(subject, "deconstruct_keys", &.{arg}, null, env, allocator, writer)) {
+                .hash => |table| table,
+                else => raiseNamed(env, allocator, "TypeError", "deconstruct_keys must return Hash", null),
+            };
+        },
+        else => return null,
+    }
 }
 
 fn evalUnless(n: *ast.UnlessNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -11411,6 +11460,10 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "Exception");
     } else if (std.mem.eql(u8, name, "RuntimeError") or std.mem.eql(u8, name, "ArgumentError") or std.mem.eql(u8, name, "TypeError") or std.mem.eql(u8, name, "NameError") or std.mem.eql(u8, name, "IndexError") or std.mem.eql(u8, name, "IOError") or std.mem.eql(u8, name, "RangeError") or std.mem.eql(u8, name, "RegexpError") or std.mem.eql(u8, name, "ZeroDivisionError") or std.mem.eql(u8, name, "LocalJumpError") or std.mem.eql(u8, name, "SystemCallError") or std.mem.eql(u8, name, "ThreadError") or std.mem.eql(u8, name, "EncodingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "StandardError");
+    } else if (std.mem.eql(u8, name, "NoMatchingPatternError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "StandardError");
+    } else if (std.mem.eql(u8, name, "NoMatchingPatternKeyError")) {
+        c.superclass = try getBuiltinClass(root, allocator, "NoMatchingPatternError");
     } else if (std.mem.eql(u8, name, "EOFError")) {
         c.superclass = try getBuiltinClass(root, allocator, "IOError");
     } else if (std.mem.eql(u8, name, "FrozenError")) {
@@ -11475,7 +11528,7 @@ fn isBuiltinClassName(name: []const u8) bool {
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
     }
-    return false;
+    return std.mem.eql(u8, name, "NoMatchingPatternError") or std.mem.eql(u8, name, "NoMatchingPatternKeyError");
 }
 
 fn actorForbiddenClass(name: []const u8) bool {

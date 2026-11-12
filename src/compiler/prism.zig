@@ -149,6 +149,13 @@ pub const PM_HASH_PATTERN_NODE: pm_node_type_t = 67;
 pub const PM_IMPLICIT_NODE: pm_node_type_t = 70;
 pub const PM_SPLAT_NODE: pm_node_type_t = 140;
 pub const PM_ALTERNATION_PATTERN_NODE: pm_node_type_t = 3;
+pub const PM_ASSOC_SPLAT_NODE: pm_node_type_t = 9;
+pub const PM_CAPTURE_PATTERN_NODE: pm_node_type_t = 23;
+pub const PM_MATCH_PREDICATE_NODE: pm_node_type_t = 101;
+pub const PM_MATCH_REQUIRED_NODE: pm_node_type_t = 102;
+pub const PM_NO_KEYWORDS_PARAMETER_NODE: pm_node_type_t = 110;
+pub const PM_PINNED_EXPRESSION_NODE: pm_node_type_t = 118;
+pub const PM_PINNED_VARIABLE_NODE: pm_node_type_t = 119;
 pub const PM_LOCAL_VARIABLE_TARGET_NODE: pm_node_type_t = 98;
 pub const PM_WHEN_NODE: pm_node_type_t = 149;
 pub const PM_AND_NODE: pm_node_type_t = 4;
@@ -822,6 +829,46 @@ pub const pm_hash_pattern_node_t = extern struct {
     rest: ?*pm_node_t,
     opening_loc: pm_location_t,
     closing_loc: pm_location_t,
+};
+
+/// AssocSplatNode — `**rest` in a hash pattern (`value` is null for `**`).
+pub const pm_assoc_splat_node_t = extern struct {
+    base: pm_node_t,
+    value: ?*pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// CapturePatternNode — `pattern => name` inside a pattern.
+pub const pm_capture_pattern_node_t = extern struct {
+    base: pm_node_t,
+    value: *pm_node_t,
+    target: *pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// MatchPredicateNode (`value in pattern`) and MatchRequiredNode
+/// (`value => pattern`) share this layout.
+pub const pm_match_node_t = extern struct {
+    base: pm_node_t,
+    value: *pm_node_t,
+    pattern: *pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// PinnedVariableNode — `^x`, `^@x`, `^$x` in a pattern.
+pub const pm_pinned_variable_node_t = extern struct {
+    base: pm_node_t,
+    variable: *pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// PinnedExpressionNode — `^(expression)` in a pattern.
+pub const pm_pinned_expression_node_t = extern struct {
+    base: pm_node_t,
+    expression: *pm_node_t,
+    operator_loc: pm_location_t,
+    lparen_loc: pm_location_t,
+    rparen_loc: pm_location_t,
 };
 
 pub const pm_implicit_node_t = extern struct {

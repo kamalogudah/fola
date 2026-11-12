@@ -181,6 +181,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_FOR_NODE => return translateForNode(ctx, node),
         prism.PM_CASE_NODE => return translateCaseNode(ctx, node),
         prism.PM_CASE_MATCH_NODE => return translateCaseMatchNode(ctx, node),
+        prism.PM_MATCH_PREDICATE_NODE, prism.PM_MATCH_REQUIRED_NODE => return translateOneLineMatch(ctx, node),
         prism.PM_WHEN_NODE => return translateWhenNode(ctx, node),
         prism.PM_AND_NODE => return translateAndNode(ctx, node),
         prism.PM_OR_NODE => return translateOrNode(ctx, node),
@@ -1286,6 +1287,9 @@ fn translateCaseMatchNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         const in_node = @as(*prism.pm_in_node_t, @ptrCast(@alignCast(match.conditions.nodes.?[i])));
         var pattern = in_node.pattern;
         var guard: ?ast.Node = null;
+        var guard_unless = false;
+        // `in pattern if guard` / `in pattern unless guard` reach us as a
+        // modifier `if`/`unless` whose body is the pattern.
         if (pattern.type == prism.PM_IF_NODE) {
             const guarded = @as(*prism.pm_if_node_t, @ptrCast(@alignCast(pattern)));
             if (guarded.statements) |statements| {
@@ -1294,10 +1298,20 @@ fn translateCaseMatchNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
                     guard = translateNode(ctx, guarded.predicate);
                 }
             }
+        } else if (pattern.type == prism.PM_UNLESS_NODE) {
+            const guarded = @as(*prism.pm_unless_node_t, @ptrCast(@alignCast(pattern)));
+            if (guarded.statements) |statements| {
+                if (statements.body.size == 1) {
+                    pattern = statements.body.nodes.?[0];
+                    guard = translateNode(ctx, guarded.predicate);
+                    guard_unless = true;
+                }
+            }
         }
         clause.* = .{
             .pattern = translatePattern(ctx, pattern),
             .guard = guard,
+            .guard_unless = guard_unless,
             .body = translateOptionalStatements(ctx, in_node.statements, locationFromPrism(ctx.source, in_node.base.location)),
         };
     }
@@ -1306,6 +1320,26 @@ fn translateCaseMatchNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .expression = if (match.predicate) |p| translateNode(ctx, p) else ast.makeNil(ctx.arena),
         .clauses = clauses,
         .else_branch = if (match.else_clause) |e| translateOptionalStatements(ctx, e.statements, locationFromPrism(ctx.source, e.base.location)) else null,
+    });
+}
+
+/// `value in pattern` (true or false) and `value => pattern` (nil, or
+/// `NoMatchingPatternError`), as one-clause `case`/`in`s (see
+/// `ast.CaseMatchNode`).
+fn translateOneLineMatch(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const match = @as(*prism.pm_match_node_t, @ptrCast(@alignCast(node)));
+    const predicate = node.type == prism.PM_MATCH_PREDICATE_NODE;
+    const clauses = ctx.arena.alloc(ast.InClause, 1);
+    clauses[0] = .{
+        .pattern = translatePattern(ctx, match.pattern),
+        .guard = null,
+        .body = if (predicate) ast.makeTrue(ctx.arena) else ast.makeNil(ctx.arena),
+    };
+    return ast.makeNode(ctx.arena, ast.CaseMatchNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .expression = translateNode(ctx, match.value),
+        .clauses = clauses,
+        .else_branch = if (predicate) ast.makeFalse(ctx.arena) else null,
     });
 }
 
@@ -1318,16 +1352,20 @@ fn translatePattern(ctx: *Translator, node: *prism.pm_node_t) ast.Pattern {
         },
         prism.PM_ARRAY_PATTERN_NODE => {
             const array_pattern = @as(*prism.pm_array_pattern_node_t, @ptrCast(@alignCast(node)));
-            if (array_pattern.constant != null) return .unsupported;
             const elements = ctx.arena.alloc(ast.Pattern, array_pattern.requireds.size);
             for (elements, 0..) |*element, i| element.* = translatePattern(ctx, array_pattern.requireds.nodes.?[i]);
             const posts = ctx.arena.alloc(ast.Pattern, array_pattern.posts.size);
             for (posts, 0..) |*element, i| element.* = translatePattern(ctx, array_pattern.posts.nodes.?[i]);
-            return .{ .array = .{ .requireds = elements, .has_rest = array_pattern.rest != null, .rest = if (array_pattern.rest) |rest| patternRestName(ctx, rest) else null, .posts = posts } };
+            return .{ .array = .{
+                .constant = if (array_pattern.constant) |c| translateNode(ctx, c) else null,
+                .requireds = elements,
+                .has_rest = array_pattern.rest != null,
+                .rest = if (array_pattern.rest) |rest| patternRestName(ctx, rest) else null,
+                .posts = posts,
+            } };
         },
         prism.PM_HASH_PATTERN_NODE => {
             const hash_pattern = @as(*prism.pm_hash_pattern_node_t, @ptrCast(@alignCast(node)));
-            if (hash_pattern.constant != null or hash_pattern.rest != null) return .unsupported;
             const entries = ctx.arena.alloc(ast.HashPatternEntry, hash_pattern.elements.size);
             for (entries, 0..) |*entry, i| {
                 const item = hash_pattern.elements.nodes.?[i];
@@ -1335,14 +1373,36 @@ fn translatePattern(ctx: *Translator, node: *prism.pm_node_t) ast.Pattern {
                 const assoc = @as(*prism.pm_assoc_node_t, @ptrCast(@alignCast(item)));
                 entry.* = .{ .key = translateNode(ctx, assoc.key), .pattern = if (assoc.value) |v| translatePattern(ctx, v) else .unsupported };
             }
-            return .{ .hash = entries };
+            var rest: ast.HashPatternRest = .none;
+            if (hash_pattern.rest) |r| switch (r.type) {
+                prism.PM_NO_KEYWORDS_PARAMETER_NODE => rest = .forbidden,
+                prism.PM_ASSOC_SPLAT_NODE => {
+                    const splat = @as(*prism.pm_assoc_splat_node_t, @ptrCast(@alignCast(r)));
+                    rest = .any;
+                    if (splat.value) |target| {
+                        if (target.type != prism.PM_LOCAL_VARIABLE_TARGET_NODE) return .unsupported;
+                        const name = prism.slice(ctx.source, target.location);
+                        if (!std.mem.eql(u8, name, "_")) rest = .{ .binding = name };
+                    }
+                },
+                else => return .unsupported,
+            };
+            return .{ .hash = .{
+                .constant = if (hash_pattern.constant) |c| translateNode(ctx, c) else null,
+                .entries = entries,
+                .rest = rest,
+            } };
         },
         prism.PM_FIND_PATTERN_NODE => {
             const find = @as(*prism.pm_find_pattern_node_t, @ptrCast(@alignCast(node)));
-            if (find.constant != null) return .unsupported;
             const requireds = ctx.arena.alloc(ast.Pattern, find.requireds.size);
             for (requireds, 0..) |*element, i| element.* = translatePattern(ctx, find.requireds.nodes.?[i]);
-            return .{ .find = .{ .requireds = requireds, .left = patternRestName(ctx, &find.left.base), .right = patternRestName(ctx, &find.right.base) } };
+            return .{ .find = .{
+                .constant = if (find.constant) |c| translateNode(ctx, c) else null,
+                .requireds = requireds,
+                .left = patternRestName(ctx, &find.left.base),
+                .right = patternRestName(ctx, &find.right.base),
+            } };
         },
         prism.PM_ALTERNATION_PATTERN_NODE => {
             const alt = @as(*prism.pm_alternation_pattern_node_t, @ptrCast(@alignCast(node)));
@@ -1352,7 +1412,26 @@ fn translatePattern(ctx: *Translator, node: *prism.pm_node_t) ast.Pattern {
             right.* = translatePattern(ctx, alt.right);
             return .{ .alternative = .{ .left = left, .right = right } };
         },
-        prism.PM_INTEGER_NODE, prism.PM_FLOAT_NODE, prism.PM_STRING_NODE, prism.PM_SYMBOL_NODE, prism.PM_TRUE_NODE, prism.PM_FALSE_NODE, prism.PM_NIL_NODE, prism.PM_CONSTANT_READ_NODE => return .{ .literal = translateNode(ctx, node) },
+        prism.PM_CAPTURE_PATTERN_NODE => {
+            const capture = @as(*prism.pm_capture_pattern_node_t, @ptrCast(@alignCast(node)));
+            const inner = ctx.arena.create(ast.Pattern);
+            inner.* = translatePattern(ctx, capture.value);
+            return .{ .capture = .{ .pattern = inner, .name = prism.slice(ctx.source, capture.target.location) } };
+        },
+        prism.PM_PINNED_VARIABLE_NODE => return .{ .value = translateNode(ctx, @as(*prism.pm_pinned_variable_node_t, @ptrCast(@alignCast(node))).variable) },
+        prism.PM_PINNED_EXPRESSION_NODE => return .{ .value = translateNode(ctx, @as(*prism.pm_pinned_expression_node_t, @ptrCast(@alignCast(node))).expression) },
+        prism.PM_INTEGER_NODE,
+        prism.PM_FLOAT_NODE,
+        prism.PM_STRING_NODE,
+        prism.PM_SYMBOL_NODE,
+        prism.PM_TRUE_NODE,
+        prism.PM_FALSE_NODE,
+        prism.PM_NIL_NODE,
+        prism.PM_CONSTANT_READ_NODE,
+        prism.PM_CONSTANT_PATH_NODE,
+        prism.PM_RANGE_NODE,
+        prism.PM_REGULAR_EXPRESSION_NODE,
+        => return .{ .value = translateNode(ctx, node) },
         else => return .unsupported,
     }
 }

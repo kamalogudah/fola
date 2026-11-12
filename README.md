@@ -430,8 +430,9 @@ More detail is in [docs/architecture.md](docs/architecture.md),
   `&blk`) and `return`, classes and modules (inheritance, `include`, class
   methods), ivars, constants (`MAX = 10`, `Outer::Inner`, found through
   enclosing classes and ancestors as in Ruby) and class variables,
-  `Foo.new(...)` with `initialize`, and `raise` with
-  `begin`/`rescue`/`else`/`ensure`/`retry`. Built-in methods are being
+  `Foo.new(...)` with `initialize`, `raise` with
+  `begin`/`rescue`/`else`/`ensure`/`retry`, and `case`/`in` pattern
+  matching (including `deconstruct`/`deconstruct_keys` on your own classes). Built-in methods are being
   moved into a standard library both engines share (`src/vm/builtins/`):
   Integer, Float, Symbol, `nil`/`true`/`false` methods (including
   block-taking ones such as `times` and `upto`) and `puts`/`print`/`p`
@@ -442,8 +443,7 @@ More detail is in [docs/architecture.md](docs/architecture.md),
   uses the tree walker. `zig build bench` compares the two.
 - **Translator coverage.** Some Ruby syntax is rejected with
   `unsupported syntax`. Notably, string interpolation (`"#{x}"`) isn't
-  supported yet, so use `+` or `format`. Some `case`/`in` pattern forms are
-  also missing.
+  supported yet, so use `+` or `format`.
 - **Type annotations.** The checker exists, but the source frontend for
   annotation syntax doesn't yet.
 - **Ractor** runs only on the tree walker.

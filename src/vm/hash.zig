@@ -257,6 +257,14 @@ pub fn copy(allocator: std.mem.Allocator, table: *const Table) Error!*Table {
     return result;
 }
 
+/// A copy of `table` without the keys in `removed` (`Hash#except`), which a hash
+/// pattern's `**rest` binds.
+pub fn without(allocator: std.mem.Allocator, table: *const Table, removed: []const Value) Error!*Table {
+    const result = try copy(allocator, table);
+    for (removed) |key| _ = try delete(result, allocator, key);
+    return result;
+}
+
 /// `hash.merge!(other)`: merge `other` into this hash in place, deep-copying
 /// keys so the receiver stays the sole owner of its key buffers.
 pub fn mergeInPlace(table: *Table, allocator: std.mem.Allocator, other: *const Table) Error!void {

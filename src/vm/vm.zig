@@ -1196,6 +1196,89 @@ pub const VM = struct {
         }
     }
 
+    /// Execute `deconstruct` (`keys == false`) or `deconstruct_keys`
+    /// (`keys == true`; see `instructions.zig`). An object's
+    /// `deconstruct`/`deconstruct_keys` is invoked like a `call_method`, so
+    /// its result lands in the value's slot when it returns.
+    fn execDeconstruct(self: *VM, keys: bool) Error!void {
+        const argc: usize = @intFromBool(keys);
+        if (self.stack.len() < argc + 1) return error.StackUnderflow;
+        const receiver_idx = self.stack.len() - argc - 1;
+        const subject = self.stack.items.items[receiver_idx];
+        const own = if (keys) subject == .hash else subject == .array;
+        if (!own) {
+            if (subject == .object) {
+                const name = if (keys) "deconstruct_keys" else "deconstruct";
+                if (findInstanceMethod(subject.object.class, name)) |func| {
+                    return self.invokeBytecodeMethod(func, argc, receiver_idx, subject, null);
+                }
+            }
+        }
+        self.stack.items.shrinkRetainingCapacity(receiver_idx);
+        try self.stack.push(self.allocator, if (own) subject else .{ .nil = {} });
+    }
+
+    /// Execute `match_length count flags` (see `instructions.zig`).
+    fn execMatchLength(self: *VM) Error!void {
+        const count: usize = self.readU16();
+        const flags = self.readByte();
+        const at_least = flags & 1 != 0;
+        const want_hash = flags & 2 != 0;
+        const len: usize = switch (try self.stack.peek()) {
+            .nil => return self.stack.push(self.allocator, .{ .boolean = false }),
+            .array => |list| if (!want_hash) list.items.len else null,
+            .hash => |table| if (want_hash) table.entries.count() else null,
+            else => null,
+        } orelse return self.raiseNamed("TypeError", if (want_hash) "deconstruct_keys must return Hash" else "deconstruct must return Array");
+        try self.stack.push(self.allocator, .{ .boolean = if (at_least) len >= count else len == count });
+    }
+
+    /// Execute `match_key` (see `instructions.zig`).
+    fn execMatchKey(self: *VM) Error!void {
+        const key = try self.stack.pop();
+        const table = switch (try self.stack.peek()) {
+            .hash => |t| t,
+            else => return error.TypeMismatch,
+        };
+        if (hash_mod.get(table, self.allocator, key) catch |err| return mapHashError(err)) |found| {
+            try self.stack.push(self.allocator, found);
+            try self.stack.push(self.allocator, .{ .boolean = true });
+        } else {
+            try self.stack.push(self.allocator, .{ .boolean = false });
+        }
+    }
+
+    /// Execute `hash_except` (see `instructions.zig`).
+    fn execHashExcept(self: *VM) Error!void {
+        const keys = switch (try self.stack.pop()) {
+            .array => |list| list.items,
+            else => return error.TypeMismatch,
+        };
+        const table = switch (try self.stack.peek()) {
+            .hash => |t| t,
+            else => return error.TypeMismatch,
+        };
+        const rest = hash_mod.without(self.allocator, table, keys) catch |err| return mapHashError(err);
+        try self.trackHash(rest);
+        try self.stack.push(self.allocator, .{ .hash = rest });
+    }
+
+    /// Execute `slice_array` (see `instructions.zig`).
+    fn execSliceArray(self: *VM) Error!void {
+        const drop_end = try intArg(try self.stack.pop());
+        const start = try intArg(try self.stack.pop());
+        const items = switch (try self.stack.pop()) {
+            .array => |list| list.items,
+            else => return error.TypeMismatch,
+        };
+        const len: i64 = @intCast(items.len);
+        const from: usize = @intCast(std.math.clamp(start, 0, len));
+        const to: usize = @intCast(std.math.clamp(len - drop_end, @as(i64, @intCast(from)), len));
+        const list = array_mod.copy(self.allocator, items[from..to]) catch return error.OutOfMemory;
+        try self.trackArray(list);
+        try self.stack.push(self.allocator, .{ .array = list });
+    }
+
     /// Execute `build_hash count`.
     fn execBuildHash(self: *VM) Error!void {
         const count = self.readU16();
@@ -1618,6 +1701,8 @@ pub const VM = struct {
         .{ .name = "FiberError", .superclass = "StandardError" },
         .{ .name = "EncodingError", .superclass = "StandardError" },
         .{ .name = "UncaughtThrowError", .superclass = "ArgumentError" },
+        .{ .name = "NoMatchingPatternError", .superclass = "StandardError" },
+        .{ .name = "NoMatchingPatternKeyError", .superclass = "NoMatchingPatternError" },
     };
 
     /// The top-level constant `name`, creating it first if it's one of
@@ -2086,6 +2171,12 @@ pub const VM = struct {
                     self.stack.items.shrinkRetainingCapacity(self.currentFrame().?.bp + height);
                 },
                 .destructure => try self.execDestructure(),
+                .deconstruct => try self.execDeconstruct(false),
+                .deconstruct_keys => try self.execDeconstruct(true),
+                .match_length => try self.execMatchLength(),
+                .match_key => try self.execMatchKey(),
+                .hash_except => try self.execHashExcept(),
+                .slice_array => try self.execSliceArray(),
                 .set_global => try self.execSetGlobal(),
                 // Unconditional jump: needed at runtime so `call`-compiled
                 // function bodies (guarded by a `jump` over them; see

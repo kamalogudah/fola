@@ -315,18 +315,28 @@ pub const Checker = struct {
 
     fn visitPattern(self: *Checker, pattern: ast.Pattern, scope: *Scope, ret: ?*Type) error{OutOfMemory}!void {
         switch (pattern) {
-            .literal => |node| _ = try self.visit(node, scope, ret),
+            .value => |node| _ = try self.visit(node, scope, ret),
             .binding => |name| try scope.put(name, .{ .ty = try self.named("Any") }),
+            .capture => |c| {
+                try self.visitPattern(c.pattern.*, scope, ret);
+                try scope.put(c.name, .{ .ty = try self.named("Any") });
+            },
             .array => |p| {
+                if (p.constant) |c| _ = try self.visit(c, scope, ret);
                 for (p.requireds) |element| try self.visitPattern(element, scope, ret);
                 for (p.posts) |element| try self.visitPattern(element, scope, ret);
                 if (p.rest) |name| try scope.put(name, .{ .ty = try self.named("Array") });
             },
-            .hash => |entries| for (entries) |entry| {
-                _ = try self.visit(entry.key, scope, ret);
-                try self.visitPattern(entry.pattern, scope, ret);
+            .hash => |p| {
+                if (p.constant) |c| _ = try self.visit(c, scope, ret);
+                for (p.entries) |entry| {
+                    _ = try self.visit(entry.key, scope, ret);
+                    try self.visitPattern(entry.pattern, scope, ret);
+                }
+                if (p.rest == .binding) try scope.put(p.rest.binding, .{ .ty = try self.named("Hash") });
             },
             .find => |p| {
+                if (p.constant) |c| _ = try self.visit(c, scope, ret);
                 for (p.requireds) |element| try self.visitPattern(element, scope, ret);
                 if (p.left) |name| try scope.put(name, .{ .ty = try self.named("Array") });
                 if (p.right) |name| try scope.put(name, .{ .ty = try self.named("Array") });

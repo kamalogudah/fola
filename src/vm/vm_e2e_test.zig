@@ -3049,3 +3049,211 @@ test "e2e VM: ~, ternaries, until and statement modifiers (issue #218)" {
         \\[~5, ~-1, ~0, x, y, z, out]
     );
 }
+
+test "e2e VM: case/in value patterns, alternatives, pins and captures (issue #219)" {
+    try expectSameValue(
+        \\module Shape
+        \\end
+        \\class Sq
+        \\  include Shape
+        \\end
+        \\def kind(x)
+        \\  case x
+        \\  in 0 then :zero
+        \\  in 1 | 2 | 3 then :small
+        \\  in 10..20 then :teen
+        \\  in Integer => n if n < 0 then [:negative, n]
+        \\  in Integer then :int
+        \\  in "a" | :a then :letter
+        \\  in String => s then [:string, s]
+        \\  in nil then :none
+        \\  in true | false then :bool
+        \\  in Shape then :shape
+        \\  in Float then :float
+        \\  else :other
+        \\  end
+        \\end
+        \\LIMIT = 5
+        \\def pinned(x, expected)
+        \\  case x
+        \\  in ^expected then :same
+        \\  in ^(expected + 1) then :next
+        \\  in LIMIT then :limit
+        \\  else :different
+        \\  end
+        \\end
+        \\class Box
+        \\  def initialize(v)
+        \\    @v = v
+        \\  end
+        \\  def same?(x)
+        \\    case x
+        \\    in ^@v then true
+        \\    else false
+        \\    end
+        \\  end
+        \\end
+        \\r = []
+        \\for x in [0, 2, 15, -4, 99, "a", :a, "zz", nil, false, Sq.new, 2.5, [1]] do r << kind(x) end
+        \\[r, pinned(3, 3), pinned(4, 3), pinned(5, 1), pinned(9, 1), Box.new(7).same?(7), Box.new(7).same?(8)]
+    );
+}
+
+test "e2e VM: case/in array, find and hash patterns, nested, with rests (issue #219)" {
+    try expectSameValue(
+        \\def shape(x)
+        \\  case x
+        \\  in [] then [:empty]
+        \\  in [a] then [:one, a]
+        \\  in [Integer => a, Integer => b] then [:pair, a + b]
+        \\  in [first, *rest, last] if rest.size > 2 then [:long, first, rest, last]
+        \\  in [_, _, *] then [:many]
+        \\  in {name: String => name, tags: [*, :admin, *]} then [:admin, name]
+        \\  in {name:, age: 18..150 => age} then [:adult, name, age]
+        \\  in {name:, **rest} if rest.size > 1 then [:extra, name, rest]
+        \\  in {point: {x: 0, y:}} then [:on_axis, y]
+        \\  in {} then [:empty_hash]
+        \\  in {only:, **nil} then [:only, only]
+        \\  else [:other]
+        \\  end
+        \\end
+        \\def find(list)
+        \\  case list
+        \\  in [*pre, 3, x, *post] then [pre, x, post]
+        \\  in [*, String => s, *] then [:string, s]
+        \\  else :none
+        \\  end
+        \\end
+        \\[
+        \\  shape([]), shape([7]), shape([1, 2]), shape([1, :b]), shape([1, 2, 3, 4, 5]), shape([1, 2, 3]),
+        \\  shape({name: "ann", tags: [:x, :admin]}), shape({name: "bo", age: 20}), shape({name: "cy", age: 3, a: 1}),
+        \\  shape({name: "di", a: 1}), shape({point: {x: 0, y: 4}}), shape({}), shape({only: 1}), shape({only: 1, b: 2}),
+        \\  shape(5),
+        \\  find([1, 2, 3, 4, 5]), find([3, 9]), find([1, 3]), find([1, "s", "t"]), find([]), find(:nope),
+        \\]
+    );
+}
+
+test "e2e VM: case/in guards with if and unless, and bindings outside the case (issue #219)" {
+    try expectSameValue(
+        \\def check(pair)
+        \\  case pair
+        \\  in [a, b] unless a == b then [:differ, a, b]
+        \\  in [a, a2] if a.even? then [:same_even, a]
+        \\  in [a, _] then [:same, a]
+        \\  end
+        \\end
+        \\case [1, [2, 3]]
+        \\in [x, [y, z]]
+        \\end
+        \\w = 0
+        \\for i in [1, 2, 3] do
+        \\  case [i, i * 10]
+        \\  in [1, v] then w += v
+        \\  in [n, v] if n > 2 then w += v * 100
+        \\  else w += 1
+        \\  end
+        \\end
+        \\[check([1, 2]), check([4, 4]), check([3, 3]), x, y, z, w]
+    );
+}
+
+test "e2e VM: deconstruct and deconstruct_keys on user classes (issue #219)" {
+    try expectSameValue(
+        \\class Point
+        \\  def seen
+        \\    @seen
+        \\  end
+        \\  def initialize(x, y)
+        \\    @x = x
+        \\    @y = y
+        \\  end
+        \\  def deconstruct
+        \\    [@x, @y]
+        \\  end
+        \\  def deconstruct_keys(keys)
+        \\    @seen = keys
+        \\    {x: @x, y: @y}
+        \\  end
+        \\end
+        \\class Other
+        \\end
+        \\def where(p)
+        \\  case p
+        \\  in Point(x: 0, y: 0) then :origin
+        \\  in Point[0, y] then [:y_axis, y]
+        \\  in Point(x:, y: 0) then [:x_axis, x]
+        \\  in [x, y] then [:array, x, y]
+        \\  in Point then :point
+        \\  else :unknown
+        \\  end
+        \\end
+        \\a = Point.new(0, 0)
+        \\b = Point.new(3, 4)
+        \\keys = case b
+        \\  in {x:, **rest} then [x, rest, b.seen]
+        \\  end
+        \\[where(a), where(Point.new(0, 5)), where(Point.new(6, 0)), where(b), where(Other.new), where([1, 2]), a.seen, keys]
+    );
+}
+
+test "e2e VM: one-line pattern matches with in and => (issue #219)" {
+    try expectSameValue(
+        \\config = {db: {user: "admin", port: 5432}}
+        \\config => {db: {user:, port:}}
+        \\ok = (5 in Integer)
+        \\no = ([1, 2] in [_])
+        \\if {status: 200} in {status: 200..299}
+        \\  good = true
+        \\end
+        \\[user, port, ok, no, good, (nil => nil)]
+    );
+}
+
+test "e2e VM: no matching pattern raises NoMatchingPatternError, which rescue catches (issue #219)" {
+    try expectSameValue(
+        \\def try_match(x)
+        \\  case x
+        \\  in Integer then :int
+        \\  end
+        \\rescue NoMatchingPatternError => e
+        \\  [:rescued, e.message]
+        \\end
+        \\def required(x)
+        \\  x => [a]
+        \\  a
+        \\rescue StandardError => e
+        \\  :standard
+        \\end
+        \\[try_match(1), try_match("s"), required([9]), required([1, 2])]
+    );
+    try expectBothUncaught("case 2\nin 1\n  true\nend\n", "");
+    try expectBothUncaught("{a: 1} => {b:}\n", "");
+}
+
+test "e2e VM: deconstruct returning the wrong type raises TypeError (issue #219)" {
+    try expectSameValue(
+        \\class Bad
+        \\  def deconstruct
+        \\    5
+        \\  end
+        \\  def deconstruct_keys(keys)
+        \\    [1]
+        \\  end
+        \\end
+        \\r = []
+        \\begin
+        \\  case Bad.new
+        \\  in [x] then r << x
+        \\  end
+        \\rescue TypeError => e
+        \\  r << e.message
+        \\end
+        \\begin
+        \\  Bad.new in {a:}
+        \\rescue TypeError => e
+        \\  r << e.message
+        \\end
+        \\r
+    );
+}

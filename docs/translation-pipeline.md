@@ -33,7 +33,7 @@ by category, matching the order node kinds were added to the project:
   instance variable *writes* — see [Known limitations](#known-limitations)
   for which writes are missing), constants, `self`
 - **Methods** — `def`, `class`, `module`, calls, blocks, `return`, `yield`
-- **Control flow** — `if`, `unless`, `while`, `until` (desugared to a negated `while`), `for`, `case`/`when`, `and`/`or`
+- **Control flow** — `if`, `unless`, `while`, `until` (desugared to a negated `while`), `for`, `case`/`when`, `case`/`in` pattern matching (value, array, find and hash patterns, `Const(...)`, pins, captures, alternatives, `if`/`unless` guards) and the one-line `value in pattern` / `value => pattern`, `and`/`or`
 - **Begin/rescue/ensure**
 - **Fallback** — any node type not listed above
 

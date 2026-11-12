@@ -14,7 +14,8 @@
 //! instance and `def self.` methods), ivar reads and writes, global reads
 //! and writes, `self`, constants (`MAX = 10`, `MAX`, `Foo::Bar`), class
 //! variables (`@@count`), `raise`,
-//! `begin`/`rescue`/`else`/`ensure`/`retry`, `case`/`when`, `for`,
+//! `begin`/`rescue`/`else`/`ensure`/`retry`, `case`/`when`, `case`/`in`
+//! pattern matching (`compileCaseMatch`), `for`,
 //! `break`/`next`/`redo` in loops, `next` in a block, multiple assignment
 //! (`compileDestructure`) and compound assignment (`compileOpAssign`).
 //! Everything else (`super`, `break`/`redo`/`return` in a block,
@@ -412,6 +413,17 @@ pub const Compiler = struct {
                 }
                 if (n.else_branch) |e| try self.countNewLocals(e, names);
             },
+            .case_match_node => |n| {
+                try self.countNewLocals(n.expression, names);
+                try names.put(self.allocator, try self.hiddenName(n, "case"), {});
+                try names.put(self.allocator, try self.hiddenName(n, "case-mark"), {});
+                for (n.clauses) |*clause| {
+                    try self.countPattern(&clause.pattern, names);
+                    if (clause.guard) |g| try self.countNewLocals(g, names);
+                    try self.countNewLocals(clause.body, names);
+                }
+                if (n.else_branch) |e| try self.countNewLocals(e, names);
+            },
             .multi_write => |n| {
                 for (n.lefts) |t| try self.countTarget(t, names);
                 if (n.rest) |t| try self.countTarget(t, names);
@@ -441,6 +453,49 @@ pub const Compiler = struct {
                 if (n.ensure_branch) |e| try self.countNewLocals(e.body, names);
             },
             else => {},
+        }
+    }
+
+    /// `countNewLocals` for a pattern: the variables it binds, the
+    /// expressions in it, and the hidden locals `compilePattern` keeps its
+    /// state in.
+    fn countPattern(self: *Compiler, pattern: *const ast.Pattern, names: *std.StringHashMapUnmanaged(void)) CompileError!void {
+        switch (pattern.*) {
+            .value => |expr| try self.countNewLocals(expr, names),
+            .binding => |name| try self.countName(name, names),
+            .wildcard, .unsupported => {},
+            .capture => |c| {
+                try self.countPattern(c.pattern, names);
+                try self.countName(c.name, names);
+            },
+            .array => |*p| {
+                if (p.constant) |c| try self.countNewLocals(c, names);
+                for (p.requireds) |*e| try self.countPattern(e, names);
+                for (p.posts) |*e| try self.countPattern(e, names);
+                if (p.rest) |name| try self.countName(name, names);
+            },
+            .hash => |*p| {
+                if (p.constant) |c| try self.countNewLocals(c, names);
+                for (p.entries) |*entry| {
+                    try self.countNewLocals(entry.key, names);
+                    try self.countPattern(&entry.pattern, names);
+                }
+                if (p.rest == .binding) try self.countName(p.rest.binding, names);
+            },
+            .find => |*p| {
+                if (p.constant) |c| try self.countNewLocals(c, names);
+                for (p.requireds) |*e| try self.countPattern(e, names);
+                if (p.left) |name| try self.countName(name, names);
+                if (p.right) |name| try self.countName(name, names);
+                for ([_][]const u8{ "find-list", "find-index", "find-mark" }) |tag| {
+                    try names.put(self.allocator, try self.hiddenName(pattern, tag), {});
+                }
+            },
+            .alternative => |alt| {
+                try names.put(self.allocator, try self.hiddenName(pattern, "alt-mark"), {});
+                try self.countPattern(alt.left, names);
+                try self.countPattern(alt.right, names);
+            },
         }
     }
 
@@ -587,6 +642,7 @@ pub const Compiler = struct {
             .while_node => |n| try self.compileWhile(n),
             .for_node => |n| try self.compileFor(n),
             .case_node => |n| try self.compileCase(n),
+            .case_match_node => |n| try self.compileCaseMatch(n),
             .and_node => |n| try self.compileShortCircuit(n.left, n.right, .jump_if_false),
             .or_node => |n| try self.compileShortCircuit(n.left, n.right, .jump_if_true),
             .break_node => |n| try self.compileBreak(n),
@@ -1470,6 +1526,258 @@ pub const Compiler = struct {
         for (end_jumps.items) |offset| try self.patchJump(offset);
     }
 
+    /// Compiles `case subject in pattern [if|unless guard] ... end` (and
+    /// the one-line `subject in pattern` / `subject => pattern`, which the
+    /// translator turns into one; see `ast.CaseMatchNode`). The subject
+    /// waits in a hidden local, and each clause pushes it and matches it
+    /// with `compilePattern`. Every way a clause can fail (its pattern or
+    /// its guard) jumps to a label that cuts the stack back to its height
+    /// at the start of the `case` (`reset_stack`) and tries the next
+    /// clause. With no clause matching and no `else`, it raises
+    /// `NoMatchingPatternError`.
+    ///
+    /// ```
+    ///     <subject>; set_local case; mark_stack case-mark
+    ///     push_local case; <pattern>; [<guard>; jump_if_false/true F]
+    ///     <body>; jump end
+    /// F:  reset_stack case-mark          (each failed test jumps here)
+    ///     ... next clause ...
+    ///     <else> | raise NoMatchingPatternError
+    /// end:
+    /// ```
+    fn compileCaseMatch(self: *Compiler, n: *ast.CaseMatchNode) CompileError!void {
+        const subject_slot = try self.hiddenSlot(n, "case");
+        const mark_slot = try self.hiddenSlot(n, "case-mark");
+        try self.compileNode(n.expression);
+        try self.emitLocal(.set_local, subject_slot);
+        try self.emitLocal(.mark_stack, mark_slot);
+
+        var end_jumps: std.ArrayListUnmanaged(usize) = .empty;
+        defer end_jumps.deinit(self.allocator);
+        var fails: std.ArrayListUnmanaged(usize) = .empty;
+        defer fails.deinit(self.allocator);
+
+        for (n.clauses) |*clause| {
+            fails.clearRetainingCapacity();
+            try self.emitLocal(.push_local, subject_slot);
+            try self.compilePattern(&clause.pattern, &fails);
+            if (clause.guard) |guard| {
+                try self.compileNode(guard);
+                try fails.append(self.allocator, try self.emitJump(if (clause.guard_unless) .jump_if_true else .jump_if_false));
+            }
+            try self.compileNode(clause.body);
+            try end_jumps.append(self.allocator, try self.emitJump(.jump));
+            for (fails.items) |offset| try self.patchJump(offset);
+            try self.emitLocal(.reset_stack, mark_slot);
+        }
+        if (n.else_branch) |e| {
+            try self.compileNode(e);
+        } else {
+            try self.emitNamed(.push_constant, "NoMatchingPatternError");
+            try self.emitConstant(.{ .string = "no matching pattern" });
+            try self.emitOp(.build_exception);
+            try self.emitByte(2);
+            try self.emitOp(.raise);
+        }
+        for (end_jumps.items) |offset| try self.patchJump(offset);
+    }
+
+    /// Matches the value on top of the stack against `pattern`. When it
+    /// matches, the value has been popped and the pattern's variables
+    /// assigned; when it doesn't, control jumps (with whatever temporaries
+    /// are on the stack) to one of the jumps appended to `fails`, whose
+    /// target must `reset_stack`.
+    fn compilePattern(self: *Compiler, pattern: *const ast.Pattern, fails: *std.ArrayListUnmanaged(usize)) CompileError!void {
+        switch (pattern.*) {
+            .value => |expr| try self.compilePatternTest(expr, fails),
+            .binding => |name| try self.emitStoreName(name),
+            .wildcard => try self.emitOp(.pop),
+            .capture => |c| {
+                try self.emitOp(.dup);
+                try self.compilePattern(c.pattern, fails);
+                try self.emitStoreName(c.name);
+            },
+            .array => |*p| {
+                if (p.constant) |c| try self.compileConstantTest(c, fails);
+                const fixed = p.requireds.len + p.posts.len;
+                if (fixed > std.math.maxInt(u8)) return error.UnsupportedNode;
+                try self.emitOp(.deconstruct);
+                try self.emitMatchLength(fixed, p.has_rest, false, fails);
+                for (p.requireds, 0..) |*element, i| {
+                    try self.emitOp(.dup);
+                    try self.emitConstant(.{ .integer = @intCast(i) });
+                    try self.emitCallMethod("[]", 1);
+                    try self.compilePattern(element, fails);
+                }
+                for (p.posts, 0..) |*element, j| {
+                    try self.emitOp(.dup);
+                    try self.emitConstant(.{ .integer = -@as(i64, @intCast(p.posts.len - j)) });
+                    try self.emitCallMethod("[]", 1);
+                    try self.compilePattern(element, fails);
+                }
+                if (p.rest) |name| {
+                    try self.emitOp(.dup);
+                    try self.emitConstant(.{ .integer = @intCast(p.requireds.len) });
+                    try self.emitConstant(.{ .integer = @intCast(p.posts.len) });
+                    try self.emitOp(.slice_array);
+                    try self.emitStoreName(name);
+                }
+                try self.emitOp(.pop);
+            },
+            .hash => |*p| {
+                if (p.constant) |c| try self.compileConstantTest(c, fails);
+                if (p.entries.len > std.math.maxInt(u8)) return error.UnsupportedNode;
+                // `deconstruct_keys` gets the keys, or `nil` with `**rest`.
+                switch (p.rest) {
+                    .any, .binding => try self.emitOp(.push_nil),
+                    .none, .forbidden => try self.emitPatternKeys(p.entries),
+                }
+                try self.emitOp(.deconstruct_keys);
+                const exact = p.rest == .forbidden or (p.entries.len == 0 and p.rest == .none);
+                try self.emitMatchLength(if (exact) p.entries.len else 0, !exact, true, fails);
+                for (p.entries) |*entry| {
+                    try self.emitOp(.dup);
+                    try self.compileNode(entry.key);
+                    try self.emitOp(.match_key);
+                    try fails.append(self.allocator, try self.emitJump(.jump_if_false));
+                    try self.compilePattern(&entry.pattern, fails);
+                }
+                if (p.rest == .binding) {
+                    try self.emitOp(.dup);
+                    try self.emitPatternKeys(p.entries);
+                    try self.emitOp(.hash_except);
+                    try self.emitStoreName(p.rest.binding);
+                }
+                try self.emitOp(.pop);
+            },
+            .find => |*p| try self.compileFindPattern(pattern, p, fails),
+            .alternative => |alt| {
+                // Try the left side on a copy of the value; if it fails,
+                // cut back to the value and try the right side on it.
+                const mark_slot = try self.hiddenSlot(pattern, "alt-mark");
+                try self.emitLocal(.mark_stack, mark_slot);
+                try self.emitOp(.dup);
+                var left_fails: std.ArrayListUnmanaged(usize) = .empty;
+                defer left_fails.deinit(self.allocator);
+                try self.compilePattern(alt.left, &left_fails);
+                try self.emitOp(.pop);
+                const done = try self.emitJump(.jump);
+                for (left_fails.items) |offset| try self.patchJump(offset);
+                try self.emitLocal(.reset_stack, mark_slot);
+                try self.compilePattern(alt.right, fails);
+                try self.patchJump(done);
+            },
+            .unsupported => return error.UnsupportedNode,
+        }
+    }
+
+    /// `[*pre, a, b, *post]`: tries each window of the deconstructed Array
+    /// in turn, from the left. The Array and the window's start wait in
+    /// hidden locals; a failed test inside a window cuts the stack back
+    /// and moves the window one to the right.
+    fn compileFindPattern(self: *Compiler, pattern: *const ast.Pattern, p: anytype, fails: *std.ArrayListUnmanaged(usize)) CompileError!void {
+        const list_slot = try self.hiddenSlot(pattern, "find-list");
+        const index_slot = try self.hiddenSlot(pattern, "find-index");
+        const mark_slot = try self.hiddenSlot(pattern, "find-mark");
+        const width: i64 = @intCast(p.requireds.len);
+        if (p.constant) |c| try self.compileConstantTest(c, fails);
+        if (p.requireds.len > std.math.maxInt(u8)) return error.UnsupportedNode;
+        try self.emitOp(.deconstruct);
+        try self.emitMatchLength(p.requireds.len, true, false, fails);
+        try self.emitLocal(.set_local, list_slot);
+        try self.emitConstant(.{ .integer = 0 });
+        try self.emitLocal(.set_local, index_slot);
+        try self.emitLocal(.mark_stack, mark_slot);
+
+        // while index <= size - width
+        const loop_start = self.chunk.code.items.len;
+        try self.emitLocal(.push_local, index_slot);
+        try self.emitLocal(.push_local, list_slot);
+        try self.emitCallMethod("size", 0);
+        try self.emitConstant(.{ .integer = width });
+        try self.emitOp(.sub);
+        try self.emitOp(.gt);
+        try fails.append(self.allocator, try self.emitJump(.jump_if_true));
+
+        var window_fails: std.ArrayListUnmanaged(usize) = .empty;
+        defer window_fails.deinit(self.allocator);
+        for (p.requireds, 0..) |*element, j| {
+            try self.emitLocal(.push_local, list_slot);
+            try self.emitLocal(.push_local, index_slot);
+            try self.emitConstant(.{ .integer = @intCast(j) });
+            try self.emitOp(.add);
+            try self.emitCallMethod("[]", 1);
+            try self.compilePattern(element, &window_fails);
+        }
+        if (p.left) |name| {
+            // list[0 ... index]: drop `size - index` from the end.
+            try self.emitLocal(.push_local, list_slot);
+            try self.emitConstant(.{ .integer = 0 });
+            try self.emitLocal(.push_local, list_slot);
+            try self.emitCallMethod("size", 0);
+            try self.emitLocal(.push_local, index_slot);
+            try self.emitOp(.sub);
+            try self.emitOp(.slice_array);
+            try self.emitStoreName(name);
+        }
+        if (p.right) |name| {
+            try self.emitLocal(.push_local, list_slot);
+            try self.emitLocal(.push_local, index_slot);
+            try self.emitConstant(.{ .integer = width });
+            try self.emitOp(.add);
+            try self.emitConstant(.{ .integer = 0 });
+            try self.emitOp(.slice_array);
+            try self.emitStoreName(name);
+        }
+        const done = try self.emitJump(.jump);
+
+        for (window_fails.items) |offset| try self.patchJump(offset);
+        try self.emitLocal(.reset_stack, mark_slot);
+        try self.emitLocal(.push_local, index_slot);
+        try self.emitConstant(.{ .integer = 1 });
+        try self.emitOp(.add);
+        try self.emitLocal(.set_local, index_slot);
+        try self.emitJumpTo(loop_start);
+        try self.patchJump(done);
+    }
+
+    /// Pops the value on top of the stack and fails unless
+    /// `expr === value`: a value pattern.
+    fn compilePatternTest(self: *Compiler, expr: ast.Node, fails: *std.ArrayListUnmanaged(usize)) CompileError!void {
+        try self.compileNode(expr);
+        try self.emitOp(.swap);
+        try self.emitCallMethod("===", 1);
+        try fails.append(self.allocator, try self.emitJump(.jump_if_false));
+    }
+
+    /// Fails unless `constant === value` for the value on top of the
+    /// stack, which stays there: the `Const` of `Const(...)`/`Const[...]`.
+    fn compileConstantTest(self: *Compiler, constant: ast.Node, fails: *std.ArrayListUnmanaged(usize)) CompileError!void {
+        try self.emitOp(.dup);
+        try self.compilePatternTest(constant, fails);
+    }
+
+    /// `match_length count flags; jump_if_false` to a failure.
+    fn emitMatchLength(self: *Compiler, count: usize, at_least: bool, is_hash: bool, fails: *std.ArrayListUnmanaged(usize)) CompileError!void {
+        try self.emitOp(.match_length);
+        try self.emitU16(@intCast(count));
+        try self.emitByte(@as(u8, @intFromBool(at_least)) | (@as(u8, @intFromBool(is_hash)) << 1));
+        try fails.append(self.allocator, try self.emitJump(.jump_if_false));
+    }
+
+    /// Pushes an Array of a hash pattern's keys.
+    fn emitPatternKeys(self: *Compiler, entries: []const ast.HashPatternEntry) CompileError!void {
+        for (entries) |entry| try self.compileNode(entry.key);
+        try self.emitBuildArray(entries.len);
+    }
+
+    /// Pops the value on top of the stack into the variable `name`,
+    /// declaring it in the current scope unless an enclosing one has it.
+    fn emitStoreName(self: *Compiler, name: []const u8) CompileError!void {
+        const ref = try self.resolveVar(name) orelse VarRef{ .depth = 0, .slot = try self.declareLocal(name) };
+        try self.emitStore(ref);
+    }
+
     /// Pops the value on top of the stack and assigns its parts to `n`'s
     /// targets (see `ast.MultiWriteNode`), with `destructure`.
     fn compileDestructure(self: *Compiler, n: *ast.MultiWriteNode) CompileError!void {
@@ -1489,10 +1797,7 @@ pub const Compiler = struct {
     /// assignment's target (see `ast.MultiWriteNode`).
     fn emitAssignTarget(self: *Compiler, target: ast.Node) CompileError!void {
         switch (target) {
-            .local_variable_read => |t| {
-                const ref = try self.resolveVar(t.name) orelse VarRef{ .depth = 0, .slot = try self.declareLocal(t.name) };
-                try self.emitStore(ref);
-            },
+            .local_variable_read => |t| try self.emitStoreName(t.name),
             .instance_variable_read => |t| try self.emitNamed(.set_ivar, t.name),
             .global_variable_read => |t| try self.emitNamed(.set_global, t.name),
             .class_variable_read => |t| try self.emitNamed(.set_class_var, t.name),

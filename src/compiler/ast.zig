@@ -599,7 +599,7 @@ pub const NextNode = struct {
 /// condition again.
 pub const RedoNode = struct { loc: Location };
 
-/// A case/when expression (pattern matching).
+/// A `case`/`when` expression.
 pub const CaseNode = struct {
     loc: Location,
     expression: ?Node,
@@ -618,24 +618,60 @@ pub const WhenNode = struct {
 /// Patterns are kept separate from expressions so bindings cannot be
 /// evaluated as ordinary variable reads.
 pub const Pattern = union(enum) {
-    literal: Node,
+    /// Matches when `expr === subject`: a literal (`1`, `"s"`, `nil`), a
+    /// range (`1..5`), a constant (`Integer`, `Foo::Bar`), or a pinned
+    /// expression (`^x`, `^@ivar`, `^(a + 1)`).
+    value: Node,
+    /// `name`: matches anything and binds it.
     binding: []const u8,
+    /// `_`: matches anything.
     wildcard,
-    array: struct { requireds: []Pattern, has_rest: bool, rest: ?[]const u8, posts: []Pattern },
-    hash: []HashPatternEntry,
-    find: struct { requireds: []Pattern, left: ?[]const u8, right: ?[]const u8 },
+    /// `pattern => name`: matches `pattern`, then binds the subject.
+    capture: struct { pattern: *Pattern, name: []const u8 },
+    /// `[a, *rest, b]` / `Const[a, b]` / `Const(a, b)`: matches an Array,
+    /// or an object whose `deconstruct` returns one. With a `constant`,
+    /// the subject must also be `constant === subject`.
+    array: struct { constant: ?Node = null, requireds: []Pattern, has_rest: bool, rest: ?[]const u8, posts: []Pattern },
+    /// `{x:, y: 1, **rest}` / `Const(x:)`: matches a Hash, or an object
+    /// whose `deconstruct_keys` returns one, that has every key.
+    hash: struct { constant: ?Node = null, entries: []HashPatternEntry, rest: HashPatternRest = .none },
+    /// `[*, x, *post]`: matches an Array with a run of elements matching
+    /// `requireds` somewhere in it (the first such run).
+    find: struct { constant: ?Node = null, requireds: []Pattern, left: ?[]const u8, right: ?[]const u8 },
+    /// `left | right`.
     alternative: struct { left: *Pattern, right: *Pattern },
     unsupported,
 };
 
 pub const HashPatternEntry = struct { key: Node, pattern: Pattern };
 
+/// What a hash pattern says about the keys it doesn't name.
+pub const HashPatternRest = union(enum) {
+    /// No `**`: other keys are allowed (but `{}` alone matches only an
+    /// empty Hash).
+    none,
+    /// `**_`: other keys are allowed and ignored.
+    any,
+    /// `**name`: binds a Hash of the other keys.
+    binding: []const u8,
+    /// `**nil`: no other keys are allowed.
+    forbidden,
+};
+
+/// One `in pattern [if|unless guard] then body` clause.
 pub const InClause = struct {
     pattern: Pattern,
     guard: ?Node,
+    /// The guard is `unless`: the clause runs when it's falsy.
+    guard_unless: bool = false,
     body: Node,
 };
 
+/// `case subject in ... end` (pattern matching). One-line matches
+/// translate to it too: `subject in pattern` is a single clause whose body
+/// is `true`, with an `else` of `false`; `subject => pattern` a single
+/// clause whose body is `nil`, with no `else`, so a mismatch raises
+/// `NoMatchingPatternError`.
 pub const CaseMatchNode = struct {
     loc: Location,
     expression: Node,

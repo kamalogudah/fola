@@ -356,6 +356,44 @@ pub const OpCode = enum(u8) {
     /// part is on top: rights (last first), the rest Array, then lefts
     /// (last first).
     destructure,
+
+    // -- Pattern Matching --
+    //
+    // Added for issue #219 (`case`/`in`, `x in pattern`, `x => pattern`).
+    // A pattern compiles to tests that jump to the clause's failure label,
+    // which cuts the stack back with `reset_stack`. Value patterns (`1`,
+    // `Integer`, `1..5`, `^x`) are ordinary `===` calls; bindings are
+    // `set_local`s; array, find and hash patterns use the opcodes below.
+
+    /// Pop a value and push the Array an array or find pattern matches it
+    /// against (no operand): an Array itself; for an object whose class
+    /// defines `deconstruct`, that method's result (it's called like
+    /// `call_method`, so the result is pushed when it returns); else `nil`.
+    deconstruct,
+    /// Pop the keys argument (an Array of the pattern's keys, or `nil` for
+    /// a pattern with `**rest`) and a value, and push the Hash a hash
+    /// pattern matches the value against (no operand): a Hash itself; for
+    /// an object whose class defines `deconstruct_keys`, that method's
+    /// result for the keys; else `nil`.
+    deconstruct_keys,
+    /// Push whether the Array (or, with flag bit 1, Hash) on top of the
+    /// stack, left in place, has `count` elements (or, with flag bit 0, at
+    /// least `count`) (operands: u16 count, u8 flags). `nil` (nothing to
+    /// match) pushes `false`; any other value raises `TypeError`, as a
+    /// `deconstruct`/`deconstruct_keys` that returned the wrong type.
+    match_length,
+    /// Pop a key and look it up in the Hash beneath it, left in place (no
+    /// operand): pushes the value and then `true` if it's there, else just
+    /// `false`.
+    match_key,
+    /// Pop an Array of keys and push a copy of the Hash beneath it, left in
+    /// place, without them (no operand): a hash pattern's `**rest`.
+    hash_except,
+    /// Pop `drop_end` and `start` (Integers) and an Array, and push a new
+    /// Array of its elements from `start` up to `len - drop_end` (no
+    /// operand): an array pattern's `*rest`, a find pattern's `*pre` and
+    /// `*post`.
+    slice_array,
 };
 
 /// `push_handler` class-pool index meaning "matches any exception", used
@@ -403,6 +441,7 @@ pub fn operands(op: OpCode) []const OperandKind {
         => &.{.u16},
 
         .mark_stack, .reset_stack => &.{.u16}, // slot
+        .match_length => &.{ .u16, .u8 }, // count, flags
         .destructure => &.{ .u8, .u8, .u8 }, // lefts, has_rest, rights
 
         .define_class => &.{ .u16, .u8 }, // name_idx, has_superclass
@@ -445,6 +484,11 @@ pub fn operands(op: OpCode) []const OperandKind {
         .match_exception,
         .append_splat,
         .bit_not,
+        .deconstruct,
+        .deconstruct_keys,
+        .match_key,
+        .hash_except,
+        .slice_array,
         => &.{},
     };
 }
@@ -495,35 +539,46 @@ test "opcode fits in one byte and every variant has an operand layout" {
 }
 
 test "instruction count: 43 opcodes transcribed from fola_plan.md's Week 9 spec" {
-    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 28);
+    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 34);
 }
 
 test "instruction count: 4 exception-handling opcodes added for Week 11" {
-    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 24);
+    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 30);
 }
 
 test "instruction count: 5 class/module opcodes added for issue #209" {
-    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 19);
+    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 25);
 }
 
 test "instruction count: 6 block/exception opcodes added for issue #211" {
-    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 13);
+    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 19);
 }
 
 test "instruction count: 3 parameter opcodes added for issue #212" {
-    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 10);
+    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 16);
 }
 
 test "instruction count: 2 collection opcodes added for issue #215" {
-    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len - 8);
+    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len - 14);
 }
 
 test "instruction count: 4 constant/class-variable opcodes added for issue #217" {
-    try std.testing.expectEqual(@as(usize, 67), std.meta.fields(OpCode).len - 4);
+    try std.testing.expectEqual(@as(usize, 67), std.meta.fields(OpCode).len - 10);
 }
 
 test "instruction count: 4 loop/assignment opcodes added for issue #218" {
-    try std.testing.expectEqual(@as(usize, 71), std.meta.fields(OpCode).len);
+    try std.testing.expectEqual(@as(usize, 71), std.meta.fields(OpCode).len - 6);
+}
+
+test "instruction count: 6 pattern-matching opcodes added for issue #219" {
+    try std.testing.expectEqual(@as(usize, 77), std.meta.fields(OpCode).len);
+}
+
+test "operands: match_length takes a u16 count and u8 flags; the other pattern opcodes none" {
+    try std.testing.expectEqualSlices(OperandKind, &.{ .u16, .u8 }, operands(.match_length));
+    for ([_]OpCode{ .deconstruct, .deconstruct_keys, .match_key, .hash_except, .slice_array }) |op| {
+        try std.testing.expectEqual(@as(usize, 0), operands(op).len);
+    }
 }
 
 test "operands: stack marks take a u16 slot; destructure three u8 counts" {

@@ -105,7 +105,7 @@ evaluator (`src/vm/eval.zig`).
 | 2. Translator | `src/compiler/translator.zig` | **Partial** — literals, variables, and control-flow structure translate; a handful of clauses (e.g. `rescue`/`ensure` details, `for` loop variables) are still simplified and fall back to `NoOp`/empty results. See [translation-pipeline.md](translation-pipeline.md) |
 | 3. Fola AST | `src/compiler/ast.zig` | **Implemented** — full node set, arena wrapper, pretty-printer |
 | 4. Type checker | `src/compiler/type_checker.zig` | **Partial** — checker exists; no source syntax for annotations yet |
-| 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Partial** — literals, binary/unary operators, `&&`/`\|\|`, array and hash literals, local variables, method calls, blocks with positional params (closing over enclosing locals), `yield`, `block_given?`, `if`/`unless`/`while`, `def` with every parameter kind (optionals, `*rest`, posts, keywords, `**kwrest`, `&block`; bound by `src/vm/args.zig`, shared with the tree-walker) and `return`, `class`/`module` (superclass, `include`, `def self.`), ivars, globals, `self`, constants (`MAX = 10`, `Foo::Bar`, nested in classes and modules), class variables, `Foo.new(...)` with `initialize`, `raise`, `begin`/`rescue`/`else`/`ensure`/`retry`, `case`/`when`, `for`, `break`/`next`/`redo` in loops, `next` in blocks, multiple assignment, and `\|\|=`/`&&=`/`op=` on any target; `super`, `break`/`redo` and `return` in a block, and `when *list` compile to `error.UnsupportedNode` for now |
+| 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Partial** — literals, binary/unary operators, `&&`/`\|\|`, array and hash literals, local variables, method calls, blocks with positional params (closing over enclosing locals), `yield`, `block_given?`, `if`/`unless`/`while`, `def` with every parameter kind (optionals, `*rest`, posts, keywords, `**kwrest`, `&block`; bound by `src/vm/args.zig`, shared with the tree-walker) and `return`, `class`/`module` (superclass, `include`, `def self.`), ivars, globals, `self`, constants (`MAX = 10`, `Foo::Bar`, nested in classes and modules), class variables, `Foo.new(...)` with `initialize`, `raise`, `begin`/`rescue`/`else`/`ensure`/`retry`, `case`/`when`, `case`/`in` pattern matching (and `x in pattern` / `x => pattern`), `for`, `break`/`next`/`redo` in loops, `next` in blocks, multiple assignment, and `\|\|=`/`&&=`/`op=` on any target; `super`, `break`/`redo` and `return` in a block, and `when *list` compile to `error.UnsupportedNode` for now |
 | 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc.zig`, `intern.zig`, `builtins.zig` + `builtins/` (standard library shared with the tree-walker) | **Partial** — runs all opcodes; Integer, Float, Symbol, `nil`/`true`/`false` methods and `puts`/`print`/`p` come from the shared standard library, while Strings, Arrays, Hashes and Ranges have few methods yet; errors it detects itself (e.g. division by zero) aren't rescuable Ruby exceptions yet; not yet wired into `fola run` |
 
 ---
@@ -248,7 +248,7 @@ fola/
     └── prism/                    # Prism parser (git submodule, pinned)
 ```
 
-### Bytecode instruction set (67 opcodes)
+### Bytecode instruction set (77 opcodes)
 
 Defined in `src/vm/instructions.zig` (`OpCode` enum, 1-byte opcode + `u8`/`u16`
 operands per instruction; see `operands()` for the per-opcode layout and
@@ -269,6 +269,7 @@ operands per instruction; see `operands()` for the per-opcode layout and
 - **Collections**: `build_range`, `append_splat`
 - **Constants & class variables**: `set_constant`, `push_scoped_constant`, `push_class_var`, `set_class_var`
 - **Loops & assignment**: `bit_not`, `mark_stack`, `reset_stack`, `destructure`
+- **Pattern matching**: `deconstruct`, `deconstruct_keys`, `match_length`, `match_key`, `hash_except`, `slice_array`
 
 Constants defined in a class or module body live in that class
 (`Class.constants`); top-level ones live with the engine. A bare constant
@@ -276,6 +277,15 @@ is found the same way on both engines (`Class.lookupConstant` in
 `src/vm/value.zig`): the enclosing class bodies innermost out, then the
 current class's ancestors, then the top level, then the core classes and
 modules (`Integer`, `StandardError`, `Math`, ...).
+
+A `case`/`in` clause's pattern compiles to tests that each jump to the
+clause's failure label, which cuts the stack back (`reset_stack`) and
+tries the next clause. Value patterns (`1`, `Integer`, `1..5`, `^x`) are
+`===` calls, as in `case`/`when`; array and find patterns get their Array
+from `deconstruct` (an object's own `deconstruct` method, if it has one)
+and hash patterns their Hash from `deconstruct_keys`. Variables are
+assigned as they match, so a clause that fails part-way, or whose guard
+fails, may leave some assigned, as in Ruby; both engines do this.
 
 Indexing (`x[i]`, `x[i] = v`) has no opcode of its own: it compiles to
 `call_method` of `[]`/`[]=`, which the VM answers natively for Arrays,
