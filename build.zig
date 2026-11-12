@@ -758,6 +758,8 @@ pub fn build(b: *std.Build) void {
     native_step.dependOn(&native_cli_tests.step);
     const vm_tests = b.addTest(.{ .root_module = vm_test_mod });
     const run_vm_tests = b.addRunArtifact(vm_tests);
+    const vm_step = b.step("test-vm", "Run the bytecode VM's unit and end-to-end tests, and the built-ins it shares with the tree-walker");
+    vm_step.dependOn(&run_vm_tests.step);
     const ffi_tests = b.addTest(.{ .root_module = vm_test_mod, .filters = &.{"FFI"} });
     const ffi_step = b.step("test-ffi", "Run C FFI calls, structs, callbacks, and memory tests");
     ffi_step.dependOn(&b.addRunArtifact(ffi_tests).step);

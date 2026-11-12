@@ -12,4 +12,5 @@ test {
     _ = @import("vm/gc.zig");
     _ = @import("vm/inline_cache.zig");
     _ = @import("vm/args.zig");
+    _ = @import("vm/builtins.zig");
 }

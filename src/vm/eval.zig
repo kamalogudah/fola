@@ -21,6 +21,7 @@ const builtin = @import("builtin");
 const ast = @import("ast");
 const value = @import("value");
 const array = @import("array.zig");
+const builtins = @import("builtins.zig");
 const hash = @import("hash.zig");
 const args_mod = @import("args.zig");
 const string = @import("string.zig");
@@ -828,14 +829,12 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
     // puts / print builtins.
     if (std.mem.eql(u8, n.method, "puts") or std.mem.eql(u8, n.method, "print")) {
         const newline = std.mem.eql(u8, n.method, "puts");
-        if (n.args.len == 0) {
-            if (newline) writer.writeAll("\n") catch return error.WriteFailed;
-            return .{ .nil = {} };
-        }
+        var cx: WalkerContext = .{ .allocator = allocator, .writer = writer, .env = env };
+        if (n.args.len == 0) return builtins.kernel.puts(&cx, &.{}, newline);
+        // Each argument prints before the next is evaluated.
         for (n.args) |arg_node| {
             const arg_val = try eval(arg_node, env, allocator, writer);
-            writeValue(writer, arg_val, allocator) catch return error.WriteFailed;
-            if (newline) writer.writeAll("\n") catch return error.WriteFailed;
+            _ = try builtins.kernel.puts(&cx, &.{arg_val}, newline);
         }
         return .{ .nil = {} };
     }
@@ -1010,13 +1009,14 @@ fn evalCaller(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator,
 /// form. Returns `nil` for zero arguments, the argument itself for one, and
 /// an array of them for more than one — matching Ruby's `p`.
 fn evalP(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    if (n.args.len == 0) return .{ .nil = {} };
+    var cx: WalkerContext = .{ .allocator = allocator, .writer = writer, .env = env };
+    if (n.args.len == 0) return builtins.kernel.p(&cx, &.{});
     const results = allocator.alloc(Value, n.args.len) catch return error.OutOfMemory;
     defer allocator.free(results);
+    // Each argument prints before the next is evaluated.
     for (n.args, 0..) |arg_node, i| {
         results[i] = try eval(arg_node, env, allocator, writer);
-        writeInspectValue(writer, results[i], allocator) catch return error.WriteFailed;
-        writer.writeAll("\n") catch return error.WriteFailed;
+        _ = try builtins.kernel.p(&cx, results[i .. i + 1]);
     }
     if (results.len == 1) return results[0];
     const list = array.copy(allocator, results) catch return error.OutOfMemory;
@@ -1257,7 +1257,7 @@ fn evalThrow(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, 
 /// single argument is evaluated against `env`. Only callable methods
 /// dispatched from `evalCall` — `Math` is not a registered constant.
 /// Evaluate a call node's argument as a number (Integer or Float), widening
-/// to `f64`. Used throughout `evalMathModuleCall`/`evalFloatCall` since every
+/// to `f64`. Used throughout `evalMathModuleCall` since every
 /// `Math` function and most `Float` methods accept either.
 fn evalNumericArg(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!f64 {
     return switch (try eval(node, env, allocator, writer)) {
@@ -8026,7 +8026,7 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
         .inspect => {
             try expectArity(args, 0, 0);
             var out: std.Io.Writer.Allocating = .init(allocator);
-            writeHashValue(&out.writer, table, allocator) catch return error.OutOfMemory;
+            writeInspectValue(&out.writer, .{ .hash = table }, allocator) catch return error.OutOfMemory;
             return .{ .string = out.toOwnedSlice() catch return error.OutOfMemory };
         },
     }
@@ -8442,6 +8442,11 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
         else => {},
     }
 
+    // The standard library shared with the VM (`builtins.zig`).
+    if (builtins.lookup(WalkerContext, receiver, n.method)) |method| {
+        return callBuiltin(method, receiver, n, block, env, allocator, writer);
+    }
+
     switch (receiver) {
         .class => |class_obj| {
             if (try evalExtensionCall(receiver, n, env, allocator, writer)) |result| return result;
@@ -8560,24 +8565,6 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             try propagateTaint(receiver, result, env);
             return result;
         },
-        .symbol => |s| return evalSymbolCall(s, n) catch |err| {
-            if (err == error.UnknownMethod) {
-                if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
-            }
-            return err;
-        },
-        .integer, .big_integer => return evalIntegerCall(receiver, n, block, env, allocator, writer) catch |err| {
-            if (err == error.UnknownMethod) {
-                if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
-            }
-            return err;
-        },
-        .float => |v| return evalFloatCall(v, n, env, allocator, writer) catch |err| {
-            if (err == error.UnknownMethod) {
-                if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
-            }
-            return err;
-        },
         .method => |m| return evalMethodObjectCall(m, n, block, env, allocator, writer) catch |err| {
             if (err == error.UnknownMethod) {
                 if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
@@ -8604,6 +8591,60 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             return error.UnknownMethod;
         },
     }
+}
+
+/// The tree-walker's engine context for the built-in methods shared with
+/// the VM (see `builtins.zig` for the contract). Blocks run through
+/// `invokeClosureValues`; strings and containers need no extra ownership,
+/// since the tree-walker leaves them to its collector.
+pub const WalkerContext = struct {
+    /// Built-ins fail with the tree-walker's errors.
+    pub const Error = EvalError;
+    /// The tree-walker's objects with their own `to_s`/`inspect` text.
+    pub const format_hooks = walker_format_hooks;
+
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    env: *Environment,
+
+    /// Run `block` as `yield` would.
+    pub fn callBlock(cx: *WalkerContext, block: *value.Closure, args: []const Value) EvalError!Value {
+        return invokeClosureValues(block, args, cx.allocator, cx.writer);
+    }
+
+    /// The tree-walker keeps `buf` as is.
+    pub fn ownString(_: *WalkerContext, buf: []u8) EvalError![]const u8 {
+        return buf;
+    }
+
+    /// The tree-walker keeps `list` as is.
+    pub fn adoptArray(_: *WalkerContext, list: *value.Array) EvalError!*value.Array {
+        return list;
+    }
+
+    /// The tree-walker keeps `table` as is.
+    pub fn adoptHash(_: *WalkerContext, table: *value.Hash) EvalError!*value.Hash {
+        return table;
+    }
+
+    /// Raise a `class_name` exception with `message`.
+    pub fn raise(cx: *WalkerContext, class_name: []const u8, message: []const u8) EvalError {
+        return raiseNamed(cx.env, cx.allocator, class_name, message, null);
+    }
+};
+
+/// Evaluate `n`'s arguments and run the shared built-in `method` on them.
+fn callBuiltin(method: builtins.Method(WalkerContext), receiver: Value, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    var cx: WalkerContext = .{ .allocator = allocator, .writer = writer, .env = env };
+    var buffer: [8]Value = undefined;
+    if (n.args.len <= buffer.len) {
+        const args = buffer[0..n.args.len];
+        for (n.args, 0..) |arg, i| args[i] = try eval(arg, env, allocator, writer);
+        return method(&cx, receiver, args, block);
+    }
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    return method(&cx, receiver, args, block);
 }
 
 //------------------------------------------------------------------------------
@@ -10107,11 +10148,7 @@ fn evalRange(n: *ast.RangeNode, env: *Environment, allocator: std.mem.Allocator,
     return .{ .object = object };
 }
 
-/// `1..4`, `1...4`, or `1..` for an endless Range.
-fn writeRange(writer: *std.Io.Writer, range: value.Range) error{WriteFailed}!void {
-    try writer.print("{d}{s}", .{ range.start, if (range.inclusive) ".." else "..." });
-    if (range.end) |end| try writer.print("{d}", .{end});
-}
+const writeRange = builtins.format.writeRange;
 
 /// How many Integers `range` holds, or `null` when it's endless.
 fn rangeCount(range: value.Range) ?i128 {
@@ -11372,6 +11409,7 @@ fn evalRespondTo(receiver: Value, n: *ast.CallNode, env: *Environment, allocator
         else => return error.TypeMismatch,
     };
     if (isObjectMethodName(name)) return .{ .boolean = true };
+    if (builtins.lookup(WalkerContext, receiver, name) != null) return .{ .boolean = true };
     const known = switch (receiver) {
         .object => |o| findMethod(o.class, name) != null,
         .class => |c| findSingletonMethod(c, name) != null or
@@ -12285,7 +12323,7 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
         .inspect => {
             if (n.args.len != 0) return error.ArgumentError;
             var out: std.Io.Writer.Allocating = .init(allocator);
-            writeHashValue(&out.writer, table, allocator) catch return error.OutOfMemory;
+            writeInspectValue(&out.writer, .{ .hash = table }, allocator) catch return error.OutOfMemory;
             return .{ .string = out.toOwnedSlice() catch return error.OutOfMemory };
         },
         .length => {
@@ -12895,7 +12933,8 @@ fn evalArrayEnumerable(list: *value.Array, method: ArrayEnumMethod, n: *ast.Call
         .inspect, .to_s => {
             if (n.args.len != 0) return error.ArgumentError;
             var out: std.Io.Writer.Allocating = .init(allocator);
-            writeArrayValue(&out.writer, items, allocator) catch return error.OutOfMemory;
+            var view: value.Array = .{ .items = @constCast(items), .capacity = items.len };
+            writeInspectValue(&out.writer, .{ .array = &view }, allocator) catch return error.OutOfMemory;
             return .{ .string = out.toOwnedSlice() catch return error.OutOfMemory };
         },
     }
@@ -13603,13 +13642,6 @@ fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: 
     }
 }
 
-fn evalSymbolCall(s: []const u8, n: *ast.CallNode) EvalError!Value {
-    if (n.args.len != 0) return error.ArgumentError;
-    if (std.mem.eql(u8, n.method, "to_s") or std.mem.eql(u8, n.method, "to_str")) return .{ .string = s };
-    if (std.mem.eql(u8, n.method, "to_sym") or std.mem.eql(u8, n.method, "intern")) return .{ .symbol = s };
-    return error.UnknownMethod;
-}
-
 /// `s.gsub(pattern) { |m| … }`: replace every occurrence of the literal
 /// `pattern` with the block's (string) result.
 fn gsubWithBlock(s: []const u8, pattern: []const u8, b: *value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -13692,611 +13724,6 @@ fn subWithBlock(s: []const u8, pattern: []const u8, b: *value.Closure, allocator
     @memcpy(buf[found .. found + rep_s.len], rep_s);
     @memcpy(buf[found + rep_s.len ..], s[found + pattern.len ..]);
     return .{ .string = buf };
-}
-
-const IntegerMethod = enum {
-    to_i,
-    to_f,
-    to_s,
-    to_sym,
-    chr,
-    ord,
-    ceil,
-    floor,
-    truncate,
-    round,
-    abs,
-    even,
-    odd,
-    zero,
-    nonzero,
-    positive,
-    negative,
-    finite,
-    infinite,
-    nan,
-    succ,
-    pred,
-    upto,
-    downto,
-    times,
-    step,
-    gcd,
-    lcm,
-    divmod,
-    fdiv,
-    modulo,
-    remainder,
-    div,
-};
-
-fn integerMethod(name: []const u8) ?IntegerMethod {
-    const map = .{
-        .{ "to_i", IntegerMethod.to_i },
-        .{ "to_int", IntegerMethod.to_i },
-        .{ "to_f", IntegerMethod.to_f },
-        .{ "to_s", IntegerMethod.to_s },
-        .{ "to_sym", IntegerMethod.to_sym },
-        .{ "chr", IntegerMethod.chr },
-        .{ "ord", IntegerMethod.ord },
-        .{ "ceil", IntegerMethod.ceil },
-        .{ "floor", IntegerMethod.floor },
-        .{ "truncate", IntegerMethod.truncate },
-        .{ "round", IntegerMethod.round },
-        .{ "abs", IntegerMethod.abs },
-        .{ "magnitude", IntegerMethod.abs },
-        .{ "even?", IntegerMethod.even },
-        .{ "odd?", IntegerMethod.odd },
-        .{ "zero?", IntegerMethod.zero },
-        .{ "nonzero?", IntegerMethod.nonzero },
-        .{ "positive?", IntegerMethod.positive },
-        .{ "negative?", IntegerMethod.negative },
-        .{ "finite?", IntegerMethod.finite },
-        .{ "infinite?", IntegerMethod.infinite },
-        .{ "nan?", IntegerMethod.nan },
-        .{ "succ", IntegerMethod.succ },
-        .{ "next", IntegerMethod.succ },
-        .{ "pred", IntegerMethod.pred },
-        .{ "upto", IntegerMethod.upto },
-        .{ "downto", IntegerMethod.downto },
-        .{ "times", IntegerMethod.times },
-        .{ "step", IntegerMethod.step },
-        .{ "gcd", IntegerMethod.gcd },
-        .{ "lcm", IntegerMethod.lcm },
-        .{ "divmod", IntegerMethod.divmod },
-        .{ "fdiv", IntegerMethod.fdiv },
-        .{ "modulo", IntegerMethod.modulo },
-        .{ "remainder", IntegerMethod.remainder },
-        .{ "div", IntegerMethod.div },
-    };
-    inline for (map) |entry| {
-        if (std.mem.eql(u8, name, entry[0])) return entry[1];
-    }
-    return null;
-}
-
-const RoundMode = enum { ceil, floor, truncate, round };
-
-/// `ceil`/`floor`/`truncate`/`round` with an optional negative `ndigits`
-/// (e.g. `1234.round(-2) == 1200`). A non-negative `ndigits` is a no-op —
-/// an Integer has no fractional digits to round away.
-fn evalIntegerRound(v: i64, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, mode: RoundMode) EvalError!Value {
-    if (n.args.len > 1) return error.ArgumentError;
-    const ndigits: i64 = if (n.args.len == 1) try evalInt(n.args[0], env, allocator, writer) else 0;
-    if (ndigits >= 0) return .{ .integer = v };
-    const digits: u6 = @intCast(-ndigits);
-    const p = std.math.pow(i64, 10, digits);
-    const q = @divFloor(v, p);
-    const rem = v - q * p; // 0 <= rem < p
-    const result: i64 = switch (mode) {
-        .floor => q * p,
-        .ceil => if (rem == 0) q * p else (q + 1) * p,
-        .truncate => if (v < 0) (if (rem == 0) q * p else (q + 1) * p) else q * p,
-        .round => if (rem * 2 >= p) (q + 1) * p else q * p,
-    };
-    return .{ .integer = result };
-}
-
-/// `to_s`/`to_s(base)`: base defaults to 10 (plain decimal formatting);
-/// any other base 2-36 goes through `intToStringBase`.
-fn evalIntegerToS(v: i64, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    if (n.args.len > 1) return error.ArgumentError;
-    const base: u8 = if (n.args.len == 1) blk: {
-        const b = try evalInt(n.args[0], env, allocator, writer);
-        if (b < 2 or b > 36) return error.ArgumentError;
-        break :blk @intCast(b);
-    } else 10;
-    if (base == 10) {
-        const s = std.fmt.allocPrint(allocator, "{d}", .{v}) catch return error.OutOfMemory;
-        return .{ .string = s };
-    }
-    return .{ .string = intToStringBase(allocator, v, base) catch return error.OutOfMemory };
-}
-
-fn intToStringBase(allocator: std.mem.Allocator, v: i64, base: u8) ![]u8 {
-    const digits = "0123456789abcdefghijklmnopqrstuvwxyz";
-    var buf: [70]u8 = undefined;
-    var i: usize = buf.len;
-    var rest: u64 = @abs(v);
-    if (rest == 0) {
-        i -= 1;
-        buf[i] = '0';
-    }
-    while (rest > 0) {
-        i -= 1;
-        buf[i] = digits[@intCast(rest % base)];
-        rest /= base;
-    }
-    if (v < 0) {
-        i -= 1;
-        buf[i] = '-';
-    }
-    return allocator.dupe(u8, buf[i..]);
-}
-
-/// Dispatch an Integer builtin method call (`5.times { … }`, `10.gcd(4)`,
-/// `(-3).abs`, …). `receiver` is either `.integer` or `.big_integer`; the
-/// latter only supports the subset that doesn't need i64-range arithmetic
-/// (see `evalBigIntegerCall`).
-fn evalIntegerCall(receiver: Value, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    if (std.mem.eql(u8, n.method, "<=>")) {
-        if (n.args.len != 1) return error.ArgumentError;
-        const other = try eval(n.args[0], env, allocator, writer);
-        return .{ .integer = switch (receiver.compare(other) catch return error.TypeMismatch) {
-            .lt => -1,
-            .eq => 0,
-            .gt => 1,
-        } };
-    }
-    const method = integerMethod(n.method) orelse return error.UnknownMethod;
-    if (receiver == .big_integer) return evalBigIntegerCall(receiver.big_integer, method, n, allocator);
-    const v = receiver.integer;
-
-    switch (method) {
-        .to_i => return .{ .integer = v },
-        .to_f => return .{ .float = @floatFromInt(v) },
-        .to_s => return evalIntegerToS(v, n, env, allocator, writer),
-        .to_sym => {
-            if (n.args.len != 0) return error.ArgumentError;
-            const s = std.fmt.allocPrint(allocator, "{d}", .{v}) catch return error.OutOfMemory;
-            return .{ .symbol = s };
-        },
-        .chr => {
-            if (n.args.len != 0) return error.ArgumentError;
-            if (v < 0 or v > 255) return error.ArgumentError;
-            const buf = allocator.alloc(u8, 1) catch return error.OutOfMemory;
-            buf[0] = @intCast(v);
-            return .{ .string = buf };
-        },
-        .ord => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .integer = v };
-        },
-        .ceil => return evalIntegerRound(v, n, env, allocator, writer, .ceil),
-        .floor => return evalIntegerRound(v, n, env, allocator, writer, .floor),
-        .truncate => return evalIntegerRound(v, n, env, allocator, writer, .truncate),
-        .round => return evalIntegerRound(v, n, env, allocator, writer, .round),
-        .abs => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .integer = if (v < 0) -v else v };
-        },
-        .even => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .boolean = @mod(v, 2) == 0 };
-        },
-        .odd => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .boolean = @mod(v, 2) != 0 };
-        },
-        .zero => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .boolean = v == 0 };
-        },
-        .nonzero => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return if (v == 0) .{ .nil = {} } else .{ .integer = v };
-        },
-        .positive => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .boolean = v > 0 };
-        },
-        .negative => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .boolean = v < 0 };
-        },
-        .finite => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .boolean = true };
-        },
-        .infinite => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .nil = {} };
-        },
-        .nan => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .boolean = false };
-        },
-        .succ => return (Value{ .integer = v }).add(.{ .integer = 1 }, allocator) catch |err| mapOpError(err),
-        .pred => return (Value{ .integer = v }).sub(.{ .integer = 1 }, allocator) catch |err| mapOpError(err),
-        .upto => {
-            if (n.args.len != 1) return error.ArgumentError;
-            const limit = try evalInt(n.args[0], env, allocator, writer);
-            const b = block orelse return error.NoBlockGiven;
-            var i = v;
-            while (i <= limit) : (i += 1) _ = try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer);
-            return .{ .integer = v };
-        },
-        .downto => {
-            if (n.args.len != 1) return error.ArgumentError;
-            const limit = try evalInt(n.args[0], env, allocator, writer);
-            const b = block orelse return error.NoBlockGiven;
-            var i = v;
-            while (i >= limit) : (i -= 1) _ = try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer);
-            return .{ .integer = v };
-        },
-        .times => {
-            if (n.args.len != 0) return error.ArgumentError;
-            const b = block orelse {
-                // Without a block, `n.times` enumerates `0...n`; there is no
-                // general Enumerator, so hand back the Array it would yield.
-                const list = array.create(allocator) catch return error.OutOfMemory;
-                var i: i64 = 0;
-                while (i < v) : (i += 1) list.append(allocator, .{ .integer = i }) catch return error.OutOfMemory;
-                return .{ .array = list };
-            };
-            var i: i64 = 0;
-            while (i < v) : (i += 1) _ = try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer);
-            return .{ .integer = v };
-        },
-        .step => {
-            if (n.args.len < 1 or n.args.len > 2) return error.ArgumentError;
-            const limit = try evalInt(n.args[0], env, allocator, writer);
-            const stride: i64 = if (n.args.len == 2) try evalInt(n.args[1], env, allocator, writer) else 1;
-            if (stride == 0) return error.ArgumentError;
-            const b = block orelse return error.NoBlockGiven;
-            var i = v;
-            if (stride > 0) {
-                while (i <= limit) : (i += stride) _ = try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer);
-            } else {
-                while (i >= limit) : (i += stride) _ = try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer);
-            }
-            return .{ .integer = v };
-        },
-        .gcd => {
-            if (n.args.len != 1) return error.ArgumentError;
-            const other = try evalInt(n.args[0], env, allocator, writer);
-            const g: u64 = std.math.gcd(@abs(v), @abs(other));
-            return .{ .integer = @intCast(g) };
-        },
-        .lcm => {
-            if (n.args.len != 1) return error.ArgumentError;
-            const other = try evalInt(n.args[0], env, allocator, writer);
-            if (v == 0 or other == 0) return .{ .integer = 0 };
-            const av: u64 = @abs(v);
-            const ao: u64 = @abs(other);
-            const g: u64 = std.math.gcd(av, ao);
-            return .{ .integer = @intCast((av / g) * ao) };
-        },
-        .divmod => {
-            if (n.args.len != 1) return error.ArgumentError;
-            const other = try evalInt(n.args[0], env, allocator, writer);
-            if (other == 0) return error.DivisionByZero;
-            const q = @divFloor(v, other);
-            const r = @mod(v, other);
-            const result = array.create(allocator) catch return error.OutOfMemory;
-            result.append(allocator, .{ .integer = q }) catch return error.OutOfMemory;
-            result.append(allocator, .{ .integer = r }) catch return error.OutOfMemory;
-            return .{ .array = result };
-        },
-        .fdiv => {
-            if (n.args.len != 1) return error.ArgumentError;
-            const other = try eval(n.args[0], env, allocator, writer);
-            const other_f: f64 = switch (other) {
-                .integer => |o| @floatFromInt(o),
-                .float => |o| o,
-                else => return error.TypeMismatch,
-            };
-            return .{ .float = @as(f64, @floatFromInt(v)) / other_f };
-        },
-        .modulo => {
-            if (n.args.len != 1) return error.ArgumentError;
-            const other = try eval(n.args[0], env, allocator, writer);
-            return (Value{ .integer = v }).mod(other, allocator) catch |err| mapOpError(err);
-        },
-        .remainder => {
-            if (n.args.len != 1) return error.ArgumentError;
-            const other = try evalInt(n.args[0], env, allocator, writer);
-            if (other == 0) return error.DivisionByZero;
-            return .{ .integer = @rem(v, other) };
-        },
-        .div => {
-            if (n.args.len != 1) return error.ArgumentError;
-            const other = try evalInt(n.args[0], env, allocator, writer);
-            if (other == 0) return error.DivisionByZero;
-            return .{ .integer = @divFloor(v, other) };
-        },
-    }
-}
-
-/// The `big_integer` subset of Integer methods: everything that doesn't
-/// require i64-range arithmetic (iteration, bitwise-adjacent helpers like
-/// `chr`/`gcd`/`lcm`, …, which are astronomically unlikely to matter once a
-/// value has overflowed into a bignum). Anything else reports
-/// `UnknownMethod` so `evalReceiverCall` can still fall back to `Object`
-/// builtins.
-fn evalBigIntegerCall(bi: *value.BigInteger, method: IntegerMethod, n: *ast.CallNode, allocator: std.mem.Allocator) EvalError!Value {
-    switch (method) {
-        .to_i => return .{ .big_integer = bi },
-        .to_f => {
-            const f, _ = bi.managed.toFloat(f64, .nearest_even);
-            return .{ .float = f };
-        },
-        .to_s => {
-            if (n.args.len != 0) return error.ArgumentError;
-            const s = bi.managed.toString(allocator, 10, .lower) catch return error.OutOfMemory;
-            return .{ .string = s };
-        },
-        .abs => {
-            if (n.args.len != 0) return error.ArgumentError;
-            const result = allocator.create(value.BigInteger) catch return error.OutOfMemory;
-            result.managed = std.math.big.int.Managed.init(allocator) catch return error.OutOfMemory;
-            result.managed.copy(bi.managed.toConst()) catch return error.OutOfMemory;
-            result.managed.abs();
-            return .{ .big_integer = result };
-        },
-        .even => return .{ .boolean = bi.managed.isEven() },
-        .odd => return .{ .boolean = bi.managed.isOdd() },
-        .zero => return .{ .boolean = bi.managed.eqlZero() },
-        .nonzero => return if (bi.managed.eqlZero()) .{ .nil = {} } else .{ .big_integer = bi },
-        .positive => return .{ .boolean = !bi.managed.eqlZero() and bi.managed.isPositive() },
-        .negative => return .{ .boolean = !bi.managed.eqlZero() and !bi.managed.isPositive() },
-        .finite => return .{ .boolean = true },
-        .infinite => return .{ .nil = {} },
-        .nan => return .{ .boolean = false },
-        .succ => return (Value{ .big_integer = bi }).add(.{ .integer = 1 }, allocator) catch |err| mapOpError(err),
-        .pred => return (Value{ .big_integer = bi }).sub(.{ .integer = 1 }, allocator) catch |err| mapOpError(err),
-        else => return error.UnknownMethod,
-    }
-}
-
-const FloatMethod = enum {
-    to_i,
-    to_f,
-    to_s,
-    to_r,
-    ceil,
-    floor,
-    truncate,
-    round,
-    abs,
-    finite,
-    infinite,
-    nan,
-    zero,
-    nonzero,
-    positive,
-    negative,
-    divmod,
-    modulo,
-    quo,
-};
-
-fn floatMethod(name: []const u8) ?FloatMethod {
-    const map = .{
-        .{ "to_i", FloatMethod.to_i },
-        .{ "to_int", FloatMethod.to_i },
-        .{ "to_f", FloatMethod.to_f },
-        .{ "to_s", FloatMethod.to_s },
-        .{ "to_r", FloatMethod.to_r },
-        .{ "ceil", FloatMethod.ceil },
-        .{ "floor", FloatMethod.floor },
-        .{ "truncate", FloatMethod.truncate },
-        .{ "round", FloatMethod.round },
-        .{ "abs", FloatMethod.abs },
-        .{ "magnitude", FloatMethod.abs },
-        .{ "finite?", FloatMethod.finite },
-        .{ "infinite?", FloatMethod.infinite },
-        .{ "nan?", FloatMethod.nan },
-        .{ "zero?", FloatMethod.zero },
-        .{ "nonzero?", FloatMethod.nonzero },
-        .{ "positive?", FloatMethod.positive },
-        .{ "negative?", FloatMethod.negative },
-        .{ "divmod", FloatMethod.divmod },
-        .{ "modulo", FloatMethod.modulo },
-        .{ "quo", FloatMethod.quo },
-        .{ "fdiv", FloatMethod.quo },
-    };
-    inline for (map) |entry| {
-        if (std.mem.eql(u8, name, entry[0])) return entry[1];
-    }
-    return null;
-}
-
-/// A finite, already-whole Float as an Integer: an `i64` when it fits, else
-/// a big integer (`1e20.to_i` is `100000000000000000000`, as in Ruby).
-/// `@intFromFloat` would trap on anything outside the `i64` range.
-fn wholeFloatToInteger(whole: f64, allocator: std.mem.Allocator) EvalError!Value {
-    if (!std.math.isFinite(whole)) return error.TypeMismatch;
-    // 2^63 is exactly representable; every f64 below it in magnitude is
-    // within range (and -2^63 itself is `minInt(i64)`).
-    const limit: f64 = 9223372036854775808.0;
-    if (whole >= -limit and whole < limit) return .{ .integer = @intFromFloat(whole) };
-    const big = allocator.create(value.BigInteger) catch return error.OutOfMemory;
-    big.managed = std.math.big.int.Managed.init(allocator) catch return error.OutOfMemory;
-    // An f64's integer part needs at most 1024 bits.
-    big.managed.ensureCapacity(std.math.big.int.calcTwosCompLimbCount(1025)) catch return error.OutOfMemory;
-    var m = big.managed.toMutable();
-    _ = m.setFloat(whole, .trunc);
-    big.managed.setMetadata(m.positive, m.len);
-    return .{ .big_integer = big };
-}
-
-fn applyRoundMode(x: f64, mode: RoundMode) f64 {
-    return switch (mode) {
-        .ceil => @ceil(x),
-        .floor => @floor(x),
-        .truncate => @trunc(x),
-        .round => @round(x),
-    };
-}
-
-/// `ceil`/`floor`/`truncate`/`round` with an optional `ndigits`. A
-/// non-positive `ndigits` (the default) rounds to a whole number and
-/// returns an `Integer`, matching Ruby; a positive `ndigits` rounds to that
-/// many fractional digits and returns a `Float`.
-fn evalFloatRound(v: f64, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, mode: RoundMode) EvalError!Value {
-    if (n.args.len > 1) return error.ArgumentError;
-    const ndigits: i64 = if (n.args.len == 1) try evalInt(n.args[0], env, allocator, writer) else 0;
-    if (ndigits <= 0) {
-        var scaled = v;
-        if (ndigits < 0) {
-            const p = std.math.pow(f64, 10, @as(f64, @floatFromInt(-ndigits)));
-            scaled = applyRoundMode(v / p, mode) * p;
-        } else {
-            scaled = applyRoundMode(v, mode);
-        }
-        return wholeFloatToInteger(@round(scaled), allocator);
-    }
-    const p = std.math.pow(f64, 10, @as(f64, @floatFromInt(ndigits)));
-    return .{ .float = applyRoundMode(v * p, mode) / p };
-}
-
-/// `to_s`: always includes a decimal point (`5.0`, not `5`, matching Ruby),
-/// with `Infinity`/`-Infinity`/`NaN` for the non-finite cases. `puts`/`print`
-/// go through `writeValue` instead (which prints the shorter `"5"` form) —
-/// see `writeValue` in this file for why that's left alone.
-fn evalFloatToS(v: f64, allocator: std.mem.Allocator) EvalError!Value {
-    if (std.math.isNan(v)) return .{ .string = "NaN" };
-    if (std.math.isPositiveInf(v)) return .{ .string = "Infinity" };
-    if (std.math.isNegativeInf(v)) return .{ .string = "-Infinity" };
-    const digits = std.fmt.allocPrint(allocator, "{d}", .{v}) catch return error.OutOfMemory;
-    if (std.mem.indexOfScalar(u8, digits, '.') != null) return .{ .string = digits };
-    defer allocator.free(digits);
-    return .{ .string = std.fmt.allocPrint(allocator, "{s}.0", .{digits}) catch return error.OutOfMemory };
-}
-
-/// `to_r`: the exact rational equal to `v`'s IEEE-754 bit pattern, as a
-/// 2-element `[numerator, denominator]` `Array` (there's no dedicated
-/// `Rational` value type yet). Every finite `f64` is exactly
-/// `mantissa * 2^exponent` for some integer mantissa and (once reduced)
-/// non-negative power-of-two denominator; `frexp` recovers that
-/// decomposition directly. Denominators requiring more than 62 bits
-/// (subnormal-adjacent values) aren't representable in an `i64` and report
-/// `TypeMismatch`.
-fn evalFloatToR(v: f64, allocator: std.mem.Allocator) EvalError!Value {
-    if (!std.math.isFinite(v)) return error.TypeMismatch;
-    const result = array.create(allocator) catch return error.OutOfMemory;
-    if (v == @trunc(v) and @abs(v) < 9.0e18) {
-        const iv: i64 = @intFromFloat(v);
-        result.append(allocator, .{ .integer = iv }) catch return error.OutOfMemory;
-        result.append(allocator, .{ .integer = 1 }) catch return error.OutOfMemory;
-        return .{ .array = result };
-    }
-    const fr = std.math.frexp(v);
-    var mantissa: i64 = @intFromFloat(fr.significand * @as(f64, @floatFromInt(@as(i64, 1) << 53)));
-    var shift: i64 = 53 - @as(i64, fr.exponent);
-    while (mantissa != 0 and @mod(mantissa, 2) == 0 and shift > 0) {
-        mantissa = @divExact(mantissa, 2);
-        shift -= 1;
-    }
-    if (shift > 62 or shift < 0) return error.TypeMismatch;
-    const denominator: i64 = @as(i64, 1) << @as(u6, @intCast(shift));
-    result.append(allocator, .{ .integer = mantissa }) catch return error.OutOfMemory;
-    result.append(allocator, .{ .integer = denominator }) catch return error.OutOfMemory;
-    return .{ .array = result };
-}
-
-/// Dispatch a Float builtin method call (`3.5.ceil`, `1.0.fdiv(3)`,
-/// `Float::INFINITY.infinite?`, …).
-fn evalFloatCall(v: f64, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    if (std.mem.eql(u8, n.method, "<=>")) {
-        if (n.args.len != 1) return error.ArgumentError;
-        const other = try eval(n.args[0], env, allocator, writer);
-        return .{ .integer = switch ((Value{ .float = v }).compare(other) catch return error.TypeMismatch) {
-            .lt => -1,
-            .eq => 0,
-            .gt => 1,
-        } };
-    }
-    const method = floatMethod(n.method) orelse return error.UnknownMethod;
-    switch (method) {
-        .to_i => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return wholeFloatToInteger(@trunc(v), allocator);
-        },
-        .to_f => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .float = v };
-        },
-        .to_s => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return evalFloatToS(v, allocator);
-        },
-        .to_r => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return evalFloatToR(v, allocator);
-        },
-        .ceil => return evalFloatRound(v, n, env, allocator, writer, .ceil),
-        .floor => return evalFloatRound(v, n, env, allocator, writer, .floor),
-        .truncate => return evalFloatRound(v, n, env, allocator, writer, .truncate),
-        .round => return evalFloatRound(v, n, env, allocator, writer, .round),
-        .abs => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .float = @abs(v) };
-        },
-        .finite => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .boolean = std.math.isFinite(v) };
-        },
-        .infinite => {
-            if (n.args.len != 0) return error.ArgumentError;
-            if (std.math.isPositiveInf(v)) return .{ .integer = 1 };
-            if (std.math.isNegativeInf(v)) return .{ .integer = -1 };
-            return .{ .nil = {} };
-        },
-        .nan => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .boolean = std.math.isNan(v) };
-        },
-        .zero => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .boolean = v == 0 };
-        },
-        .nonzero => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return if (v == 0) .{ .nil = {} } else .{ .float = v };
-        },
-        .positive => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .boolean = v > 0 };
-        },
-        .negative => {
-            if (n.args.len != 0) return error.ArgumentError;
-            return .{ .boolean = v < 0 };
-        },
-        .divmod => {
-            if (n.args.len != 1) return error.ArgumentError;
-            const other = try evalNumericArg(n.args[0], env, allocator, writer);
-            if (other == 0) return error.DivisionByZero;
-            const q = @floor(v / other);
-            const r = v - q * other;
-            const result = array.create(allocator) catch return error.OutOfMemory;
-            result.append(allocator, try wholeFloatToInteger(q, allocator)) catch return error.OutOfMemory;
-            result.append(allocator, .{ .float = r }) catch return error.OutOfMemory;
-            return .{ .array = result };
-        },
-        .modulo => {
-            if (n.args.len != 1) return error.ArgumentError;
-            const other = try eval(n.args[0], env, allocator, writer);
-            return (Value{ .float = v }).mod(other, allocator) catch |err| mapOpError(err);
-        },
-        .quo => {
-            if (n.args.len != 1) return error.ArgumentError;
-            const other = try evalNumericArg(n.args[0], env, allocator, writer);
-            if (other == 0) return error.DivisionByZero;
-            return .{ .float = v / other };
-        },
-    }
 }
 
 fn findSingletonMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
@@ -14568,26 +13995,51 @@ fn invokeClosureScoped(closure: *value.Closure, args: []const Value, self_value:
     return eval(closure.body, block_env, allocator, writer);
 }
 
-fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) !void {
-    var status_buf: [64]u8 = undefined;
-    switch (val) {
-        .integer => |v| try writer.print("{d}", .{v}),
-        .big_integer => |v| {
-            const s = v.managed.toString(allocator, 10, .lower) catch return error.OutOfMemory;
-            defer allocator.free(s);
-            try writer.writeAll(s);
-        },
-        .float => |v| try writer.print("{d}", .{v}),
-        .string => |v| try writer.writeAll(v),
-        .symbol => |v| try writer.writeAll(v),
-        .boolean => |v| try writer.writeAll(if (v) "true" else "false"),
-        .nil => try writer.writeAll(""),
-        .array => |list| try writeArrayValue(writer, list.items, allocator),
-        .hash => |table| try writeHashValue(writer, table, allocator),
-        .object => |o| if (jsRefOf(o)) |h|
+fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
+    return builtins.format.write(writer, allocator, val, .to_s, walker_format_hooks);
+}
+
+/// Write `val` the way `inspect` (and `p`) shows it.
+pub fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
+    return builtins.format.write(writer, allocator, val, .inspect, walker_format_hooks);
+}
+
+/// The tree-walker's objects with their own `to_s`/`inspect` text, for
+/// the formatter shared with the VM (`builtins/format.zig`), which writes
+/// every core value itself.
+const walker_format_hooks = struct {
+    pub fn writeObject(_: @This(), writer: *std.Io.Writer, allocator: std.mem.Allocator, o: *value.Object, mode: builtins.format.Mode) error{ WriteFailed, OutOfMemory }!bool {
+        var status_buf: [64]u8 = undefined;
+        if (mode == .inspect) {
+            if (jsRefOf(o)) |h|
+                try writeJsText(writer, h, allocator, true)
+            else if (pathnamePath(o)) |path|
+                try writer.print("#<Pathname:{s}>", .{path})
+            else if (try uriObjectString(o, allocator)) |text|
+                try writer.print("#<{s} {s}>", .{ o.class.name, text })
+            else if (try httpMessageInspect(o, allocator)) |text|
+                try writer.writeAll(text)
+            else if (try webInspect(o, allocator)) |text|
+                try writer.writeAll(text)
+            else if (try dbInspect(o, allocator)) |text|
+                try writer.writeAll(text)
+            else if (timeOf(o)) |m|
+                try writer.writeAll(try times.toString(allocator, m, true))
+            else if (dateOf(o)) |d|
+                try writer.writeAll(try dateInspect(allocator, d))
+            else if (rationalOf(o)) |r|
+                try writer.print("({d}/{d})", .{ r.numerator, r.denominator })
+            else if (processStatusOf(o)) |status|
+                try writer.print("#<Process::Status: {s}>", .{status.describe(&status_buf)})
+            else if (envTableOf(o)) |table|
+                try builtins.format.write(writer, allocator, .{ .hash = table }, .inspect, walker_format_hooks)
+            else if (enumeratorOf(o)) |e|
+                try writeEnumerator(writer, e, allocator)
+            else if (try writeCollection(writer, o, allocator)) {} else return writeObject(.{}, writer, allocator, o, .to_s);
+            return true;
+        }
+        if (jsRefOf(o)) |h|
             try writeJsText(writer, h, allocator, false)
-        else if (o.native_range) |range|
-            try writeRange(writer, range)
         else if (pathnamePath(o)) |path|
             try writer.writeAll(path)
         else if (try uriObjectString(o, allocator)) |text|
@@ -14604,77 +14056,10 @@ fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) 
             try writer.writeAll("ENV")
         else if (try cliUiText(o, allocator)) |text|
             try writer.writeAll(text)
-        else if (try writeCollection(writer, o, allocator)) {} else try writer.print("#<{s}>", .{val.typeName()}),
-        else => try writer.print("#<{s}>", .{val.typeName()}),
+        else if (try writeCollection(writer, o, allocator)) {} else return false;
+        return true;
     }
-}
-
-/// Ruby-style array rendering for `puts`/`print` (e.g. `[1, "a", nil]`):
-/// elements appear in `inspect` form — strings quoted, symbols
-/// colon-prefixed, `nil` spelled out, nested arrays recursive.
-fn writeArrayValue(writer: *std.Io.Writer, items: []const Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
-    try writer.writeAll("[");
-    for (items, 0..) |item, i| {
-        if (i > 0) try writer.writeAll(", ");
-        try writeInspectValue(writer, item, allocator);
-    }
-    try writer.writeAll("]");
-}
-
-/// Write `val` the way `inspect` (and `p`) shows it.
-pub fn writeInspectValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
-    var status_buf: [64]u8 = undefined;
-    switch (val) {
-        .string => |v| try writer.print("\"{s}\"", .{v}),
-        .symbol => |v| try writer.print(":{s}", .{v}),
-        .nil => try writer.writeAll("nil"),
-        .array => |list| try writeArrayValue(writer, list.items, allocator),
-        .hash => |table| try writeHashValue(writer, table, allocator),
-        .object => |o| if (jsRefOf(o)) |h|
-            try writeJsText(writer, h, allocator, true)
-        else if (pathnamePath(o)) |path|
-            try writer.print("#<Pathname:{s}>", .{path})
-        else if (try uriObjectString(o, allocator)) |text|
-            try writer.print("#<{s} {s}>", .{ o.class.name, text })
-        else if (try httpMessageInspect(o, allocator)) |text|
-            try writer.writeAll(text)
-        else if (try webInspect(o, allocator)) |text|
-            try writer.writeAll(text)
-        else if (try dbInspect(o, allocator)) |text|
-            try writer.writeAll(text)
-        else if (timeOf(o)) |m|
-            try writer.writeAll(try times.toString(allocator, m, true))
-        else if (dateOf(o)) |d|
-            try writer.writeAll(try dateInspect(allocator, d))
-        else if (rationalOf(o)) |r|
-            try writer.print("({d}/{d})", .{ r.numerator, r.denominator })
-        else if (processStatusOf(o)) |status|
-            try writer.print("#<Process::Status: {s}>", .{status.describe(&status_buf)})
-        else if (envTableOf(o)) |table|
-            try writeHashValue(writer, table, allocator)
-        else if (enumeratorOf(o)) |e|
-            try writeEnumerator(writer, e, allocator)
-        else if (try writeCollection(writer, o, allocator)) {} else try writeValue(writer, val, allocator),
-        else => try writeValue(writer, val, allocator),
-    }
-}
-
-/// Ruby-style hash rendering for `puts`/`print` (e.g. `{:a=>1, "b"=>2}`):
-/// each key and value appears in `inspect` form, pairs joined with `=>`, in
-/// insertion order, with nested hashes/arrays rendering recursively.
-fn writeHashValue(writer: *std.Io.Writer, table: *value.Hash, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
-    try writer.writeAll("{");
-    var it = table.entries.iterator();
-    var first = true;
-    while (it.next()) |entry| {
-        if (!first) try writer.writeAll(", ");
-        first = false;
-        try writeInspectValue(writer, hash.decodeKey(entry.key_ptr.*), allocator);
-        try writer.writeAll("=>");
-        try writeInspectValue(writer, entry.value_ptr.*, allocator);
-    }
-    try writer.writeAll("}");
-}
+}{};
 
 //------------------------------------------------------------------------------
 // Tests
@@ -25340,8 +24725,8 @@ fn cliCompletionName(class_obj: *value.Class, env: *Environment) ?[]const u8 {
 fn cliListedNames(class_obj: *value.Class, all: *value.Hash, env: *Environment, allocator: std.mem.Allocator) EvalError![]const []const u8 {
     var names: std.ArrayListUnmanaged([]const u8) = .empty;
     for (all.entries.keys()) |k| names.append(allocator, hash.decodeKey(k).string) catch return error.OutOfMemory;
-    const builtins = [_]?[]const u8{ "help", cliCompletionName(class_obj, env) };
-    for (builtins) |maybe| {
+    const fixed_names = [_]?[]const u8{ "help", cliCompletionName(class_obj, env) };
+    for (fixed_names) |maybe| {
         const name = maybe orelse continue;
         if (try cliHashGet(all, allocator, .{ .string = name }) == null) names.append(allocator, name) catch return error.OutOfMemory;
     }

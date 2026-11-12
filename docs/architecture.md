@@ -106,7 +106,7 @@ evaluator (`src/vm/eval.zig`).
 | 3. Fola AST | `src/compiler/ast.zig` | **Implemented** — full node set, arena wrapper, pretty-printer |
 | 4. Type checker | `src/compiler/type_checker.zig` | **Partial** — checker exists; no source syntax for annotations yet |
 | 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Partial** — literals, binary/unary operators (except `~`), array and hash literals, local variables, method calls, blocks with positional params (closing over enclosing locals), `yield`, `block_given?`, `if`/`unless`/`while`, `def` with every parameter kind (optionals, `*rest`, posts, keywords, `**kwrest`, `&block`; bound by `src/vm/args.zig`, shared with the tree-walker) and `return`, `class`/`module` (superclass, `include`, `def self.`), ivars, globals, `self`, constant reads, `Foo.new(...)` with `initialize`, `raise`, and `begin`/`rescue`/`else`/`ensure`/`retry`; `super`, `next`/`break`, and `return` from a block compile to `error.UnsupportedNode` for now |
-| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc.zig`, `intern.zig` | **Partial** — runs all opcodes, with arrays, hashes and ranges but few of their methods yet; errors it detects itself (e.g. division by zero) aren't rescuable Ruby exceptions yet; not yet wired into `fola run` |
+| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc.zig`, `intern.zig`, `builtins.zig` + `builtins/` (standard library shared with the tree-walker) | **Partial** — runs all opcodes; Integer, Float, Symbol, `nil`/`true`/`false` methods and `puts`/`print`/`p` come from the shared standard library, while Strings, Arrays, Hashes and Ranges have few methods yet; errors it detects itself (e.g. division by zero) aren't rescuable Ruby exceptions yet; not yet wired into `fola run` |
 
 ---
 
@@ -271,6 +271,21 @@ operands per instruction; see `operands()` for the per-opcode layout and
 Indexing (`x[i]`, `x[i] = v`) has no opcode of its own: it compiles to
 `call_method` of `[]`/`[]=`, which the VM answers natively for Arrays,
 Hashes and Strings and dispatches normally for objects that define them.
+
+### Built-in methods shared by both engines
+
+`src/vm/builtins.zig` and `src/vm/builtins/` hold built-in methods written
+once for both the tree-walker and the VM. Each takes its receiver and
+arguments as `Value`s and an *engine context* (`WalkerContext` in
+`eval.zig`, `VMContext` in `vm.zig`) that runs blocks, owns new strings
+and containers, and raises exceptions. The method tables are generic over
+the context, so each engine compiles its own copy with its own error set.
+The VM runs a block from Zig code (`5.times { ... }`) in a nested dispatch
+loop (`VM.callBlock`); an exception whose handler is outside that loop
+leaves it as `error.Unwind` and is raised again by the loop that can reach
+the handler. Each `call_method` site caches the built-in it last called
+for its kind of receiver. `builtins/format.zig` is the shared `to_s` and
+`inspect` text behind `puts`, `print` and `p`.
 
 ---
 

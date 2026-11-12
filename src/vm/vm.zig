@@ -24,6 +24,11 @@
 //! operand type the VM can produce, including `"ab" * 3` (repeat),
 //! `array << x` (append in place) and `"a" << "b"` (concatenate).
 //!
+//! Built-in methods of core values (`5.times { }`, `2.5.round`,
+//! `:a.to_s`, `p`, ...) come from the standard library shared with the
+//! tree-walker (`builtins.zig`), through `VMContext`. A built-in that runs
+//! a block re-enters the dispatch loop (`callBlock`, `execute`).
+//!
 //! Arrays, hashes and ranges come from `build_array`, `build_hash`,
 //! `append_splat` and `build_range`. A range is an `Object` of the builtin
 //! `Range` class carrying `native_range`, the same representation the
@@ -64,6 +69,7 @@ const args_mod = @import("args.zig");
 const array_mod = @import("array.zig");
 const hash_mod = @import("hash.zig");
 const string = @import("string.zig");
+const builtins = @import("builtins.zig");
 
 const Value = value.Value;
 const OpCode = instructions.OpCode;
@@ -120,6 +126,11 @@ pub const Error = stack_mod.Error || error{
     ArgumentError,
     /// An out-of-range index, as the tree-walker's `IndexError`.
     IndexError,
+    /// A missing Hash key, as the tree-walker's `KeyError`.
+    KeyError,
+    /// An exception is on its way out of a block a built-in ran, to a
+    /// handler in the code that called the built-in. Never escapes `run`.
+    Unwind,
 };
 
 /// An exception handler registered by `push_handler`, covering the
@@ -171,6 +182,18 @@ pub const VM = struct {
     /// handler (see `Error.UncaughtException`). Only meaningful right
     /// after `run()` reports that error.
     uncaught_exception: Value = .{ .nil = {} },
+    /// The exception `error.Unwind` is carrying (see `execRaise`).
+    unwinding: Value = .{ .nil = {} },
+    /// The frame depth at which the innermost block a built-in is running
+    /// (`callBlock`) was called, or 0 outside one. A handler at or below it
+    /// is out of reach of the current dispatch loop.
+    floor: usize = 0,
+    /// Arrays and hashes the running built-ins have created, kept alive
+    /// for the collector until those built-ins return (see `VMContext`).
+    builtin_roots: std.ArrayListUnmanaged(Value) = .empty,
+    /// Per call site: the built-in last called there, and for which kind of
+    /// receiver (see `callSharedBuiltin`).
+    builtin_caches: std.AutoHashMapUnmanaged(usize, BuiltinCache) = .empty,
     /// The exception most recently caught by a handler: what a bare
     /// `raise` (`build_exception 0`) re-raises. `nil` until one is caught.
     current_exception: Value = .{ .nil = {} },
@@ -264,6 +287,8 @@ pub const VM = struct {
             self.allocator.destroy(table);
         }
         self.allocated_hashes.deinit(self.allocator);
+        self.builtin_roots.deinit(self.allocator);
+        self.builtin_caches.deinit(self.allocator);
     }
 
     /// Registers a new Array with the VM, which frees it in `deinit`.
@@ -349,6 +374,8 @@ pub const VM = struct {
         var it = self.globals.valueIterator();
         while (it.next()) |v| roots.append(allocator, v.*) catch return error.OutOfMemory;
         if (self.current_exception != .nil) roots.append(allocator, self.current_exception) catch return error.OutOfMemory;
+        if (self.unwinding != .nil) roots.append(allocator, self.unwinding) catch return error.OutOfMemory;
+        roots.appendSlice(allocator, self.builtin_roots.items) catch return error.OutOfMemory;
         // Class-level ivars (`@x` set while `self` is a class) can hold the
         // only reference to an object.
         for (self.classes.items) |cls| {
@@ -635,12 +662,15 @@ pub const VM = struct {
         const receiver_idx = self.stack.len() - argc - 1;
         const receiver = self.stack.items.items[receiver_idx];
 
-        if (std.mem.eql(u8, method_name, "puts") or std.mem.eql(u8, method_name, "print")) {
-            const newline = std.mem.eql(u8, method_name, "puts");
+        // Kernel output, shared with the tree-walker (`builtins/kernel.zig`).
+        const is_puts = std.mem.eql(u8, method_name, "puts");
+        const is_p = std.mem.eql(u8, method_name, "p") or std.mem.eql(u8, method_name, "pp");
+        if (is_puts or is_p or std.mem.eql(u8, method_name, "print")) {
             const args = self.stack.items.items[receiver_idx + 1 ..];
-            try self.execPuts(args, newline);
+            var cx: VMContext = .{ .allocator = self.allocator, .writer = self.writer, .vm = self, .block_env = null };
+            const result = if (is_p) try builtins.kernel.p(&cx, args) else try builtins.kernel.puts(&cx, args, is_puts);
             self.stack.items.shrinkRetainingCapacity(receiver_idx);
-            try self.stack.push(self.allocator, .{ .nil = {} });
+            try self.stack.push(self.allocator, result);
             return;
         }
 
@@ -720,6 +750,7 @@ pub const VM = struct {
             return;
         }
 
+        if (try self.callSharedBuiltin(call_site, receiver, method_name, receiver_idx, block)) return;
         if (try self.execCollectionBuiltin(receiver, method_name, receiver_idx, has_block)) return;
 
         const class_obj: *value.Class = switch (receiver) {
@@ -1088,6 +1119,66 @@ pub const VM = struct {
         };
     }
 
+    /// Call the built-in `method_name` of a core receiver (an Integer,
+    /// Float, Symbol, ...; see `builtins.zig`), shared with the
+    /// tree-walker, replacing the receiver and arguments on the stack with
+    /// its result. Returns `false` if there is no such built-in.
+    ///
+    /// Each call site caches the built-in it found and the kind of
+    /// receiver it was for, so a call site that keeps seeing the same kind
+    /// skips the lookup by name.
+    fn callSharedBuiltin(self: *VM, call_site: usize, receiver: Value, method_name: []const u8, receiver_idx: usize, block: ?*value.Closure) Error!bool {
+        const kind = builtins.kindOf(receiver) orelse return false;
+        const gop = self.builtin_caches.getOrPut(self.allocator, call_site) catch return error.OutOfMemory;
+        const method = if (gop.found_existing and gop.value_ptr.kind == kind) gop.value_ptr.method else blk: {
+            const found = builtins.find(VMContext, kind, method_name) orelse {
+                _ = self.builtin_caches.remove(call_site);
+                return false;
+            };
+            gop.value_ptr.* = .{ .kind = kind, .method = found };
+            break :blk found;
+        };
+
+        // The arguments stay on the stack, where the collector sees them,
+        // but a block the built-in runs pushes onto the stack too, which
+        // may move it: the built-in gets a copy.
+        var buffer: [256]Value = undefined;
+        const on_stack = self.stack.items.items[receiver_idx + 1 ..];
+        const args = buffer[0..on_stack.len];
+        @memcpy(args, on_stack);
+
+        var cx: VMContext = .{
+            .allocator = self.allocator,
+            .writer = self.writer,
+            .vm = self,
+            .block_env = if (block) |blk| self.blockEnvOf(blk) orelse self.frames.items.len - 1 else null,
+        };
+        const roots_len = self.builtin_roots.items.len;
+        defer self.builtin_roots.shrinkRetainingCapacity(roots_len);
+        const result = try method(&cx, receiver, args, block);
+        self.stack.items.shrinkRetainingCapacity(receiver_idx);
+        try self.stack.push(self.allocator, result);
+        return true;
+    }
+
+    /// Run `block` with `args` from Zig code (a built-in's `each`, `map`,
+    /// `times`, ...), in the scope of frame `block_env` as `yield` would,
+    /// and return its value. The block runs in a nested dispatch loop that
+    /// returns when the block does (see `execute`).
+    pub fn callBlock(self: *VM, block: *value.Closure, block_env: ?usize, args: []const Value) Error!Value {
+        const depth = self.frames.items.len;
+        const saved_floor = self.floor;
+        const saved_ip = self.ip;
+        self.floor = depth;
+        defer self.floor = saved_floor;
+        const args_idx = self.stack.len();
+        for (args) |arg| try self.stack.push(self.allocator, arg);
+        try self.invokeBlock(block, block_env, args_idx);
+        const result = try self.execute(depth);
+        self.ip = saved_ip;
+        return result;
+    }
+
     /// The builtin methods `call_method` answers on Arrays, Hashes,
     /// Strings and Ranges, each following the tree-walker (`evalArrayCall`,
     /// `evalHashCall`, `evalStringCall`, `evalRangeCall` in `eval.zig`):
@@ -1197,11 +1288,7 @@ pub const VM = struct {
         return if (range.inclusive) x <= end else x < end;
     }
 
-    /// `1..4`, `1...4`, or `1..` for an endless Range.
-    fn writeRange(writer: *std.Io.Writer, range: value.Range) error{WriteFailed}!void {
-        try writer.print("{d}{s}", .{ range.start, if (range.inclusive) ".." else "..." });
-        if (range.end) |end| try writer.print("{d}", .{end});
-    }
+    const writeRange = builtins.format.writeRange;
 
     /// Execute `match_exception`: pop a class and test the exception left
     /// beneath it against it (see `instructions.zig`).
@@ -1356,6 +1443,13 @@ pub const VM = struct {
         const exc = try self.stack.pop();
         while (self.handlers.pop()) |handler| {
             if (!exceptionMatches(exc, handler.class)) continue;
+            // The handler belongs to code outside the block a built-in is
+            // running: unwind out of the nested dispatch loop first.
+            if (handler.frame_len <= self.floor) {
+                self.handlers.appendAssumeCapacity(handler);
+                self.unwinding = exc;
+                return error.Unwind;
+            }
             self.stack.items.shrinkRetainingCapacity(handler.stack_len);
             self.frames.shrinkRetainingCapacity(handler.frame_len);
             try self.stack.push(self.allocator, exc);
@@ -1421,82 +1515,6 @@ pub const VM = struct {
             current = cls.superclass;
         }
         return null;
-    }
-
-    /// A container being rendered by `writeValue`/`writeInspect`, linked to
-    /// the one it's nested in, so a container that holds itself prints as
-    /// `[...]`/`{...}` (as in Ruby) instead of recursing forever.
-    const Rendering = struct { ptr: *const anyopaque, outer: ?*const Rendering };
-
-    fn isRendering(chain: ?*const Rendering, ptr: *const anyopaque) bool {
-        var cur = chain;
-        while (cur) |r| : (cur = r.outer) if (r.ptr == ptr) return true;
-        return false;
-    }
-
-    /// Ruby-ish rendering of `puts`/`print` output, matching the
-    /// tree-walker's `writeValue` (`eval.zig`) for every value the VM
-    /// produces: arrays and hashes show their elements in `inspect` form
-    /// (`[1, "a", nil]`, `{:a=>1}`), and a Range shows as `1..4`.
-    fn writeValue(self: *VM, val: Value) Error!void {
-        self.writeTo(self.writer, val, null) catch return error.WriteFailed;
-    }
-
-    fn writeTo(self: *VM, w: *std.Io.Writer, val: Value, chain: ?*const Rendering) error{WriteFailed}!void {
-        switch (val) {
-            .integer => |v| try w.print("{d}", .{v}),
-            .float => |v| try w.print("{d}", .{v}),
-            .string => |v| try w.writeAll(v),
-            .symbol => |v| try w.writeAll(v),
-            .boolean => |v| try w.writeAll(if (v) "true" else "false"),
-            .nil => {},
-            .array => |list| {
-                if (isRendering(chain, list)) return w.writeAll("[...]");
-                const link: Rendering = .{ .ptr = list, .outer = chain };
-                try w.writeAll("[");
-                for (list.items, 0..) |item, i| {
-                    if (i > 0) try w.writeAll(", ");
-                    try self.writeInspect(w, item, &link);
-                }
-                try w.writeAll("]");
-            },
-            .hash => |table| {
-                if (isRendering(chain, table)) return w.writeAll("{...}");
-                const link: Rendering = .{ .ptr = table, .outer = chain };
-                try w.writeAll("{");
-                for (table.entries.keys(), table.entries.values(), 0..) |encoded, item, i| {
-                    if (i > 0) try w.writeAll(", ");
-                    try self.writeInspect(w, hash_mod.decodeKey(encoded), &link);
-                    try w.writeAll("=>");
-                    try self.writeInspect(w, item, &link);
-                }
-                try w.writeAll("}");
-            },
-            .object => |o| if (o.native_range) |range| try writeRange(w, range) else try w.print("#<{s}>", .{val.typeName()}),
-            else => try w.print("#<{s}>", .{val.typeName()}),
-        }
-    }
-
-    /// `val` as `inspect` shows it inside an array or hash, matching the
-    /// tree-walker's `writeInspectValue`.
-    fn writeInspect(self: *VM, w: *std.Io.Writer, val: Value, chain: ?*const Rendering) error{WriteFailed}!void {
-        switch (val) {
-            .string => |v| try w.print("\"{s}\"", .{v}),
-            .symbol => |v| try w.print(":{s}", .{v}),
-            .nil => try w.writeAll("nil"),
-            else => try self.writeTo(w, val, chain),
-        }
-    }
-
-    fn execPuts(self: *VM, args: []const Value, newline: bool) Error!void {
-        if (args.len == 0) {
-            if (newline) self.writer.writeAll("\n") catch return error.WriteFailed;
-            return;
-        }
-        for (args) |arg| {
-            try self.writeValue(arg);
-            if (newline) self.writer.writeAll("\n") catch return error.WriteFailed;
-        }
     }
 
     fn readByte(self: *VM) u8 {
@@ -1624,7 +1642,31 @@ pub const VM = struct {
     pub fn run(self: *VM) Error!Value {
         try self.pushFrame(self.allocator, null, null, .{ .nil = {} });
         defer _ = self.popFrame() catch {};
+        return self.execute(0);
+    }
 
+    /// Run the dispatch loop until the code ends, or, for a block a
+    /// built-in runs (`callBlock`), until the frame stack is back down to
+    /// `stop_depth` frames, returning that block's value.
+    ///
+    /// An exception raised in a nested loop whose handler is in an outer
+    /// one comes out of the nested loop as `error.Unwind` (see
+    /// `execRaise`), through the built-in, and is raised again here, in
+    /// the loop that can reach the handler.
+    fn execute(self: *VM, stop_depth: usize) Error!Value {
+        while (true) {
+            return self.dispatch(stop_depth) catch |err| {
+                if (err != error.Unwind) return err;
+                try self.stack.push(self.allocator, self.unwinding);
+                self.unwinding = .{ .nil = {} };
+                try self.execRaise();
+                continue;
+            };
+        }
+    }
+
+    /// `execute`'s loop, without its handling of `error.Unwind`.
+    fn dispatch(self: *VM, stop_depth: usize) Error!Value {
         while (self.ip < self.chunk.code.items.len) {
             const byte = self.readByte();
             if (byte >= std.meta.fields(OpCode).len) return error.InvalidOpcode;
@@ -1735,6 +1777,8 @@ pub const VM = struct {
                     const result = try self.stack.pop();
                     _ = try self.popFrame();
                     self.ip = self.currentFrame().?.ip;
+                    // The block a built-in ran (`callBlock`) is done.
+                    if (self.frames.items.len == stop_depth) return result;
                     try self.stack.push(self.allocator, result);
                 },
 
@@ -1780,6 +1824,65 @@ pub const VM = struct {
         }
         return self.stack.pop() catch .{ .nil = {} };
     }
+};
+
+/// The VM's engine context for the built-in methods shared with the
+/// tree-walker (see `builtins.zig` for the contract).
+pub const VMContext = struct {
+    /// Built-ins fail with the VM's errors.
+    pub const Error = vm_error;
+    /// The VM has no objects with special `to_s`/`inspect` text beyond
+    /// those `format.zig` writes itself.
+    pub const format_hooks = builtins.format.no_hooks;
+
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    vm: *VM,
+    /// The frame the call's block was written in, for `callBlock`.
+    block_env: ?usize,
+
+    /// Run `block` as `yield` would, in a nested dispatch loop.
+    pub fn callBlock(cx: *VMContext, block: *value.Closure, args: []const Value) vm_error!Value {
+        return cx.vm.callBlock(block, cx.block_env orelse cx.vm.blockEnvOf(block), args);
+    }
+
+    /// Intern `buf` (freeing it), as every runtime string is.
+    pub fn ownString(cx: *VMContext, buf: []u8) vm_error![]const u8 {
+        defer cx.allocator.free(buf);
+        return cx.vm.internString(buf);
+    }
+
+    /// Track `list` for `deinit`, and keep it alive for the collector
+    /// until the built-in returns.
+    pub fn adoptArray(cx: *VMContext, list: *value.Array) vm_error!*value.Array {
+        try cx.vm.trackArray(list);
+        cx.vm.builtin_roots.append(cx.allocator, .{ .array = list }) catch return error.OutOfMemory;
+        return list;
+    }
+
+    /// Track `table` for `deinit`, and keep it alive for the collector
+    /// until the built-in returns.
+    pub fn adoptHash(cx: *VMContext, table: *value.Hash) vm_error!*value.Hash {
+        try cx.vm.trackHash(table);
+        cx.vm.builtin_roots.append(cx.allocator, .{ .hash = table }) catch return error.OutOfMemory;
+        return table;
+    }
+
+    /// Raise a `class_name` exception with `message`: it leaves the
+    /// built-in as `error.Unwind`, and `execute` raises it.
+    pub fn raise(cx: *VMContext, class_name: []const u8, message: []const u8) vm_error {
+        const exc = cx.vm.newException(try cx.vm.builtinClass(class_name), .{ .string = try cx.vm.internString(message) }) catch |err| return err;
+        cx.vm.unwinding = exc;
+        return error.Unwind;
+    }
+};
+
+const vm_error = Error;
+
+/// A call site's cached built-in (see `VM.callSharedBuiltin`).
+const BuiltinCache = struct {
+    kind: builtins.Kind,
+    method: builtins.Method(VMContext),
 };
 
 //------------------------------------------------------------------------------

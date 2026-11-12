@@ -59,8 +59,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prints as `[...]`/`{...}`.
 - Splats in array literals (`[*a, b]`) work on the tree-walker too; the
   translator used to reject them.
+- The VM calls built-in methods from a standard library it shares with the
+  tree-walker (#216, first part). `src/vm/builtins.zig` defines the
+  interface: each built-in takes its receiver and arguments as values plus
+  an engine context that runs blocks, so it is written once and compiled
+  for both engines. Integer, Float and Symbol methods (`5.times { }`,
+  `1.upto(3) { }`, `255.to_s(16)`, `3.7.round`, `:a.to_s`, ...), the
+  methods of `nil`, `true` and `false`, and `puts`/`print`/`p`/`pp` now
+  work on the VM with the same output as the tree-walker. The VM runs a
+  built-in's block in a nested dispatch loop, so blocks can call methods,
+  `yield`, nest, and raise exceptions that are rescued outside the
+  built-in. Each call site caches the built-in it found. `zig build
+  test-vm` runs the VM's tests.
+- `Integer#between?`, `#clamp` and `#inspect`, the same on Float,
+  `Symbol#inspect`, `#length`, `#size`, `#name`, `#id2name` and `#<=>`, and
+  `nil.to_s`, `nil.inspect`, `nil.to_a`, `nil.to_h`, `nil.to_i`, `nil.to_f`,
+  `true.to_s`/`false.to_s` and `&`, `|`, `^` on `nil`, `true` and `false`.
+- `respond_to?` knows the built-in methods of Integers, Floats, Symbols,
+  `nil`, `true` and `false`.
 
 ### Fixed
+- On the tree-walker, `p` and `puts` print an array or hash that contains
+  itself as `[...]` or `{...}`, as the VM already did, instead of
+  overflowing the stack. The VM's `puts` prints a big Integer's digits
+  instead of `#<Integer>`.
 - The VM's garbage collector no longer recurses forever on an array or hash
   that contains itself (`a << a`, `h[:k] = h`), and walks each one once per
   collection.

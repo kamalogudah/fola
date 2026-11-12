@@ -12,10 +12,11 @@ Two checks, both run by `zig build check-docs` (and so by `zig build test`):
    public API and are skipped.
 
 2. Reference docs. Every Fola method a builtin class answers, as listed in
-   `eval.zig`'s method enums and name tables, is mentioned in `code` on that
-   class's reference page under `docs/`. The `PAGES` table below maps each
-   method enum to its page; adding a method to an enum without documenting
-   it fails the check.
+   `eval.zig`'s method enums and name tables, and in the method tables of
+   the built-ins shared by both engines (`src/vm/builtins/*.zig`), is
+   mentioned in `code` on that class's reference page under `docs/`. The
+   `PAGES` and `SHARED_PAGES` tables below map each to its page; adding a
+   method without documenting it fails the check.
 
 Exits non-zero and lists every gap when either check fails.
 """
@@ -29,11 +30,19 @@ import sys
 # the test runner, not API.
 SKIP_FILES = {"bench_e2e.zig", "vm_e2e_test.zig"}
 
+# Shared built-in method table (`pub fn Name(comptime Cx: type) type` in
+# src/vm/builtins/*.zig) -> the reference page that documents its methods.
+SHARED_PAGES = {
+    "Integer": "docs/stdlib/numeric.md",
+    "Float": "docs/stdlib/numeric.md",
+    "Symbol": "docs/stdlib/string.md",
+    "Nil": "docs/stdlib/kernel.md",
+    "Boolean": "docs/stdlib/kernel.md",
+}
+
 # Method enum in eval.zig -> the reference page that documents its methods.
 PAGES = {
     # Core types
-    "IntegerMethod": "docs/stdlib/numeric.md",
-    "FloatMethod": "docs/stdlib/numeric.md",
     "StringMethod": "docs/stdlib/string.md",
     "ArrayMethod": "docs/stdlib/array.md",
     "ArrayEnumMethod": "docs/stdlib/array.md",
@@ -151,7 +160,8 @@ def has_doc(lines, i):
 
 def check_inline(root):
     problems = []
-    for path in sorted(glob.glob(os.path.join(root, "src/vm/*.zig"))):
+    paths = glob.glob(os.path.join(root, "src/vm/*.zig")) + glob.glob(os.path.join(root, "src/vm/builtins/*.zig"))
+    for path in sorted(paths):
         name = os.path.basename(path)
         if name in SKIP_FILES:
             continue
@@ -183,6 +193,22 @@ def enum_method_names(src):
             tags = re.findall(r'(@"[^"]+"|\b[A-Za-z_]\w*\b)\s*(?:,|=|$)', body)
             names = {t[2:-1] if t.startswith("@") else t for t in tags}
         result[m.group(1)] = names
+    return result
+
+
+def shared_method_names(root):
+    """Shared built-in table name -> the Fola method names it lists."""
+    result = {}
+    for path in sorted(glob.glob(os.path.join(root, "src/vm/builtins/*.zig"))):
+        with open(path) as f:
+            src = f.read()
+        for m in re.finditer(r"\npub fn (\w+)\(comptime Cx: type\) type \{", src):
+            table = src.find("b.Table(Cx, .{", m.end())
+            end = src.find("\n        });", table)
+            if table < 0 or end < 0:
+                continue
+            names = set(re.findall(r'\.\{ "([^"]+)", \w+ \}', src[table:end]))
+            result.setdefault(m.group(1), set()).update(names)
     return result
 
 
@@ -228,6 +254,23 @@ def check_reference(root):
             problems.append(f"{page}: {enum_name} methods not documented: {' '.join(missing)}")
     for enum_name in sorted(set(PAGES) - set(enums)):
         problems.append(f"scripts/check_docs.py: PAGES names {enum_name}, which is no longer a method enum in eval.zig")
+    shared = shared_method_names(root)
+    for table, names in sorted(shared.items()):
+        page = SHARED_PAGES.get(table)
+        if page is None:
+            problems.append(f"src/vm/builtins: method table {table} has no reference page in scripts/check_docs.py SHARED_PAGES")
+            continue
+        path = os.path.join(root, page)
+        if not os.path.exists(path):
+            problems.append(f"{page}: missing (documents {table})")
+            continue
+        with open(path) as f:
+            documented = mentioned(f.read())
+        missing = sorted(n for n in names if n not in documented)
+        if missing:
+            problems.append(f"{page}: {table} methods not documented: {' '.join(missing)}")
+    for table in sorted(set(SHARED_PAGES) - set(shared)):
+        problems.append(f"scripts/check_docs.py: SHARED_PAGES names {table}, which is no longer a method table in src/vm/builtins")
     return problems
 
 

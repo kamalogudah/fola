@@ -429,9 +429,13 @@ More detail is in [docs/architecture.md](docs/architecture.md),
   `def` with every parameter kind (defaults, `*rest`, keywords, `**opts`,
   `&blk`) and `return`, classes and modules (inheritance, `include`, class
   methods), ivars, `Foo.new(...)` with `initialize`, and `raise` with
-  `begin`/`rescue`/`else`/`ensure`/`retry`. It doesn't compile `super`,
-  `next`/`break`, or `return` from inside a block yet, Arrays and Hashes
-  have only `[]`, `[]=` and `<<` so far, and errors the VM
+  `begin`/`rescue`/`else`/`ensure`/`retry`. Built-in methods are being
+  moved into a standard library both engines share (`src/vm/builtins/`):
+  Integer, Float, Symbol, `nil`/`true`/`false` methods (including
+  block-taking ones such as `times` and `upto`) and `puts`/`print`/`p`
+  work on the VM so far. It doesn't compile `super`,
+  `next`/`break`, or `return` from inside a block yet, Strings, Arrays
+  and Hashes have only `[]`, `[]=` and `<<` so far, and errors the VM
   detects itself (such as dividing by zero) can't be rescued yet. `fola run` still
   uses the tree walker. `zig build bench` compares the two.
 - **Translator coverage.** Some Ruby syntax is rejected with

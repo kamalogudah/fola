@@ -2282,3 +2282,196 @@ test "e2e VM: an array or hash that contains itself prints as [...] / {...} (iss
     defer testing.allocator.free(result.output);
     try testing.expectEqualStrings("[1, [...]]\n{:k=>[1, [...]], :me=>{...}}\n", result.output);
 }
+
+//------------------------------------------------------------------------------
+// Built-in methods shared with the tree-walker (issue #216)
+//------------------------------------------------------------------------------
+
+test "e2e VM: Integer, Float and Symbol built-ins match the tree-walker (issue #216)" {
+    try expectSameValueWith(std.heap.page_allocator,
+        \\[255.to_s, 255.to_s(16), -255.to_s(2), 65.chr, 7.to_f, -7.abs, 4.even?, 3.odd?,
+        \\ 0.zero?, 0.nonzero?, 5.nonzero?, 5.positive?, -5.negative?, 9.succ, 9.pred,
+        \\ 1234.round(-2), 15.ceil(-1), 19.floor(-1), 10.gcd(4), 6.lcm(4), -7.divmod(2),
+        \\ 7.fdiv(2), -7.modulo(3), -7.remainder(3), -7.div(2), 5 <=> 3, 5.between?(1, 10),
+        \\ 15.clamp(1, 10), 3.7.round, 3.14159.round(2), -3.7.ceil, 2.5.floor, 7.9.to_i,
+        \\ 1e20.to_i, 2.0.to_s, 0.75.to_r, 7.0.divmod(2), 7.5.modulo(2), 1.0.quo(4), 2.5.abs,
+        \\ 1.5.infinite?, 0.0.zero?, :abc.to_s, :abc.length, :a <=> :b, :a.inspect, :a.to_sym,
+        \\ 3.times, 2**70, (2**70).to_s, (2**70).even?, (2**70).to_f]
+        \\
+    );
+}
+
+test "e2e VM: built-ins that run blocks (issue #216)" {
+    try expectSameValue(
+        \\out = []
+        \\3.times { |i| out << i }
+        \\1.upto(3) { |i| out << i * 10 }
+        \\3.downto(1) { |i| out << -i }
+        \\1.step(10, 4) { |i| out << i }
+        \\10.step(1, -5) { |i| out << i }
+        \\sum = 0
+        \\r = 4.times { |i| sum += i }
+        \\[out, sum, r]
+        \\
+    );
+}
+
+test "e2e VM: built-in blocks nest, and call methods and yield (issue #216)" {
+    try expectSameValue(
+        \\def twice
+        \\  2.times { |i| yield i }
+        \\end
+        \\def grid(n)
+        \\  cells = []
+        \\  n.times { |i| n.times { |j| cells << [i, j] } }
+        \\  cells
+        \\end
+        \\seen = []
+        \\twice { |i| seen << i.to_s }
+        \\[grid(2), seen]
+        \\
+    );
+}
+
+test "e2e VM: an exception raised in a built-in's block reaches an outer rescue (issue #216)" {
+    try expectSameValue(
+        \\log = []
+        \\def deep
+        \\  3.times do |i|
+        \\    2.times do |j|
+        \\      raise ArgumentError, i.to_s if i * 10 + j == 11
+        \\    end
+        \\  end
+        \\end
+        \\r = begin
+        \\  5.times { |i| log << i; raise "stop" if i == 2 }
+        \\rescue => e
+        \\  e.message
+        \\end
+        \\inner = 0
+        \\3.times do |i|
+        \\  begin
+        \\    raise "x" if i.odd?
+        \\    inner += 1
+        \\  rescue
+        \\    inner += 10
+        \\  end
+        \\end
+        \\attempts = 0
+        \\outcome = begin
+        \\  attempts += 1
+        \\  2.times { raise "again" if attempts < 3 }
+        \\  :done
+        \\rescue
+        \\  retry
+        \\end
+        \\d = begin
+        \\  deep
+        \\rescue ArgumentError => e
+        \\  e.message
+        \\end
+        \\[log, r, inner, attempts, outcome, d]
+        \\
+    );
+}
+
+test "e2e VM: an exception from a built-in's block can go uncaught (issue #216)" {
+    try expectBothUncaught(
+        \\puts 1
+        \\3.times { |i| raise "boom" if i == 1 }
+        \\puts 2
+        \\
+    , "1\n");
+}
+
+test "e2e VM: objects made in a built-in's block survive collection (issue #216)" {
+    try expectSameValue(
+        \\class Box
+        \\  def initialize(v)
+        \\    @v = v
+        \\  end
+        \\  def v
+        \\    @v
+        \\  end
+        \\end
+        \\boxes = []
+        \\2000.times { |i| boxes << Box.new(i) }
+        \\total = 0
+        \\boxes.each { |b| total += b.v } if false
+        \\i = 0
+        \\while i < 2000
+        \\  total += boxes[i].v
+        \\  i += 1
+        \\end
+        \\total
+        \\
+    );
+}
+
+test "e2e VM: p, pp and puts print every core value as the tree-walker does (issue #216)" {
+    try expectSameValueWith(std.heap.page_allocator,
+        \\p 1, "a", :b, nil, true, 2.5, [1, [nil]], {a: "x"}, 1..3
+        \\x = p
+        \\y = p 7
+        \\z = pp 1, 2
+        \\puts 2**70, 1.5, nil, :sym
+        \\print 3, nil, "\n"
+        \\p 2**70
+        \\[x, y, z]
+        \\
+    );
+}
+
+test "e2e VM: nil, true and false built-ins (issue #216)" {
+    try expectSameValue(
+        \\[nil.to_s, nil.inspect, nil.to_a, nil.to_i, nil.to_f, true.to_s, false.inspect,
+        \\ true.&(nil), false.|(1), true.^(true), nil.to_h]
+        \\
+    );
+}
+
+test "e2e VM: a collection during a built-in's block keeps what the block made (issue #216)" {
+    const gpa = testing.allocator;
+    const source: [:0]const u8 =
+        \\class Box
+        \\  def initialize(v)
+        \\    @v = v
+        \\  end
+        \\  def v
+        \\    @v
+        \\  end
+        \\end
+        \\kept = []
+        \\50.times { |i| kept << Box.new(i); Box.new(-1) }
+        \\total = 0
+        \\i = 0
+        \\while i < 50
+        \\  total += kept[i].v
+        \\  i += 1
+        \\end
+        \\total
+        \\
+    ;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const fola_node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(fola_node);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var machine = VM.init(gpa, &c.chunk, &out.writer);
+    defer machine.deinit();
+    // Collect at the first allocation, and then whenever the threshold is
+    // reached again.
+    machine.gc.byte_threshold = 0;
+    const result = try machine.run();
+    try testing.expectEqual(@as(i64, 1225), result.integer);
+    try testing.expect(machine.gc.stats.collections >= 2);
+    try testing.expect(machine.gc.stats.objects_freed >= 1);
+}

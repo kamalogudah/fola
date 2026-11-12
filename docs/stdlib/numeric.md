@@ -30,7 +30,7 @@ Differences from Ruby to be aware of:
 |---|---|
 | `to_i`, `to_int` | The Integer itself. |
 | `to_f` | The nearest Float. |
-| `to_s(base = 10)` | Digits in `base` (2-36): `255.to_s(16) # => "ff"`. |
+| `to_s(base = 10)`, `inspect` | Digits in `base` (2-36): `255.to_s(16) # => "ff"`. |
 | `to_sym` | A Symbol of the decimal digits. |
 | `chr` | The one-byte String with this code: `65.chr # => "A"`. |
 | `ord` | The Integer itself. |
@@ -51,6 +51,8 @@ Differences from Ruby to be aware of:
 | `divmod(other)` | `[div, modulo]`: `-7.divmod(2) # => [-4, 1]`. |
 | `fdiv(other)` | Float division: `7.fdiv(2) # => 3.5`. |
 | `<=>` | `-1`, `0` or `1` against any number. |
+| `between?(min, max)` | Whether `min <= self <= max`. |
+| `clamp(min, max)` | `min` if below it, `max` if above it, otherwise `self`: `15.clamp(1, 10) # => 10`. |
 
 The usual operators work as in Ruby: `+ - * / % **`, comparisons, and the
 bitwise `& | ^ << >>` on Integers (unary `~` isn't supported yet). As in
@@ -65,7 +67,7 @@ arithmetic, comparison, shifts, `to_s`, parity and sign tests.
 |---|---|
 | `to_i`, `to_int` | Truncate toward zero. A Float beyond the 64-bit range becomes a big Integer: `1e20.to_i # => 100000000000000000000`. `Infinity` and `NaN` raise `TypeError`. |
 | `to_f` | The Float itself. |
-| `to_s` | Shortest round-tripping digits, always with a fractional part: `3.0.to_s # => "3.0"`; `"Infinity"`, `"-Infinity"`, `"NaN"`. |
+| `to_s`, `inspect` | Shortest round-tripping digits, always with a fractional part: `3.0.to_s # => "3.0"`; `"Infinity"`, `"-Infinity"`, `"NaN"`. |
 | `to_r` | The exact value as `[numerator, denominator]`: `0.75.to_r # => [3, 4]`. |
 | `ceil(ndigits = 0)`, `floor(ndigits = 0)`, `truncate(ndigits = 0)`, `round(ndigits = 0)` | With `ndigits <= 0`, an Integer (`3.7.round # => 4`, `-3.7.ceil # => -3`); with `ndigits > 0`, a Float with that many decimals (`3.14159.round(2) # => 3.14`). Halves round away from zero (`2.5.round # => 3`). |
 | `abs`, `magnitude` | Absolute value. |
@@ -77,6 +79,7 @@ arithmetic, comparison, shifts, `to_s`, parity and sign tests.
 | `modulo(other)` | Floored remainder (same as `%`): `7.5.modulo(2) # => 1.5`. |
 | `quo(other)`, `fdiv(other)` | Float division. |
 | `<=>` | `-1`, `0` or `1` against any number. |
+| `between?(min, max)`, `clamp(min, max)` | As for Integer. |
 
 Constants: `Float::INFINITY`, `Float::NAN`.
 

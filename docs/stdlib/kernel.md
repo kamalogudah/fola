@@ -51,6 +51,15 @@ Classes and modules also answer `name`, `superclass`, `ancestors`,
 `method_defined?(name)`, `allocate`, `new`, `include(module)`, and
 `attr_reader`/`attr_writer`/`attr_accessor`.
 
+## nil, true and false
+
+| Method | Description |
+|---|---|
+| `nil.to_s`, `nil.inspect` | `""` and `"nil"`. |
+| `nil.to_a`, `nil.to_h`, `nil.to_i`, `nil.to_f` | `[]`, `{}`, `0` and `0.0`. |
+| `true.to_s`, `false.inspect` | `"true"`, `"false"`. |
+| `&`, `\|`, `^` | Logical and, or and exclusive or with any value's truthiness, called as methods: `true.&(nil) # => false`. |
+
 A `Method` has `call(*args)`, `name`, `owner`, `receiver`, `unbind`, and
 `bind(object)` (on an `UnboundMethod`). A `Binding` has `local_variables`,
 `local_variable_get(name)`, `local_variable_set(name, value)`,
@@ -165,7 +174,7 @@ are:
 - `break` and `next` inside blocks, the `rescue` modifier, splat arguments
   (`f(*args)`), `system`, `at_exit`, `gets`, `$stdout`/`STDOUT`.
 - The Kernel conversion functions `Integer()`, `Float()`, `String()` and
-  `Array()`, and `to_s`/`inspect`/`to_a` on `nil`.
+  `Array()`.
 - The Enumerable methods missing from Arrays and Hashes (see [Array](array.md)
   and [Hash](hash.md)), Array and Hash defaults (`Array.new`,
   `Hash.new(0)`), and infix `+`/`-`/`&`/`|` on Arrays.
