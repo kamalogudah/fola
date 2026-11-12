@@ -41,7 +41,12 @@ if [ $# -gt 0 ]; then
   benches=("$@")
 else
   benches=()
-  for f in "$here"/*.fola; do benches+=("$(basename "$f" .fola)"); done
+  for f in "$here"/*.fola; do
+    b="$(basename "$f" .fola)"
+    # stdlib.fola is driven by bench/stdlib.sh, not this script.
+    [ "$b" = stdlib ] && continue
+    benches+=("$b")
+  done
 fi
 
 # Best wall-clock time in milliseconds over $runs runs of the given command.
