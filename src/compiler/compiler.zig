@@ -2,14 +2,14 @@
 //!
 //! Walks the Fola AST (`ast.zig`) and emits instructions from the opcode
 //! set defined in `vm/instructions.zig` into a `Chunk` (bytecode buffer +
-//! constant pool). This is a compiler only — no VM execution loop lives
-//! here (see `fola_plan.md` Weeks 10-11).
+//! constant pool), which `vm/vm.zig` executes.
 //!
-//! Scope: literals, binary/unary operators, local variables, method calls
-//! (no blocks yet), and `if`/`unless`/`while` control flow. Everything else
-//! (`def`, `class_def`, ivars, globals, blocks, multi-assignment, etc.)
-//! compiles to `error.UnsupportedNode` until later weeks add the rest of
-//! the pipeline (function chunks, upvalues, a real VM).
+//! Scope: literals, binary/unary operators (except `~`), local variables,
+//! method calls (no blocks yet), `if`/`unless`/`while` control flow, and
+//! top-level instance `def`s with required positional params. Everything
+//! else (`class_def`, ivars, globals, blocks, `begin`/`rescue`,
+//! multi-assignment, etc.) compiles to `error.UnsupportedNode`, even where
+//! the VM already implements the matching opcodes.
 
 const std = @import("std");
 const ast = @import("ast");
@@ -24,7 +24,7 @@ const ConstantPool = constant_pool.ConstantPool;
 /// Errors the compiler can produce while lowering AST to bytecode.
 pub const CompileError = error{
     OutOfMemory,
-    /// An AST node kind this compiler does not yet lower (e.g. `def`, ivars,
+    /// An AST node kind this compiler does not yet lower (e.g. `class_def`, ivars,
     /// blocks passed to calls, bitwise-not).
     UnsupportedNode,
     /// The constant pool (or method-name pool, which shares it) exceeded
@@ -50,9 +50,9 @@ pub const Chunk = struct {
     }
 };
 
-/// Lowers a Fola AST into a `Chunk`. Holds a flat (non-nested) locals table,
-/// since this compiler does not yet compile `def` bodies into their own
-/// function chunks — all input is compiled as one top-level scope.
+/// Lowers a Fola AST into a `Chunk`. Everything, `def` bodies included, goes
+/// into one shared chunk; a `def` body gets its own fresh locals table while
+/// it compiles (see `compileDef`).
 pub const Compiler = struct {
     allocator: std.mem.Allocator,
     chunk: Chunk = .{},
@@ -554,7 +554,7 @@ test "bare call compiles with an implicit push_self receiver" {
     try testing.expectEqualStrings("puts", c.chunk.constants.get(1).symbol);
 }
 
-test "a call carrying a block is unsupported (no has_block operand in this ISA)" {
+test "a call carrying a block is unsupported (the compiler does not emit blocks yet)" {
     const gpa = testing.allocator;
     var fola_ast = ast.Ast.init(gpa);
     defer fola_ast.deinit();

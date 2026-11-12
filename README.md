@@ -422,10 +422,12 @@ More detail is in [docs/architecture.md](docs/architecture.md),
 
 **In progress or limited:**
 
-- **Bytecode VM.** It compiles and runs literals, operators, locals,
-  `if`/`unless`/`while`, and simple method calls. `def`, classes, ivars,
-  globals, and blocks aren't compiled yet. `zig build bench` compares it with
-  the tree walker.
+- **Bytecode VM.** The compiler handles literals, operators, locals,
+  `if`/`unless`/`while`, method calls without blocks, and top-level `def`
+  with required positional params. The VM itself also runs class dispatch,
+  ivars, blocks, and exceptions, but the compiler doesn't emit those yet, and
+  globals aren't supported on either side. `fola run` still uses the tree
+  walker. `zig build bench` compares the two.
 - **Translator coverage.** Some Ruby syntax is rejected with
   `unsupported syntax`. Notably, string interpolation (`"#{x}"`) isn't
   supported yet, so use `+` or `format`. Some `case`/`in` pattern forms are

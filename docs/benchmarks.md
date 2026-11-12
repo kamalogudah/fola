@@ -64,10 +64,11 @@ test suite unacceptably slow.
 
 ## Known limitation: no VM class support yet
 
-`compiler.zig`'s `compileNode` switch has no `class_def` case -- it's the
-one AST node still unimplemented there -- so the VM cannot compile or run
-real `class ... def ... end` instance methods. Only the tree-walker
-(`eval.zig`) supports OOP method dispatch today. A true
+`compiler.zig`'s `compileNode` switch has no `class_def` case, so source
+code with `class ... def ... end` instance methods can't be compiled for the
+VM. The VM's `call_method` already dispatches through classes, but only
+hand-built bytecode exercises it; from source, only the tree-walker
+(`eval.zig`) runs OOP code today. A true
 `receiver.method()` benchmark can't run on the VM yet, so benchmark #3 above
 uses a recursive top-level *function* call instead, as the closest available
 proxy for "recursive method call" overhead.

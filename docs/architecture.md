@@ -52,19 +52,20 @@ how the pieces fit together.
           |
           v
 +--------------------------------------------+
-| 5. Bytecode compiler     (implemented)     |
-|    Lowers the Fola AST to a stack-based    |
-|    instruction set (43 opcodes) plus a     |
-|    constant pool, into a `Chunk`.          |
+| 5. Bytecode compiler     (partial)         |
+|    Lowers a subset of the Fola AST to a    |
+|    stack-based instruction set (47         |
+|    opcodes) plus a constant pool, into a   |
+|    `Chunk`.                                |
 +---------+----------------------------------+
           |
           v
 +--------------------------------------------+
-| 6. VM / runtime          (planned)         |
-|    Executes bytecode: mark-and-sweep GC,   |
-|    inline caches, FFI hooks, threading.    |
-|    Only a bare operand-stack primitive     |
-|    exists so far (no dispatch loop yet).   |
+| 6. VM / runtime          (partial)         |
+|    Executes a `Chunk`: switch dispatch,    |
+|    call frames, inline caches, class       |
+|    dispatch, blocks, exception handlers,   |
+|    GC hooks. Not yet used by `fola run`.   |
 +--------------------------------------------+
 ```
 
@@ -77,9 +78,17 @@ opcode's mnemonic and operand layout is defined once in
 `src/vm/instructions.zig` and consumed both by the compiler (to emit) and by
 `src/compiler/disassembler.zig` (to print `Chunk`s back out as human-readable
 text, e.g. `0000 push_const 0 ; 1`) — there is no separate optimizer pass.
-Stage 6 (the VM that actually executes a `Chunk`) has not been built yet;
-today the pipeline's output is verified by disassembling it back to text
-(see `src/compiler/e2e_test.zig` for source-text-to-disassembly-text tests).
+Stage 6 (`src/vm/vm.zig`) executes a `Chunk` with a `switch`-dispatched
+loop over an operand stack (`stack.zig`) and call frames (`frame.zig`). It
+handles every opcode except `push_global`/`set_global`, including class-based
+method dispatch (superclass chain, included modules, singleton methods,
+`method_missing`, per-call-site inline caches), blocks and `yield`, and
+`raise`/`rescue`/`ensure`/`retry` via a handler stack. The compiler doesn't
+emit most of the OOP, block, and exception opcodes yet, so VM tests for those
+features build bytecode by hand. Compiler output is checked by disassembly
+(`src/compiler/e2e_test.zig`) and by running it end to end on the VM
+(`src/vm/vm_e2e_test.zig`). `fola run` and the REPL still use the tree-walking
+evaluator (`src/vm/eval.zig`).
 
 ### Stage status
 
@@ -89,9 +98,9 @@ today the pipeline's output is verified by disassembling it back to text
 | 1a. FFI bindings | `src/compiler/prism.zig` | **Implemented** — parse, diagnostics, node introspection; see [prism-bindings.md](prism-bindings.md) |
 | 2. Translator | `src/compiler/translator.zig` | **Partial** — literals, variables, and control-flow structure translate; a handful of clauses (e.g. `rescue`/`ensure` details, `for` loop variables) are still simplified and fall back to `NoOp`/empty results. See [translation-pipeline.md](translation-pipeline.md) |
 | 3. Fola AST | `src/compiler/ast.zig` | **Implemented** — full node set, arena wrapper, pretty-printer |
-| 4. Type checker | `src/compiler/type_checker.zig` | Planned |
-| 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Implemented** — literals, binary/unary operators, local variables, method calls without blocks, and `if`/`unless`/`while` control flow; `def`/`class_def`/ivars/globals/blocks compile to `error.UnsupportedNode` for now |
-| 6. VM / runtime | `src/vm/stack.zig` (operand-stack primitive only) | Planned — no execution loop/dispatch yet |
+| 4. Type checker | `src/compiler/type_checker.zig` | **Partial** — checker exists; no source syntax for annotations yet |
+| 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Partial** — literals, binary/unary operators (except `~`), local variables, method calls without blocks, `if`/`unless`/`while`, and top-level `def` with required positional params; classes, ivars, globals, blocks, `begin`/`rescue`, and other params compile to `error.UnsupportedNode` for now |
+| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc.zig`, `intern.zig` | **Partial** — runs all opcodes except globals; `*` and `<<` handle numeric operands only; not yet wired into `fola run` |
 
 ---
 
@@ -214,14 +223,16 @@ fola/
 │       ├── compiler.zig          # AST -> bytecode (Chunk, Compiler)
 │       ├── disassembler.zig      # Chunk -> human-readable text
 │       └── e2e_test.zig          # source text -> disassembly text tests
-│   ├── vm/                       # VM core: instruction set, constants,
-│   │                             # operand stack, runtime Value (execution
-│   │                             # loop, GC, frames still planned)
+│   ├── vm/                       # bytecode VM, tree-walking evaluator,
+│   │                             # GC, and the standard library
 │   │   ├── instructions.zig      # OpCode enum + operand layout (the ISA)
 │   │   ├── constant_pool.zig     # ConstantPool (interned literals/names)
-│   │   ├── stack.zig             # operand-stack primitive (no VM loop yet)
+│   │   ├── vm.zig                # bytecode execution loop
+│   │   ├── stack.zig             # operand stack
+│   │   ├── frame.zig             # call frames
+│   │   ├── inline_cache.zig      # per-call-site method caches
 │   │   ├── value.zig             # runtime Value tagged union
-│   │   └── eval.zig              # separate tree-walking interpreter (pre-existing, unrelated to the bytecode path)
+│   │   └── eval.zig              # tree-walking interpreter used by `fola run`
 │   ├── stdlib/                   # (planned) Zig-implemented stdlib pieces
 │   ├── tools/                    # (planned) REPL, debugger, profiler
 │   └── util/                     # (planned) string interner, error reporter
@@ -231,7 +242,7 @@ fola/
     └── prism/                    # Prism parser (git submodule, pinned)
 ```
 
-### Bytecode instruction set (43 opcodes)
+### Bytecode instruction set (47 opcodes)
 
 Defined in `src/vm/instructions.zig` (`OpCode` enum, 1-byte opcode + `u8`/`u16`
 operands per instruction; see `operands()` for the per-opcode layout and
@@ -245,6 +256,7 @@ operands per instruction; see `operands()` for the per-opcode layout and
 - **Control flow**: `jump`, `jump_if_false`, `jump_if_true`, `return_op`
 - **Variables**: `set_local`, `set_global`, `get_ivar`, `set_ivar`
 - **Calls**: `call`, `call_method`, `yield_op`, `return_block`
+- **Exceptions**: `raise`, `push_handler`, `pop_handler`, `retry_op`
 
 ---
 

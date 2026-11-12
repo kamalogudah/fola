@@ -7,8 +7,14 @@
 //! (`push_nil`/`push_true`/`push_false`), arithmetic/comparison/logical
 //! binary ops, `negate`/`not_op`, conditional/unconditional jumps
 //! (`jump`, `jump_if_false`, `jump_if_true` — control flow for `if`,
-//! `unless`, `while`), method invocation (`call`, `return_op`), and
-//! `puts`/`print` (via `call_method`). `push_global`/`set_global` report
+//! `unless`, `while`), function invocation (`call`, `return_op`), method
+//! dispatch (`call_method`: `puts`/`print` builtins, plus class-based lookup
+//! through included modules, the superclass chain, and `method_missing`,
+//! with per-call-site inline caches), ivars (`get_ivar`/`set_ivar`), blocks
+//! (`yield_op`/`return_block`), and exceptions (`raise`, `push_handler`,
+//! `pop_handler`, `retry_op`). The compiler doesn't emit the ivar, block,
+//! or exception opcodes yet, nor `call_method` on user classes, so tests
+//! for them build bytecode by hand. `push_global`/`set_global` report
 //! `error.InvalidOpcode`, same as a raw byte that doesn't decode to any
 //! opcode at all: globals aren't compiled yet (`compiler.zig` still returns
 //! `error.UnsupportedNode` for them), so there's nothing that should ever
@@ -17,8 +23,7 @@
 //! two ops (`"ab" * 3` string-repeat, `array << x` in-place append,
 //! `"a" << "b"` string-concat — see `eval.zig`'s `evalBinary`) isn't
 //! replicated, so those specific operand types fail `TypeMismatch` here
-//! instead of doing what Ruby does; class-based method dispatch lands in
-//! later weeks (see `fola_plan.md`).
+//! instead of doing what Ruby does.
 //!
 //! Locals for every in-flight call live in the same operand stack (see
 //! `stack.zig`), each call claiming a window starting at its `CallFrame.bp`
