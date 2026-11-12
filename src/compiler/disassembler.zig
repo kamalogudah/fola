@@ -34,6 +34,7 @@ fn writeConstantPreview(v: Value, writer: *std.Io.Writer) !void {
         .string => |s| try writer.print("\"{s}\"", .{s}),
         .symbol => |s| try writer.print(":{s}", .{s}),
         .function => |f| try writer.print("<def {s}>", .{f.name}),
+        .closure => try writer.writeAll("<block>"),
         else => try writer.writeAll("<const>"),
     }
 }
@@ -61,7 +62,7 @@ pub fn disassembleInstruction(chunk: *const Chunk, offset: usize, writer: *std.I
                 cur += 2;
 
                 const is_const_index = i == 0 and switch (op) {
-                    .push_const, .call_method, .get_ivar, .set_ivar, .push_constant, .define_class, .define_module, .exec_class_body, .define_method => true,
+                    .push_const, .call_method, .call_method_block, .get_ivar, .set_ivar, .push_constant, .define_class, .define_module, .exec_class_body, .define_method => true,
                     else => false,
                 };
                 if (is_const_index) {
@@ -159,10 +160,12 @@ test "disassemble: no-operand and local-index opcodes format without a constant 
     try disassemble(&c.chunk, &out.writer);
 
     try testing.expectEqualStrings(
-        \\0000 push_const 0 ; 9
-        \\0003 dup
-        \\0004 set_local 0
-        \\0007 push_local 0
+        \\0000 push_nil
+        \\0001 push_const 0 ; 9
+        \\0004 dup
+        \\0005 set_local 0
+        \\0008 pop
+        \\0009 push_local 0
         \\
     , out.written());
 }

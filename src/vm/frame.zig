@@ -32,6 +32,16 @@ pub const CallFrame = struct {
     /// — a block frame must resume its yielding caller, never terminate
     /// `VM.run()` the way returning from the top-level frame does.
     closure: ?*value.Closure = null,
+    /// Index (into the VM's frame stack) of the frame that created `block`,
+    /// i.e. the one running the call that passed it. Lets `yield` run the
+    /// block with that frame's `self` and block, and with
+    /// `push_upvalue`/`set_upvalue` reaching that frame's locals. `null`
+    /// for a block handed to a frame built directly (not via a call).
+    block_env: ?usize = null,
+    /// For a block frame started by `yield`: index of the frame the block
+    /// was created in (its lexically enclosing scope). Followed by
+    /// `push_upvalue`/`set_upvalue`, one hop per level of `depth`.
+    env_frame: ?usize = null,
     /// The method receiver (`self`) for this call.
     self: Value = .{ .nil = {} },
     /// Set on an `initialize` frame started by the `new` builtin:

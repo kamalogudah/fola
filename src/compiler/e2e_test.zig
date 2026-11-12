@@ -57,10 +57,12 @@ test "e2e: variable assignment and access \"x = 9\\nx\" disassembles correctly" 
     defer gpa.free(text);
 
     try testing.expectEqualStrings(
-        \\0000 push_const 0 ; 9
-        \\0003 dup
-        \\0004 set_local 0
-        \\0007 push_local 0
+        \\0000 push_nil
+        \\0001 push_const 0 ; 9
+        \\0004 dup
+        \\0005 set_local 0
+        \\0008 pop
+        \\0009 push_local 0
         \\
     , text);
 }

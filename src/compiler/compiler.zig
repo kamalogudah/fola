@@ -5,18 +5,38 @@
 //! constant pool), which `vm/vm.zig` executes.
 //!
 //! Scope: literals, binary/unary operators (except `~`), local variables,
-//! method calls (no blocks yet), `if`/`unless`/`while` control flow,
-//! `def`s with required positional params, `class`/`module` definitions
-//! (with a superclass, `include`, instance and `def self.` methods), ivar
-//! reads and writes, global reads and writes, `self`, and constant reads.
-//! Everything else (blocks, `super`, `begin`/`rescue`, multi-assignment,
-//! etc.) compiles to `error.UnsupportedNode`, even where the VM already
-//! implements the matching opcodes.
+//! method calls, blocks (`do ... end` / `{ ... }` with positional
+//! params, closing over enclosing locals), `yield` and `block_given?`,
+//! `if`/`unless`/`while` control flow, `def`s with required positional
+//! params, `class`/`module` definitions (with a superclass, `include`,
+//! instance and `def self.` methods), ivar reads and writes, global reads
+//! and writes, `self`, constant reads, `raise`, and
+//! `begin`/`rescue`/`else`/`ensure`/`retry`. Everything else (`super`,
+//! `next`/`break`, `return`, multi-assignment, etc.) compiles to
+//! `error.UnsupportedNode`.
 //!
 //! A class or module body compiles like a `def` body: a zero-argument
 //! function guarded by a `jump`, run by `exec_class_body` with the class as
 //! `self`. A `def` inside it lowers to `define_method`, so methods are
 //! installed when the body runs, as in Ruby.
+//!
+//! Every scope (the program, a `def` or class body, a block) reserves a
+//! stack slot for each local it declares as soon as it starts, with one
+//! `push_nil` per local after its parameters (see `reserveLocals`). Locals
+//! therefore sit at fixed slots below every temporary, which is what lets
+//! `raise` cut the stack back to a handler's depth without losing them.
+//!
+//! A block is compiled inline behind a `jump`, like a `def` body, and ends
+//! in `return_block`. It has its own locals table; a name it can't find
+//! there resolves to an enclosing scope's local (`push_upvalue` /
+//! `set_upvalue`, `depth` scopes out). A `def` or class body starts a fresh
+//! chain: it can't see the locals around it, as in Ruby.
+//!
+//! `begin`/`rescue` lowers to one catch-all handler whose body tests each
+//! clause's classes in order (`match_exception`) and re-raises if none
+//! match; `ensure` adds an outer catch-all handler that runs the ensure
+//! code and re-raises, with a copy of that code on the normal path; `retry`
+//! jumps back to the `rescue` handler's `push_handler`. See `compileBegin`.
 
 const std = @import("std");
 const ast = @import("ast");
@@ -31,8 +51,9 @@ const ConstantPool = constant_pool.ConstantPool;
 /// Errors the compiler can produce while lowering AST to bytecode.
 pub const CompileError = error{
     OutOfMemory,
-    /// An AST node kind this compiler does not yet lower (e.g. `class_def`, ivars,
-    /// blocks passed to calls, bitwise-not).
+    /// An AST node kind this compiler does not yet lower (e.g. `super`, a
+    /// `&blk` block argument, bitwise-not), or `retry` outside a `rescue`
+    /// clause.
     UnsupportedNode,
     /// The constant pool (or method-name pool, which shares it) exceeded
     /// `u16` addressable slots.
@@ -80,6 +101,18 @@ pub const Compiler = struct {
     /// function shortcut. (The VM still finds a top-level `def` that way:
     /// see `VM.main_methods`.)
     in_class_body: bool = false,
+    /// Locals tables of the scopes lexically enclosing the block being
+    /// compiled, outermost first (empty outside a block). A name missing
+    /// from `locals` is looked up here, innermost first, and compiles to an
+    /// upvalue access.
+    outer_scopes: std.ArrayListUnmanaged(std.ArrayListUnmanaged([]const u8)) = .empty,
+    /// How many local slots the current scope reserved (see
+    /// `reserveLocals`). `declareLocal` never hands out a slot past it.
+    reserved_locals: usize = 0,
+    /// While compiling a `rescue` clause body: the bytecode offset of its
+    /// `push_handler`, where `retry` jumps. `null` anywhere `retry` isn't
+    /// allowed.
+    retry_target: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator) Compiler {
         return .{ .allocator = allocator };
@@ -88,6 +121,8 @@ pub const Compiler = struct {
     pub fn deinit(self: *Compiler) void {
         self.chunk.deinit(self.allocator);
         self.locals.deinit(self.allocator);
+        for (self.outer_scopes.items) |*scope| scope.deinit(self.allocator);
+        self.outer_scopes.deinit(self.allocator);
         self.top_level_functions.deinit(self.allocator);
     }
 
@@ -158,13 +193,121 @@ pub const Compiler = struct {
     }
 
     /// Returns the slot for `name`, declaring a new one if this is the
-    /// first assignment seen in this scope.
+    /// first assignment seen in this scope. The slot was reserved when the
+    /// scope started (see `reserveLocals`).
     fn declareLocal(self: *Compiler, name: []const u8) CompileError!u16 {
         if (self.resolveLocal(name)) |slot| return slot;
         if (self.locals.items.len > std.math.maxInt(u16)) return error.TooManyLocals;
+        // `countNewLocals` missed a node kind that declares locals: there's
+        // no reserved slot to give out.
+        if (self.locals.items.len >= self.reserved_locals) return error.UnsupportedNode;
         const slot: u16 = @intCast(self.locals.items.len);
         try self.locals.append(self.allocator, name);
         return slot;
+    }
+
+    /// Where a variable name resolves: `depth` 0 is a local of the current
+    /// scope, `depth` n a local of the scope n blocks out.
+    const VarRef = struct { depth: u8, slot: u16 };
+
+    fn resolveVar(self: *Compiler, name: []const u8) CompileError!?VarRef {
+        if (self.resolveLocal(name)) |slot| return .{ .depth = 0, .slot = slot };
+        var i = self.outer_scopes.items.len;
+        while (i > 0) {
+            i -= 1;
+            for (self.outer_scopes.items[i].items, 0..) |local, slot| {
+                if (!std.mem.eql(u8, local, name)) continue;
+                const depth = self.outer_scopes.items.len - i;
+                if (depth > std.math.maxInt(u8)) return error.UnsupportedNode;
+                return .{ .depth = @intCast(depth), .slot = @intCast(slot) };
+            }
+        }
+        return null;
+    }
+
+    /// Pops the top of the stack into the variable `ref` names.
+    fn emitStore(self: *Compiler, ref: VarRef) CompileError!void {
+        if (ref.depth == 0) {
+            try self.emitOp(.set_local);
+        } else {
+            try self.emitOp(.set_upvalue);
+            try self.emitByte(ref.depth);
+        }
+        try self.emitU16(ref.slot);
+    }
+
+    /// Reserves a slot for every local `body` will declare in the current
+    /// scope, after any already declared (its parameters): one `push_nil`
+    /// each, so the scope's locals occupy `bp + 0 ..` before any temporary
+    /// is pushed.
+    fn reserveLocals(self: *Compiler, body: ast.Node) CompileError!void {
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        defer names.deinit(self.allocator);
+        try self.countNewLocals(body, &names);
+        self.reserved_locals = self.locals.items.len + names.count();
+        for (0..names.count()) |_| try self.emitOp(.push_nil);
+    }
+
+    /// Adds to `names` every variable `node` assigns (or binds with
+    /// `rescue => name`) that isn't already visible from the current scope.
+    /// Doesn't descend into `def`, class or block bodies, which have their
+    /// own scopes. Must cover every node `compileNode` accepts that can
+    /// contain a local assignment.
+    fn countNewLocals(self: *Compiler, node: ast.Node, names: *std.StringHashMapUnmanaged(void)) CompileError!void {
+        switch (node) {
+            .program => |n| for (n.statements) |s| try self.countNewLocals(s, names),
+            .statements => |n| for (n.statements) |s| try self.countNewLocals(s, names),
+            .binary => |n| {
+                try self.countNewLocals(n.left, names);
+                try self.countNewLocals(n.right, names);
+            },
+            .unary => |n| try self.countNewLocals(n.operand, names),
+            .local_variable_write => |n| {
+                try self.countName(n.name, names);
+                try self.countNewLocals(n.value, names);
+            },
+            .instance_variable_write => |n| try self.countNewLocals(n.value, names),
+            .global_variable_write => |n| try self.countNewLocals(n.value, names),
+            .call => |n| {
+                if (n.receiver) |r| try self.countNewLocals(r, names);
+                for (n.args) |a| try self.countNewLocals(a, names);
+            },
+            .yield_node => |n| for (n.args) |a| try self.countNewLocals(a, names),
+            .if_node => |n| {
+                try self.countNewLocals(n.condition, names);
+                try self.countNewLocals(n.then_branch, names);
+                for (n.elsif_branches) |b| {
+                    try self.countNewLocals(b.condition, names);
+                    try self.countNewLocals(b.body, names);
+                }
+                if (n.else_branch) |e| try self.countNewLocals(e, names);
+            },
+            .unless_node => |n| {
+                try self.countNewLocals(n.condition, names);
+                try self.countNewLocals(n.then_branch, names);
+                if (n.else_branch) |e| try self.countNewLocals(e, names);
+            },
+            .while_node => |n| {
+                try self.countNewLocals(n.condition, names);
+                try self.countNewLocals(n.body, names);
+            },
+            .begin => |n| {
+                try self.countNewLocals(n.body, names);
+                for (n.rescues) |clause| {
+                    for (clause.exceptions) |e| try self.countNewLocals(e, names);
+                    if (clause.variable) |v| try self.countName(v.name, names);
+                    try self.countNewLocals(clause.body, names);
+                }
+                if (n.else_branch) |e| try self.countNewLocals(e, names);
+                if (n.ensure_branch) |e| try self.countNewLocals(e.body, names);
+            },
+            else => {},
+        }
+    }
+
+    fn countName(self: *Compiler, name: []const u8, names: *std.StringHashMapUnmanaged(void)) CompileError!void {
+        if (try self.resolveVar(name) != null) return;
+        try names.put(self.allocator, name, {});
     }
 
     //--------------------------------------------------------------------
@@ -173,6 +316,7 @@ pub const Compiler = struct {
 
     /// Compiles a whole program (or any statement-list node) into `self.chunk`.
     pub fn compileProgram(self: *Compiler, node: ast.Node) CompileError!void {
+        try self.reserveLocals(node);
         switch (node) {
             .program => |n| try self.compileStatements(n.statements),
             .statements => |n| try self.compileStatements(n.statements),
@@ -183,25 +327,14 @@ pub const Compiler = struct {
     /// Compiles a statement list, discarding the value of every statement
     /// but the last (`pop` after each non-final statement) so only the
     /// block's final expression value remains on the stack.
-    ///
-    /// A statement that declares a brand-new local is the exception: since
-    /// locals live directly in the operand stack (see `vm.zig`'s module
-    /// doc), that statement's leftover value on top of the stack *is* the
-    /// local's permanent storage slot, not a discardable temporary — popping
-    /// it would erase the local. Comparing `self.locals`'s length before and
-    /// after the statement detects this (a plain reassignment of an
-    /// already-declared local doesn't grow it, and still gets popped, since
-    /// `compileLocalWrite`'s `dup` leaves a genuine spare copy above it).
     fn compileStatements(self: *Compiler, statements: []const ast.Node) CompileError!void {
         if (statements.len == 0) {
             try self.emitOp(.push_nil);
             return;
         }
         for (statements, 0..) |stmt, i| {
-            const locals_before = self.locals.items.len;
             try self.compileNode(stmt);
-            const declared_new_local = self.locals.items.len > locals_before;
-            if (i != statements.len - 1 and !declared_new_local) try self.emitOp(.pop);
+            if (i != statements.len - 1) try self.emitOp(.pop);
         }
     }
 
@@ -249,6 +382,20 @@ pub const Compiler = struct {
             .unless_node => |n| try self.compileUnless(n),
             .while_node => |n| try self.compileWhile(n),
 
+            .yield_node => |n| {
+                if (n.args.len > std.math.maxInt(u8)) return error.UnsupportedNode;
+                for (n.args) |arg| try self.compileNode(arg);
+                try self.emitOp(.yield_op);
+                try self.emitByte(@intCast(n.args.len));
+            },
+            .begin => |n| try self.compileBegin(n),
+            .retry => {
+                const target = self.retry_target orelse return error.UnsupportedNode;
+                if (target > std.math.maxInt(u16)) return error.JumpTooFar;
+                try self.emitOp(.jump);
+                try self.emitU16(@intCast(target));
+            },
+
             else => return error.UnsupportedNode,
         }
     }
@@ -286,16 +433,29 @@ pub const Compiler = struct {
         });
         if (top_level_name) |n| try self.top_level_functions.put(self.allocator, n, func_idx);
 
+        // A `def` or class body can't see the locals around it, so it
+        // starts a fresh scope chain rather than nesting in `outer_scopes`.
         const saved_locals = self.locals;
+        const saved_outer = self.outer_scopes;
+        const saved_reserved = self.reserved_locals;
+        const saved_retry = self.retry_target;
         const saved_in_def = self.in_def;
         self.locals = .empty;
+        self.outer_scopes = .empty;
+        self.retry_target = null;
         self.in_def = is_def;
         defer {
             self.locals.deinit(self.allocator);
+            self.outer_scopes.deinit(self.allocator);
             self.locals = saved_locals;
+            self.outer_scopes = saved_outer;
+            self.reserved_locals = saved_reserved;
+            self.retry_target = saved_retry;
             self.in_def = saved_in_def;
         }
+        self.reserved_locals = params.len;
         for (params) |p| _ = try self.declareLocal(p.name);
+        try self.reserveLocals(body);
 
         try self.compileNode(body);
         try self.emitOp(.return_op);
@@ -358,39 +518,59 @@ pub const Compiler = struct {
     }
 
     fn compileLocalRead(self: *Compiler, n: *ast.LocalVariableReadNode) CompileError!void {
-        const slot = self.resolveLocal(n.name) orelse return error.UndefinedVariable;
-        try self.emitOp(.push_local);
-        try self.emitU16(slot);
+        const ref = try self.resolveVar(n.name) orelse return error.UndefinedVariable;
+        if (ref.depth == 0) {
+            try self.emitOp(.push_local);
+        } else {
+            try self.emitOp(.push_upvalue);
+            try self.emitByte(ref.depth);
+        }
+        try self.emitU16(ref.slot);
     }
 
     fn compileLocalWrite(self: *Compiler, n: *ast.LocalVariableWriteNode) CompileError!void {
-        const slot = try self.declareLocal(n.name);
+        // Inside a block, assigning a name an enclosing scope already has
+        // writes that scope's local; otherwise it's this scope's.
+        const ref = try self.resolveVar(n.name) orelse VarRef{ .depth = 0, .slot = try self.declareLocal(n.name) };
         try self.compileNode(n.value);
         // Assignment is itself an expression in Ruby: dup so a copy survives
-        // `set_local`'s pop and remains as this node's value.
+        // the store's pop and remains as this node's value.
         try self.emitOp(.dup);
-        try self.emitOp(.set_local);
-        try self.emitU16(slot);
+        try self.emitStore(ref);
     }
 
     fn compileCall(self: *Compiler, n: *ast.CallNode) CompileError!void {
-        // call_method has no has_block operand slot yet; blocks need real
-        // closure/upvalue support that doesn't exist in this ISA revision.
-        if (n.block != null) return error.UnsupportedNode;
+        if (n.receiver == null and n.block == null) {
+            if (std.mem.eql(u8, n.method, "block_given?") and n.args.len == 0) {
+                try self.emitOp(.block_given);
+                return;
+            }
+            if ((std.mem.eql(u8, n.method, "raise") or std.mem.eql(u8, n.method, "fail")) and n.args.len <= 2) {
+                for (n.args) |arg| try self.compileNode(arg);
+                try self.emitOp(.build_exception);
+                try self.emitByte(@intCast(n.args.len));
+                try self.emitOp(.raise);
+                return;
+            }
+        }
+        if (n.args.len > std.math.maxInt(u8)) return error.UnsupportedNode;
+        const block: ?*ast.BlockNode = if (n.block) |b| switch (b) {
+            .block => |blk| blk,
+            else => return error.UnsupportedNode, // e.g. `&blk`
+        } else null;
 
         // A bare call to an already-compiled top-level `def` resolves
         // directly to its function constant (`call`), rather than going
-        // through name-based `call_method` dispatch (which this compiler
-        // doesn't implement beyond the `puts`/`print` builtins).
+        // through name-based `call_method` dispatch.
         if (n.receiver == null and !self.in_class_body) {
             if (self.top_level_functions.get(n.method)) |func_idx| {
-                if (n.args.len > std.math.maxInt(u8)) return error.UnsupportedNode;
                 try self.emitOp(.push_const);
                 try self.emitU16(func_idx);
                 for (n.args) |arg| try self.compileNode(arg);
+                if (block) |blk| try self.compileBlock(blk);
                 try self.emitOp(.call);
                 try self.emitByte(@intCast(n.args.len));
-                try self.emitByte(0); // has_block
+                try self.emitByte(@intFromBool(block != null));
                 return;
             }
         }
@@ -402,12 +582,186 @@ pub const Compiler = struct {
             try self.emitOp(.push_self);
         }
         for (n.args) |arg| try self.compileNode(arg);
+        if (block) |blk| try self.compileBlock(blk);
 
-        if (n.args.len > std.math.maxInt(u8)) return error.UnsupportedNode;
         const name_idx = try self.addConstant(.{ .symbol = n.method });
-        try self.emitOp(.call_method);
+        try self.emitOp(if (block != null) .call_method_block else .call_method);
         try self.emitU16(name_idx);
         try self.emitByte(@intCast(n.args.len));
+    }
+
+    /// Compiles a block literal inline behind a `jump` (like a `def`
+    /// body), ending in `return_block`, and emits a `push_const` of the
+    /// resulting `.closure` constant for the call that passes it. The body
+    /// gets its own locals table, with the enclosing scope's pushed onto
+    /// `outer_scopes` so it can still reach those locals as upvalues.
+    fn compileBlock(self: *Compiler, n: *ast.BlockNode) CompileError!void {
+        for (n.params) |p| {
+            if (p.kind != .positional or p.default_value != null) return error.UnsupportedNode;
+        }
+        if (n.params.len > std.math.maxInt(u8)) return error.UnsupportedNode;
+
+        const skip_jump = try self.emitJump(.jump);
+        const start_ip = self.chunk.code.items.len;
+        {
+            try self.outer_scopes.append(self.allocator, self.locals);
+            const saved_reserved = self.reserved_locals;
+            const saved_retry = self.retry_target;
+            self.locals = .empty;
+            self.retry_target = null; // `retry` inside a block is invalid
+            defer {
+                self.locals.deinit(self.allocator);
+                self.locals = self.outer_scopes.pop().?;
+                self.reserved_locals = saved_reserved;
+                self.retry_target = saved_retry;
+            }
+            self.reserved_locals = n.params.len;
+            for (n.params) |p| _ = try self.declareLocal(p.name);
+            try self.reserveLocals(n.body);
+            try self.compileNode(n.body);
+            try self.emitOp(.return_block);
+        }
+        try self.patchJump(skip_jump);
+
+        const idx = try self.chunk.constants.addClosure(self.allocator, .{
+            .params = n.params,
+            .body = undefined, // interpreted only by the tree-walker; the VM jumps to bytecode_start
+            .env = undefined, // the VM tracks a block's scope through its frames instead
+            .bytecode_start = start_ip,
+        });
+        try self.emitOp(.push_const);
+        try self.emitU16(idx);
+    }
+
+    /// Emits `push_handler CATCH_ALL_CLASS, <placeholder>`, returning the
+    /// handler-offset operand's position for `patchJump`.
+    fn emitCatchAllHandler(self: *Compiler) CompileError!usize {
+        try self.emitOp(.push_handler);
+        try self.emitU16(instructions.CATCH_ALL_CLASS);
+        const offset = self.chunk.code.items.len;
+        try self.emitU16(0);
+        return offset;
+    }
+
+    /// Compiles `node` with `retry` disallowed, as in a protected region
+    /// or an `ensure` body (jumping out of either would leave its handler
+    /// registered).
+    fn compileWithoutRetry(self: *Compiler, node: ast.Node) CompileError!void {
+        const saved = self.retry_target;
+        self.retry_target = null;
+        defer self.retry_target = saved;
+        try self.compileNode(node);
+    }
+
+    /// Compiles `begin body [rescue ...] [else ...] [ensure ...] end`
+    /// (also the implicit one around a `def` body with `rescue`):
+    ///
+    /// ```
+    ///     push_handler CATCH_ALL, ensure_h     ; if ensure
+    /// retry:
+    ///     push_handler CATCH_ALL, rescue_h     ; if rescue
+    ///     <body>
+    ///     pop_handler                          ; if rescue
+    ///     pop; <else>                          ; if else
+    ///     jump done
+    /// rescue_h:                                ; exception on the stack
+    ///     <class>; match_exception; jump_if_true clause_1   ; per class
+    ///     jump next_1
+    /// clause_1:
+    ///     set_local e | pop
+    ///     <clause body>                        ; `retry` jumps to retry:
+    ///     jump done
+    /// next_1: ...                              ; later clauses
+    ///     raise                                ; nothing matched
+    /// done:
+    ///     pop_handler; <ensure>; pop; jump end ; if ensure
+    /// ensure_h:
+    ///     <ensure>; pop; raise
+    /// end:
+    /// ```
+    ///
+    /// A bare `rescue` matches `StandardError`. The expression's value is
+    /// the body's (or `else`'s, when given) or the matching clause's; the
+    /// `ensure` code's is discarded.
+    fn compileBegin(self: *Compiler, n: *ast.BeginNode) CompileError!void {
+        const ensure_handler: ?usize = if (n.ensure_branch != null) try self.emitCatchAllHandler() else null;
+
+        if (n.rescues.len == 0) {
+            try self.compileWithoutRetry(n.body);
+            if (n.else_branch) |e| {
+                try self.emitOp(.pop);
+                try self.compileWithoutRetry(e);
+            }
+        } else {
+            try self.compileRescue(n);
+        }
+
+        if (n.ensure_branch) |ensure| {
+            try self.emitOp(.pop_handler);
+            try self.compileWithoutRetry(ensure.body);
+            try self.emitOp(.pop);
+            const end_jump = try self.emitJump(.jump);
+            try self.patchJump(ensure_handler.?);
+            try self.compileWithoutRetry(ensure.body);
+            try self.emitOp(.pop);
+            try self.emitOp(.raise);
+            try self.patchJump(end_jump);
+        }
+    }
+
+    /// The `rescue` part of `compileBegin`'s layout, from `retry:` to `done:`.
+    fn compileRescue(self: *Compiler, n: *ast.BeginNode) CompileError!void {
+        const retry_target = self.chunk.code.items.len;
+        const rescue_handler = try self.emitCatchAllHandler();
+        try self.compileWithoutRetry(n.body);
+        try self.emitOp(.pop_handler);
+        if (n.else_branch) |e| {
+            try self.emitOp(.pop);
+            try self.compileWithoutRetry(e);
+        }
+
+        var done_jumps: std.ArrayListUnmanaged(usize) = .empty;
+        defer done_jumps.deinit(self.allocator);
+        var clause_jumps: std.ArrayListUnmanaged(usize) = .empty;
+        defer clause_jumps.deinit(self.allocator);
+
+        try done_jumps.append(self.allocator, try self.emitJump(.jump));
+        try self.patchJump(rescue_handler);
+
+        for (n.rescues) |clause| {
+            clause_jumps.clearRetainingCapacity();
+            if (clause.exceptions.len == 0) {
+                try self.emitNamed(.push_constant, "StandardError");
+                try self.emitOp(.match_exception);
+                try clause_jumps.append(self.allocator, try self.emitJump(.jump_if_true));
+            }
+            for (clause.exceptions) |class_node| {
+                try self.compileNode(class_node);
+                try self.emitOp(.match_exception);
+                try clause_jumps.append(self.allocator, try self.emitJump(.jump_if_true));
+            }
+            const next_clause = try self.emitJump(.jump);
+            for (clause_jumps.items) |offset| try self.patchJump(offset);
+
+            if (clause.variable) |v| {
+                // Reserved by `reserveLocals`, so it resolves.
+                const ref = try self.resolveVar(v.name) orelse VarRef{ .depth = 0, .slot = try self.declareLocal(v.name) };
+                try self.emitStore(ref);
+            } else {
+                try self.emitOp(.pop);
+            }
+            {
+                const saved = self.retry_target;
+                self.retry_target = retry_target;
+                defer self.retry_target = saved;
+                try self.compileNode(clause.body);
+            }
+            try done_jumps.append(self.allocator, try self.emitJump(.jump));
+            try self.patchJump(next_clause);
+        }
+        try self.emitOp(.raise);
+
+        for (done_jumps.items) |offset| try self.patchJump(offset);
     }
 
     /// Compiles `def name(params) body end`. The body is emitted inline in
@@ -614,10 +968,20 @@ test "local variable: write then read resolves to the same slot" {
     statements[1] = ast.makeLocalVarRead(arena, "x");
     try c.compileProgram(ast.makeProgram(arena, statements));
 
+    // The local's slot is reserved up front, then the write's value is
+    // stored into it and the statement's leftover copy popped.
     try testing.expectEqualSlices(u8, &.{
-        @intFromEnum(OpCode.push_const), 0x00,                            0x00,
-        @intFromEnum(OpCode.dup),        @intFromEnum(OpCode.set_local),  0x00,
-        0x00,                            @intFromEnum(OpCode.push_local), 0x00,
+        @intFromEnum(OpCode.push_nil),
+        @intFromEnum(OpCode.push_const),
+        0x00,
+        0x00,
+        @intFromEnum(OpCode.dup),
+        @intFromEnum(OpCode.set_local),
+        0x00,
+        0x00,
+        @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.push_local),
+        0x00,
         0x00,
     }, c.chunk.code.items);
 }
@@ -663,7 +1027,7 @@ test "bare call compiles with an implicit push_self receiver" {
     try testing.expectEqualStrings("puts", c.chunk.constants.get(1).symbol);
 }
 
-test "a call carrying a block is unsupported (the compiler does not emit blocks yet)" {
+test "a call whose block is not a block literal (e.g. `&blk`) is unsupported" {
     const gpa = testing.allocator;
     var fola_ast = ast.Ast.init(gpa);
     defer fola_ast.deinit();
@@ -978,4 +1342,104 @@ test "inside a class, a bare call goes through call_method even if a top-level d
     const code = c.chunk.code.items;
     try testing.expect(!containsOp(code, .call));
     try testing.expect(containsOp(code, .call_method));
+}
+
+/// Parses `source` through Prism and the translator, then compiles it into
+/// `c`. `fola_ast` must outlive `c`'s use of the AST (block params point
+/// into it).
+fn compileSource(gpa: std.mem.Allocator, fola_ast: *ast.Ast, c: *Compiler, source: [:0]const u8) !void {
+    const prism = @import("prism.zig");
+    const translator = @import("translator.zig");
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(gpa, fola_ast, source);
+    defer trans.deinit();
+    const node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    try c.compileProgram(node);
+}
+
+test "a block compiles to a closure constant passed with call_method_block, reaching outer locals as upvalues" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "total = 0\nself.each { |x| total = total + x }\n");
+
+    const code = c.chunk.code.items;
+    try testing.expect(containsOp(code, .call_method_block));
+    try testing.expect(containsOp(code, .push_upvalue));
+    try testing.expect(containsOp(code, .set_upvalue));
+    try testing.expect(containsOp(code, .return_block));
+    try testing.expect(!containsOp(code, .call_method));
+    var closures: usize = 0;
+    for (c.chunk.constants.items.items) |v| {
+        if (v == .closure) closures += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), closures);
+}
+
+test "a bare call to a top-level def passes its block through call's has_block" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "def f\n  yield 1\nend\nf { |x| x }\n");
+
+    const code = c.chunk.code.items;
+    try testing.expect(containsOp(code, .yield_op));
+    // The program ends with `call 0 1` (argc 0, has_block 1).
+    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.call), 0, 1 }, code[code.len - 3 ..]);
+}
+
+test "begin/rescue/ensure lowers to catch-all handlers and match_exception" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c,
+        \\begin
+        \\  raise "x"
+        \\rescue ArgumentError => e
+        \\  retry
+        \\ensure
+        \\  1
+        \\end
+        \\
+    );
+
+    const code = c.chunk.code.items;
+    // Locals (`e`) are reserved up front, then the ensure handler opens.
+    try testing.expectEqual(@intFromEnum(OpCode.push_nil), code[0]);
+    try testing.expectEqual(@intFromEnum(OpCode.push_handler), code[1]);
+    try testing.expectEqual(instructions.CATCH_ALL_CLASS, (@as(u16, code[2]) << 8) | code[3]);
+    // The rescue handler follows; `retry` jumps back to it.
+    try testing.expectEqual(@intFromEnum(OpCode.push_handler), code[6]);
+    try testing.expect(containsOp(code, .build_exception));
+    try testing.expect(containsOp(code, .match_exception));
+    try testing.expect(containsOp(code, .pop_handler));
+    var i: usize = 0;
+    var retry_jump_found = false;
+    while (i < code.len) {
+        const op: OpCode = @enumFromInt(code[i]);
+        if (op == .jump and ((@as(u16, code[i + 1]) << 8) | code[i + 2]) == 6) retry_jump_found = true;
+        i += 1;
+        for (instructions.operands(op)) |kind| i += switch (kind) {
+            .u8 => 1,
+            .u16 => 2,
+        };
+    }
+    try testing.expect(retry_jump_found);
+}
+
+test "retry outside a rescue clause is unsupported" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try testing.expectError(error.UnsupportedNode, compileSource(gpa, &fola_ast, &c, "begin\n  retry\nensure\n  1\nend\n"));
 }

@@ -80,14 +80,18 @@ opcode's mnemonic and operand layout is defined once in
 text, e.g. `0000 push_const 0 ; 1`) — there is no separate optimizer pass.
 Stage 6 (`src/vm/vm.zig`) executes a `Chunk` with a `switch`-dispatched
 loop over an operand stack (`stack.zig`) and call frames (`frame.zig`). It
-handles every opcode except `push_global`/`set_global`, including class-based
-method dispatch (superclass chain, included modules, singleton methods,
-`method_missing`, per-call-site inline caches), blocks and `yield`, and
+handles every opcode, including class-based method dispatch (superclass
+chain, included modules, singleton methods, `method_missing`,
+per-call-site inline caches), blocks and `yield`, and
 `raise`/`rescue`/`ensure`/`retry` via a handler stack. The compiler emits
 classes, modules, ivars and method calls (classes and methods are created at
-run time by `define_class`/`define_module`/`define_method`), but not the
-block or exception opcodes yet, so VM tests for those build bytecode by
-hand. Compiler output is checked by disassembly
+run time by `define_class`/`define_module`/`define_method`), blocks (a
+`.closure` constant passed to the call; the callee's frame records which
+frame wrote the block, and the block reaches that frame's locals with
+`push_upvalue`/`set_upvalue`), and `begin`/`rescue` (one catch-all handler
+whose body tests each clause's classes with `match_exception`). Each scope
+reserves its locals' stack slots when it starts, so unwinding to a handler
+never discards a local. Compiler output is checked by disassembly
 (`src/compiler/e2e_test.zig`) and by running it end to end on the VM
 (`src/vm/vm_e2e_test.zig`). `fola run` and the REPL still use the tree-walking
 evaluator (`src/vm/eval.zig`).
@@ -101,8 +105,8 @@ evaluator (`src/vm/eval.zig`).
 | 2. Translator | `src/compiler/translator.zig` | **Partial** — literals, variables, and control-flow structure translate; a handful of clauses (e.g. `rescue`/`ensure` details, `for` loop variables) are still simplified and fall back to `NoOp`/empty results. See [translation-pipeline.md](translation-pipeline.md) |
 | 3. Fola AST | `src/compiler/ast.zig` | **Implemented** — full node set, arena wrapper, pretty-printer |
 | 4. Type checker | `src/compiler/type_checker.zig` | **Partial** — checker exists; no source syntax for annotations yet |
-| 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Partial** — literals, binary/unary operators (except `~`), local variables, method calls without blocks, `if`/`unless`/`while`, `def` with required positional params, `class`/`module` (superclass, `include`, `def self.`), ivars, `self`, constant reads, and `Foo.new(...)` with `initialize`; globals, blocks, `super`, `begin`/`rescue`, and other params compile to `error.UnsupportedNode` for now |
-| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc.zig`, `intern.zig` | **Partial** — runs all opcodes except globals; `*` and `<<` handle numeric operands only; not yet wired into `fola run` |
+| 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Partial** — literals, binary/unary operators (except `~`), local variables, method calls, blocks with positional params (closing over enclosing locals), `yield`, `block_given?`, `if`/`unless`/`while`, `def` with required positional params, `class`/`module` (superclass, `include`, `def self.`), ivars, globals, `self`, constant reads, `Foo.new(...)` with `initialize`, `raise`, and `begin`/`rescue`/`else`/`ensure`/`retry`; `super`, `next`/`break`/`return`, `&block`, and other params compile to `error.UnsupportedNode` for now |
+| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc.zig`, `intern.zig` | **Partial** — runs all opcodes; `*` and `<<` handle numeric operands only; errors it detects itself (e.g. division by zero) aren't rescuable Ruby exceptions yet; not yet wired into `fola run` |
 
 ---
 

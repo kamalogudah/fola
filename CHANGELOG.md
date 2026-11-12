@@ -22,8 +22,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `$PROGRAM_NAME` read the VM's new `program_name` field (`nil` when unset).
 - Compound assignment to a global (`$x += 1`, `$x -= 1`, ...) works on the
   tree-walker too; it was previously rejected by the translator.
+- The bytecode compiler compiles blocks, `yield`, `raise` and exception
+  handling (#211). Blocks (`do ... end` / `{ ... }` with positional
+  params) can be passed to any user method, and read and assign the locals
+  around them. `yield` runs a block with the `self` of the code that wrote
+  it, a `yield` inside a block reaches the enclosing method's block, and
+  `block_given?` works. `raise` (with a message, a class, a class and
+  message, an exception object, or nothing to re-raise),
+  `begin`/`rescue` (class matching including subclasses, several classes
+  per clause, `=> e`, bare `rescue` for `StandardError`), `else`, `ensure`
+  and `retry` behave as on the tree-walker, as does `def` with `rescue`.
+  The VM gains the `call_method_block`, `push_upvalue`/`set_upvalue`,
+  `block_given`, `match_exception` and `build_exception` opcodes, the core
+  exception classes (`StandardError`, `RuntimeError`, `ArgumentError`, ...),
+  `Exception#message`, and `SomeError.new("message")`.
+- `block_given?` works on the tree-walker (it was an unknown method).
 
 ### Fixed
+- On the VM, a block is lenient about arity as in Ruby (missing arguments
+  are `nil`, extra ones dropped) instead of failing with `ArityMismatch`,
+  and runs with the `self` of the code that wrote it rather than the method
+  that yields to it.
+- Compiled locals no longer pile up on the VM's stack when assigned inside
+  a loop, and assigning a local inside an `if` branch no longer leaves it
+  at the wrong stack slot: each scope now reserves its locals' slots when
+  it starts.
 - Reading a global variable that was never assigned returns `nil`, as in
   Ruby, instead of failing with an unsupported-node error.
 - Reopening a class or module (`class Foo ... end` a second time) now adds to

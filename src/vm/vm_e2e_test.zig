@@ -1334,3 +1334,392 @@ test "e2e VM: $PROGRAM_NAME and $0 are nil without a script path, as on the tree
     try expectSameResult(testing.allocator, "$0\n");
     try expectSameResult(testing.allocator, "$PROGRAM_NAME\n");
 }
+
+//------------------------------------------------------------------------------
+// Blocks, yield, raise and begin/rescue/ensure/retry (issue #211)
+//------------------------------------------------------------------------------
+
+/// Runs `source` on the VM (under the leak-checking allocator) and on the
+/// tree-walker (in an arena: its exception objects and backtraces outlive
+/// `eval`), and checks both print `expected_output` and end with equal
+/// values.
+fn expectBothPrint(source: [:0]const u8, expected_output: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const walked = try runTreeWalker(arena.allocator(), source);
+    try testing.expectEqualStrings(expected_output, walked.output);
+
+    const gpa = testing.allocator;
+    const compiled = try runVm(gpa, source);
+    defer gpa.free(compiled.output);
+    try testing.expectEqualStrings(expected_output, compiled.output);
+    try testing.expect(walked.value.equals(compiled.value));
+}
+
+/// Runs `source` on both, expecting each to end with an uncaught exception
+/// after printing `expected_output`.
+fn expectBothUncaught(source: [:0]const u8, expected_output: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tree = ast.Ast.init(a);
+    defer tree.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(a, &tree, source);
+    defer trans.deinit();
+    const node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+
+    var walker_out: std.Io.Writer.Allocating = .init(a);
+    var env = env_mod.Environment.init(a, null);
+    defer env.deinit();
+    try testing.expectError(error.RaisedException, eval_mod.eval(node, &env, a, &walker_out.writer));
+    try testing.expectEqualStrings(expected_output, walker_out.written());
+
+    const gpa = testing.allocator;
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(node);
+    var vm_out: std.Io.Writer.Allocating = .init(gpa);
+    defer vm_out.deinit();
+    var machine = VM.init(gpa, &c.chunk, &vm_out.writer);
+    defer machine.deinit();
+    try testing.expectError(error.UncaughtException, machine.run());
+    try testing.expectEqualStrings(expected_output, vm_out.written());
+}
+
+test "e2e VM: a block passed to a user method, yielded to with arguments (issue #211 acceptance)" {
+    try expectBothInteger(
+        \\def each_up_to(n)
+        \\  i = 1
+        \\  while i <= n
+        \\    yield i, i * i
+        \\    i += 1
+        \\  end
+        \\  n
+        \\end
+        \\total = 0
+        \\each_up_to(3) do |k, sq|
+        \\  puts sq
+        \\  total += k
+        \\end
+        \\total * 100 + each_up_to(2) { |k, sq| total = total + sq }
+        \\
+    , 602, "1\n4\n9\n");
+}
+
+test "e2e VM: yield evaluates to the block's value, and a block's locals stay inside it" {
+    try expectBothInteger(
+        \\def twice
+        \\  yield(yield(1))
+        \\end
+        \\x = 10
+        \\r = twice { |v| inner = v * 3; inner + x }
+        \\r
+        \\
+    , 49, "");
+}
+
+test "e2e VM: block params shadow outer locals; missing args are nil and extras dropped" {
+    try expectBothPrint(
+        \\def give
+        \\  yield 1, 2, 3
+        \\end
+        \\def give_none
+        \\  yield
+        \\end
+        \\x = 100
+        \\puts give { |x| x }
+        \\puts x
+        \\puts give_none { |a, b| a == b }
+        \\puts give { |a, b| a + b }
+        \\
+    , "1\n100\ntrue\n3\n");
+}
+
+test "e2e VM: nested blocks reach locals two scopes out" {
+    try expectBothInteger(
+        \\def each_of(a, b)
+        \\  yield a
+        \\  yield b
+        \\end
+        \\sum = 0
+        \\each_of(1, 2) do |i|
+        \\  scale = 10
+        \\  each_of(i, i) do |j|
+        \\    sum = sum + j * scale
+        \\  end
+        \\end
+        \\sum
+        \\
+    , 60, "");
+}
+
+test "e2e VM: blocks passed to methods on objects and classes, with self from where the block was written" {
+    try expectBothPrint(
+        \\class Box
+        \\  def initialize(v)
+        \\    @v = v
+        \\  end
+        \\  def map_value
+        \\    yield @v
+        \\  end
+        \\  def self.build(v)
+        \\    yield new(v)
+        \\  end
+        \\end
+        \\class Doubler
+        \\  def initialize
+        \\    @factor = 2
+        \\  end
+        \\  def run(box)
+        \\    box.map_value { |v| v * @factor }
+        \\  end
+        \\end
+        \\puts Doubler.new.run(Box.new(21))
+        \\Box.build(5) { |b| b.map_value { |v| v + 1 } }
+        \\
+    , "42\n");
+}
+
+test "e2e VM: yield inside a block yields to the block of the method that wrote it" {
+    try expectBothInteger(
+        \\def inner
+        \\  yield 2
+        \\end
+        \\def outer
+        \\  inner { |n| yield(n) * 10 }
+        \\end
+        \\outer { |n| n + 1 }
+        \\
+    , 30, "");
+}
+
+test "e2e VM: block_given? inside a method and inside a block it passes on" {
+    try expectBothPrint(
+        \\def maybe
+        \\  if block_given?
+        \\    yield
+        \\  else
+        \\    :no_block
+        \\  end
+        \\end
+        \\def relay
+        \\  maybe { block_given? }
+        \\end
+        \\puts maybe
+        \\puts maybe { :got_block }
+        \\puts relay
+        \\puts relay { 1 }
+        \\
+    , "no_block\ngot_block\nfalse\ntrue\n");
+}
+
+test "e2e VM: rescue matches by class and subclass, binds => e, and reads the message" {
+    try expectBothPrint(
+        \\class AppError < StandardError
+        \\end
+        \\class NotFound < AppError
+        \\end
+        \\def lookup(kind)
+        \\  if kind == 1
+        \\    raise NotFound, "missing thing"
+        \\  elsif kind == 2
+        \\    raise ArgumentError.new("bad arg")
+        \\  elsif kind == 3
+        \\    raise "plain"
+        \\  end
+        \\  :found
+        \\end
+        \\def attempt(kind)
+        \\  begin
+        \\    lookup(kind)
+        \\  rescue TypeError, AppError => e
+        \\    puts e.message
+        \\    :app
+        \\  rescue ArgumentError => e
+        \\    puts e.message
+        \\    :arg
+        \\  rescue => e
+        \\    puts e.message
+        \\    :other
+        \\  end
+        \\end
+        \\puts attempt(0)
+        \\puts attempt(1)
+        \\puts attempt(2)
+        \\puts attempt(3)
+        \\
+    , "found\nmissing thing\napp\nbad arg\narg\nplain\nother\n");
+}
+
+test "e2e VM: raising a class uses its name as the message" {
+    try expectBothPrint(
+        \\class Oops < StandardError
+        \\end
+        \\begin
+        \\  raise Oops
+        \\rescue Oops => e
+        \\  puts e.message
+        \\end
+        \\
+    , "Oops\n");
+}
+
+test "e2e VM: begin/rescue value, else on success, and ensure on both paths" {
+    try expectBothPrint(
+        \\def run(fail_it)
+        \\  begin
+        \\    puts "body"
+        \\    raise "boom" if fail_it
+        \\    1
+        \\  rescue
+        \\    puts "rescued"
+        \\    2
+        \\  else
+        \\    puts "else"
+        \\    3
+        \\  ensure
+        \\    puts "ensure"
+        \\    4
+        \\  end
+        \\end
+        \\puts run(false)
+        \\puts run(true)
+        \\
+    , "body\nelse\nensure\n3\nbody\nrescued\nensure\n2\n");
+}
+
+test "e2e VM: retry reruns the protected body, and ensure runs once (issue #211 acceptance)" {
+    try expectBothPrint(
+        \\attempts = 0
+        \\result = begin
+        \\  attempts += 1
+        \\  raise ArgumentError, "again" if attempts < 3
+        \\  attempts * 10
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\  retry
+        \\ensure
+        \\  puts "done"
+        \\end
+        \\puts result
+        \\attempts
+        \\
+    , "again\nagain\ndone\n30\n");
+}
+
+test "e2e VM: locals assigned before a raise keep their values in the rescue and after" {
+    try expectBothPrint(
+        \\a = 1
+        \\begin
+        \\  b = 2
+        \\  c = a + b
+        \\  raise "stop"
+        \\  c = 100
+        \\rescue => err
+        \\  d = c * 10
+        \\end
+        \\msg = begin
+        \\  raise "inline"
+        \\rescue => e
+        \\  e.message
+        \\end
+        \\puts msg
+        \\puts a + b + c + d
+        \\
+    , "inline\n36\n");
+}
+
+test "e2e VM: an exception raised inside a block unwinds through the yielding method" {
+    try expectBothPrint(
+        \\def each_item
+        \\  yield 1
+        \\  yield 2
+        \\  puts "not reached"
+        \\end
+        \\seen = 0
+        \\begin
+        \\  each_item do |i|
+        \\    seen = seen + i
+        \\    raise IndexError, "at two" if i == 2
+        \\  end
+        \\rescue IndexError => e
+        \\  puts seen
+        \\end
+        \\def guarded
+        \\  yield
+        \\rescue => e
+        \\  :guarded
+        \\end
+        \\guarded { raise "x" }
+        \\
+    , "3\n");
+}
+
+test "e2e VM: a bare raise in a rescue re-raises the exception to an outer handler" {
+    try expectBothPrint(
+        \\begin
+        \\  begin
+        \\    raise KeyError, "inner"
+        \\  rescue KeyError
+        \\    puts "logging"
+        \\    raise
+        \\  end
+        \\rescue IndexError => e
+        \\  puts e.message
+        \\end
+        \\
+    , "logging\ninner\n");
+}
+
+test "e2e VM: an unmatched exception runs ensure blocks, outermost last, then is uncaught" {
+    try expectBothUncaught(
+        \\def risky
+        \\  begin
+        \\    raise ArgumentError, "x"
+        \\  rescue TypeError
+        \\    puts "wrong rescue"
+        \\  ensure
+        \\    puts "inner ensure"
+        \\  end
+        \\end
+        \\begin
+        \\  risky
+        \\ensure
+        \\  puts "outer ensure"
+        \\end
+        \\
+    , "inner ensure\nouter ensure\n");
+}
+
+test "e2e VM: a bare rescue catches StandardError but not Exception" {
+    try expectBothUncaught(
+        \\class Fatal < Exception
+        \\end
+        \\begin
+        \\  raise Fatal
+        \\rescue
+        \\  puts "caught"
+        \\end
+        \\
+    , "");
+}
+
+test "e2e VM: retry outside a rescue clause, and inside a block, is rejected" {
+    const gpa = testing.allocator;
+    try testing.expectError(error.UnsupportedNode, runVm(gpa, "begin\n  retry\nrescue\n  1\nend\n"));
+    try testing.expectError(error.UnsupportedNode, runVm(gpa,
+        \\def call_it
+        \\  yield
+        \\end
+        \\begin
+        \\  raise "x"
+        \\rescue
+        \\  call_it { retry }
+        \\end
+        \\
+    ));
+}

@@ -849,7 +849,8 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
 
 /// Dispatch table for the bare (no-receiver) `Kernel` builtins added past
 /// `puts`/`print` — `p`/`pp`, `sprintf`/`format`, `raise`/`fail`,
-/// `exit`/`abort`, `rand`/`srand`, `warn`, and `catch`/`throw`. Returns
+/// `block_given?`, `exit`/`abort`, `rand`/`srand`, `warn`, and
+/// `catch`/`throw`. Returns
 /// `null` when `n.method` doesn't name one of these, so `evalCall` falls
 /// through to user-defined function lookup and implicit-`self` dispatch.
 fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
@@ -857,6 +858,10 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
     if (std.mem.eql(u8, m, "p") or std.mem.eql(u8, m, "pp")) return try evalP(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "sprintf") or std.mem.eql(u8, m, "format")) return try evalSprintf(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "raise") or std.mem.eql(u8, m, "fail")) return try evalRaise(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "block_given?")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        return .{ .boolean = env.getBlock() != null };
+    }
     if (std.mem.eql(u8, m, "exit")) return try evalExitOrAbort(n, env, allocator, writer, false);
     if (std.mem.eql(u8, m, "abort")) return try evalExitOrAbort(n, env, allocator, writer, true);
     if (std.mem.eql(u8, m, "rand")) return try evalRand(n, env, allocator, writer);

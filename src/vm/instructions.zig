@@ -204,8 +204,57 @@ pub const OpCode = enum(u8) {
     define_method,
     /// Push the named constant (operand: u16 name-pool index). Reports
     /// `error.UndefinedConstant` if no class/module of that name exists.
+    /// The core exception classes (`StandardError`, `RuntimeError`, ...)
+    /// are created on first use.
     push_constant,
+
+    // -- Blocks & Exceptions from source --
+    //
+    // Added for issue #211 (compiling blocks, `yield`, `raise` and
+    // `begin`/`rescue`/`ensure`/`retry`). A block literal is a `.closure`
+    // constant pushed with `push_const` just before a `call` (with
+    // `has_block`) or `call_method_block`. The callee's frame remembers
+    // which frame the block came from, so the block body runs with that
+    // frame's `self` and `yield` target, and reaches its locals through
+    // `push_upvalue`/`set_upvalue`.
+    //
+    // The compiler lowers `begin`/`rescue` to a single catch-all
+    // `push_handler` whose handler body tests each `rescue` clause's
+    // classes in source order with `match_exception`, and re-`raise`s if
+    // none match. (Per-clause `push_handler`s can't be used, since a
+    // clause's class is only known at run time.) `ensure` uses the
+    // catch-all layout described above, and `retry` jumps back to the
+    // `rescue` handler's `push_handler`.
+
+    /// Like `call_method` (same operands), but a block (`.closure`) sits on
+    /// top of the stack, above the arguments, and is passed to the method.
+    call_method_block,
+    /// Push local `slot` of the scope `depth` block levels out from the
+    /// current block (operands: u8 depth >= 1, u16 slot).
+    push_upvalue,
+    /// Pop value; store it into local `slot` of the scope `depth` block
+    /// levels out (operands: u8 depth >= 1, u16 slot).
+    set_upvalue,
+    /// Push whether the current method was called with a block
+    /// (`block_given?`). No operand.
+    block_given,
+    /// Pop a class; push whether the exception beneath it (left in place)
+    /// is an instance of it or of a subclass. Reports `error.TypeMismatch`
+    /// if the popped value isn't a class or module. No operand.
+    match_exception,
+    /// Pop `argc` (0-2) arguments of a `raise` call and push the exception
+    /// object they describe, following `Kernel#raise` (operand: u8 argc):
+    /// a string message makes a `RuntimeError`, a class makes an instance
+    /// of it, an exception object is used as is, and a class plus message
+    /// makes an instance with that message. With no arguments, pushes the
+    /// exception currently being rescued, or a `RuntimeError` if none.
+    build_exception,
 };
+
+/// `push_handler` class-pool index meaning "matches any exception", used
+/// for `ensure` and for the compiler's `rescue` dispatch. Reserves the very
+/// last constant-pool slot, which no realistic program's pool reaches.
+pub const CATCH_ALL_CLASS: u16 = std.math.maxInt(u16);
 
 /// Width of a single operand value.
 pub const OperandKind = enum { u8, u16 };
@@ -226,10 +275,11 @@ pub fn operands(op: OpCode) []const OperandKind {
         .jump_if_true,
         => &.{.u16},
 
-        .yield_op => &.{.u8},
+        .yield_op, .build_exception => &.{.u8},
 
         .call => &.{ .u8, .u8 }, // argc, has_block
-        .call_method => &.{ .u16, .u8 }, // name_idx, argc
+        .call_method, .call_method_block => &.{ .u16, .u8 }, // name_idx, argc
+        .push_upvalue, .set_upvalue => &.{ .u8, .u16 }, // depth, slot
 
         .push_handler => &.{ .u16, .u16 }, // class_idx, handler_ip
 
@@ -274,6 +324,8 @@ pub fn operands(op: OpCode) []const OperandKind {
         .raise,
         .pop_handler,
         .retry_op,
+        .block_given,
+        .match_exception,
         => &.{},
     };
 }
@@ -324,15 +376,25 @@ test "opcode fits in one byte and every variant has an operand layout" {
 }
 
 test "instruction count: 43 opcodes transcribed from fola_plan.md's Week 9 spec" {
-    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 9);
+    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 15);
 }
 
 test "instruction count: 4 exception-handling opcodes added for Week 11" {
-    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 5);
+    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 11);
 }
 
 test "instruction count: 5 class/module opcodes added for issue #209" {
-    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len);
+    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 6);
+}
+
+test "instruction count: 6 block/exception opcodes added for issue #211" {
+    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len);
+}
+
+test "operands: upvalue access takes a u8 depth and u16 slot" {
+    try std.testing.expectEqualSlices(OperandKind, &.{ .u8, .u16 }, operands(.push_upvalue));
+    try std.testing.expectEqualSlices(OperandKind, &.{ .u8, .u16 }, operands(.set_upvalue));
+    try std.testing.expectEqualSlices(OperandKind, &.{ .u16, .u8 }, operands(.call_method_block));
 }
 
 test "operands: define_class and define_method take a u16 index and a u8 flag" {

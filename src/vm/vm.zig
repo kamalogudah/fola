@@ -15,9 +15,11 @@
 //! `pop_handler`, `retry_op`), and runtime class/module definition
 //! (`define_class`, `define_module`, `exec_class_body`, `define_method`,
 //! `push_constant`), and globals (`push_global`/`set_global`). The compiler
-//! emits the class, ivar, global and method-call opcodes; it doesn't emit
-//! the block or exception opcodes yet, so tests for those build bytecode
-//! by hand. `mul`/`lshift` only implement the numeric paths here
+//! emits all of these; blocks additionally use `call_method_block`,
+//! `push_upvalue`/`set_upvalue` and `block_given`, and `begin`/`rescue`
+//! uses `match_exception` and `build_exception` (see `instructions.zig`).
+//! Errors the VM detects itself (e.g. `DivisionByZero`) are Zig errors, not
+//! Ruby exceptions, so `rescue` can't catch them yet. `mul`/`lshift` only implement the numeric paths here
 //! (`Value.mul`/`Value.lshift`); the tree-walker's extra sugar for those
 //! two ops (`"ab" * 3` string-repeat, `array << x` in-place append,
 //! `"a" << "b"` string-concat — see `eval.zig`'s `evalBinary`) isn't
@@ -147,6 +149,9 @@ pub const VM = struct {
     /// handler (see `Error.UncaughtException`). Only meaningful right
     /// after `run()` reports that error.
     uncaught_exception: Value = .{ .nil = {} },
+    /// The exception most recently caught by a handler: what a bare
+    /// `raise` (`build_exception 0`) re-raises. `nil` until one is caught.
+    current_exception: Value = .{ .nil = {} },
     /// Every heap `Object` the VM has allocated (via `allocateObject`,
     /// e.g. dispatching the `new` builtin — see `execCallMethod`), in
     /// allocation order. There's no real collector yet: this is the
@@ -195,7 +200,7 @@ pub const VM = struct {
     /// exception" — used for a bare `rescue` and for `ensure`. Reserves the
     /// very last constant-pool slot (index `maxInt(u16)`), which no
     /// realistic program's constant pool reaches.
-    pub const CATCH_ALL_CLASS: u16 = std.math.maxInt(u16);
+    pub const CATCH_ALL_CLASS: u16 = instructions.CATCH_ALL_CLASS;
 
     /// A VM ready to run `chunk`, printing to `writer`.
     pub fn init(allocator: std.mem.Allocator, chunk: *const Chunk, writer: *std.Io.Writer) VM {
@@ -287,6 +292,7 @@ pub const VM = struct {
         for (self.frames.items) |frame| roots.append(allocator, frame.self) catch return error.OutOfMemory;
         var it = self.globals.valueIterator();
         while (it.next()) |v| roots.append(allocator, v.*) catch return error.OutOfMemory;
+        if (self.current_exception != .nil) roots.append(allocator, self.current_exception) catch return error.OutOfMemory;
         // Class-level ivars (`@x` set while `self` is a class) can hold the
         // only reference to an object.
         for (self.classes.items) |cls| {
@@ -475,8 +481,11 @@ pub const VM = struct {
         const start = func.bytecode_start orelse return error.TypeMismatch;
 
         self.removeSlot(slot_idx);
-        self.frames.items[self.frames.items.len - 1].ip = self.ip;
+        const caller_idx = self.frames.items.len - 1;
+        self.frames.items[caller_idx].ip = self.ip;
         try self.pushFrameAt(self.allocator, slot_idx, func, block, self_value);
+        // The block was written in the calling frame: `yield` runs it there.
+        if (block != null) self.frames.items[caller_idx + 1].block_env = caller_idx;
         self.ip = start;
     }
 
@@ -502,11 +511,23 @@ pub const VM = struct {
     /// cache hit on the receiver's class skips `findInstanceMethod`/
     /// `findSingletonMethod` entirely; a miss falls through to the full
     /// walk and then records the result for next time.
-    fn execCallMethod(self: *VM) Error!void {
+    ///
+    /// `call_method_block` (`has_block`) is the same, with a block on top
+    /// of the stack above the arguments: it's popped first and passed to
+    /// whichever user method the call resolves to (builtins ignore it).
+    fn execCallMethod(self: *VM, has_block: bool) Error!void {
         const call_site = self.ip;
         const name_idx = self.readU16();
         const argc: usize = self.readByte();
         const method_name = self.chunk.constants.get(name_idx).symbol;
+
+        var block: ?*value.Closure = null;
+        if (has_block) {
+            block = switch (try self.stack.pop()) {
+                .closure => |c| c,
+                else => return error.TypeMismatch,
+            };
+        }
 
         if (self.stack.len() < argc + 1) return error.StackUnderflow;
         const receiver_idx = self.stack.len() - argc - 1;
@@ -534,8 +555,15 @@ pub const VM = struct {
             const obj_value: Value = .{ .object = obj };
             self.stack.items.items[receiver_idx] = obj_value;
             if (findInstanceMethod(receiver.class, "initialize")) |init_fn| {
-                try self.invokeBytecodeMethod(init_fn, argc, receiver_idx, obj_value, null);
+                try self.invokeBytecodeMethod(init_fn, argc, receiver_idx, obj_value, block);
                 self.frames.items[self.frames.items.len - 1].return_self = true;
+                return;
+            }
+            // `SomeError.new("message")`, as `Exception#initialize` does.
+            if (argc == 1 and self.isExceptionClass(receiver.class)) {
+                const message = self.stack.items.items[receiver_idx + 1];
+                obj.ivars.put(self.allocator, "@message", message) catch return error.OutOfMemory;
+                self.stack.items.shrinkRetainingCapacity(receiver_idx + 1);
                 return;
             }
             if (argc != 0) return error.ArityMismatch;
@@ -587,7 +615,7 @@ pub const VM = struct {
                 // Top-level `def`s are reachable from any `self`, including
                 // the top-level frame's `nil`.
                 const func = self.main_methods.get(method_name) orelse return error.InvalidOpcode;
-                try self.invokeBytecodeMethod(func, argc, receiver_idx, receiver, null);
+                try self.invokeBytecodeMethod(func, argc, receiver_idx, receiver, block);
                 return;
             },
         };
@@ -604,10 +632,18 @@ pub const VM = struct {
 
         if (found) |func| {
             cache.insert(class_obj, func);
-            // `call_method` carries no `has_block` operand (see
-            // `instructions.zig`) — block-passing method calls aren't part
-            // of this ISA slice yet, only bare `call`s (see `execCall`).
-            try self.invokeBytecodeMethod(func, argc, receiver_idx, receiver, null);
+            try self.invokeBytecodeMethod(func, argc, receiver_idx, receiver, block);
+            return;
+        }
+
+        // `Exception#message`/`#to_s`, unless a user method overrides them:
+        // the message given to `raise`/`new`, or else the class name.
+        if (receiver == .object and argc == 0 and self.isExceptionClass(class_obj) and
+            (std.mem.eql(u8, method_name, "message") or std.mem.eql(u8, method_name, "to_s")))
+        {
+            const message = receiver.object.ivars.get("@message") orelse Value{ .string = class_obj.name };
+            self.stack.items.shrinkRetainingCapacity(receiver_idx);
+            try self.stack.push(self.allocator, message);
             return;
         }
 
@@ -618,7 +654,7 @@ pub const VM = struct {
         }) orelse return error.UnknownMethod;
 
         self.stack.items.insert(self.allocator, receiver_idx + 1, .{ .symbol = method_name }) catch return error.OutOfMemory;
-        try self.invokeBytecodeMethod(missing, argc + 1, receiver_idx, receiver, null);
+        try self.invokeBytecodeMethod(missing, argc + 1, receiver_idx, receiver, block);
     }
 
     /// Execute `define_class name_idx has_superclass` (`is_module == false`)
@@ -635,7 +671,7 @@ pub const VM = struct {
             };
         }
 
-        if (self.named_constants.get(name)) |existing| {
+        if (try self.lookupConstant(name)) |existing| {
             const cls = switch (existing) {
                 .class => |c| c,
                 else => return error.TypeMismatch,
@@ -718,7 +754,7 @@ pub const VM = struct {
     /// Execute `push_constant name_idx`.
     fn execPushConstant(self: *VM) Error!void {
         const name = self.chunk.constants.get(self.readU16()).symbol;
-        const v = self.named_constants.get(name) orelse return error.UndefinedConstant;
+        const v = try self.lookupConstant(name) orelse return error.UndefinedConstant;
         try self.stack.push(self.allocator, v);
     }
 
@@ -727,11 +763,17 @@ pub const VM = struct {
     ///
     /// Unlike `call`/`call_method`, there's no callee/receiver slot to
     /// remove first — the args already sit exactly where the block's
-    /// locals window (`0..argc-1`) needs to start. The block's own `block`
-    /// (i.e. what a nested `yield` *inside* the block body would resolve
-    /// to) and `self` are inherited from the yielding frame, matching
-    /// Ruby's block semantics (blocks share their enclosing method's `self`
-    /// and can still `yield` to that same method's block).
+    /// locals window (`0..argc-1`) needs to start. Like a Ruby block, it's
+    /// lenient about arity: missing arguments read as `nil` and extra ones
+    /// are dropped.
+    ///
+    /// A block passed by a call (see `invokeBytecodeMethod`) runs in the
+    /// scope it was written in: it takes `self`, and the block a `yield`
+    /// inside it reaches, from the frame that created it (`block_env`),
+    /// and records that frame as its `env_frame` for `push_upvalue`. A
+    /// block on a frame built directly with `pushFrame` has no such frame,
+    /// so it inherits `self` from the yielding frame and keeps itself as
+    /// the block.
     fn execYield(self: *VM) Error!void {
         const argc: usize = self.readByte();
         if (self.stack.len() < argc) return error.StackUnderflow;
@@ -739,18 +781,176 @@ pub const VM = struct {
 
         const frame = self.currentFrame().?;
         const block = frame.block orelse return error.NoBlockGiven;
-        if (block.params.len != argc) return error.ArityMismatch;
         const start = block.bytecode_start orelse return error.TypeMismatch;
-        const self_value = frame.self;
+
+        var new_frame: CallFrame = .{ .closure = block, .bp = args_idx, .block = block, .self = frame.self };
+        if (frame.block_env) |env_idx| {
+            const env = self.frames.items[env_idx];
+            new_frame.self = env.self;
+            new_frame.block = env.block;
+            new_frame.block_env = env.block_env;
+            new_frame.env_frame = env_idx;
+        }
+
+        const params = block.params.len;
+        if (argc > params) {
+            self.stack.items.shrinkRetainingCapacity(args_idx + params);
+        } else {
+            for (argc..params) |_| try self.stack.push(self.allocator, .{ .nil = {} });
+        }
 
         self.frames.items[self.frames.items.len - 1].ip = self.ip;
-        self.frames.append(self.allocator, .{
-            .closure = block,
-            .bp = args_idx,
-            .block = block,
-            .self = self_value,
-        }) catch return error.OutOfMemory;
+        self.frames.append(self.allocator, new_frame) catch return error.OutOfMemory;
         self.ip = start;
+    }
+
+    /// The absolute operand-stack index of local `slot` in the scope
+    /// `depth` block levels out from the current block frame, following
+    /// each frame's `env_frame`.
+    fn upvalueIndex(self: *VM, depth: u8, slot: u16) Error!usize {
+        var frame = self.currentFrame() orelse return error.NoActiveFrame;
+        for (0..depth) |_| {
+            const env_idx = frame.env_frame orelse return error.NoActiveFrame;
+            frame = &self.frames.items[env_idx];
+        }
+        return frame.bp + slot;
+    }
+
+    /// Execute `push_upvalue depth slot`.
+    fn execPushUpvalue(self: *VM) Error!void {
+        const depth = self.readByte();
+        const idx = try self.upvalueIndex(depth, self.readU16());
+        const v: Value = if (idx < self.stack.len()) self.stack.items.items[idx] else .{ .nil = {} };
+        try self.stack.push(self.allocator, v);
+    }
+
+    /// Execute `set_upvalue depth slot`. The enclosing scope declared the
+    /// local before the block was written, so its slot already exists.
+    fn execSetUpvalue(self: *VM) Error!void {
+        const depth = self.readByte();
+        const idx = try self.upvalueIndex(depth, self.readU16());
+        const v = try self.stack.pop();
+        if (idx >= self.stack.len()) return error.StackUnderflow;
+        self.stack.items.items[idx] = v;
+    }
+
+    /// Execute `match_exception`: pop a class and test the exception left
+    /// beneath it against it (see `instructions.zig`).
+    fn execMatchException(self: *VM) Error!void {
+        const class = switch (try self.stack.pop()) {
+            .class => |c| c,
+            else => return error.TypeMismatch,
+        };
+        const exc = try self.stack.peek();
+        const matches = exc == .object and exceptionMatches(exc, class);
+        try self.stack.push(self.allocator, .{ .boolean = matches });
+    }
+
+    /// Execute `build_exception argc`: turn a `raise` call's arguments into
+    /// the exception object to raise (see `instructions.zig`).
+    fn execBuildException(self: *VM) Error!void {
+        const argc = self.readByte();
+        const exc: Value = switch (argc) {
+            0 => if (self.current_exception != .nil)
+                self.current_exception
+            else
+                try self.newException(try self.builtinClass("RuntimeError"), .{ .string = "unhandled exception" }),
+            1 => switch (try self.stack.pop()) {
+                .string => |msg| try self.newException(try self.builtinClass("RuntimeError"), .{ .string = msg }),
+                .class => |c| if (self.isExceptionClass(c))
+                    try self.newException(c, .{ .string = c.name })
+                else
+                    return error.TypeMismatch,
+                .object => |o| if (self.isExceptionClass(o.class)) Value{ .object = o } else return error.TypeMismatch,
+                else => return error.TypeMismatch,
+            },
+            2 => blk: {
+                const message = try self.stack.pop();
+                if (message != .string) return error.TypeMismatch;
+                const class = switch (try self.stack.pop()) {
+                    .class => |c| c,
+                    else => return error.TypeMismatch,
+                };
+                if (!self.isExceptionClass(class)) return error.TypeMismatch;
+                break :blk try self.newException(class, message);
+            },
+            else => return error.ArityMismatch,
+        };
+        try self.stack.push(self.allocator, exc);
+    }
+
+    /// A new instance of exception class `class` with `@message` set.
+    fn newException(self: *VM, class: *value.Class, message: Value) Error!Value {
+        const obj = try self.allocateObject(class);
+        obj.ivars.put(self.allocator, "@message", message) catch return error.OutOfMemory;
+        return .{ .object = obj };
+    }
+
+    /// Whether `class` is `Exception` or inherits from it.
+    fn isExceptionClass(self: *const VM, class: *value.Class) bool {
+        const exception = switch (self.named_constants.get("Exception") orelse return false) {
+            .class => |c| c,
+            else => return false,
+        };
+        return exceptionMatches(.{ .class = class }, exception);
+    }
+
+    /// Core exception classes the VM creates on first reference, each
+    /// listed after its superclass, matching the tree-walker's hierarchy
+    /// (`eval.zig`'s `getBuiltinClass`).
+    const builtin_exception_classes = [_]struct { name: []const u8, superclass: ?[]const u8 }{
+        .{ .name = "Exception", .superclass = null },
+        .{ .name = "ScriptError", .superclass = "Exception" },
+        .{ .name = "LoadError", .superclass = "ScriptError" },
+        .{ .name = "NotImplementedError", .superclass = "ScriptError" },
+        .{ .name = "SyntaxError", .superclass = "ScriptError" },
+        .{ .name = "StandardError", .superclass = "Exception" },
+        .{ .name = "RuntimeError", .superclass = "StandardError" },
+        .{ .name = "FrozenError", .superclass = "RuntimeError" },
+        .{ .name = "ArgumentError", .superclass = "StandardError" },
+        .{ .name = "TypeError", .superclass = "StandardError" },
+        .{ .name = "NameError", .superclass = "StandardError" },
+        .{ .name = "NoMethodError", .superclass = "NameError" },
+        .{ .name = "ZeroDivisionError", .superclass = "StandardError" },
+        .{ .name = "IndexError", .superclass = "StandardError" },
+        .{ .name = "KeyError", .superclass = "IndexError" },
+        .{ .name = "StopIteration", .superclass = "IndexError" },
+        .{ .name = "RangeError", .superclass = "StandardError" },
+        .{ .name = "FloatDomainError", .superclass = "RangeError" },
+        .{ .name = "IOError", .superclass = "StandardError" },
+        .{ .name = "EOFError", .superclass = "IOError" },
+        .{ .name = "LocalJumpError", .superclass = "StandardError" },
+    };
+
+    /// The named constant, creating it first if it's one of
+    /// `builtin_exception_classes`. `null` if there's no such constant.
+    fn lookupConstant(self: *VM, name: []const u8) Error!?Value {
+        if (self.named_constants.get(name)) |v| return v;
+        for (builtin_exception_classes) |entry| {
+            if (std.mem.eql(u8, entry.name, name)) return .{ .class = try self.builtinClass(name) };
+        }
+        return null;
+    }
+
+    /// The builtin exception class `name` (one of
+    /// `builtin_exception_classes`), creating it and its superclasses on
+    /// first use.
+    fn builtinClass(self: *VM, name: []const u8) Error!*value.Class {
+        if (self.named_constants.get(name)) |v| switch (v) {
+            .class => |c| return c,
+            else => return error.TypeMismatch,
+        };
+        const entry = for (builtin_exception_classes) |e| {
+            if (std.mem.eql(u8, e.name, name)) break e;
+        } else unreachable;
+        const superclass: ?*value.Class = if (entry.superclass) |sc| try self.builtinClass(sc) else null;
+        self.classes.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+        self.named_constants.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+        const cls = self.allocator.create(value.Class) catch return error.OutOfMemory;
+        cls.* = .{ .name = entry.name, .superclass = superclass, .is_builtin = true };
+        self.classes.appendAssumeCapacity(cls);
+        self.named_constants.putAssumeCapacity(entry.name, .{ .class = cls });
+        return cls;
     }
 
     /// Execute `push_handler class_idx handler_ip`: register a new,
@@ -791,6 +991,7 @@ pub const VM = struct {
             self.frames.shrinkRetainingCapacity(handler.frame_len);
             try self.stack.push(self.allocator, exc);
             self.active_handler = handler;
+            self.current_exception = exc;
             self.ip = handler.handler_ip;
             return;
         }
@@ -1058,7 +1259,13 @@ pub const VM = struct {
                 },
 
                 .call => try self.execCall(),
-                .call_method => try self.execCallMethod(),
+                .call_method => try self.execCallMethod(false),
+                .call_method_block => try self.execCallMethod(true),
+                .push_upvalue => try self.execPushUpvalue(),
+                .set_upvalue => try self.execSetUpvalue(),
+                .block_given => try self.stack.push(self.allocator, .{ .boolean = self.currentFrame().?.block != null }),
+                .match_exception => try self.execMatchException(),
+                .build_exception => try self.execBuildException(),
                 .yield_op => try self.execYield(),
                 .push_handler => try self.execPushHandler(),
                 .pop_handler => try self.execPopHandler(),
@@ -1163,7 +1370,7 @@ fn emitFunction(
 /// blocks aren't deduped/pooled constants in this ISA slice; tests hold it
 /// as a local and push it directly via `addConstantValue` or `execCall`).
 /// Lets `yield`-opcode tests build a callable `.closure` block without
-/// going through `compiler.zig` (which doesn't compile blocks at all yet).
+/// going through `compiler.zig`.
 fn makeClosure(
     chunk: *Chunk,
     allocator: std.mem.Allocator,
@@ -2294,38 +2501,65 @@ test "yield: with no block passed to the current call reports NoBlockGiven" {
     try testing.expectError(error.NoBlockGiven, vm.run());
 }
 
-test "yield: argc mismatched against the block's declared arity reports ArityMismatch" {
+test "yield: like a Ruby block, missing args read as nil and extra args are dropped" {
     const gpa = testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
 
-    // wrong_arity() = yield (0 args)
-    const wrong_arity_idx = try emitFunction(&chunk, gpa, "wrong_arity", &.{}, &.{
+    const one = try chunk.constants.addInteger(gpa, 1);
+    const two = try chunk.constants.addInteger(gpa, 2);
+    const three = try chunk.constants.addInteger(gpa, 3);
+
+    // too_few() = yield (0 args); too_many() = yield 1, 2, 3
+    const too_few_idx = try emitFunction(&chunk, gpa, "too_few", &.{}, &.{
         .{ .op = .yield_op, .u8_operands = &.{0} },
         .{ .op = .return_op },
     });
+    const too_many_idx = try emitFunction(&chunk, gpa, "too_many", &.{}, &.{
+        .{ .op = .push_const, .u16_operand = one },
+        .{ .op = .push_const, .u16_operand = two },
+        .{ .op = .push_const, .u16_operand = three },
+        .{ .op = .yield_op, .u8_operands = &.{3} },
+        .{ .op = .return_op },
+    });
 
-    // { |x| x } -- expects 1 arg
-    const block_params = [_]ast.ParameterNode{positionalParam("x")};
-    var closure = try makeClosure(&chunk, gpa, &block_params, &.{
+    // { |x, y| x == nil } and { |x, y| y }
+    const block_params = [_]ast.ParameterNode{ positionalParam("x"), positionalParam("y") };
+    var x_is_nil = try makeClosure(&chunk, gpa, &block_params, &.{
         .{ .op = .push_local, .u16_operand = 0 },
+        .{ .op = .push_nil },
+        .{ .op = .eq },
         .{ .op = .return_block },
     });
-    const closure_idx = try addConstantValue(&chunk, gpa, .{ .closure = &closure });
+    var second = try makeClosure(&chunk, gpa, &block_params, &.{
+        .{ .op = .push_local, .u16_operand = 1 },
+        .{ .op = .return_block },
+    });
+    const x_is_nil_idx = try addConstantValue(&chunk, gpa, .{ .closure = &x_is_nil });
+    const second_idx = try addConstantValue(&chunk, gpa, .{ .closure = &second });
 
+    // (too_few { |x, y| x == nil }) && (too_many { |x, y| y } == 2)
+    for ([_][2]u16{ .{ too_few_idx, x_is_nil_idx }, .{ too_many_idx, second_idx } }) |pair| {
+        try emitOp(&chunk, gpa, .push_const);
+        try emitU16(&chunk, gpa, pair[0]);
+        try emitOp(&chunk, gpa, .push_const);
+        try emitU16(&chunk, gpa, pair[1]);
+        try emitOp(&chunk, gpa, .call);
+        try emitByte(&chunk, gpa, 0); // argc
+        try emitByte(&chunk, gpa, 1); // has_block
+    }
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, wrong_arity_idx);
-    try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, closure_idx);
-    try emitOp(&chunk, gpa, .call);
-    try emitByte(&chunk, gpa, 0); // argc
-    try emitByte(&chunk, gpa, 1); // has_block
+    try emitU16(&chunk, gpa, two);
+    try emitOp(&chunk, gpa, .eq);
+    try emitOp(&chunk, gpa, .and_op);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try testing.expectError(error.ArityMismatch, vm.run());
+    const result = try vm.run();
+    try testing.expect(result.boolean);
+    try testing.expectEqual(@as(usize, 0), vm.stack.len());
 }
 
 test "yield: a nested yield inside a block body resolves to the same block (not NoBlockGiven)" {
@@ -3331,7 +3565,7 @@ test "execCallMethod: a fresh call site's cache starts uninitialized" {
     try vm.frames.append(gpa, .{ .bp = 0 });
     try vm.stack.push(gpa, .{ .object = &obj });
     vm.ip = call_site;
-    try vm.execCallMethod();
+    try vm.execCallMethod(false);
 
     const cache = vm.inline_caches.get(call_site).?;
     try testing.expectEqual(inline_cache_mod.State.monomorphic, cache.state());
@@ -3377,7 +3611,7 @@ test "execCallMethod: repeated calls at the same call site hit the inline cache 
     while (i < repeats) : (i += 1) {
         try vm.stack.push(gpa, .{ .object = &obj });
         vm.ip = call_site;
-        try vm.execCallMethod();
+        try vm.execCallMethod(false);
     }
 
     const cache = vm.inline_caches.get(call_site).?;
@@ -3423,7 +3657,7 @@ test "execCallMethod: distinct classes at the same call site make its cache poly
     for (&objs) |*o| {
         try vm.stack.push(gpa, .{ .object = o });
         vm.ip = call_site;
-        try vm.execCallMethod();
+        try vm.execCallMethod(false);
     }
 
     const cache = vm.inline_caches.get(call_site).?;

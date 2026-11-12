@@ -28,14 +28,19 @@ pub const ConstantPool = struct {
     /// `*UserFunction`s allocated by `addFunction`, owned by the pool so
     /// they can be freed on `deinit` alongside the constants that reference them.
     functions: std.ArrayListUnmanaged(*value.UserFunction) = .empty,
+    /// `*Closure`s (compiled block literals) allocated by `addClosure`,
+    /// owned by the pool like `functions`.
+    closures: std.ArrayListUnmanaged(*value.Closure) = .empty,
 
-    /// Free the pool and the functions it owns.
+    /// Free the pool and the functions and closures it owns.
     pub fn deinit(self: *ConstantPool, allocator: std.mem.Allocator) void {
         self.items.deinit(allocator);
         self.strings.deinit(allocator);
         self.symbols.deinit(allocator);
         for (self.functions.items) |f| allocator.destroy(f);
         self.functions.deinit(allocator);
+        for (self.closures.items) |c| allocator.destroy(c);
+        self.closures.deinit(allocator);
     }
 
     /// Number of constants currently in the pool.
@@ -92,6 +97,17 @@ pub const ConstantPool = struct {
         ptr.* = func;
         try self.functions.append(allocator, ptr);
         return self.appendRaw(allocator, .{ .function = ptr });
+    }
+
+    /// Heap-allocates `closure` (owned by the pool, freed on `deinit`) and
+    /// adds it as a `.closure` constant: a compiled block literal, pushed
+    /// with `push_const` at the call site that passes it.
+    pub fn addClosure(self: *ConstantPool, allocator: std.mem.Allocator, closure: value.Closure) Error!u16 {
+        const ptr = allocator.create(value.Closure) catch return error.OutOfMemory;
+        errdefer allocator.destroy(ptr);
+        ptr.* = closure;
+        try self.closures.append(allocator, ptr);
+        return self.appendRaw(allocator, .{ .closure = ptr });
     }
 };
 
