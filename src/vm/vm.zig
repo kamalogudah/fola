@@ -19,12 +19,10 @@
 //! `push_upvalue`/`set_upvalue` and `block_given`, and `begin`/`rescue`
 //! uses `match_exception` and `build_exception` (see `instructions.zig`).
 //! Errors the VM detects itself (e.g. `DivisionByZero`) are Zig errors, not
-//! Ruby exceptions, so `rescue` can't catch them yet. `mul`/`lshift` only implement the numeric paths here
-//! (`Value.mul`/`Value.lshift`); the tree-walker's extra sugar for those
-//! two ops (`"ab" * 3` string-repeat, `array << x` in-place append,
-//! `"a" << "b"` string-concat — see `eval.zig`'s `evalBinary`) isn't
-//! replicated, so those specific operand types fail `TypeMismatch` here
-//! instead of doing what Ruby does.
+//! Ruby exceptions, so `rescue` can't catch them yet. Binary operators
+//! follow the tree-walker's `evalBinaryValues` (`eval.zig`) for every
+//! operand type the VM can produce, including `"ab" * 3` (repeat),
+//! `array << x` (append in place) and `"a" << "b"` (concatenate).
 //!
 //! Locals for every in-flight call live in the same operand stack (see
 //! `stack.zig`), each call claiming a window starting at its `CallFrame.bp`
@@ -58,6 +56,7 @@ const inline_cache_mod = @import("inline_cache.zig");
 const args_mod = @import("args.zig");
 const array_mod = @import("array.zig");
 const hash_mod = @import("hash.zig");
+const string = @import("string.zig");
 
 const Value = value.Value;
 const OpCode = instructions.OpCode;
@@ -109,6 +108,11 @@ pub const Error = stack_mod.Error || error{
     /// `define_class` reopened an existing class with a different
     /// superclass (Ruby's "superclass mismatch for class Foo").
     SuperclassMismatch,
+    /// A builtin got an argument it can't use (`"ab" * -1`), as the
+    /// tree-walker's `ArgumentError`.
+    ArgumentError,
+    /// An out-of-range index, as the tree-walker's `IndexError`.
+    IndexError,
 };
 
 /// An exception handler registered by `push_handler`, covering the
@@ -1256,10 +1260,80 @@ pub const VM = struct {
     ) Error!void {
         const b = try self.stack.pop();
         const a = try self.stack.pop();
-        const result = op(a, b, self.allocator) catch |err| return switch (err) {
+        const result = op(a, b, self.allocator) catch |err| return mapOpError(err);
+        try self.stack.push(self.allocator, result);
+    }
+
+    fn mapOpError(err: Value.OpError) Error {
+        return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.TypeMismatch => error.TypeMismatch,
             error.DivisionByZero => error.DivisionByZero,
+        };
+    }
+
+    fn mapStringError(err: string.Error) Error {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TypeMismatch => error.TypeMismatch,
+            error.ArgumentError => error.ArgumentError,
+            error.IndexError => error.IndexError,
+        };
+    }
+
+    /// Hands a freshly allocated runtime string to the VM: interns it (so
+    /// it lives until `deinit`, like every other runtime string) and frees
+    /// the temporary buffer it was built in.
+    fn ownString(self: *VM, buf: []const u8) Error!Value {
+        defer self.allocator.free(buf);
+        return .{ .string = try self.internString(buf) };
+    }
+
+    /// Execute `add`. Numbers go through `Value.add`; `String + String`
+    /// concatenates into a VM-owned string.
+    fn execAdd(self: *VM) Error!void {
+        const b = try self.stack.pop();
+        const a = try self.stack.pop();
+        const result = a.add(b, self.allocator) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TypeMismatch => error.TypeMismatch,
+            error.DivisionByZero => unreachable, // add never divides
+        };
+        try self.stack.push(self.allocator, if (result == .string) try self.ownString(result.string) else result);
+    }
+
+    /// Execute `mul`, matching the tree-walker's `evalBinaryValues`:
+    /// `"ab" * 3` repeats the string (a negative count is an
+    /// `ArgumentError`); everything else is numeric `Value.mul`.
+    fn execMul(self: *VM) Error!void {
+        const b = try self.stack.pop();
+        const a = try self.stack.pop();
+        const result: Value = if (a == .string) blk: {
+            if (b != .integer) return error.TypeMismatch;
+            const buf = string.repeat(self.allocator, a.string, b.integer) catch |err| return mapStringError(err);
+            break :blk try self.ownString(buf);
+        } else a.mul(b, self.allocator) catch |err| return mapOpError(err);
+        try self.stack.push(self.allocator, result);
+    }
+
+    /// Execute `lshift`, matching the tree-walker's `evalBinaryValues`:
+    /// `array << x` appends in place and evaluates to the array,
+    /// `"a" << "b"` concatenates into a new string (strings are immutable,
+    /// as on the tree-walker), and Integers shift via `Value.lshift`.
+    fn execLshift(self: *VM) Error!void {
+        const b = try self.stack.pop();
+        const a = try self.stack.pop();
+        const result: Value = switch (a) {
+            .array => |list| blk: {
+                list.append(self.allocator, b) catch return error.OutOfMemory;
+                break :blk a;
+            },
+            .string => |s| blk: {
+                if (b != .string) return error.TypeMismatch;
+                const buf = string.concat(self.allocator, s, b.string) catch |err| return mapStringError(err);
+                break :blk try self.ownString(buf);
+            },
+            else => a.lshift(b, self.allocator) catch |err| return mapOpError(err),
         };
         try self.stack.push(self.allocator, result);
     }
@@ -1310,25 +1384,16 @@ pub const VM = struct {
                 .dup => try self.stack.dup(self.allocator),
                 .swap => try self.stack.swap(),
 
-                .add => {
-                    const b = try self.stack.pop();
-                    const a = try self.stack.pop();
-                    const result = a.add(b, self.allocator) catch |err| return switch (err) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        error.TypeMismatch => error.TypeMismatch,
-                        error.DivisionByZero => unreachable, // add never divides
-                    };
-                    try self.stack.push(self.allocator, result);
-                },
+                .add => try self.execAdd(),
                 .sub => try self.execBinaryOpValue(Value.sub),
-                .mul => try self.execBinaryOpValue(Value.mul),
+                .mul => try self.execMul(),
                 .div => try self.execBinaryOpValue(Value.div),
                 .mod => try self.execBinaryOpValue(Value.mod),
                 .pow => try self.execBinaryOpValue(Value.pow),
                 .bit_and => try self.execBinaryOpBitwise(Value.bitwiseAnd),
                 .bit_or => try self.execBinaryOpBitwise(Value.bitwiseOr),
                 .bit_xor => try self.execBinaryOpBitwise(Value.bitwiseXor),
-                .lshift => try self.execBinaryOpValue(Value.lshift),
+                .lshift => try self.execLshift(),
                 .rshift => try self.execBinaryOpValue(Value.rshift),
 
                 .eq => {

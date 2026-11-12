@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   defaults.
 
 ### Fixed
+- The bytecode VM's binary operators now match the tree-walker (#213):
+  `"ab" * 3` repeats a string (a negative count is an `ArgumentError`),
+  `array << x` appends in place and returns the array, and `"a" << "b"`
+  concatenates. These used to fail with `TypeMismatch`. Strings built at
+  run time by `+`, `*` and `<<` are now owned by the VM, so they are no
+  longer leaked.
 - The tree-walker binds `*rest`, keyword, `**opts` and `&blk` parameters
   as Ruby does. It used to bind every parameter by position, so
   `def f(*args)` rejected `f(1, 2)`, a keyword parameter received the whole

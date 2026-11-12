@@ -1734,7 +1734,12 @@ test "e2e VM: retry outside a rescue clause, and inside a block, is rejected" {
 /// or Hash the VM built (the VM frees those in `deinit`). The tree-walker
 /// runs on an arena, since its arrays and hashes are left for a collector.
 fn expectSameValue(source: [:0]const u8) !void {
-    const gpa = testing.allocator;
+    return expectSameValueWith(testing.allocator, source);
+}
+
+/// `expectSameValue`, running the VM on `gpa` (pass an arena for programs
+/// whose results the VM doesn't free yet, such as big integers).
+fn expectSameValueWith(gpa: std.mem.Allocator, source: [:0]const u8) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const walked = try runTreeWalker(arena.allocator(), source);
@@ -2030,4 +2035,70 @@ test "e2e VM: bad arguments report arity and keyword errors" {
     try testing.expectError(error.ArityMismatch, runVm(gpa, "def f(a, *r, z)\n  a\nend\nf(1)\n"));
     try testing.expectError(error.MissingKeyword, runVm(gpa, "def f(k:)\n  k\nend\nf\n"));
     try testing.expectError(error.UnknownKeyword, runVm(gpa, "def f(k: 1)\n  k\nend\nf(z: 2)\n"));
+}
+
+test "e2e VM: String * Integer repeats the string (issue #213)" {
+    try expectSameValue("[\"ab\" * 3, \"x\" * 0, \"\" * 5]\n");
+}
+
+test "e2e VM: Array << value appends in place and returns the array (issue #213)" {
+    try expectSameValue(
+        \\a = [1]
+        \\b = a << 2
+        \\a << "three" << [4]
+        \\[a, b]
+        \\
+    );
+}
+
+test "e2e VM: String << String concatenates, as on the tree-walker (issue #213)" {
+    try expectSameValue(
+        \\s = "a"
+        \\t = s << "b"
+        \\[s, t, "x" << "y" << "z"]
+        \\
+    );
+}
+
+test "e2e VM: binary operators agree with the tree-walker across operand types (issue #213)" {
+    const cases = [_][:0]const u8{
+        "1 + 2\n",            "1 + 2.5\n",            "2.5 + 1\n",        "\"a\" + \"b\"\n",
+        "5 - 7\n",            "1.5 - 1\n",            "3 * 4\n",          "2 * 1.5\n",
+        "7 / 2\n",            "7.0 / 2\n",            "7 % 3\n",          "-7 % 3\n",
+        "2 ** 10\n",          "6 & 3\n",              "6 | 3\n",          "6 ^ 3\n",
+        "1 << 3\n",           "16 >> 2\n",            "-1 >> 5\n",        "1 == 1.0\n",
+        "\"a\" == \"a\"\n",   "\"a\" == :a\n",        "nil == false\n",   "[1, [2]] == [1, [2]]\n",
+        "{a: 1} == {a: 1}\n", "1 != 2\n",             "\"a\" != \"b\"\n", "1 < 2.5\n",
+        "2.5 > 1\n",          "\"a\" < \"b\"\n",      "\"b\" >= \"b\"\n", "3 <= 2\n",
+        "[1] << 2 << 3\n",    "\"ab\" * 2 + \"c\"\n",
+    };
+    for (cases) |source| {
+        expectSameValue(source) catch |err| {
+            std.debug.print("mismatch for: {s}", .{source});
+            return err;
+        };
+    }
+    // Big-integer results aren't freed by the VM yet, so run those on an arena.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const big_cases = [_][:0]const u8{ "2 ** 62 + 2 ** 62\n", "2 ** 40 * 2 ** 30\n", "2 ** 70\n", "1 << 70\n" };
+    for (big_cases) |source| {
+        expectSameValueWith(arena.allocator(), source) catch |err| {
+            std.debug.print("mismatch for: {s}", .{source});
+            return err;
+        };
+    }
+}
+
+test "e2e VM: operand-type errors match the tree-walker (issue #213)" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const cases = [_][:0]const u8{ "\"ab\" * \"c\"\n", "\"a\" << 1\n", "\"a\" + 1\n", "1 + \"a\"\n", "nil * 2\n" };
+    for (cases) |source| {
+        try testing.expectError(error.TypeMismatch, runTreeWalker(arena.allocator(), source));
+        try testing.expectError(error.TypeMismatch, runVm(gpa, source));
+    }
+    try testing.expectError(error.ArgumentError, runTreeWalker(arena.allocator(), "\"ab\" * -1\n"));
+    try testing.expectError(error.ArgumentError, runVm(gpa, "\"ab\" * -1\n"));
 }
