@@ -577,7 +577,7 @@ fn evalDef(n: *ast.DefNode, env: *Environment, allocator: std.mem.Allocator) Eva
     if (env.findCurrentClass()) |class_obj| {
         func.owner = class_obj;
         const methods = if (n.kind == .singleton) &class_obj.singleton_methods else &class_obj.methods;
-        methods.put(allocator, n.name, func) catch return error.OutOfMemory;
+        class_obj.installMethod(allocator, methods, n.name, func) catch return error.OutOfMemory;
         if (n.kind == .instance and isCliClass(env, class_obj)) try cliMethodAdded(class_obj, n.name, n.params, env, allocator);
     } else {
         env.setFunction(n.name, func) catch return error.OutOfMemory;
@@ -585,58 +585,104 @@ fn evalDef(n: *ast.DefNode, env: *Environment, allocator: std.mem.Allocator) Eva
     return .{ .symbol = n.name };
 }
 
-/// Evaluate a `class Name ... end` definition: allocate a runtime class
-/// object, evaluate its body (so `def`s register instance methods on it), bind
-/// the name as a constant, and return the class value. An explicit superclass
-/// must resolve to a class before the body is evaluated.
+/// Evaluate a `class Name ... end` definition. The first definition of a
+/// name allocates a runtime class and binds it as a constant; a later one
+/// reopens that same class, as in Ruby, so its body adds to (or redefines)
+/// the existing methods instead of replacing the whole class. The
+/// expression evaluates to the body's last value.
+///
+/// An explicit superclass must resolve to a class before the body is
+/// evaluated, and when reopening it must match the class's existing one
+/// (`TypeError: superclass mismatch`).
 fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    const class_obj = allocator.create(value.Class) catch return error.OutOfMemory;
-    class_obj.* = .{ .name = n.name, .superclass = null, .methods = .empty };
-
-    // Take ownership immediately so the class (and any accessor allocations
-    // made while evaluating its body) is freed by `env.deinit()` even when a
-    // body error aborts before the constant is bound.
-    env.classes.append(allocator, class_obj) catch return error.OutOfMemory;
-
+    var superclass: ?*value.Class = null;
     if (n.superclass) |superclass_node| {
         const super_val = try eval(superclass_node, env, allocator, writer);
-        class_obj.superclass = switch (super_val) {
-            .class => |superclass| if (!superclass.is_module) superclass else return error.TypeMismatch,
+        superclass = switch (super_val) {
+            .class => |sc| if (!sc.is_module) sc else return error.TypeMismatch,
             else => return error.TypeMismatch,
         };
-    } else if (!std.mem.eql(u8, n.name, "Object")) {
-        // Every class implicitly descends from Object, matching Ruby, so
-        // `superclass`/`ancestors`/`is_a?(Object)` are meaningful instead of
-        // stopping immediately. See `getBuiltinClass`.
-        class_obj.superclass = try getBuiltinClass(env.root(), allocator, "Object");
     }
 
-    // Evaluate the body in a transient scope that routes `def` to the class
-    // and exposes `self` (the class object) for instance-variable access.
+    const class_obj = if (try reopenableClass(env, allocator, n.name, false)) |existing| blk: {
+        if (superclass != null and existing.superclass != superclass) {
+            const msg = std.fmt.allocPrint(allocator, "superclass mismatch for class {s}", .{n.name}) catch return error.OutOfMemory;
+            return raiseNamed(env, allocator, "TypeError", msg, null);
+        }
+        break :blk existing;
+    } else blk: {
+        const created = allocator.create(value.Class) catch return error.OutOfMemory;
+        created.* = .{ .name = n.name, .superclass = superclass, .methods = .empty };
+        // Owned by the root scope, which lives as long as the program, so
+        // the class outlives a transient scope it was defined in (a block,
+        // or an enclosing class body) and is freed even when its body
+        // aborts with an error.
+        env.root().classes.append(allocator, created) catch return error.OutOfMemory;
+        if (superclass == null and !std.mem.eql(u8, n.name, "Object")) {
+            // Every class implicitly descends from Object, matching Ruby, so
+            // `superclass`/`ancestors`/`is_a?(Object)` are meaningful instead
+            // of stopping immediately. See `getBuiltinClass`.
+            created.superclass = try getBuiltinClass(env.root(), allocator, "Object");
+        }
+        // Bound before the body runs, so the body (or a method it calls)
+        // can already refer to the class by name, as in Ruby.
+        constantScope(env).setConstant(n.name, .{ .class = created }) catch return error.OutOfMemory;
+        break :blk created;
+    };
+
+    return evalClassBody(class_obj, n.body, env, allocator, writer);
+}
+
+fn evalModuleDef(n: *ast.ModuleDefNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const module_obj = if (try reopenableClass(env, allocator, n.name, true)) |existing| existing else blk: {
+        const created = allocator.create(value.Class) catch return error.OutOfMemory;
+        created.* = .{ .name = n.name, .is_module = true };
+        env.root().classes.append(allocator, created) catch return error.OutOfMemory;
+        constantScope(env).setConstant(n.name, .{ .class = created }) catch return error.OutOfMemory;
+        break :blk created;
+    };
+    return evalClassBody(module_obj, n.body, env, allocator, writer);
+}
+
+/// The class or module a `class`/`module` statement named `name` reopens:
+/// a constant of that name already defined in the same scope (so `class
+/// Foo` inside `module M` defines `M`'s own `Foo` rather than reopening a
+/// top-level one). Raises `TypeError` if that constant is a module where a
+/// class is expected, or the other way round, or not a class at all.
+fn reopenableClass(env: *Environment, allocator: std.mem.Allocator, name: []const u8, want_module: bool) EvalError!?*value.Class {
+    const existing = constantScope(env).constants.get(name) orelse return null;
+    const cls: ?*value.Class = switch (existing) {
+        .class => |c| c,
+        else => null,
+    };
+    if (cls == null or cls.?.is_module != want_module) {
+        const msg = std.fmt.allocPrint(allocator, "{s} is not a {s}", .{ name, if (want_module) "module" else "class" }) catch return error.OutOfMemory;
+        return raiseNamed(env, allocator, "TypeError", msg, null);
+    }
+    return cls;
+}
+
+/// The scope a `class`/`module` statement defines its constant in: the
+/// nearest enclosing class body, or the top level. Blocks and other
+/// transient scopes in between don't count, matching Ruby, where a block
+/// shares its surrounding lexical class for constants. Stops at an actor's
+/// private scope.
+fn constantScope(env: *Environment) *Environment {
+    var scope = env;
+    while (scope.current_class == null and !scope.actor_boundary) {
+        scope = scope.parent orelse break;
+    }
+    return scope;
+}
+
+/// Evaluate a class or module body in a transient scope that routes `def`
+/// to the class and exposes `self` (the class object) for ivar access.
+fn evalClassBody(class_obj: *value.Class, body: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const class_env = Environment.create(allocator, env) catch return error.OutOfMemory;
     defer class_env.release();
     class_env.current_class = class_obj;
     class_env.current_self = .{ .class = class_obj };
-
-    _ = try eval(n.body, class_env, allocator, writer);
-
-    env.setConstant(n.name, .{ .class = class_obj }) catch return error.OutOfMemory;
-    return .{ .class = class_obj };
-}
-
-fn evalModuleDef(n: *ast.ModuleDefNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    const module_obj = allocator.create(value.Class) catch return error.OutOfMemory;
-    module_obj.* = .{ .name = n.name, .is_module = true };
-    env.classes.append(allocator, module_obj) catch return error.OutOfMemory;
-
-    const module_env = Environment.create(allocator, env) catch return error.OutOfMemory;
-    defer module_env.release();
-    module_env.current_class = module_obj;
-    module_env.current_self = .{ .class = module_obj };
-    _ = try eval(n.body, module_env, allocator, writer);
-
-    env.setConstant(n.name, .{ .class = module_obj }) catch return error.OutOfMemory;
-    return .{ .class = module_obj };
+    return eval(body, class_env, allocator, writer);
 }
 
 /// Read an instance variable from the current `self` object. Ruby semantics:
@@ -14312,7 +14358,7 @@ fn installAccessorGetter(class_node: *value.Class, name: []const u8, allocator: 
 
     const func = allocator.create(value.UserFunction) catch return error.OutOfMemory;
     func.* = .{ .name = name, .params = &.{}, .body = .{ .instance_variable_read = read_node }, .owner = class_node };
-    try class_node.methods.put(allocator, name, func);
+    try class_node.installMethod(allocator, &class_node.methods, name, func);
 }
 
 /// Register the setter method `name=` (one param, body writes `@name`) on
@@ -14338,7 +14384,7 @@ fn installAccessorSetter(class_node: *value.Class, name: []const u8, allocator: 
 
     const func = allocator.create(value.UserFunction) catch return error.OutOfMemory;
     func.* = .{ .name = setter_key, .params = params, .body = .{ .instance_variable_write = write_node }, .owner = class_node };
-    try class_node.methods.put(allocator, setter_key, func);
+    try class_node.installMethod(allocator, &class_node.methods, setter_key, func);
 }
 
 /// Bind `arg_nodes` (evaluated against the caller's `env`) to `func`'s
@@ -15401,8 +15447,8 @@ test "eval: class definition creates a class object and registers a constant" {
     const class_def = ast.makeClassDef(arena, "Point", null, ast.makeNil(arena));
     const result = try eval(class_def, &env, alloc, &w);
 
-    try std.testing.expect(result == .class);
-    try std.testing.expectEqualStrings("Point", result.class.name);
+    // Like Ruby, the definition evaluates to its body's last value.
+    try std.testing.expect(result == .nil);
 
     const constant = env.getConstant("Point") orelse return error.TestUnexpectedResult;
     try std.testing.expect(constant == .class);

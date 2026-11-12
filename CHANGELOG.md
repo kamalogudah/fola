@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The bytecode compiler compiles classes and objects (#209): `class Foo`
+  and `class Foo < Bar`, `module` with `include`, instance methods and
+  `def self.` class methods, ivar reads and writes, `self`, constant reads,
+  `Foo.new(...)` running `initialize`, and `receiver.method(args)` calls.
+  Classes are created at run time by new `define_class`, `define_module`,
+  `exec_class_body`, `define_method` and `push_constant` opcodes, so
+  reopening a class adds to it, and redefining a method clears the VM's
+  inline caches. `zig build bench` gains a recursive method-call benchmark.
+
+### Fixed
+- Reopening a class or module (`class Foo ... end` a second time) now adds to
+  the existing one instead of replacing it with a new, empty class, so
+  existing instances see methods added or redefined later. Reopening with a
+  different superclass raises `TypeError: superclass mismatch for class Foo`,
+  and reopening a module as a class (or the other way round) raises
+  `TypeError: Foo is not a class` / `is not a module`.
+- `class ... end` and `module ... end` evaluate to their body's last value,
+  as in Ruby, instead of to the class.
+- A class defined inside a block is bound in the enclosing class or top
+  level, and a class nested in another class's body is no longer freed when
+  that body finishes.
+- Redefining a method, or repeating an `attr_*` declaration, no longer leaks
+  the method it replaces.
+- `zig build test` no longer shows a passing test step under a "failed
+  command" heading: the inline-cache benchmark only prints its timings in
+  optimized builds.
+
 ## [0.0.1] - 2026-11-12
 
 First tagged release: the Fola interpreter, bytecode VM, standard library,

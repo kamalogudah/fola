@@ -11,10 +11,12 @@
 //! dispatch (`call_method`: `puts`/`print` builtins, plus class-based lookup
 //! through included modules, the superclass chain, and `method_missing`,
 //! with per-call-site inline caches), ivars (`get_ivar`/`set_ivar`), blocks
-//! (`yield_op`/`return_block`), and exceptions (`raise`, `push_handler`,
-//! `pop_handler`, `retry_op`). The compiler doesn't emit the ivar, block,
-//! or exception opcodes yet, nor `call_method` on user classes, so tests
-//! for them build bytecode by hand. `push_global`/`set_global` report
+//! (`yield_op`/`return_block`), exceptions (`raise`, `push_handler`,
+//! `pop_handler`, `retry_op`), and runtime class/module definition
+//! (`define_class`, `define_module`, `exec_class_body`, `define_method`,
+//! `push_constant`). The compiler emits the class, ivar and method-call
+//! opcodes; it doesn't emit the block or exception opcodes yet, so tests
+//! for those build bytecode by hand. `push_global`/`set_global` report
 //! `error.InvalidOpcode`, same as a raw byte that doesn't decode to any
 //! opcode at all: globals aren't compiled yet (`compiler.zig` still returns
 //! `error.UnsupportedNode` for them), so there's nothing that should ever
@@ -91,6 +93,12 @@ pub const Error = stack_mod.Error || error{
     /// `retry` executed outside a handler body (no handler has been
     /// dispatched to yet).
     InvalidRetry,
+    /// `push_constant` named a constant no `define_class`/`define_module`
+    /// has created.
+    UndefinedConstant,
+    /// `define_class` reopened an existing class with a different
+    /// superclass (Ruby's "superclass mismatch for class Foo").
+    SuperclassMismatch,
 };
 
 /// An exception handler registered by `push_handler`, covering the
@@ -163,6 +171,19 @@ pub const VM = struct {
     /// compiled). Populated lazily by `execCallMethod` on its first visit
     /// to each call site.
     inline_caches: std.AutoHashMapUnmanaged(usize, inline_cache_mod.InlineCache) = .empty,
+    /// Classes and modules created at runtime by `define_class` /
+    /// `define_module`, owned by the VM. Their method tables point at
+    /// constant-pool-owned `UserFunction`s, so `deinit` frees the tables
+    /// but not the functions (see `freeClass`).
+    classes: std.ArrayListUnmanaged(*value.Class) = .empty,
+    /// Named constants (`Foo`), read by `push_constant`. Only classes and
+    /// modules land here for now; there's no constant-assignment opcode.
+    named_constants: std.StringHashMapUnmanaged(Value) = .empty,
+    /// Methods defined by a `def` at the top level (`define_method` with a
+    /// `nil` self). In Ruby these are private methods on `Object`, so
+    /// `call_method` falls back to them when the receiver's own lookup
+    /// misses, before trying `method_missing`.
+    main_methods: std.StringHashMapUnmanaged(*value.UserFunction) = .empty,
     /// Output sink for builtins (`puts`/`print`).
     writer: *std.Io.Writer,
 
@@ -192,6 +213,21 @@ pub const VM = struct {
         self.strings.deinit(self.allocator);
         self.symbols.deinit(self.allocator);
         self.inline_caches.deinit(self.allocator);
+        for (self.classes.items) |cls| freeClass(self.allocator, cls);
+        self.classes.deinit(self.allocator);
+        self.named_constants.deinit(self.allocator);
+        self.main_methods.deinit(self.allocator);
+    }
+
+    /// Free a VM-created class's tables, but not the `UserFunction`s they
+    /// point at: those belong to the chunk's constant pool. (That's why
+    /// this doesn't call `Class.deinit`, which destroys its methods.)
+    fn freeClass(allocator: std.mem.Allocator, cls: *value.Class) void {
+        cls.included_modules.deinit(allocator);
+        cls.methods.deinit(allocator);
+        cls.singleton_methods.deinit(allocator);
+        cls.ivars.deinit(allocator);
+        allocator.destroy(cls);
     }
 
     /// Deduplicate `s` against every runtime string seen so far, returning
@@ -247,6 +283,12 @@ pub const VM = struct {
         for (self.frames.items) |frame| roots.append(allocator, frame.self) catch return error.OutOfMemory;
         var it = self.globals.valueIterator();
         while (it.next()) |v| roots.append(allocator, v.*) catch return error.OutOfMemory;
+        // Class-level ivars (`@x` set while `self` is a class) can hold the
+        // only reference to an object.
+        for (self.classes.items) |cls| {
+            var ivar_it = cls.ivars.valueIterator();
+            while (ivar_it.next()) |v| roots.append(allocator, v.*) catch return error.OutOfMemory;
+        }
         return roots.toOwnedSlice(allocator) catch return error.OutOfMemory;
     }
 
@@ -475,18 +517,47 @@ pub const VM = struct {
             return;
         }
 
-        // `ClassName.new`: a builtin, like `puts`/`print` above — this ISA
-        // slice doesn't support a user `def self.new` override. Allocates
-        // a bare instance only; running `initialize` is left to ordinary
-        // `call_method` dispatch that the caller's bytecode issues right
-        // after (mirroring how a compiler would lower `Foo.new(a, b)` as
-        // `allocate; dup; call_method "initialize", argc; pop`), so this
-        // takes no arguments itself.
+        // `ClassName.new(args)`: a builtin, like `puts`/`print` above —
+        // this ISA slice doesn't support a user `def self.new` override.
+        // Allocates an instance and, if the class chain defines
+        // `initialize`, runs it with the call's arguments; that frame is
+        // marked `return_self` so the call evaluates to the instance, not
+        // to `initialize`'s result. Without an `initialize`, `new` takes no
+        // arguments.
         if (receiver == .class and std.mem.eql(u8, method_name, "new")) {
-            if (argc != 0) return error.ArityMismatch;
+            if (receiver.class.is_module) return error.UnknownMethod;
             const obj = try self.allocateObject(receiver.class);
-            self.stack.items.shrinkRetainingCapacity(receiver_idx);
-            try self.stack.push(self.allocator, .{ .object = obj });
+            const obj_value: Value = .{ .object = obj };
+            self.stack.items.items[receiver_idx] = obj_value;
+            if (findInstanceMethod(receiver.class, "initialize")) |init_fn| {
+                try self.invokeBytecodeMethod(init_fn, argc, receiver_idx, obj_value, null);
+                self.frames.items[self.frames.items.len - 1].return_self = true;
+                return;
+            }
+            if (argc != 0) return error.ArityMismatch;
+            return;
+        }
+
+        // `include Mod, ...` inside a class body: mixes each module into
+        // the receiver class. Ruby includes the arguments last-to-first, so
+        // the first-listed module ends up searched first.
+        if (receiver == .class and std.mem.eql(u8, method_name, "include")) {
+            const target = receiver.class;
+            var i = argc;
+            while (i > 0) {
+                i -= 1;
+                const mod = switch (self.stack.items.items[receiver_idx + 1 + i]) {
+                    .class => |c| c,
+                    else => return error.TypeMismatch,
+                };
+                if (!mod.is_module) return error.TypeMismatch;
+                const already = for (target.included_modules.items) |m| {
+                    if (m == mod) break true;
+                } else false;
+                if (!already) target.included_modules.append(self.allocator, mod) catch return error.OutOfMemory;
+            }
+            self.inline_caches.clearRetainingCapacity();
+            self.stack.items.shrinkRetainingCapacity(receiver_idx + 1);
             return;
         }
 
@@ -508,18 +579,24 @@ pub const VM = struct {
         const class_obj: *value.Class = switch (receiver) {
             .object => |obj| obj.class,
             .class => |cls| cls,
-            else => return error.InvalidOpcode,
+            else => {
+                // Top-level `def`s are reachable from any `self`, including
+                // the top-level frame's `nil`.
+                const func = self.main_methods.get(method_name) orelse return error.InvalidOpcode;
+                try self.invokeBytecodeMethod(func, argc, receiver_idx, receiver, null);
+                return;
+            },
         };
 
         const cache_gop = self.inline_caches.getOrPut(self.allocator, call_site) catch return error.OutOfMemory;
         if (!cache_gop.found_existing) cache_gop.value_ptr.* = .{};
         const cache = cache_gop.value_ptr;
 
-        const found: ?*value.UserFunction = cache.lookup(class_obj) orelse switch (receiver) {
+        const found: ?*value.UserFunction = cache.lookup(class_obj) orelse (switch (receiver) {
             .object => findInstanceMethod(class_obj, method_name),
             .class => findSingletonMethod(class_obj, method_name),
             else => unreachable,
-        };
+        } orelse self.main_methods.get(method_name));
 
         if (found) |func| {
             cache.insert(class_obj, func);
@@ -538,6 +615,83 @@ pub const VM = struct {
 
         self.stack.items.insert(self.allocator, receiver_idx + 1, .{ .symbol = method_name }) catch return error.OutOfMemory;
         try self.invokeBytecodeMethod(missing, argc + 1, receiver_idx, receiver, null);
+    }
+
+    /// Execute `define_class name_idx has_superclass` (`is_module == false`)
+    /// or `define_module name_idx` (`is_module == true`): push the named
+    /// class/module, creating and registering it as a constant the first
+    /// time and reopening it after that.
+    fn execDefineClass(self: *VM, is_module: bool) Error!void {
+        const name = self.chunk.constants.get(self.readU16()).symbol;
+        var superclass: ?*value.Class = null;
+        if (!is_module and self.readByte() != 0) {
+            superclass = switch (try self.stack.pop()) {
+                .class => |c| if (c.is_module) return error.TypeMismatch else c,
+                else => return error.TypeMismatch,
+            };
+        }
+
+        if (self.named_constants.get(name)) |existing| {
+            const cls = switch (existing) {
+                .class => |c| c,
+                else => return error.TypeMismatch,
+            };
+            if (cls.is_module != is_module) return error.TypeMismatch;
+            if (superclass) |sc| if (cls.superclass != sc) return error.SuperclassMismatch;
+            try self.stack.push(self.allocator, existing);
+            return;
+        }
+
+        self.classes.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+        self.named_constants.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+        const cls = self.allocator.create(value.Class) catch return error.OutOfMemory;
+        cls.* = .{ .name = name, .is_module = is_module, .superclass = superclass };
+        self.classes.appendAssumeCapacity(cls);
+        const cls_value: Value = .{ .class = cls };
+        self.named_constants.putAssumeCapacity(name, cls_value);
+        try self.stack.push(self.allocator, cls_value);
+    }
+
+    /// Execute `exec_class_body func_idx`: run a class/module body (a
+    /// zero-argument function) with the class/module on top of the stack
+    /// as `self`. The class's stack slot becomes the body's locals window,
+    /// just as a receiver's does for `call_method`.
+    fn execClassBody(self: *VM) Error!void {
+        const func = switch (self.chunk.constants.get(self.readU16())) {
+            .function => |f| f,
+            else => return error.TypeMismatch,
+        };
+        if (self.stack.len() == 0) return error.StackUnderflow;
+        const slot_idx = self.stack.len() - 1;
+        const cls = self.stack.items.items[slot_idx];
+        if (cls != .class) return error.TypeMismatch;
+        try self.invokeBytecodeMethod(func, 0, slot_idx, cls, null);
+    }
+
+    /// Execute `define_method func_idx singleton`: install a compiled
+    /// method on the current `self` (see `instructions.zig`). Clears every
+    /// inline cache, since a new or redefined method can change what any
+    /// call site resolves to.
+    fn execDefineMethod(self: *VM) Error!void {
+        const func = switch (self.chunk.constants.get(self.readU16())) {
+            .function => |f| f,
+            else => return error.TypeMismatch,
+        };
+        const singleton = self.readByte() != 0;
+        const table = switch (self.currentFrame().?.self) {
+            .class => |c| if (singleton) &c.singleton_methods else &c.methods,
+            .nil => if (singleton) return error.TypeMismatch else &self.main_methods,
+            else => return error.TypeMismatch,
+        };
+        table.put(self.allocator, func.name, func) catch return error.OutOfMemory;
+        self.inline_caches.clearRetainingCapacity();
+    }
+
+    /// Execute `push_constant name_idx`.
+    fn execPushConstant(self: *VM) Error!void {
+        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const v = self.named_constants.get(name) orelse return error.UndefinedConstant;
+        try self.stack.push(self.allocator, v);
     }
 
     /// Execute `yield argc`: invoke the current call's block with `argc`
@@ -865,7 +1019,7 @@ pub const VM = struct {
                     // ends a block, always resuming its yielding caller.
                     if (frame.function == null and frame.closure == null) return result;
                     self.ip = self.currentFrame().?.ip;
-                    try self.stack.push(self.allocator, result);
+                    try self.stack.push(self.allocator, if (frame.return_self) frame.self else result);
                 },
 
                 .return_block => {
@@ -885,6 +1039,11 @@ pub const VM = struct {
                 .push_self => try self.stack.push(self.allocator, self.currentFrame().?.self),
                 .get_ivar => try self.execGetIvar(),
                 .set_ivar => try self.execSetIvar(),
+                .define_class => try self.execDefineClass(false),
+                .define_module => try self.execDefineClass(true),
+                .exec_class_body => try self.execClassBody(),
+                .define_method => try self.execDefineMethod(),
+                .push_constant => try self.execPushConstant(),
                 // Unconditional jump: needed at runtime so `call`-compiled
                 // function bodies (guarded by a `jump` over them; see
                 // `compiler.zig`'s `compileDef`) are stepped over rather
@@ -2727,7 +2886,7 @@ test "call_method: \"new\" on a class allocates a tracked, empty instance of tha
     try testing.expectEqual(@as(usize, 1), vm.allocated_objects.items.len);
 }
 
-test "call_method: \"new\" with arguments reports ArityMismatch (initialize args aren't forwarded)" {
+test "call_method: \"new\" with arguments on a class without initialize reports ArityMismatch" {
     const gpa = testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
@@ -2835,23 +2994,17 @@ test "acceptance: Counter class -- new/initialize, two increments, instance_vari
     const class_idx = try addConstantValue(&chunk, gpa, .{ .class = &counter_class });
 
     const new_sym = try chunk.constants.addSymbol(gpa, "new");
-    const initialize_sym = try chunk.constants.addSymbol(gpa, "initialize");
     const increment_sym = try chunk.constants.addSymbol(gpa, "increment");
     const ivar_get_sym = try chunk.constants.addSymbol(gpa, "instance_variable_get");
     const puts_sym = try chunk.constants.addSymbol(gpa, "puts");
 
-    // c = Counter.new  (allocate, then explicitly run initialize and
-    // discard its return value — see execCallMethod's "new" doc comment)
+    // c = Counter.new  (`new` runs initialize itself and evaluates to the
+    // instance — see execCallMethod's "new" comment)
     try emitOp(&chunk, gpa, .push_const);
     try emitU16(&chunk, gpa, class_idx);
     try emitOp(&chunk, gpa, .call_method);
     try emitU16(&chunk, gpa, new_sym);
     try emitByte(&chunk, gpa, 0);
-    try emitOp(&chunk, gpa, .dup);
-    try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, initialize_sym);
-    try emitByte(&chunk, gpa, 0);
-    try emitOp(&chunk, gpa, .pop);
     try emitOp(&chunk, gpa, .set_local);
     try emitU16(&chunk, gpa, 0); // local 0 = c
 
@@ -3225,7 +3378,11 @@ test "benchmark: inline cache hit vs. full method resolution on a deep superclas
     }
     const cached_ns = nowNs() - start_cached;
 
-    std.debug.print(
+    // Printed only in optimized builds (`zig build bench
+    // -Doptimize=ReleaseFast` also runs this test): Debug timings aren't
+    // meaningful, and anything a passing test writes to stderr makes `zig
+    // build test` show the step under a misleading "failed command" heading.
+    if (@import("builtin").mode != .Debug) std.debug.print(
         "\n[inline cache benchmark] {d} iterations, superclass depth {d}: " ++
             "uncached={d}ns ({d:.1}ns/call) cached={d}ns ({d:.1}ns/call), {d:.2}x faster\n",
         .{

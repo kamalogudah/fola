@@ -172,6 +172,39 @@ pub const OpCode = enum(u8) {
     /// offset. No operand. Reports `error.InvalidRetry` outside a handler
     /// body.
     retry_op,
+
+    // -- Classes & Modules --
+    //
+    // Added for issue #209 (compiling `class`/`module` from source). A
+    // class body is compiled like a zero-argument function guarded by a
+    // `jump` (the same layout as a `def` body); `define_class` /
+    // `define_module` push the class, `exec_class_body` then runs that body
+    // with the class as `self`, and every `def` inside it lowers to
+    // `define_method`, which installs the method on the current `self`.
+
+    /// Create or reopen the class named by `name_idx` (operands: u16
+    /// name-pool index, a `.symbol` constant; u8 `has_superclass`). When
+    /// `has_superclass` is set, pops the superclass (a `.class`) first.
+    /// Reopening an existing class with a different superclass reports
+    /// `error.SuperclassMismatch`. Pushes the class.
+    define_class,
+    /// Create or reopen the module named by `name_idx` (operand: u16
+    /// name-pool index). Pushes the module.
+    define_module,
+    /// Pop a class/module and run the zero-argument bytecode function at
+    /// constant `func_idx` with it as `self` (operand: u16 constant-pool
+    /// index). Pushes the body's result once it returns.
+    exec_class_body,
+    /// Install the function at constant `func_idx` as a method named after
+    /// the function on the current `self` (operands: u16 constant-pool
+    /// index, u8 `singleton`). `self` must be a class/module, or `nil` (the
+    /// top-level frame), where the method becomes a top-level method that
+    /// any receiver can reach as a last resort. `singleton` installs it as
+    /// a class method (`def self.foo`) instead. No stack effect.
+    define_method,
+    /// Push the named constant (operand: u16 name-pool index). Reports
+    /// `error.UndefinedConstant` if no class/module of that name exists.
+    push_constant,
 };
 
 /// Width of a single operand value.
@@ -199,6 +232,14 @@ pub fn operands(op: OpCode) []const OperandKind {
         .call_method => &.{ .u16, .u8 }, // name_idx, argc
 
         .push_handler => &.{ .u16, .u16 }, // class_idx, handler_ip
+
+        .define_module,
+        .exec_class_body,
+        .push_constant,
+        => &.{.u16},
+
+        .define_class => &.{ .u16, .u8 }, // name_idx, has_superclass
+        .define_method => &.{ .u16, .u8 }, // func_idx, singleton
 
         .push_self,
         .push_nil,
@@ -283,11 +324,21 @@ test "opcode fits in one byte and every variant has an operand layout" {
 }
 
 test "instruction count: 43 opcodes transcribed from fola_plan.md's Week 9 spec" {
-    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 4);
+    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 9);
 }
 
 test "instruction count: 4 exception-handling opcodes added for Week 11" {
-    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len);
+    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 5);
+}
+
+test "instruction count: 5 class/module opcodes added for issue #209" {
+    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len);
+}
+
+test "operands: define_class and define_method take a u16 index and a u8 flag" {
+    try std.testing.expectEqualSlices(OperandKind, &.{ .u16, .u8 }, operands(.define_class));
+    try std.testing.expectEqualSlices(OperandKind, &.{ .u16, .u8 }, operands(.define_method));
+    try std.testing.expectEqualSlices(OperandKind, &.{.u16}, operands(.exec_class_body));
 }
 
 test "operands: push_handler takes a u16 class index and u16 handler offset" {

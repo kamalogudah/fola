@@ -33,6 +33,7 @@ fn writeConstantPreview(v: Value, writer: *std.Io.Writer) !void {
         .float => |f| try writer.print("{d}", .{f}),
         .string => |s| try writer.print("\"{s}\"", .{s}),
         .symbol => |s| try writer.print(":{s}", .{s}),
+        .function => |f| try writer.print("<def {s}>", .{f.name}),
         else => try writer.writeAll("<const>"),
     }
 }
@@ -59,7 +60,10 @@ pub fn disassembleInstruction(chunk: *const Chunk, offset: usize, writer: *std.I
                 try writer.print(" {d}", .{idx});
                 cur += 2;
 
-                const is_const_index = op == .push_const or (op == .call_method and i == 0);
+                const is_const_index = i == 0 and switch (op) {
+                    .push_const, .call_method, .get_ivar, .set_ivar, .push_constant, .define_class, .define_module, .exec_class_body, .define_method => true,
+                    else => false,
+                };
                 if (is_const_index) {
                     try writer.writeAll(" ; ");
                     try writeConstantPreview(chunk.constants.get(idx), writer);

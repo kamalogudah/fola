@@ -33,14 +33,11 @@
 //!     further and only wastes the linear scan on lookups that were going
 //!     to fall through to the full walk anyway.
 //!
-//! Cache entries are never invalidated: the bytecode compiler has no
-//! opcode that mutates a `Class`'s method tables after it's built (no
-//! `class_def`/`def`-inside-a-running-method support yet — see
-//! `execCallMethod`'s doc comment), so a `(class, method)` pairing recorded
-//! here can never go stale during a `VM.run()`. If the compiler ever grows
-//! that ability, this cache will need a generation counter (bumped
-//! whenever any `Class.methods`/`singleton_methods` table is mutated,
-//! checked by `lookup`) to stay correct.
+//! Invalidation is coarse: the VM clears every call site's cache whenever
+//! a method table changes at runtime (`define_method`, or `include` adding
+//! a module to a class's lookup path; see `vm.zig`). Definitions happen
+//! almost entirely up front, while class bodies run, so wiping everything
+//! costs less than tracking which call sites a given change affects.
 
 const std = @import("std");
 const value = @import("value");

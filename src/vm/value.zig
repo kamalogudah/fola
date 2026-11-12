@@ -48,6 +48,27 @@ pub const Class = struct {
     /// Owned by the root scope's `classes` list like any other runtime
     /// class, so it's freed by `Environment.deinit()`, not by `Class.deinit`.
     singleton_class: ?*Class = null,
+    /// Methods replaced by a later definition of the same name (a reopened
+    /// class, or a repeated `attr_*`). Kept alive, not freed on the spot,
+    /// because the old method may still be running; freed in `deinit()`.
+    retired_methods: std.ArrayListUnmanaged(*UserFunction) = .empty,
+
+    /// Put `func` into `table` (`methods` or `singleton_methods`) under
+    /// `name`, retiring any method it replaces (see `retired_methods`).
+    /// Use this for any class that owns its methods, rather than
+    /// `table.put`, which would leak the replaced one.
+    pub fn installMethod(
+        self: *Class,
+        allocator: std.mem.Allocator,
+        table: *std.StringHashMapUnmanaged(*UserFunction),
+        name: []const u8,
+        func: *UserFunction,
+    ) !void {
+        try self.retired_methods.ensureUnusedCapacity(allocator, 1);
+        const gop = try table.getOrPut(allocator, name);
+        if (gop.found_existing and gop.value_ptr.* != func) self.retired_methods.appendAssumeCapacity(gop.value_ptr.*);
+        gop.value_ptr.* = func;
+    }
 
     /// Free the accessor support allocations, then the method table,
     /// including every `*UserFunction` it owns.
@@ -71,6 +92,8 @@ pub const Class = struct {
         var singleton_it = self.singleton_methods.valueIterator();
         while (singleton_it.next()) |f| allocator.destroy(f.*);
         self.singleton_methods.deinit(allocator);
+        for (self.retired_methods.items) |f| allocator.destroy(f);
+        self.retired_methods.deinit(allocator);
         self.ivars.deinit(allocator);
     }
 };

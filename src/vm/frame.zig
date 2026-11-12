@@ -34,6 +34,10 @@ pub const CallFrame = struct {
     closure: ?*value.Closure = null,
     /// The method receiver (`self`) for this call.
     self: Value = .{ .nil = {} },
+    /// Set on an `initialize` frame started by the `new` builtin:
+    /// `return_op` then hands back `self` (the new instance) instead of
+    /// whatever `initialize`'s body evaluated to, as `Foo.new` does in Ruby.
+    return_self: bool = false,
 };
 
 //------------------------------------------------------------------------------

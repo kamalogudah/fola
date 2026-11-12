@@ -145,11 +145,10 @@ test "benchmark: fibonacci(35)" {
 }
 
 test "benchmark: recursive function call (count_down(30) x50_000)" {
-    // A proxy for "recursive method call": the VM's compiler doesn't
-    // support `class_def` yet (compiler.zig's compileNode switch has no
-    // case for it), so real receiver.method() dispatch can only run on the
-    // tree-walker. This isolates call/return overhead with minimal
-    // arithmetic, distinct from factorial/fibonacci above. See
+    // Call/return overhead through the direct `call` path for top-level
+    // functions, with minimal arithmetic. The method-call benchmark below
+    // runs the same recursion through `call_method` on an object, so the
+    // two together show what name-based dispatch costs. See
     // docs/benchmarks.md.
     const source =
         \\def count_down(n)
@@ -168,4 +167,35 @@ test "benchmark: recursive function call (count_down(30) x50_000)" {
         \\result
     ;
     try runBenchmark(testing.allocator, "recursive function call x50_000", source, 2.0);
+}
+
+test "benchmark: recursive method call (counter.count_down(30) x50_000)" {
+    // The same recursion as count_down above, but as an instance method:
+    // the outer `counter.count_down(30)` and the inner bare
+    // `count_down(n - 1)` both dispatch through `call_method` (class
+    // lookup plus the per-call-site inline cache), and the method reads an
+    // ivar on every call.
+    const source =
+        \\class Counter
+        \\  def initialize(floor)
+        \\    @floor = floor
+        \\  end
+        \\  def count_down(n)
+        \\    if n <= @floor
+        \\      @floor
+        \\    else
+        \\      count_down(n - 1)
+        \\    end
+        \\  end
+        \\end
+        \\counter = Counter.new(0)
+        \\i = 0
+        \\result = 0
+        \\while i < 50000
+        \\  result = counter.count_down(30)
+        \\  i = i + 1
+        \\end
+        \\result
+    ;
+    try runBenchmark(testing.allocator, "recursive method call x50_000", source, 2.0);
 }

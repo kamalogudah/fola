@@ -5,11 +5,18 @@
 //! constant pool), which `vm/vm.zig` executes.
 //!
 //! Scope: literals, binary/unary operators (except `~`), local variables,
-//! method calls (no blocks yet), `if`/`unless`/`while` control flow, and
-//! top-level instance `def`s with required positional params. Everything
-//! else (`class_def`, ivars, globals, blocks, `begin`/`rescue`,
-//! multi-assignment, etc.) compiles to `error.UnsupportedNode`, even where
-//! the VM already implements the matching opcodes.
+//! method calls (no blocks yet), `if`/`unless`/`while` control flow,
+//! `def`s with required positional params, `class`/`module` definitions
+//! (with a superclass, `include`, instance and `def self.` methods), ivar
+//! reads and writes, `self`, and constant reads. Everything else (globals,
+//! blocks, `super`, `begin`/`rescue`, multi-assignment, etc.) compiles to
+//! `error.UnsupportedNode`, even where the VM already implements the
+//! matching opcodes.
+//!
+//! A class or module body compiles like a `def` body: a zero-argument
+//! function guarded by a `jump`, run by `exec_class_body` with the class as
+//! `self`. A `def` inside it lowers to `define_method`, so methods are
+//! installed when the body runs, as in Ruby.
 
 const std = @import("std");
 const ast = @import("ast");
@@ -63,6 +70,16 @@ pub const Compiler = struct {
     /// name-dispatch `call_method` path) instead of unresolved method
     /// dispatch, which this compiler doesn't implement yet.
     top_level_functions: std.StringHashMapUnmanaged(u16) = .empty,
+    /// True while compiling a `def` body. A `def`, `class` or `module`
+    /// nested inside one is rejected.
+    in_def: bool = false,
+    /// True while compiling anything lexically inside a `class`/`module`
+    /// body, including its methods. There a bare `foo(...)` is a call on
+    /// `self`, which may be an inherited or later-defined method, so it
+    /// always goes through `call_method` rather than the top-level
+    /// function shortcut. (The VM still finds a top-level `def` that way:
+    /// see `VM.main_methods`.)
+    in_class_body: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) Compiler {
         return .{ .allocator = allocator };
@@ -206,9 +223,21 @@ pub const Compiler = struct {
 
             .local_variable_read => |n| try self.compileLocalRead(n),
             .local_variable_write => |n| try self.compileLocalWrite(n),
+            .instance_variable_read => |n| try self.emitNamed(.get_ivar, n.name),
+            .instance_variable_write => |n| {
+                try self.compileNode(n.value);
+                // Like a local write: the assigned value is the expression's value.
+                try self.emitOp(.dup);
+                try self.emitNamed(.set_ivar, n.name);
+            },
+            .self => try self.emitOp(.push_self),
+            .constant_read => |n| try self.emitNamed(.push_constant, n.name),
 
             .call => |n| try self.compileCall(n),
             .def => |n| try self.compileDef(n),
+            .class_def => |n| try self.compileClassBody(n.name, n.superclass, n.body, false),
+            .module_def => |n| try self.compileClassBody(n.name, null, n.body, true),
+            .no_op => try self.emitOp(.push_nil),
 
             .if_node => |n| try self.compileIf(n),
             .unless_node => |n| try self.compileUnless(n),
@@ -216,6 +245,92 @@ pub const Compiler = struct {
 
             else => return error.UnsupportedNode,
         }
+    }
+
+    /// Emits `op` with a `.symbol` constant operand naming an ivar or constant.
+    fn emitNamed(self: *Compiler, op: OpCode, name: []const u8) CompileError!void {
+        const idx = try self.addConstant(.{ .symbol = name });
+        try self.emitOp(op);
+        try self.emitU16(idx);
+    }
+
+    /// Compiles `body` as a zero-argument function placed inline behind a
+    /// `jump` (the layout `compileDef` uses), with its own fresh locals
+    /// table. Leaves the function's constant index in the return value;
+    /// the caller emits whatever instruction installs or runs it.
+    fn compileFunctionBody(
+        self: *Compiler,
+        name: []const u8,
+        params: []const ast.ParameterNode,
+        body: ast.Node,
+        is_def: bool,
+        top_level_name: ?[]const u8,
+    ) CompileError!u16 {
+        const skip_jump = try self.emitJump(.jump);
+        const start_ip = self.chunk.code.items.len;
+
+        // Registered before the body compiles so a top-level function that
+        // calls itself (e.g. `factorial` calling `factorial`) resolves
+        // through the fast `push_const`/`call` path in `compileCall`.
+        const func_idx = try self.chunk.constants.addFunction(self.allocator, .{
+            .name = name,
+            .params = params,
+            .body = undefined, // interpreted only by the tree-walker; the VM jumps to bytecode_start
+            .bytecode_start = start_ip,
+        });
+        if (top_level_name) |n| try self.top_level_functions.put(self.allocator, n, func_idx);
+
+        const saved_locals = self.locals;
+        const saved_in_def = self.in_def;
+        self.locals = .empty;
+        self.in_def = is_def;
+        defer {
+            self.locals.deinit(self.allocator);
+            self.locals = saved_locals;
+            self.in_def = saved_in_def;
+        }
+        for (params) |p| _ = try self.declareLocal(p.name);
+
+        try self.compileNode(body);
+        try self.emitOp(.return_op);
+
+        try self.patchJump(skip_jump);
+        return func_idx;
+    }
+
+    /// Compiles `class Name [< Super] ... end` or `module Name ... end`:
+    /// evaluates the superclass (if any), creates or reopens the class with
+    /// `define_class`/`define_module`, then runs the body with
+    /// `exec_class_body`. The whole expression evaluates to the body's last
+    /// value, as in Ruby.
+    fn compileClassBody(
+        self: *Compiler,
+        name: []const u8,
+        superclass: ?ast.Node,
+        body: ast.Node,
+        is_module: bool,
+    ) CompileError!void {
+        // Ruby rejects `class`/`module` inside a method body.
+        if (self.in_def) return error.UnsupportedNode;
+
+        const name_idx = try self.addConstant(.{ .symbol = name });
+        if (superclass) |sc| try self.compileNode(sc);
+        if (is_module) {
+            try self.emitOp(.define_module);
+            try self.emitU16(name_idx);
+        } else {
+            try self.emitOp(.define_class);
+            try self.emitU16(name_idx);
+            try self.emitByte(@intFromBool(superclass != null));
+        }
+
+        const saved_in_class = self.in_class_body;
+        self.in_class_body = true;
+        defer self.in_class_body = saved_in_class;
+        const body_idx = try self.compileFunctionBody(name, &.{}, body, false, null);
+
+        try self.emitOp(.exec_class_body);
+        try self.emitU16(body_idx);
     }
 
     fn compileBinary(self: *Compiler, n: *ast.BinaryNode) CompileError!void {
@@ -261,7 +376,7 @@ pub const Compiler = struct {
         // directly to its function constant (`call`), rather than going
         // through name-based `call_method` dispatch (which this compiler
         // doesn't implement beyond the `puts`/`print` builtins).
-        if (n.receiver == null) {
+        if (n.receiver == null and !self.in_class_body) {
             if (self.top_level_functions.get(n.method)) |func_idx| {
                 if (n.args.len > std.math.maxInt(u8)) return error.UnsupportedNode;
                 try self.emitOp(.push_const);
@@ -289,54 +404,37 @@ pub const Compiler = struct {
         try self.emitByte(@intCast(n.args.len));
     }
 
-    /// Compiles a top-level `def name(params) body end`. The body is
-    /// emitted inline in the same chunk, guarded by a `jump` so normal
-    /// top-level execution steps over it, and closed off with an explicit
-    /// `return_op` so the VM's `call` opcode has a fixed entry point to jump
-    /// to. Params get their own fresh locals table (slots 0..params.len-1)
-    /// so the function's locals don't collide with the enclosing scope's.
+    /// Compiles `def name(params) body end`. The body is emitted inline in
+    /// the same chunk, guarded by a `jump` so normal execution steps over
+    /// it, and closed off with an explicit `return_op` so the VM has a
+    /// fixed entry point to jump to. Params get their own fresh locals
+    /// table (slots 0..params.len-1) so the function's locals don't
+    /// collide with the enclosing scope's.
     ///
-    /// Only plain required (`positional`, no default) params are supported;
-    /// singleton defs (`def self.foo`), defaults, splats, keywords, and
-    /// blocks are out of scope for this ISA revision.
+    /// Every `def` emits `define_method`, which installs the method on the
+    /// current `self` at runtime: the class inside a class body, or the
+    /// top-level method table at the top level. A top-level `def` is also
+    /// remembered at compile time, so later bare calls to it from top-level
+    /// code compile straight to `push_const` + `call`.
+    ///
+    /// Only plain required (`positional`, no default) params are supported.
+    /// `def self.foo` is supported inside a class body only. Defaults,
+    /// splats, keywords, blocks and nested `def`s are out of scope for this
+    /// ISA revision.
     fn compileDef(self: *Compiler, n: *ast.DefNode) CompileError!void {
-        if (n.kind != .instance) return error.UnsupportedNode;
+        if (self.in_def) return error.UnsupportedNode;
+        if (n.kind == .singleton and !self.in_class_body) return error.UnsupportedNode;
         for (n.params) |p| {
             if (p.kind != .positional or p.default_value != null) return error.UnsupportedNode;
         }
         if (n.params.len > std.math.maxInt(u8)) return error.UnsupportedNode;
 
-        const skip_jump = try self.emitJump(.jump);
-        const start_ip = self.chunk.code.items.len;
+        const top_level_name: ?[]const u8 = if (self.in_class_body) null else n.name;
+        const func_idx = try self.compileFunctionBody(n.name, n.params, n.body, true, top_level_name);
 
-        // Registered before the body compiles (rather than after, as the
-        // constant itself is still filled in below) so a call to this name
-        // from inside its own body -- direct self-recursion, e.g.
-        // `factorial` calling `factorial` -- resolves through the fast
-        // `push_const`/`call` path in `compileCall` instead of falling
-        // through to `call_method`, which this compiler only wires up for
-        // a handful of builtins and would misresolve at top level (no
-        // class/`self` backs a plain top-level function name).
-        const func_idx = try self.chunk.constants.addFunction(self.allocator, .{
-            .name = n.name,
-            .params = n.params,
-            .body = undefined, // interpreted only by the tree-walker; the VM jumps to bytecode_start
-            .bytecode_start = start_ip,
-        });
-        try self.top_level_functions.put(self.allocator, n.name, func_idx);
-
-        const saved_locals = self.locals;
-        self.locals = .empty;
-        defer {
-            self.locals.deinit(self.allocator);
-            self.locals = saved_locals;
-        }
-        for (n.params) |p| _ = try self.declareLocal(p.name);
-
-        try self.compileNode(n.body);
-        try self.emitOp(.return_op);
-
-        try self.patchJump(skip_jump);
+        try self.emitOp(.define_method);
+        try self.emitU16(func_idx);
+        try self.emitByte(@intFromBool(n.kind == .singleton));
 
         // `def` is itself an expression in Ruby, evaluating to a symbol of
         // the method name.
@@ -489,7 +587,7 @@ test "singleton literals emit their dedicated no-operand opcodes" {
     try c.compileProgram(ast.makeProgram(arena, statements));
 
     try testing.expectEqualSlices(u8, &.{
-        @intFromEnum(OpCode.push_true), @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.push_true),  @intFromEnum(OpCode.pop),
         @intFromEnum(OpCode.push_false), @intFromEnum(OpCode.pop),
         @intFromEnum(OpCode.push_nil),
     }, c.chunk.code.items);
@@ -511,10 +609,10 @@ test "local variable: write then read resolves to the same slot" {
     try c.compileProgram(ast.makeProgram(arena, statements));
 
     try testing.expectEqualSlices(u8, &.{
-        @intFromEnum(OpCode.push_const), 0x00, 0x00,
-        @intFromEnum(OpCode.dup),
-        @intFromEnum(OpCode.set_local), 0x00, 0x00,
-        @intFromEnum(OpCode.push_local), 0x00, 0x00,
+        @intFromEnum(OpCode.push_const), 0x00,                            0x00,
+        @intFromEnum(OpCode.dup),        @intFromEnum(OpCode.set_local),  0x00,
+        0x00,                            @intFromEnum(OpCode.push_local), 0x00,
+        0x00,
     }, c.chunk.code.items);
 }
 
@@ -548,8 +646,13 @@ test "bare call compiles with an implicit push_self receiver" {
 
     try testing.expectEqualSlices(u8, &.{
         @intFromEnum(OpCode.push_self),
-        @intFromEnum(OpCode.push_const), 0x00, 0x00,
-        @intFromEnum(OpCode.call_method), 0x00, 0x01, 0x01,
+        @intFromEnum(OpCode.push_const),
+        0x00,
+        0x00,
+        @intFromEnum(OpCode.call_method),
+        0x00,
+        0x01,
+        0x01,
     }, c.chunk.code.items);
     try testing.expectEqualStrings("puts", c.chunk.constants.get(1).symbol);
 }
@@ -703,12 +806,147 @@ test "interning: repeated string/symbol literals reuse the same constant slot" {
     // push_const 0 (x); pop; push_const 0 (x, interned); pop;
     // push_const 1 (1); pop; push_const 2 (1)
     try testing.expectEqualSlices(u8, &.{
-        @intFromEnum(OpCode.push_const), 0x00, 0x00,
-        @intFromEnum(OpCode.pop),
-        @intFromEnum(OpCode.push_const), 0x00, 0x00,
-        @intFromEnum(OpCode.pop),
-        @intFromEnum(OpCode.push_const), 0x00, 0x01,
-        @intFromEnum(OpCode.pop),
-        @intFromEnum(OpCode.push_const), 0x00, 0x02,
+        @intFromEnum(OpCode.push_const), 0x00,                            0x00,
+        @intFromEnum(OpCode.pop),        @intFromEnum(OpCode.push_const), 0x00,
+        0x00,                            @intFromEnum(OpCode.pop),        @intFromEnum(OpCode.push_const),
+        0x00,                            0x01,                            @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.push_const), 0x00,                            0x02,
     }, code);
+}
+
+/// Whether `op` occurs as an instruction (not an operand byte) in `code`.
+fn containsOp(code: []const u8, op: OpCode) bool {
+    var i: usize = 0;
+    while (i < code.len) {
+        const here: OpCode = @enumFromInt(code[i]);
+        if (here == op) return true;
+        i += 1;
+        for (instructions.operands(here)) |kind| i += switch (kind) {
+            .u8 => 1,
+            .u16 => 2,
+        };
+    }
+    return false;
+}
+
+test "ivar write compiles to push_const, dup, set_ivar; read to get_ivar" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+
+    const statements = arena.alloc(ast.Node, 3);
+    statements[0] = ast.makeInstanceVarWrite(arena, "@x", ast.makeInteger(arena, 1));
+    statements[1] = ast.makeInstanceVarRead(arena, "@x");
+    statements[2] = ast.makeSelf(arena);
+    try c.compileProgram(ast.makeProgram(arena, statements));
+
+    try testing.expectEqualSlices(u8, &.{
+        @intFromEnum(OpCode.push_const), 0x00,                          0x00,
+        @intFromEnum(OpCode.dup),        @intFromEnum(OpCode.set_ivar), 0x00,
+        0x01,                            @intFromEnum(OpCode.pop),      @intFromEnum(OpCode.get_ivar),
+        0x00,                            0x01,                          @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.push_self),
+    }, c.chunk.code.items);
+    try testing.expectEqualStrings("@x", c.chunk.constants.get(1).symbol);
+}
+
+test "class Foo < Bar: superclass, define_class, jumped-over body, exec_class_body" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+
+    const def = ast.makeDef(arena, "answer", &.{}, ast.makeInteger(arena, 42));
+    const class_node = ast.makeClassDef(arena, "Foo", ast.makeConstantRead(arena, "Bar"), def);
+    try c.compileProgram(class_node);
+
+    const code = c.chunk.code.items;
+    const name = c.chunk.constants.get(0).symbol; // interned before the superclass
+    try testing.expectEqualStrings("Foo", name);
+    try testing.expectEqual(@intFromEnum(OpCode.push_constant), code[0]);
+    try testing.expectEqual(@intFromEnum(OpCode.define_class), code[3]);
+    try testing.expectEqual(@as(u8, 1), code[6]); // has_superclass
+    try testing.expectEqual(@intFromEnum(OpCode.jump), code[7]);
+    const after_body = (@as(u16, code[8]) << 8) | code[9];
+
+    // The class body holds the method's own jumped-over body, then
+    // installs it with define_method (not a top-level function).
+    try testing.expectEqual(@intFromEnum(OpCode.jump), code[10]);
+    try testing.expect(containsOp(code[10..after_body], .define_method));
+    try testing.expectEqual(@intFromEnum(OpCode.return_op), code[after_body - 1]);
+    try testing.expect(c.top_level_functions.get("answer") == null);
+
+    try testing.expectEqual(@intFromEnum(OpCode.exec_class_body), code[after_body]);
+    try testing.expectEqual(after_body + 3, code.len);
+    const body_idx = (@as(u16, code[after_body + 1]) << 8) | code[after_body + 2];
+    try testing.expectEqualStrings("Foo", c.chunk.constants.get(body_idx).function.name);
+    try testing.expectEqual(@as(?usize, 10), c.chunk.constants.get(body_idx).function.bytecode_start);
+}
+
+test "a top-level def is installed with define_method and still callable directly" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+
+    try c.compileProgram(ast.makeDef(arena, "f", &.{}, ast.makeInteger(arena, 1)));
+    const func_idx = c.top_level_functions.get("f").?;
+    const code = c.chunk.code.items;
+    // jump; push_const 1; return_op; define_method func_idx, 0; push_const :f
+    try testing.expectEqual(@intFromEnum(OpCode.define_method), code[7]);
+    try testing.expectEqual(func_idx, (@as(u16, code[8]) << 8) | code[9]);
+    try testing.expectEqual(@as(u8, 0), code[10]);
+}
+
+test "def, class and module are rejected inside a def body; def self. outside a class" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    const inner_def = ast.makeDef(arena, "inner", &.{}, ast.makeNil(arena));
+    const inner_class = ast.makeClassDef(arena, "Inner", null, ast.makeNil(arena));
+    const inner_module = ast.makeModuleDef(arena, "Inner", ast.makeNil(arena));
+    for ([_]ast.Node{ inner_def, inner_class, inner_module }) |inner| {
+        var c = Compiler.init(gpa);
+        defer c.deinit();
+        try testing.expectError(error.UnsupportedNode, c.compileProgram(ast.makeDef(arena, "outer", &.{}, inner)));
+    }
+
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    const singleton = ast.makeDef(arena, "s", &.{}, ast.makeNil(arena));
+    singleton.def.kind = .singleton;
+    try testing.expectError(error.UnsupportedNode, c.compileProgram(singleton));
+}
+
+test "inside a class, a bare call goes through call_method even if a top-level def has that name" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+
+    const statements = arena.alloc(ast.Node, 2);
+    statements[0] = ast.makeDef(arena, "helper", &.{}, ast.makeInteger(arena, 1));
+    const call = ast.makeCall(arena, null, "helper", &.{}, null);
+    statements[1] = ast.makeClassDef(arena, "Foo", null, ast.makeDef(arena, "m", &.{}, call));
+    try c.compileProgram(ast.makeProgram(arena, statements));
+
+    // The only `call` opcode would come from the top-level shortcut.
+    const code = c.chunk.code.items;
+    try testing.expect(!containsOp(code, .call));
+    try testing.expect(containsOp(code, .call_method));
 }

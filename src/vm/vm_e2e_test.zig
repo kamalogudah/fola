@@ -1021,3 +1021,272 @@ test "native extension rejects invalid arguments and propagates native errors" {
     );
     try testing.expectEqual(@as(i64, 2), result.value.integer);
 }
+
+//------------------------------------------------------------------------------
+// Classes, modules, ivars and method calls compiled from source (issue #209)
+//------------------------------------------------------------------------------
+
+/// Asserts `source` runs on the VM to the integer `expected`, printing
+/// `expected_output`, and that the tree-walker agrees on both.
+fn expectBothInteger(source: [:0]const u8, expected: i64, expected_output: []const u8) !void {
+    const gpa = testing.allocator;
+    const compiled = try runVm(gpa, source);
+    defer gpa.free(compiled.output);
+    try testing.expectEqual(expected, compiled.value.integer);
+    try testing.expectEqualStrings(expected_output, compiled.output);
+    try expectSameResult(testing.allocator, source);
+}
+
+test "e2e VM: a class with ivars, inheritance and method calls (issue #209 acceptance)" {
+    try expectBothInteger(
+        \\class Animal
+        \\  def initialize(name_len, legs)
+        \\    @name_len = name_len
+        \\    @legs = legs
+        \\  end
+        \\  def legs
+        \\    @legs
+        \\  end
+        \\  def describe
+        \\    legs * 10 + @name_len
+        \\  end
+        \\end
+        \\class Dog < Animal
+        \\  def initialize(name_len)
+        \\    @name_len = name_len
+        \\    @legs = 4
+        \\    @tricks = 0
+        \\  end
+        \\  def learn(n)
+        \\    @tricks = @tricks + n
+        \\    self
+        \\  end
+        \\  def tricks
+        \\    @tricks
+        \\  end
+        \\end
+        \\d = Dog.new(3)
+        \\d.learn(2).learn(5)
+        \\puts d.describe
+        \\puts d.tricks
+        \\a = Animal.new(5, 2)
+        \\a.describe + d.tricks
+        \\
+    , 32, "43\n7\n");
+}
+
+test "e2e VM: module methods mixed in with include can call the including class's methods" {
+    try expectBothInteger(
+        \\module Greeter
+        \\  def greet
+        \\    puts "hello"
+        \\    secret + 1
+        \\  end
+        \\end
+        \\class Person
+        \\  include Greeter
+        \\  def secret
+        \\    41
+        \\  end
+        \\end
+        \\Person.new.greet
+        \\
+    , 42, "hello\n");
+}
+
+test "e2e VM: class methods and a top-level def called from a method" {
+    try expectBothInteger(
+        \\class Counter
+        \\  def self.starting_at(n)
+        \\    c = new
+        \\    c.set(n)
+        \\  end
+        \\  def set(n)
+        \\    @count = n
+        \\    self
+        \\  end
+        \\  def increment
+        \\    @count = @count + 1
+        \\    self
+        \\  end
+        \\  def count
+        \\    @count
+        \\  end
+        \\  def double
+        \\    @count = helper(@count)
+        \\    self
+        \\  end
+        \\end
+        \\def helper(x)
+        \\  x * 2
+        \\end
+        \\Counter.starting_at(5).increment.double.count
+        \\
+    , 12, "");
+}
+
+test "e2e VM: overridden methods dispatch on the receiver's class at one call site" {
+    // `sq.twice` calls `area` on self from a Shape method, so that single
+    // call site sees Square and (through `Shape.new(i).twice`) Shape
+    // receivers, and has to keep them apart in its inline cache.
+    try expectBothInteger(
+        \\class Shape
+        \\  def initialize(n)
+        \\    @n = n
+        \\  end
+        \\  def area
+        \\    0
+        \\  end
+        \\  def twice
+        \\    area * 2
+        \\  end
+        \\end
+        \\class Square < Shape
+        \\  def area
+        \\    @n * @n
+        \\  end
+        \\end
+        \\class Circle < Shape
+        \\  def area
+        \\    3 * @n * @n
+        \\  end
+        \\end
+        \\total = 0
+        \\i = 0
+        \\while i < 10
+        \\  total = total + Square.new(i).twice + Circle.new(i).twice + Shape.new(i).twice
+        \\  i = i + 1
+        \\end
+        \\total
+        \\
+    , 2 * 285 + 2 * 3 * 285, "");
+}
+
+test "e2e VM: reopening a class keeps its existing methods" {
+    try expectBothInteger(
+        \\class Counter
+        \\  def set(n)
+        \\    @count = n
+        \\    self
+        \\  end
+        \\  def count
+        \\    @count
+        \\  end
+        \\end
+        \\class Counter
+        \\  def double
+        \\    @count = @count * 2
+        \\    self
+        \\  end
+        \\end
+        \\Counter.new.set(6).double.count
+        \\
+    , 12, "");
+}
+
+test "e2e VM: a method redefined after a call site has run takes effect" {
+    // `read`'s `b.value` call site has cached Box#value by the time the
+    // class is reopened; redefining the method must invalidate that cache.
+    try expectBothInteger(
+        \\class Box
+        \\  def value
+        \\    1
+        \\  end
+        \\end
+        \\def read(b)
+        \\  b.value
+        \\end
+        \\b = Box.new
+        \\first = read(b)
+        \\class Box
+        \\  def value
+        \\    10
+        \\  end
+        \\end
+        \\first + read(b)
+        \\
+    , 11, "");
+}
+
+test "e2e VM: a class body evaluates to its last expression" {
+    try expectBothInteger("x = class Seven\n  7\nend\nx\n", 7, "");
+}
+
+test "e2e VM: class-level ivars and self in a class body" {
+    try expectBothInteger(
+        \\class Config
+        \\  @limit = 3
+        \\  def self.limit
+        \\    @limit
+        \\  end
+        \\  def self.bump
+        \\    @limit = @limit + 1
+        \\  end
+        \\  self.bump
+        \\end
+        \\Config.limit
+        \\
+    , 4, "");
+}
+
+test "e2e VM: reopening a class with a different superclass reports SuperclassMismatch" {
+    const gpa = testing.allocator;
+    try testing.expectError(error.SuperclassMismatch, runVm(gpa,
+        \\class A
+        \\end
+        \\class B
+        \\end
+        \\class A < B
+        \\end
+        \\
+    ));
+}
+
+test "tree-walker: reopening with another superclass, or as the wrong kind, raises TypeError" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalker(arena.allocator(),
+        \\class A
+        \\end
+        \\class B
+        \\end
+        \\module M
+        \\end
+        \\def attempt
+        \\  yield
+        \\  "no error"
+        \\rescue TypeError => e
+        \\  e.message
+        \\end
+        \\[attempt { class A < B; end }, attempt { class M; end }, attempt { module A; end }, attempt { class A < Object; end }]
+    );
+    const parts = result.value.array.items;
+    try testing.expectEqualStrings("superclass mismatch for class A", parts[0].string);
+    try testing.expectEqualStrings("M is not a class", parts[1].string);
+    try testing.expectEqualStrings("A is not a module", parts[2].string);
+    try testing.expectEqualStrings("no error", parts[3].string);
+}
+
+test "tree-walker: a reopened module adds methods seen by classes that already include it" {
+    try expectSameResult(testing.allocator,
+        \\module Sized
+        \\  def size
+        \\    2
+        \\  end
+        \\end
+        \\class Pair
+        \\  include Sized
+        \\end
+        \\module Sized
+        \\  def double_size
+        \\    size * 2
+        \\  end
+        \\end
+        \\Pair.new.double_size
+        \\
+    );
+}
+
+test "e2e VM: an undefined constant reports UndefinedConstant" {
+    try testing.expectError(error.UndefinedConstant, runVm(testing.allocator, "Missing.new\n"));
+}
