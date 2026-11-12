@@ -826,6 +826,124 @@ pub const VM = struct {
         try self.invokeBytecodeMethod(missing, argc + 1, receiver_idx, receiver, block);
     }
 
+    /// Execute `invoke_super argc flags` (see `instructions.zig`).
+    ///
+    /// The running method is the current frame's function, or, in a block,
+    /// that of the frame the block was written in (following `env_frame`).
+    /// Its defining class is `UserFunction.owner`, which `define_method`
+    /// records when it installs the method: each `def` compiles to its own
+    /// function, installed in exactly one class or module.
+    fn execInvokeSuper(self: *VM) Error!void {
+        var argc: usize = self.readByte();
+        const flags = self.readByte();
+
+        var block: ?*value.Closure = null;
+        if (flags & instructions.SUPER_HAS_BLOCK != 0) {
+            block = switch (try self.stack.pop()) {
+                .closure => |c| c,
+                else => return error.TypeMismatch,
+            };
+        }
+
+        const method_frame = try self.methodFrame();
+        const func = method_frame.function orelse return error.UnknownMethod;
+        const owner = func.owner orelse return error.UnknownMethod;
+        const self_value = method_frame.self;
+        // Without a block of its own, `super` passes on the method's.
+        if (block == null) block = method_frame.block;
+
+        const parent: *value.UserFunction = (if (func.kind == .singleton)
+            if (owner.superclass) |sc| findSingletonMethod(sc, func.name) else null
+        else switch (self_value) {
+            .object => |o| findMethodAfter(o.class, owner, func.name),
+            .class => |c| findMethodAfter(c, owner, func.name),
+            else => null,
+        }) orelse return error.UnknownMethod;
+
+        if (self.stack.len() < argc + 1) return error.StackUnderflow;
+        const receiver_idx = self.stack.len() - argc - 1;
+        if (flags & instructions.SUPER_FORWARD != 0) {
+            argc = try self.pushCurrentArguments(func.params, method_frame.bp);
+        }
+        try self.invokeBytecodeMethod(parent, argc, receiver_idx, self_value, block);
+    }
+
+    /// The frame of the method whose code is running: the current frame,
+    /// or for a block, the frame it was written in (one `env_frame` hop
+    /// per level of nesting).
+    fn methodFrame(self: *const VM) Error!CallFrame {
+        var frame = (self.currentFrame() orelse return error.NoActiveFrame).*;
+        while (frame.closure != null) {
+            const env_idx = frame.env_frame orelse return error.UnknownMethod;
+            frame = self.frames.items[env_idx];
+        }
+        return frame;
+    }
+
+    /// Push the arguments a bare `super` passes: the current values of the
+    /// parameters `params`, whose slots start at `bp` (as `bindArguments`
+    /// laid them out). Positionals as they are, a `*rest` Array's elements
+    /// spread out, and the keywords and a `**kwrest` Hash's entries
+    /// gathered into one Hash at the end (left out if empty). Returns how
+    /// many values were pushed.
+    fn pushCurrentArguments(self: *VM, params: []const ast.ParameterNode, bp: usize) Error!usize {
+        var count: usize = 0;
+        var keywords: ?*value.Hash = null;
+        for (params, 0..) |p, i| {
+            const v = self.stack.items.items[bp + i];
+            switch (p.kind) {
+                .positional => {
+                    try self.stack.push(self.allocator, v);
+                    count += 1;
+                },
+                .rest => if (v == .array) for (v.array.items) |item| {
+                    try self.stack.push(self.allocator, item);
+                    count += 1;
+                },
+                .keyword, .keyword_rest => {
+                    const table = keywords orelse blk: {
+                        const t = hash_mod.create(self.allocator) catch return error.OutOfMemory;
+                        try self.trackHash(t);
+                        keywords = t;
+                        break :blk t;
+                    };
+                    if (p.kind == .keyword) {
+                        _ = hash_mod.set(table, self.allocator, .{ .symbol = p.name }, v) catch |err| return mapHashError(err);
+                    } else if (v == .hash) {
+                        hash_mod.mergeInPlace(table, self.allocator, v.hash) catch |err| return mapHashError(err);
+                    }
+                },
+                .block => {},
+            }
+        }
+        if (keywords) |table| if (hash_mod.length(table) > 0) {
+            try self.stack.push(self.allocator, .{ .hash = table });
+            count += 1;
+        };
+        return count;
+    }
+
+    /// The first definition of `name` after `owner` in `class_obj`'s
+    /// lookup order (the order `findInstanceMethod` searches), as the
+    /// tree-walker's `findMethodAfter` finds it.
+    fn findMethodAfter(class_obj: *value.Class, owner: *value.Class, name: []const u8) ?*value.UserFunction {
+        var found_owner = false;
+        return findMethodAfterWalk(class_obj, owner, name, &found_owner);
+    }
+
+    fn findMethodAfterWalk(current: *value.Class, owner: *value.Class, name: []const u8, found_owner: *bool) ?*value.UserFunction {
+        if (found_owner.*) {
+            if (current.methods.get(name)) |func| return func;
+        } else if (current == owner) found_owner.* = true;
+        var i = current.included_modules.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (findMethodAfterWalk(current.included_modules.items[i], owner, name, found_owner)) |func| return func;
+        }
+        if (current.superclass) |superclass| return findMethodAfterWalk(superclass, owner, name, found_owner);
+        return null;
+    }
+
     /// Execute `define_class name_idx has_superclass` (`is_module == false`)
     /// or `define_module name_idx` (`is_module == true`): push the named
     /// class/module, creating and registering it as a constant the first
@@ -894,6 +1012,8 @@ pub const VM = struct {
             else => return error.TypeMismatch,
         };
         const singleton = self.readByte() != 0;
+        // Which table `super` continues the lookup in (see `execInvokeSuper`).
+        func.kind = if (singleton) .singleton else .instance;
         const table = switch (self.currentFrame().?.self) {
             .class => |c| blk: {
                 // The method's lexical class, for the constants and class
@@ -2119,6 +2239,7 @@ pub const VM = struct {
                 .call => try self.execCall(),
                 .call_method => try self.execCallMethod(false),
                 .call_method_block => try self.execCallMethod(true),
+                .invoke_super => try self.execInvokeSuper(),
                 .push_upvalue => try self.execPushUpvalue(),
                 .set_upvalue => try self.execSetUpvalue(),
                 .block_given => try self.stack.push(self.allocator, .{ .boolean = self.currentFrame().?.block != null }),

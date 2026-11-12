@@ -394,7 +394,28 @@ pub const OpCode = enum(u8) {
     /// operand): an array pattern's `*rest`, a find pattern's `*pre` and
     /// `*post`.
     slice_array,
+
+    // -- Super --
+    //
+    // Added for issue #220.
+
+    /// Call the next definition up of the running method (operands: u8
+    /// `argc`, u8 `flags`), with `self` beneath its `argc` arguments, as
+    /// `call_method` lays them out. Lookup starts after the class or module
+    /// that defined the method (its `UserFunction.owner`), through included
+    /// modules and the superclass chain; for a class method, through the
+    /// superclasses' class methods. Flag bit 0: a block is on top of the
+    /// stack, passed instead of the method's own block. Flag bit 1
+    /// (implicit `super`): `argc` is 0 and the arguments are the current
+    /// values of the method's parameters. Run inside a block, it acts for
+    /// the method the block was written in.
+    invoke_super,
 };
+
+/// `invoke_super` flag: a block literal is on top of the stack.
+pub const SUPER_HAS_BLOCK: u8 = 1;
+/// `invoke_super` flag: forward the method's own arguments (bare `super`).
+pub const SUPER_FORWARD: u8 = 2;
 
 /// `push_handler` class-pool index meaning "matches any exception", used
 /// for `ensure` and for the compiler's `rescue` dispatch. Reserves the very
@@ -426,6 +447,7 @@ pub fn operands(op: OpCode) []const OperandKind {
         .jump_if_arg_given => &.{ .u8, .u16 }, // param, target
 
         .call => &.{ .u8, .u8 }, // argc, has_block
+        .invoke_super => &.{ .u8, .u8 }, // argc, flags
         .call_method, .call_method_block => &.{ .u16, .u8 }, // name_idx, argc
         .push_upvalue, .set_upvalue => &.{ .u8, .u16 }, // depth, slot
 
@@ -539,39 +561,47 @@ test "opcode fits in one byte and every variant has an operand layout" {
 }
 
 test "instruction count: 43 opcodes transcribed from fola_plan.md's Week 9 spec" {
-    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 34);
+    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 35);
 }
 
 test "instruction count: 4 exception-handling opcodes added for Week 11" {
-    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 30);
+    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 31);
 }
 
 test "instruction count: 5 class/module opcodes added for issue #209" {
-    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 25);
+    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 26);
 }
 
 test "instruction count: 6 block/exception opcodes added for issue #211" {
-    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 19);
+    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 20);
 }
 
 test "instruction count: 3 parameter opcodes added for issue #212" {
-    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 16);
+    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 17);
 }
 
 test "instruction count: 2 collection opcodes added for issue #215" {
-    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len - 14);
+    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len - 15);
 }
 
 test "instruction count: 4 constant/class-variable opcodes added for issue #217" {
-    try std.testing.expectEqual(@as(usize, 67), std.meta.fields(OpCode).len - 10);
+    try std.testing.expectEqual(@as(usize, 67), std.meta.fields(OpCode).len - 11);
 }
 
 test "instruction count: 4 loop/assignment opcodes added for issue #218" {
-    try std.testing.expectEqual(@as(usize, 71), std.meta.fields(OpCode).len - 6);
+    try std.testing.expectEqual(@as(usize, 71), std.meta.fields(OpCode).len - 7);
 }
 
 test "instruction count: 6 pattern-matching opcodes added for issue #219" {
-    try std.testing.expectEqual(@as(usize, 77), std.meta.fields(OpCode).len);
+    try std.testing.expectEqual(@as(usize, 77), std.meta.fields(OpCode).len - 1);
+}
+
+test "instruction count: 1 super opcode added for issue #220" {
+    try std.testing.expectEqual(@as(usize, 78), std.meta.fields(OpCode).len);
+}
+
+test "operands: invoke_super takes a u8 argc and u8 flags" {
+    try std.testing.expectEqualSlices(OperandKind, &.{ .u8, .u8 }, operands(.invoke_super));
 }
 
 test "operands: match_length takes a u16 count and u8 flags; the other pattern opcodes none" {

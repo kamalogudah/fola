@@ -17,8 +17,9 @@
 //! `begin`/`rescue`/`else`/`ensure`/`retry`, `case`/`when`, `case`/`in`
 //! pattern matching (`compileCaseMatch`), `for`,
 //! `break`/`next`/`redo` in loops, `next` in a block, multiple assignment
-//! (`compileDestructure`) and compound assignment (`compileOpAssign`).
-//! Everything else (`super`, `break`/`redo`/`return` in a block,
+//! (`compileDestructure`), compound assignment (`compileOpAssign`) and
+//! `super` (`compileSuper`).
+//! Everything else (`break`/`redo`/`return` in a block,
 //! `when *list`, etc.) compiles to `error.UnsupportedNode`.
 //!
 //! A value a construct keeps across its parts (a `case` subject, a `for`
@@ -70,9 +71,9 @@ const ConstantPool = constant_pool.ConstantPool;
 /// Errors the compiler can produce while lowering AST to bytecode.
 pub const CompileError = error{
     OutOfMemory,
-    /// An AST node kind this compiler does not yet lower (e.g. `super`, a
-    /// `&blk` block argument, `break` in a block), or `retry` outside a
-    /// `rescue` clause.
+    /// An AST node kind this compiler does not yet lower (e.g. a `&blk`
+    /// block argument, `break` in a block, `super` outside a method), or
+    /// `retry` outside a `rescue` clause.
     UnsupportedNode,
     /// The constant pool (or method-name pool, which shares it) exceeded
     /// `u16` addressable slots.
@@ -365,6 +366,7 @@ pub const Compiler = struct {
                 for (n.args) |a| try self.countNewLocals(a, names);
             },
             .yield_node => |n| for (n.args) |a| try self.countNewLocals(a, names),
+            .super_node => |n| for (n.args) |a| try self.countNewLocals(a, names),
             .if_node => |n| {
                 try self.countNewLocals(n.condition, names);
                 try self.countNewLocals(n.then_branch, names);
@@ -655,6 +657,7 @@ pub const Compiler = struct {
             },
             .op_assign => |n| try self.compileOpAssign(n),
 
+            .super_node => |n| try self.compileSuper(n),
             .yield_node => |n| {
                 if (n.args.len > std.math.maxInt(u8)) return error.UnsupportedNode;
                 for (n.args) |arg| try self.compileNode(arg);
@@ -942,6 +945,30 @@ pub const Compiler = struct {
         try self.emitOp(if (block != null) .call_method_block else .call_method);
         try self.emitU16(name_idx);
         try self.emitByte(@intCast(n.args.len));
+    }
+
+    /// Compiles `super`, `super(args)` and `super(args) { block }`:
+    /// `push_self`, the explicit arguments, the block, then `invoke_super`.
+    /// Bare `super` pushes no arguments: the VM passes on the method's own
+    /// (see `instructions.zig`). `super` outside a `def` (at the top level
+    /// or in a class body), or with a `&blk` argument, is rejected.
+    fn compileSuper(self: *Compiler, n: *ast.SuperNode) CompileError!void {
+        if (!self.in_def) return error.UnsupportedNode;
+        if (n.args.len > std.math.maxInt(u8)) return error.UnsupportedNode;
+        const block: ?*ast.BlockNode = if (n.block) |b| switch (b) {
+            .block => |blk| blk,
+            else => return error.UnsupportedNode,
+        } else null;
+
+        try self.emitOp(.push_self);
+        for (n.args) |arg| try self.compileNode(arg);
+        if (block) |blk| try self.compileBlock(blk);
+        var flags: u8 = 0;
+        if (block != null) flags |= instructions.SUPER_HAS_BLOCK;
+        if (n.forward_args) flags |= instructions.SUPER_FORWARD;
+        try self.emitOp(.invoke_super);
+        try self.emitByte(@intCast(n.args.len));
+        try self.emitByte(flags);
     }
 
     /// Compiles a block literal inline behind a `jump` (like a `def`
@@ -2402,6 +2429,55 @@ fn compileSource(gpa: std.mem.Allocator, fola_ast: *ast.Ast, c: *Compiler, sourc
     const node = translator.translate(&trans, prism.parse(prism_arena, source));
     try testing.expect(!trans.hasErrors());
     try c.compileProgram(node);
+}
+
+/// The `(argc, flags)` operands of every `invoke_super` in `code`, in order.
+fn superOperands(gpa: std.mem.Allocator, code: []const u8) ![][2]u8 {
+    var found: std.ArrayListUnmanaged([2]u8) = .empty;
+    errdefer found.deinit(gpa);
+    var i: usize = 0;
+    while (i < code.len) {
+        const here: OpCode = @enumFromInt(code[i]);
+        if (here == .invoke_super) try found.append(gpa, .{ code[i + 1], code[i + 2] });
+        i += 1;
+        for (instructions.operands(here)) |kind| i += switch (kind) {
+            .u8 => 1,
+            .u16 => 2,
+        };
+    }
+    return found.toOwnedSlice(gpa);
+}
+
+test "super compiles to invoke_super with its argc and block/forward flags" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c,
+        \\class A < B
+        \\  def f(x)
+        \\    super
+        \\    super()
+        \\    super(x, 1)
+        \\    super { 1 }
+        \\  end
+        \\end
+    );
+    const ops = try superOperands(gpa, c.chunk.code.items);
+    defer gpa.free(ops);
+    const F = instructions.SUPER_FORWARD;
+    const B = instructions.SUPER_HAS_BLOCK;
+    try testing.expectEqualSlices([2]u8, &.{ .{ 0, F }, .{ 0, 0 }, .{ 2, 0 }, .{ 0, F | B } }, ops);
+}
+
+test "super outside a def is rejected" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try testing.expectError(error.UnsupportedNode, compileSource(gpa, &fola_ast, &c, "super\n"));
 }
 
 test "a block compiles to a closure constant passed with call_method_block, reaching outer locals as upvalues" {

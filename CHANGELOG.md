@@ -125,6 +125,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   When nothing matches and there's no `else`, `NoMatchingPatternError`
   is raised. The VM gains the `deconstruct`, `deconstruct_keys`,
   `match_length`, `match_key`, `hash_except` and `slice_array` opcodes.
+- `super` on the bytecode VM (#220): `super(args)`, `super()`, and bare
+  `super`, which passes on the method's arguments (the current values of
+  its parameters, with `*rest` spread out and keywords passed as
+  keywords). Lookup continues after the class or module that defined the
+  running method, through included modules and the superclass chain, and
+  `super` in a class method calls the superclass's class method. `super`
+  passes on the method's block unless it has a block of its own, and
+  works inside a block in the method. The VM gains the `invoke_super`
+  opcode.
 - On the tree-walker too: pins, captures, `unless` guards, `Const(...)`
   patterns, `deconstruct`/`deconstruct_keys`, `**rest`/`**nil`, and
   `value in pattern` / `value => pattern` (all previously rejected).

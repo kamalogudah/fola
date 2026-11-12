@@ -3257,3 +3257,188 @@ test "e2e VM: deconstruct returning the wrong type raises TypeError (issue #219)
         \\r
     );
 }
+
+test "e2e VM: super with explicit, empty and implicit arguments (issue #220)" {
+    try expectSameValue(
+        \\class Animal
+        \\  def initialize(name, sound)
+        \\    @name = name
+        \\    @sound = sound
+        \\  end
+        \\  def speak(times)
+        \\    @name + " says " + @sound * times
+        \\  end
+        \\  def describe
+        \\    "animal"
+        \\  end
+        \\  def name
+        \\    @name
+        \\  end
+        \\end
+        \\class Dog < Animal
+        \\  def initialize(name)
+        \\    super(name, "woof")
+        \\  end
+        \\  def speak(times)
+        \\    said = super
+        \\    said + "!"
+        \\  end
+        \\  def describe
+        \\    "dog, " + super()
+        \\  end
+        \\end
+        \\class Puppy < Dog
+        \\  def speak(times)
+        \\    super(times + 1) + "?"
+        \\  end
+        \\end
+        \\d = Dog.new("Rex")
+        \\pup = Puppy.new("Bit")
+        \\[d.speak(2), d.describe, pup.speak(1), pup.describe, pup.name]
+    );
+}
+
+test "e2e VM: super continues through included modules and the superclass chain (issue #220)" {
+    try expectSameValue(
+        \\class Base
+        \\  def greet
+        \\    "Base"
+        \\  end
+        \\end
+        \\module Loud
+        \\  def greet
+        \\    parts = super
+        \\    parts + " Loud"
+        \\  end
+        \\end
+        \\module Polite
+        \\  def greet
+        \\    parts = super
+        \\    parts + " Polite"
+        \\  end
+        \\end
+        \\class Child < Base
+        \\  include Loud
+        \\  include Polite
+        \\  def greet
+        \\    parts = super
+        \\    parts + " Child"
+        \\  end
+        \\end
+        \\class Grandchild < Child
+        \\end
+        \\[Child.new.greet, Grandchild.new.greet]
+    );
+}
+
+test "e2e VM: super in class methods (issue #220)" {
+    try expectSameValue(
+        \\class Shape
+        \\  def self.create(n)
+        \\    "shape " + n.to_s
+        \\  end
+        \\  def self.kind
+        \\    "shape"
+        \\  end
+        \\end
+        \\class Square < Shape
+        \\  def self.create(n)
+        \\    made = super
+        \\    made + " (square)"
+        \\  end
+        \\  def self.kind
+        \\    "square < " + super()
+        \\  end
+        \\end
+        \\class Tile < Square
+        \\  def self.create(n)
+        \\    super(n * 2)
+        \\  end
+        \\end
+        \\[Square.create(1), Square.kind, Tile.create(2), Tile.kind]
+    );
+}
+
+test "e2e VM: super passes on the method's block, or its own (issue #220)" {
+    try expectSameValue(
+        \\class Base
+        \\  def each_twice(x)
+        \\    [yield(x), yield(x + 1)]
+        \\  end
+        \\  def given?
+        \\    block_given?
+        \\  end
+        \\end
+        \\class Child < Base
+        \\  def each_twice(x)
+        \\    super
+        \\  end
+        \\  def given?
+        \\    super
+        \\  end
+        \\end
+        \\class Other < Base
+        \\  def each_twice(x)
+        \\    super(x) { |v| v * 100 }
+        \\  end
+        \\end
+        \\c = Child.new
+        \\[c.each_twice(1) { |v| v * 10 }, c.given?, c.given? { 1 }, Other.new.each_twice(1) { |v| v }]
+    );
+}
+
+test "e2e VM: implicit super forwards rest and keyword parameters; super works inside a block (issue #220)" {
+    try expectSameValue(
+        \\class Base
+        \\  def collect(a, *rest, k: 0, **opts)
+        \\    [a, rest, k, opts]
+        \\  end
+        \\  def add(x)
+        \\    x + 1
+        \\  end
+        \\  def twice
+        \\    [yield(1), yield(2)]
+        \\  end
+        \\end
+        \\class Child < Base
+        \\  def collect(a, *rest, k: 0, **opts)
+        \\    super
+        \\  end
+        \\  def add(x)
+        \\    twice { |i| super(x * i) }
+        \\  end
+        \\end
+        \\c = Child.new
+        \\[c.collect(1, 2, 3, k: 4, z: 5), c.collect(1), c.add(10)]
+    );
+}
+
+test "e2e VM: super with no next method fails on both engines (issue #220)" {
+    const source =
+        \\class Lone
+        \\  def go
+        \\    super
+        \\  end
+        \\end
+        \\Lone.new.go
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.UnknownMethod, runTreeWalker(arena.allocator(), source));
+    try testing.expectError(error.UnknownMethod, runVm(testing.allocator, source));
+}
+
+test "e2e VM: super outside a method doesn't compile (issue #220)" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const source = "class Foo\n  super\nend\n";
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const node = translator.translate(&trans, prism.parse(prism_arena, source));
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try testing.expectError(error.UnsupportedNode, c.compileProgram(node));
+}
