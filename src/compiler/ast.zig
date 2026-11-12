@@ -21,9 +21,9 @@
 //!   `BinaryNode`, `UnaryNode`, `CallNode`, `BlockNode`,
 //!   `AssignmentNode`, `IndexNode`, `RangeNode`, `SplatNode`,
 //!   `LocalVariableReadNode`, `InstanceVariableReadNode`,
-//!   `ClassVariableReadNode`, `GlobalVariableReadNode`,
-//!   `ConstantReadNode`, `SelfNode`, `AndNode`, `OrNode`,
-//!   `YieldNode`
+//!   `ClassVariableReadNode`, `ClassVariableWriteNode`,
+//!   `GlobalVariableReadNode`, `ConstantReadNode`, `ConstantWriteNode`,
+//!   `SelfNode`, `AndNode`, `OrNode`, `YieldNode`
 //!
 //! **Statements** — nodes representing control flow or declarations:
 //!   `IfNode`, `WhileNode`, `ForNode`, `ReturnNode`,
@@ -213,9 +213,11 @@ pub const Node = union(enum) {
     instance_variable_read: *InstanceVariableReadNode,
     instance_variable_write: *InstanceVariableWriteNode,
     class_variable_read: *ClassVariableReadNode,
+    class_variable_write: *ClassVariableWriteNode,
     global_variable_read: *GlobalVariableReadNode,
     global_variable_write: *GlobalVariableWriteNode,
     constant_read: *ConstantReadNode,
+    constant_write: *ConstantWriteNode,
     self: *SelfNode,
 
     // --- Expressions ---
@@ -403,6 +405,13 @@ pub const ClassVariableReadNode = struct {
     name: []const u8,
 };
 
+/// Write to a class variable (e.g. `@@count = 0`).
+pub const ClassVariableWriteNode = struct {
+    loc: Location,
+    name: []const u8,
+    value: Node,
+};
+
 /// Read a global variable (e.g. `$stdout`).
 pub const GlobalVariableReadNode = struct {
     loc: Location,
@@ -416,10 +425,19 @@ pub const GlobalVariableWriteNode = struct {
     value: Node,
 };
 
-/// Read a constant (e.g. `Math::PI`).
+/// Read a bare constant (e.g. `MAX`). A scoped one (`Math::PI`) is a
+/// `CallNode` with `constant_path` set.
 pub const ConstantReadNode = struct {
     loc: Location,
     name: []const u8,
+};
+
+/// Assign a constant in the current class/module body, or at the top level
+/// (e.g. `MAX = 10`).
+pub const ConstantWriteNode = struct {
+    loc: Location,
+    name: []const u8,
+    value: Node,
 };
 
 /// The `self` keyword.
@@ -479,6 +497,10 @@ pub const CallNode = struct {
     method: []const u8,
     args: []Node,
     block: ?Node,
+    /// Set for a scoped constant `receiver::Name` (no arguments, no block),
+    /// which reads `Name` from the class/module `receiver` rather than
+    /// calling a method.
+    constant_path: bool = false,
 };
 
 /// A block / closure (e.g. `{ |params| body }` or `do |params| body end`).
@@ -669,9 +691,11 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         InstanceVariableReadNode => return .{ .instance_variable_read = ptr },
         InstanceVariableWriteNode => return .{ .instance_variable_write = ptr },
         ClassVariableReadNode => return .{ .class_variable_read = ptr },
+        ClassVariableWriteNode => return .{ .class_variable_write = ptr },
         GlobalVariableReadNode => return .{ .global_variable_read = ptr },
         GlobalVariableWriteNode => return .{ .global_variable_write = ptr },
         ConstantReadNode => return .{ .constant_read = ptr },
+        ConstantWriteNode => return .{ .constant_write = ptr },
         SelfNode => return .{ .self = ptr },
         BinaryNode => return .{ .binary = ptr },
         UnaryNode => return .{ .unary = ptr },
@@ -991,12 +1015,20 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
             try print(n.value, writer, indent + 1);
         },
         .class_variable_read => |n| try writer.print("CVarRead({s})\n", .{n.name}),
+        .class_variable_write => |n| {
+            try writer.print("CVarWrite({s})\n", .{n.name});
+            try print(n.value, writer, indent + 1);
+        },
         .global_variable_read => |n| try writer.print("GVarRead({s})\n", .{n.name}),
         .global_variable_write => |n| {
             try writer.print("GVarWrite({s})\n", .{n.name});
             try print(n.value, writer, indent + 1);
         },
         .constant_read => |n| try writer.print("ConstRead({s})\n", .{n.name}),
+        .constant_write => |n| {
+            try writer.print("ConstWrite({s})\n", .{n.name});
+            try print(n.value, writer, indent + 1);
+        },
         .self => try writer.print("self\n", .{}),
         .binary => |n| {
             try writer.print("Binary({s})\n", .{@tagName(n.op)});

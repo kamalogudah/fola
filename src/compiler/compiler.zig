@@ -12,7 +12,8 @@
 //! control flow, `def`s with every parameter kind (see `compileDef`) and
 //! `return`, `class`/`module` definitions (with a superclass, `include`,
 //! instance and `def self.` methods), ivar reads and writes, global reads
-//! and writes, `self`, constant reads, `raise`, and
+//! and writes, `self`, constants (`MAX = 10`, `MAX`, `Foo::Bar`), class
+//! variables (`@@count`), `raise`, and
 //! `begin`/`rescue`/`else`/`ensure`/`retry`. Everything else (`super`,
 //! `next`/`break`, `return` from a block, multi-assignment, etc.) compiles
 //! to `error.UnsupportedNode`.
@@ -310,6 +311,8 @@ pub const Compiler = struct {
             },
             .instance_variable_write => |n| try self.countNewLocals(n.value, names),
             .global_variable_write => |n| try self.countNewLocals(n.value, names),
+            .constant_write => |n| try self.countNewLocals(n.value, names),
+            .class_variable_write => |n| try self.countNewLocals(n.value, names),
             .call => |n| {
                 if (n.receiver) |r| try self.countNewLocals(r, names);
                 for (n.args) |a| try self.countNewLocals(a, names);
@@ -438,6 +441,17 @@ pub const Compiler = struct {
             },
             .self => try self.emitOp(.push_self),
             .constant_read => |n| try self.emitNamed(.push_constant, n.name),
+            .constant_write => |n| {
+                try self.compileNode(n.value);
+                try self.emitOp(.dup);
+                try self.emitNamed(.set_constant, n.name);
+            },
+            .class_variable_read => |n| try self.emitNamed(.push_class_var, n.name),
+            .class_variable_write => |n| {
+                try self.compileNode(n.value);
+                try self.emitOp(.dup);
+                try self.emitNamed(.set_class_var, n.name);
+            },
 
             .call => |n| try self.compileCall(n),
             .def => |n| try self.compileDef(n),
@@ -677,6 +691,12 @@ pub const Compiler = struct {
     }
 
     fn compileCall(self: *Compiler, n: *ast.CallNode) CompileError!void {
+        // `Parent::Name` (`::Name` has `Object` as its parent).
+        if (n.constant_path) {
+            try self.compileNode(n.receiver.?);
+            try self.emitNamed(.push_scoped_constant, n.method);
+            return;
+        }
         if (n.receiver == null and n.block == null) {
             if (std.mem.eql(u8, n.method, "block_given?") and n.args.len == 0) {
                 try self.emitOp(.block_given);
@@ -1771,4 +1791,24 @@ fn countOp(code: []const u8, op: OpCode) usize {
         };
     }
     return n;
+}
+
+test "constants and class variables compile to their own opcodes; Foo::Bar to push_scoped_constant" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "MAX = 1\nMAX\nM::X\nclass C\n  @@n = 1\n  @@n\nend\n");
+
+    const code = c.chunk.code.items;
+    try testing.expectEqual(@as(usize, 1), countOp(code, .set_constant));
+    try testing.expectEqual(@as(usize, 2), countOp(code, .push_constant)); // `MAX` and `M`
+    try testing.expectEqual(@as(usize, 1), countOp(code, .push_scoped_constant));
+    try testing.expectEqual(@as(usize, 1), countOp(code, .set_class_var));
+    try testing.expectEqual(@as(usize, 1), countOp(code, .push_class_var));
+    try testing.expectEqual(@as(usize, 0), countOp(code, .call_method));
+    // The assignments leave their value as the expression's value.
+    const S = @intFromEnum(OpCode.set_constant);
+    try testing.expect(std.mem.indexOf(u8, code, &.{ @intFromEnum(OpCode.dup), S }) != null);
 }

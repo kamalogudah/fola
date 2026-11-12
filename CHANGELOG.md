@@ -77,6 +77,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `true.to_s`/`false.to_s` and `&`, `|`, `^` on `nil`, `true` and `false`.
 - `respond_to?` knows the built-in methods of Integers, Floats, Symbols,
   `nil`, `true` and `false`.
+- Constants and class variables (#217), on both the tree-walker and the
+  bytecode VM. `MAX = 10` defines a constant in the enclosing class or
+  module body, or at the top level; `class`/`module` statements nested in
+  a module define their constant there, so `Outer::Inner` and
+  `Outer::LIMIT` work. A bare constant is found as in Ruby: through the
+  enclosing class bodies, then the current class's superclasses and
+  included modules, then the top level (`::MAX`). `@@count`, `@@count =`
+  and `@@count += 1` share a class variable between a class, its instances
+  and its subclasses; reading one that isn't set raises `NameError`, and
+  using one at the top level raises `RuntimeError`. The VM gains the
+  `set_constant`, `push_scoped_constant`, `push_class_var` and
+  `set_class_var` opcodes, and knows the core classes and modules as
+  constants (`Object`, `Integer`, `Float`, `String`, `Array`, `Hash`,
+  `Math` with `Math::PI` and `Math::E`, `Float::INFINITY`, and the
+  exception classes).
+- `Math` is a module constant on the tree-walker (it was only usable as a
+  method receiver).
 
 ### Fixed
 - On the tree-walker, `p` and `puts` print an array or hash that contains

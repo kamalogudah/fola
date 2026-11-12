@@ -115,7 +115,7 @@ behavior changes here are visible in the test suite, not silent regressions.
 | `ReturnNode.value` only ever holds the *first* value | `translateReturnNode` — `return a, b` wraps multiple values in Prism's `ArgumentsNode`; only the first is kept |
 | Hash shorthand `{x:}` (value defaults to a read of local `x`) translates its value as `nil` | `translateHashNode` |
 | `**splat` entries in a hash literal are not recognized as `AssocSplatNode` | `translateHashNode` — assumes every hash element is a plain `AssocNode` |
-| Global variable, class variable, and constant **writes** are unsupported (only reads) | no `PM_GLOBAL_VARIABLE_WRITE_NODE` / `PM_CLASS_VARIABLE_WRITE_NODE` / `PM_CONSTANT_WRITE_NODE` case in the dispatch switch |
+| `\|\|=`/`&&=` on any variable, compound assignment to a constant (`X += 1`), and scoped constant writes (`M::X = 1`) are unsupported | no `PM_*_OR_WRITE_NODE` / `PM_*_AND_WRITE_NODE` / `PM_CONSTANT_OPERATOR_WRITE_NODE` / `PM_CONSTANT_PATH_WRITE_NODE` case in the dispatch switch |
 | Parenthesized expressions (`(1 + 2)`) are unsupported | no `PM_PARENTHESES_NODE` case — falls through to `UnsupportedNode`/`NoOp` |
 | `translateAssignmentNode` is unreachable | Prism has no single generic "assignment" node type — reads/writes are per-variable-kind node types instead, each already dispatched individually. This function (and its own raw-offset field access, which was never corrected) is dead code |
 

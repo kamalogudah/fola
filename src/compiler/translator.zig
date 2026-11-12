@@ -152,6 +152,9 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => return translateLocalVariableOperatorWrite(ctx, node),
         prism.PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE => return translateInstanceVariableOperatorWrite(ctx, node),
         prism.PM_CLASS_VARIABLE_READ_NODE => return translateClassVariableRead(ctx, node),
+        prism.PM_CLASS_VARIABLE_WRITE_NODE => return translateClassVariableWrite(ctx, node),
+        prism.PM_CLASS_VARIABLE_OPERATOR_WRITE_NODE => return translateClassVariableOperatorWrite(ctx, node),
+        prism.PM_CONSTANT_WRITE_NODE => return translateConstantWrite(ctx, node),
         prism.PM_GLOBAL_VARIABLE_READ_NODE => return translateGlobalVariableRead(ctx, node),
         prism.PM_GLOBAL_VARIABLE_WRITE_NODE => return translateGlobalVariableWrite(ctx, node),
         prism.PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE => return translateGlobalVariableOperatorWrite(ctx, node),
@@ -499,6 +502,27 @@ fn translateClassVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node
     });
 }
 
+fn translateClassVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const write_node = @as(*prism.pm_class_variable_write_node_t, @ptrCast(@alignCast(node)));
+    return ast.makeNode(ctx.arena, ast.ClassVariableWriteNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .name = prism.slice(ctx.source, write_node.name_loc),
+        .value = translateNode(ctx, write_node.value),
+    });
+}
+
+fn translateClassVariableOperatorWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const write_node = @as(*prism.pm_class_variable_operator_write_node_t, @ptrCast(@alignCast(node)));
+    const name = prism.slice(ctx.source, write_node.name_loc);
+    const read = ast.makeNode(ctx.arena, ast.ClassVariableReadNode{ .loc = locationFromPrism(ctx.source, write_node.name_loc), .name = name });
+    return ast.makeNode(ctx.arena, ast.ClassVariableWriteNode{
+        .loc = loc,
+        .name = name,
+        .value = translateCompoundValue(ctx, loc, read, write_node.binary_operator_loc, write_node.value),
+    });
+}
+
 fn translateGlobalVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(ctx.source, node.location);
     const name = ctx.source[loc.offset..][0..loc.length];
@@ -539,12 +563,25 @@ fn translateConstantRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     });
 }
 
+fn translateConstantWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const write_node = @as(*prism.pm_constant_write_node_t, @ptrCast(@alignCast(node)));
+    return ast.makeNode(ctx.arena, ast.ConstantWriteNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .name = prism.slice(ctx.source, write_node.name_loc),
+        .value = translateNode(ctx, write_node.value),
+    });
+}
+
+/// `Parent::Name` becomes a call of `Name` on `Parent` marked
+/// `constant_path` (`::Name` on `Object`), so code that resolves built-in
+/// namespaces by method (`Float::INFINITY`, `Fola::Web::Request`) keeps
+/// working while user-defined constants resolve as constants.
 fn translateConstantPath(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const path = @as(*prism.pm_constant_path_node_t, @ptrCast(@alignCast(node)));
     const name_loc = locationFromPrism(ctx.source, path.name_loc);
     const name = ctx.source[name_loc.offset..][0..name_loc.length];
     const receiver = if (path.parent) |parent| translateNode(ctx, parent) else ast.makeNode(ctx.arena, ast.ConstantReadNode{ .loc = name_loc, .name = "Object" });
-    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = locationFromPrism(ctx.source, node.location), .receiver = receiver, .method = name, .args = &.{}, .block = null });
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = locationFromPrism(ctx.source, node.location), .receiver = receiver, .method = name, .args = &.{}, .block = null, .constant_path = true });
 }
 
 fn translateSelfNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
@@ -2252,9 +2289,8 @@ test "translate instance variable read" {
 }
 
 test "translate class variable read" {
-    // Class variable assignment (PM_CLASS_VARIABLE_WRITE_NODE) has no
-    // translator support yet, so isolate the read by reaching directly into
-    // the parsed tree, matching the local-variable-read test's approach.
+    // Isolate the read by reaching directly into the parsed tree, matching
+    // the local-variable-read test's approach.
     const gpa = std.testing.allocator;
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
@@ -2357,9 +2393,38 @@ test "translate global variable compound assignment" {
     try std.testing.expect(!translator.hasErrors());
 }
 
+test "translate constant and class variable writes, and a constant path" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "MAX = 10; @@n = 1; @@n += 2; M::X; ::Y";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const stmts = translate(&translator, root).program.statements;
+    try std.testing.expect(!translator.hasErrors());
+
+    try std.testing.expectEqualStrings("MAX", stmts[0].constant_write.name);
+    try std.testing.expectEqual(@as(i64, 10), stmts[0].constant_write.value.integer_literal.value);
+    try std.testing.expectEqualStrings("@@n", stmts[1].class_variable_write.name);
+    // `@@n += 2` becomes `@@n = @@n + 2`.
+    const sum = stmts[2].class_variable_write.value.binary;
+    try std.testing.expectEqual(ast.BinOp.add, sum.op);
+    try std.testing.expectEqualStrings("@@n", sum.left.class_variable_read.name);
+    // `M::X` reads `X` from `M`; `::Y` reads `Y` from `Object`.
+    try std.testing.expect(stmts[3].call.constant_path);
+    try std.testing.expectEqualStrings("X", stmts[3].call.method);
+    try std.testing.expectEqualStrings("M", stmts[3].call.receiver.?.constant_read.name);
+    try std.testing.expect(stmts[4].call.constant_path);
+    try std.testing.expectEqualStrings("Object", stmts[4].call.receiver.?.constant_read.name);
+}
+
 test "translate constant read" {
-    // Constant assignment (PM_CONSTANT_WRITE_NODE) has no translator
-    // support yet, so isolate the read as above.
+    // Isolate the read as above.
     const gpa = std.testing.allocator;
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();

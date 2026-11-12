@@ -2475,3 +2475,206 @@ test "e2e VM: a collection during a built-in's block keeps what the block made (
     try testing.expect(machine.gc.stats.collections >= 2);
     try testing.expect(machine.gc.stats.objects_freed >= 1);
 }
+
+//------------------------------------------------------------------------------
+// Constants, namespaces and class variables (issue #217)
+//------------------------------------------------------------------------------
+
+test "e2e VM: constants nest in classes and modules, found lexically (issue #217)" {
+    try expectSameValue(
+        \\MAX = 10
+        \\module Outer
+        \\  LIMIT = MAX + 1
+        \\  class Inner
+        \\    SCALE = 3
+        \\    def scaled(x)
+        \\      x * SCALE + LIMIT
+        \\    end
+        \\    def self.limit
+        \\      LIMIT
+        \\    end
+        \\    def summed
+        \\      total = 0
+        \\      3.times { |i| total += i * SCALE + MAX }
+        \\      total
+        \\    end
+        \\  end
+        \\  def self.inner
+        \\    Inner
+        \\  end
+        \\end
+        \\y = (MIN = 1)
+        \\[MAX, MIN, y, Outer::LIMIT, Outer::Inner::SCALE, Outer::Inner.new.scaled(2),
+        \\ Outer::Inner.limit, Outer::Inner.new.summed, Outer.inner == Outer::Inner, ::MAX]
+        \\
+    );
+}
+
+test "e2e VM: constants are inherited from superclasses and included modules (issue #217)" {
+    try expectSameValue(
+        \\class Base
+        \\  GREETING = "hi"
+        \\  def greet
+        \\    GREETING
+        \\  end
+        \\end
+        \\class Child < Base
+        \\  def child_greet
+        \\    GREETING + "!"
+        \\  end
+        \\end
+        \\module Named
+        \\  TAG = :named
+        \\end
+        \\class Tagged
+        \\  include Named
+        \\  def tag
+        \\    TAG
+        \\  end
+        \\end
+        \\class Shadow < Base
+        \\  GREETING = "hello"
+        \\end
+        \\[Child.new.greet, Child.new.child_greet, Child::GREETING, Tagged.new.tag, Tagged::TAG,
+        \\ Shadow::GREETING, Shadow.new.greet]
+        \\
+    );
+}
+
+test "e2e VM: a reopened class keeps its constants, and a nested class is its own (issue #217)" {
+    try expectSameValue(
+        \\class Foo
+        \\  A = 1
+        \\end
+        \\module M
+        \\  class Foo
+        \\    A = 2
+        \\  end
+        \\end
+        \\class Foo
+        \\  B = A + 10
+        \\end
+        \\[Foo::A, Foo::B, M::Foo::A, M::Foo == Foo]
+        \\
+    );
+}
+
+test "e2e VM: core classes and modules are constants (issue #217)" {
+    try expectSameValue(
+        \\x = Integer
+        \\r = begin
+        \\  raise ArgumentError, "bad"
+        \\rescue StandardError => e
+        \\  e.message
+        \\end
+        \\[x == Integer, ::Integer == Integer, Math == Math, String == Integer, r,
+        \\ Math::PI, Math::E, Float::INFINITY, StandardError == ::StandardError]
+        \\
+    );
+}
+
+test "e2e VM: undefined and misplaced constants are errors on both engines (issue #217)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const cases = [_][:0]const u8{
+        "Missing\n",
+        "module M\n  class C\n  end\nend\nC\n",
+        "module M\nend\nM::Missing\n",
+        "MAX = 1\nmodule M\nend\nM::MAX\n",
+        "class A\n  def f\n    HIDDEN\n  end\nend\nclass B\n  HIDDEN = 1\nend\nA.new.f\n",
+    };
+    for (cases) |source| {
+        testing.expectError(error.UndefinedConstant, runTreeWalker(arena.allocator(), source)) catch |err| {
+            std.debug.print("tree-walker mismatch for: {s}", .{source});
+            return err;
+        };
+        testing.expectError(error.UndefinedConstant, runVm(testing.allocator, source)) catch |err| {
+            std.debug.print("VM mismatch for: {s}", .{source});
+            return err;
+        };
+    }
+    try testing.expectError(error.TypeMismatch, runVm(testing.allocator, "x = 5\nx::Y\n"));
+}
+
+test "e2e VM: class variables are shared by a class, its instances and subclasses (issue #217)" {
+    try expectSameValue(
+        \\class Counter
+        \\  @@count = 0
+        \\  def self.count
+        \\    @@count
+        \\  end
+        \\  def initialize
+        \\    @@count += 1
+        \\  end
+        \\end
+        \\class SubCounter < Counter
+        \\  def bump
+        \\    2.times { @@count += 10 }
+        \\    @@count
+        \\  end
+        \\end
+        \\module Config
+        \\  @@level = :info
+        \\  def self.level
+        \\    @@level
+        \\  end
+        \\end
+        \\Counter.new
+        \\Counter.new
+        \\bumped = SubCounter.new.bump
+        \\[Counter.count, bumped, SubCounter.count, Config.level]
+        \\
+    );
+}
+
+test "e2e VM: class variable errors raise NameError and RuntimeError (issue #217)" {
+    try expectBothPrint(
+        \\class A
+        \\  def self.read
+        \\    @@x
+        \\  end
+        \\end
+        \\class B < A
+        \\  @@x = 1
+        \\  def self.read_b
+        \\    @@x
+        \\  end
+        \\end
+        \\p B.read_b
+        \\begin
+        \\  A.read
+        \\rescue NameError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  @@top
+        \\rescue RuntimeError => e
+        \\  puts e.message
+        \\end
+        \\
+    , "1\nuninitialized class variable @@x in A\nclass variable access from toplevel\n");
+}
+
+test "e2e VM: objects held only by constants and class variables survive collection (issue #217)" {
+    try expectSameValue(
+        \\class Box
+        \\  def initialize(v)
+        \\    @v = v
+        \\  end
+        \\  def v
+        \\    @v
+        \\  end
+        \\end
+        \\class Registry
+        \\  FIRST = Box.new(1)
+        \\  @@second = Box.new(2)
+        \\  def self.second
+        \\    @@second
+        \\  end
+        \\end
+        \\TOP = Box.new(3)
+        \\3000.times { |i| Box.new(i) }
+        \\[Registry::FIRST.v, Registry.second.v, TOP.v]
+        \\
+    );
+}

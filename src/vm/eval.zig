@@ -113,14 +113,17 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         },
         .global_variable_read => |n| evalGlobalRead(n.name, env, allocator),
         .global_variable_write => |n| evalGlobalWrite(n, env, allocator, writer),
-        .constant_read => |n| if (env.getConstant(n.name)) |v|
+        .constant_read => |n| if (lexicalConstant(env, n.name)) |v|
             v
-        else if (if (env.insideActor()) null else try specialConstant(env, allocator, n.name)) |v|
+        else if (env.getConstant(n.name)) |v|
             v
-        else if (isBuiltinClassName(n.name) and !(env.insideActor() and actorForbiddenClass(n.name)))
-            .{ .class = try getBuiltinClass(env.root(), allocator, n.name) }
+        else if (try builtinConstant(env, allocator, n.name)) |v|
+            v
         else
             error.UndefinedConstant,
+        .constant_write => |n| evalConstantWrite(n, env, allocator, writer),
+        .class_variable_read => |n| evalClassVariableRead(n.name, env, allocator),
+        .class_variable_write => |n| evalClassVariableWrite(n, env, allocator, writer),
         .self => env.findSelf() orelse error.UnsupportedNode,
         .instance_variable_read => |n| evalIvarRead(n, env),
         .instance_variable_write => |n| evalIvarWrite(n, env, allocator, writer),
@@ -652,7 +655,8 @@ fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allo
         }
         // Bound before the body runs, so the body (or a method it calls)
         // can already refer to the class by name, as in Ruby.
-        constantScope(env).setConstant(n.name, .{ .class = created }) catch return error.OutOfMemory;
+        try defineConstant(env, allocator, n.name, .{ .class = created });
+        created.lexical_parent = constantScope(env).current_class;
         break :blk created;
     };
 
@@ -662,9 +666,9 @@ fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allo
 fn evalModuleDef(n: *ast.ModuleDefNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const module_obj = if (try reopenableClass(env, allocator, n.name, true)) |existing| existing else blk: {
         const created = allocator.create(value.Class) catch return error.OutOfMemory;
-        created.* = .{ .name = n.name, .is_module = true };
+        created.* = .{ .name = n.name, .is_module = true, .lexical_parent = constantScope(env).current_class };
         env.root().classes.append(allocator, created) catch return error.OutOfMemory;
-        constantScope(env).setConstant(n.name, .{ .class = created }) catch return error.OutOfMemory;
+        try defineConstant(env, allocator, n.name, .{ .class = created });
         break :blk created;
     };
     return evalClassBody(module_obj, n.body, env, allocator, writer);
@@ -676,7 +680,9 @@ fn evalModuleDef(n: *ast.ModuleDefNode, env: *Environment, allocator: std.mem.Al
 /// top-level one). Raises `TypeError` if that constant is a module where a
 /// class is expected, or the other way round, or not a class at all.
 fn reopenableClass(env: *Environment, allocator: std.mem.Allocator, name: []const u8, want_module: bool) EvalError!?*value.Class {
-    const existing = constantScope(env).constants.get(name) orelse return null;
+    const scope = constantScope(env);
+    const table = if (scope.current_class) |c| &c.constants else &scope.constants;
+    const existing = table.get(name) orelse return null;
     const cls: ?*value.Class = switch (existing) {
         .class => |c| c,
         else => null,
@@ -686,6 +692,95 @@ fn reopenableClass(env: *Environment, allocator: std.mem.Allocator, name: []cons
         return raiseNamed(env, allocator, "TypeError", msg, null);
     }
     return cls;
+}
+
+/// Bind constant `name` where the current code defines constants: the
+/// enclosing class or module body's own table, or else the top level (or
+/// an actor's private scope). See `constantScope`.
+fn defineConstant(env: *Environment, allocator: std.mem.Allocator, name: []const u8, val: Value) EvalError!void {
+    const scope = constantScope(env);
+    if (scope.current_class) |c| {
+        c.constants.put(allocator, name, val) catch return error.OutOfMemory;
+    } else {
+        scope.setConstant(name, val) catch return error.OutOfMemory;
+    }
+}
+
+/// `NAME = value`. Evaluates to the value, as in Ruby.
+fn evalConstantWrite(n: *ast.ConstantWriteNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const val = try eval(n.value, env, allocator, writer);
+    try defineConstant(env, allocator, n.name, val);
+    return val;
+}
+
+/// The class or module whose body the running code was written in, for
+/// constant and class variable lookup (Ruby's "cref"): the nearest class
+/// body, or the class owning the running method. Blocks see their
+/// surrounding code's. `null` at the top level and in top-level methods.
+fn lexicalClass(env: *Environment) ?*value.Class {
+    var scope: ?*Environment = env;
+    while (scope) |s| : (scope = s.parent) {
+        if (s.current_class) |c| return c;
+        if (s.current_function) |f| return f.owner;
+        if (s.actor_boundary) return null;
+    }
+    return null;
+}
+
+/// A bare constant found through the enclosing class/module bodies and the
+/// current class's ancestors (`Class.lookupConstant`), before the top level.
+fn lexicalConstant(env: *Environment, name: []const u8) ?Value {
+    const cref = lexicalClass(env) orelse return null;
+    return cref.lookupConstant(name);
+}
+
+/// `Parent::Name` for a class or module `Parent` (see
+/// `CallNode.constant_path`): its own or an ancestor's constant, or a
+/// top-level one for `::Name`. `null` lets the call fall through to the
+/// built-in namespaces resolved by method (`Float::INFINITY`).
+fn scopedConstant(receiver: Value, name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
+    const cls = switch (receiver) {
+        .class => |c| c,
+        else => return null,
+    };
+    if (cls.scopedConstant(name)) |v| return v;
+    if (isBuiltinClass(env, cls, "Object")) return env.root().constants.get(name) orelse try builtinConstant(env, allocator, name);
+    return null;
+}
+
+/// A constant the interpreter provides (`ENV`, `ARGV`, the core classes
+/// and modules), if `name` is one available here.
+fn builtinConstant(env: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!?Value {
+    if (if (env.insideActor()) null else try specialConstant(env, allocator, name)) |v| return v;
+    if (isBuiltinClassName(name) and !(env.insideActor() and actorForbiddenClass(name)))
+        return .{ .class = try getBuiltinClass(env.root(), allocator, name) };
+    return null;
+}
+
+/// The class a class variable access refers to, and where it's stored:
+/// the lexical class (see `lexicalClass`) and the ancestor already holding
+/// `name`, if any. Raises `RuntimeError` at the top level, as Ruby does.
+fn classVariableScope(env: *Environment, allocator: std.mem.Allocator) EvalError!*value.Class {
+    return lexicalClass(env) orelse raiseNamed(env, allocator, "RuntimeError", "class variable access from toplevel", null);
+}
+
+/// `@@name`: raises `NameError` if neither the lexical class nor any of
+/// its ancestors has set it.
+fn evalClassVariableRead(name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const cref = try classVariableScope(env, allocator);
+    if (cref.classVariableOwner(name)) |owner| return owner.class_variables.get(name).?;
+    const msg = std.fmt.allocPrint(allocator, "uninitialized class variable {s} in {s}", .{ name, cref.name }) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "NameError", msg, null);
+}
+
+/// `@@name = value`: updates the ancestor that already has it, or defines
+/// it on the lexical class.
+fn evalClassVariableWrite(n: *ast.ClassVariableWriteNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const val = try eval(n.value, env, allocator, writer);
+    const cref = try classVariableScope(env, allocator);
+    const owner = cref.classVariableOwner(n.name) orelse cref;
+    owner.class_variables.put(allocator, n.name, val) catch return error.OutOfMemory;
+    return val;
 }
 
 /// The scope a `class`/`module` statement defines its constant in: the
@@ -8417,6 +8512,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
         block = &closure;
     }
 
+    if (n.constant_path) if (try scopedConstant(receiver, n.method, env, allocator)) |v| return v;
     if (try @import("spec.zig").receiverCall(receiver, n, env, allocator, writer)) |result| return result;
 
     if (try evalEnumerableCall(receiver, n, block, env, allocator, writer)) |result| return result;
@@ -8507,7 +8603,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             }
             if (try evalClassIntrospection(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
-            return error.UnknownMethod;
+            return if (n.constant_path) error.UndefinedConstant else error.UnknownMethod;
         },
         .object => |obj| {
             if (try evalEnumeratorCall(obj, n, block, env, allocator, writer)) |result| return result;
@@ -11063,7 +11159,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
     } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::Jobs") or std.mem.eql(u8, name, "Fola::Telemetry") or std.mem.eql(u8, name, "Fola::Metrics") or std.mem.eql(u8, name, "Fola::Health") or std.mem.eql(u8, name, "Fola::Sandbox") or std.mem.eql(u8, name, "Fola::CLI::Color") or isCryptoModuleName(name) or std.mem.eql(u8, name, "I18n")) {
         c.is_module = true;
-    } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils")) {
+    } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils") or std.mem.eql(u8, name, "Math")) {
         // Modules, which have no superclass.
         c.is_module = true;
     } else if (!std.mem.eql(u8, name, "Object")) {
@@ -11096,7 +11192,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "LoadError",        "EOFError",           "SystemCallError", "ScriptError",   "SyntaxError",      "NotImplementedError", "SystemExit",
         "NoMemoryError",    "SignalException",    "StopIteration",   "SecurityError", "SystemStackError", "EncodingError",       "FrozenError",
         "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",           "WASI",             "JS",                  "Profile",
-        "Fola",             "I18n",
+        "Fola",             "I18n",               "Math",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;

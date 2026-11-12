@@ -428,7 +428,9 @@ More detail is in [docs/architecture.md](docs/architecture.md),
   blocks (closing over enclosing locals) with `yield` and `block_given?`,
   `def` with every parameter kind (defaults, `*rest`, keywords, `**opts`,
   `&blk`) and `return`, classes and modules (inheritance, `include`, class
-  methods), ivars, `Foo.new(...)` with `initialize`, and `raise` with
+  methods), ivars, constants (`MAX = 10`, `Outer::Inner`, found through
+  enclosing classes and ancestors as in Ruby) and class variables,
+  `Foo.new(...)` with `initialize`, and `raise` with
   `begin`/`rescue`/`else`/`ensure`/`retry`. Built-in methods are being
   moved into a standard library both engines share (`src/vm/builtins/`):
   Integer, Float, Symbol, `nil`/`true`/`false` methods (including

@@ -90,6 +90,9 @@ pub const PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 95;
 pub const PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 78;
 pub const PM_BLOCK_ARGUMENT_NODE: pm_node_type_t = 12;
 pub const PM_CLASS_VARIABLE_READ_NODE: pm_node_type_t = 30;
+pub const PM_CLASS_VARIABLE_WRITE_NODE: pm_node_type_t = 32;
+pub const PM_CLASS_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 28;
+pub const PM_CONSTANT_WRITE_NODE: pm_node_type_t = 44;
 pub const PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 61;
 pub const PM_GLOBAL_VARIABLE_READ_NODE: pm_node_type_t = 63;
 pub const PM_GLOBAL_VARIABLE_WRITE_NODE: pm_node_type_t = 65;
@@ -331,6 +334,10 @@ pub const pm_global_variable_operator_write_node_t = extern struct {
     binary_operator: pm_constant_id_t,
 };
 
+/// ClassVariableOperatorWriteNode (`@@n += 1`) shares
+/// GlobalVariableOperatorWriteNode's layout.
+pub const pm_class_variable_operator_write_node_t = pm_global_variable_operator_write_node_t;
+
 /// BlockArgumentNode — a block passed as an argument (`map(&:to_s)`).
 pub const pm_block_argument_node_t = extern struct {
     base: pm_node_t,
@@ -528,6 +535,11 @@ pub const pm_global_variable_write_node_t = extern struct {
     value: *pm_node_t,
     operator_loc: pm_location_t,
 };
+
+/// ConstantWriteNode (`MAX = 10`) and ClassVariableWriteNode (`@@n = 0`)
+/// share GlobalVariableWriteNode's layout.
+pub const pm_constant_write_node_t = pm_global_variable_write_node_t;
+pub const pm_class_variable_write_node_t = pm_global_variable_write_node_t;
 
 /// AssocNode — a `key => value` or `key: value` pair within a HashNode.
 pub const pm_assoc_node_t = extern struct {

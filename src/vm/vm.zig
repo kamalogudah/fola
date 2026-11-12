@@ -230,8 +230,9 @@ pub const VM = struct {
     /// constant-pool-owned `UserFunction`s, so `deinit` frees the tables
     /// but not the functions (see `freeClass`).
     classes: std.ArrayListUnmanaged(*value.Class) = .empty,
-    /// Named constants (`Foo`), read by `push_constant`. Only classes and
-    /// modules land here for now; there's no constant-assignment opcode.
+    /// Top-level constants (`Foo`, `MAX = 10` outside any class body), and
+    /// the core classes once created (see `builtin_classes`). Constants
+    /// defined in a class or module body live in its `Class.constants`.
     named_constants: std.StringHashMapUnmanaged(Value) = .empty,
     /// Methods defined by a `def` at the top level (`define_method` with a
     /// `nil` self). In Ruby these are private methods on `Object`, so
@@ -317,6 +318,8 @@ pub const VM = struct {
         cls.methods.deinit(allocator);
         cls.singleton_methods.deinit(allocator);
         cls.ivars.deinit(allocator);
+        cls.constants.deinit(allocator);
+        cls.class_variables.deinit(allocator);
         allocator.destroy(cls);
     }
 
@@ -376,11 +379,15 @@ pub const VM = struct {
         if (self.current_exception != .nil) roots.append(allocator, self.current_exception) catch return error.OutOfMemory;
         if (self.unwinding != .nil) roots.append(allocator, self.unwinding) catch return error.OutOfMemory;
         roots.appendSlice(allocator, self.builtin_roots.items) catch return error.OutOfMemory;
-        // Class-level ivars (`@x` set while `self` is a class) can hold the
-        // only reference to an object.
+        var const_it = self.named_constants.valueIterator();
+        while (const_it.next()) |v| roots.append(allocator, v.*) catch return error.OutOfMemory;
+        // Class-level ivars (`@x` set while `self` is a class), constants
+        // and class variables can hold the only reference to an object.
         for (self.classes.items) |cls| {
-            var ivar_it = cls.ivars.valueIterator();
-            while (ivar_it.next()) |v| roots.append(allocator, v.*) catch return error.OutOfMemory;
+            for ([_]*const std.StringHashMapUnmanaged(Value){ &cls.ivars, &cls.constants, &cls.class_variables }) |table| {
+                var table_it = table.valueIterator();
+                while (table_it.next()) |v| roots.append(allocator, v.*) catch return error.OutOfMemory;
+            }
         }
         return roots.toOwnedSlice(allocator) catch return error.OutOfMemory;
     }
@@ -816,7 +823,11 @@ pub const VM = struct {
             };
         }
 
-        if (try self.lookupConstant(name)) |existing| {
+        // Only the enclosing body's own constant reopens: `class Foo` inside
+        // `module M` defines `M::Foo` even if there's a top-level `Foo`.
+        const cref = self.lexicalClass();
+        const found = if (cref) |c| c.constants.get(name) else try self.lookupConstant(name);
+        if (found) |existing| {
             const cls = switch (existing) {
                 .class => |c| c,
                 else => return error.TypeMismatch,
@@ -828,12 +839,13 @@ pub const VM = struct {
         }
 
         self.classes.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
-        self.named_constants.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+        const table = if (cref) |c| &c.constants else &self.named_constants;
+        table.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
         const cls = self.allocator.create(value.Class) catch return error.OutOfMemory;
-        cls.* = .{ .name = name, .is_module = is_module, .superclass = superclass };
+        cls.* = .{ .name = name, .is_module = is_module, .superclass = superclass, .lexical_parent = cref };
         self.classes.appendAssumeCapacity(cls);
         const cls_value: Value = .{ .class = cls };
-        self.named_constants.putAssumeCapacity(name, cls_value);
+        table.putAssumeCapacity(name, cls_value);
         try self.stack.push(self.allocator, cls_value);
     }
 
@@ -850,6 +862,8 @@ pub const VM = struct {
         const slot_idx = self.stack.len() - 1;
         const cls = self.stack.items.items[slot_idx];
         if (cls != .class) return error.TypeMismatch;
+        // The body's lexical class (see `lexicalClass`).
+        func.owner = cls.class;
         try self.invokeBytecodeMethod(func, 0, slot_idx, cls, null);
     }
 
@@ -864,7 +878,12 @@ pub const VM = struct {
         };
         const singleton = self.readByte() != 0;
         const table = switch (self.currentFrame().?.self) {
-            .class => |c| if (singleton) &c.singleton_methods else &c.methods,
+            .class => |c| blk: {
+                // The method's lexical class, for the constants and class
+                // variables its body reads (see `lexicalClass`).
+                func.owner = c;
+                break :blk if (singleton) &c.singleton_methods else &c.methods;
+            },
             // `def self.foo` at the top level defines `foo` on the main
             // object, which is where every top-level method lives here.
             .nil => &self.main_methods,
@@ -898,11 +917,96 @@ pub const VM = struct {
         return std.mem.eql(u8, name, "$0") or std.mem.eql(u8, name, "$PROGRAM_NAME");
     }
 
-    /// Execute `push_constant name_idx`.
+    /// The class or module whose body the running code was written in
+    /// (Ruby's "cref"; see `instructions.zig`'s "-- Constants & Class
+    /// Variables --"): the owner of the running method or class body
+    /// (set by `define_method` and `exec_class_body`). A block uses the
+    /// frame it was written in. `null` at the top level and in top-level
+    /// methods.
+    fn lexicalClass(self: *const VM) ?*value.Class {
+        var i = self.frames.items.len;
+        while (i > 0) {
+            i -= 1;
+            const frame = self.frames.items[i];
+            if (frame.closure != null) {
+                // Continue from the block's defining frame, if known; else
+                // from the frame below (the one that ran it).
+                if (frame.env_frame) |env_idx| i = env_idx + 1;
+                continue;
+            }
+            const func = frame.function orelse return null;
+            return func.owner;
+        }
+        return null;
+    }
+
+    /// Execute `push_constant name_idx`: the lexical scopes and the
+    /// lexical class's ancestors (`Class.lookupConstant`), then the top
+    /// level and core classes.
     fn execPushConstant(self: *VM) Error!void {
         const name = self.chunk.constants.get(self.readU16()).symbol;
-        const v = try self.lookupConstant(name) orelse return error.UndefinedConstant;
+        const v = (if (self.lexicalClass()) |cref| cref.lookupConstant(name) else null) orelse
+            try self.lookupConstant(name) orelse return error.UndefinedConstant;
         try self.stack.push(self.allocator, v);
+    }
+
+    /// Execute `set_constant name_idx`.
+    fn execSetConstant(self: *VM) Error!void {
+        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const v = try self.stack.pop();
+        const table = if (self.lexicalClass()) |cref| &cref.constants else &self.named_constants;
+        table.put(self.allocator, name, v) catch return error.OutOfMemory;
+    }
+
+    /// Execute `push_scoped_constant name_idx` (`Parent::Name`).
+    fn execPushScopedConstant(self: *VM) Error!void {
+        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const parent = switch (try self.stack.pop()) {
+            .class => |c| c,
+            else => return error.TypeMismatch,
+        };
+        const v = parent.scopedConstant(name) orelse if (self.isObjectClass(parent))
+            try self.lookupConstant(name) orelse return error.UndefinedConstant
+        else
+            return error.UndefinedConstant;
+        try self.stack.push(self.allocator, v);
+    }
+
+    /// Whether `cls` is the core `Object` class, which holds the top-level
+    /// constants (`::Name`).
+    fn isObjectClass(self: *const VM, cls: *value.Class) bool {
+        const object = self.named_constants.get("Object") orelse return false;
+        return object == .class and object.class == cls;
+    }
+
+    /// The lexical class a class variable access uses, or `null` after
+    /// raising `RuntimeError` for one at the top level, as Ruby does.
+    fn classVariableScope(self: *VM) Error!?*value.Class {
+        if (self.lexicalClass()) |cref| return cref;
+        try self.raiseNamed("RuntimeError", "class variable access from toplevel");
+        return null;
+    }
+
+    /// Execute `push_class_var name_idx`.
+    fn execPushClassVar(self: *VM) Error!void {
+        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const cref = try self.classVariableScope() orelse return;
+        if (cref.classVariableOwner(name)) |owner| {
+            try self.stack.push(self.allocator, owner.class_variables.get(name).?);
+            return;
+        }
+        const buf = std.fmt.allocPrint(self.allocator, "uninitialized class variable {s} in {s}", .{ name, cref.name }) catch return error.OutOfMemory;
+        defer self.allocator.free(buf);
+        try self.raiseNamed("NameError", try self.internString(buf));
+    }
+
+    /// Execute `set_class_var name_idx`.
+    fn execSetClassVar(self: *VM) Error!void {
+        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const v = try self.stack.pop();
+        const cref = try self.classVariableScope() orelse return;
+        const owner = cref.classVariableOwner(name) orelse cref;
+        owner.class_variables.put(self.allocator, name, v) catch return error.OutOfMemory;
     }
 
     /// Execute `yield argc`: invoke the current call's block with `argc`
@@ -1351,12 +1455,38 @@ pub const VM = struct {
         return exceptionMatches(.{ .class = class }, exception);
     }
 
-    /// Core classes the VM creates on first reference: `Range`, and the
-    /// exception classes, each listed after its superclass, matching the
-    /// tree-walker's hierarchy (`eval.zig`'s `getBuiltinClass`).
-    const builtin_classes = [_]struct { name: []const u8, superclass: ?[]const u8 }{
-        .{ .name = "Range", .superclass = null },
-        .{ .name = "Exception", .superclass = null },
+    /// A core class or module (see `builtin_classes`).
+    const BuiltinClass = struct {
+        name: []const u8,
+        superclass: ?[]const u8 = "Object",
+        is_module: bool = false,
+    };
+
+    /// Core classes and modules the VM creates on first reference, each
+    /// listed after its superclass, matching the tree-walker's hierarchy
+    /// (`eval.zig`'s `getBuiltinClass`).
+    const builtin_classes = [_]BuiltinClass{
+        .{ .name = "Object", .superclass = null },
+        .{ .name = "Module" },
+        .{ .name = "Class" },
+        .{ .name = "Numeric" },
+        .{ .name = "Integer", .superclass = "Numeric" },
+        .{ .name = "Float", .superclass = "Numeric" },
+        .{ .name = "String" },
+        .{ .name = "Symbol" },
+        .{ .name = "Array" },
+        .{ .name = "Hash" },
+        .{ .name = "Range" },
+        .{ .name = "NilClass" },
+        .{ .name = "Proc" },
+        .{ .name = "Math", .superclass = null, .is_module = true },
+        .{ .name = "Exception" },
+        .{ .name = "SystemExit", .superclass = "Exception" },
+        .{ .name = "NoMemoryError", .superclass = "Exception" },
+        .{ .name = "SecurityError", .superclass = "Exception" },
+        .{ .name = "SystemStackError", .superclass = "Exception" },
+        .{ .name = "SignalException", .superclass = "Exception" },
+        .{ .name = "Interrupt", .superclass = "SignalException" },
         .{ .name = "ScriptError", .superclass = "Exception" },
         .{ .name = "LoadError", .superclass = "ScriptError" },
         .{ .name = "NotImplementedError", .superclass = "ScriptError" },
@@ -1377,9 +1507,15 @@ pub const VM = struct {
         .{ .name = "IOError", .superclass = "StandardError" },
         .{ .name = "EOFError", .superclass = "IOError" },
         .{ .name = "LocalJumpError", .superclass = "StandardError" },
+        .{ .name = "RegexpError", .superclass = "StandardError" },
+        .{ .name = "SystemCallError", .superclass = "StandardError" },
+        .{ .name = "ThreadError", .superclass = "StandardError" },
+        .{ .name = "FiberError", .superclass = "StandardError" },
+        .{ .name = "EncodingError", .superclass = "StandardError" },
+        .{ .name = "UncaughtThrowError", .superclass = "ArgumentError" },
     };
 
-    /// The named constant, creating it first if it's one of
+    /// The top-level constant `name`, creating it first if it's one of
     /// `builtin_classes`. `null` if there's no such constant.
     fn lookupConstant(self: *VM, name: []const u8) Error!?Value {
         if (self.named_constants.get(name)) |v| return v;
@@ -1389,8 +1525,9 @@ pub const VM = struct {
         return null;
     }
 
-    /// The builtin exception class `name` (one of
-    /// `builtin_classes`), creating it and its superclasses on first use.
+    /// The core class or module `name` (one of `builtin_classes`),
+    /// creating it and its superclasses on first use, with its own
+    /// constants (`Math::PI`, `Float::INFINITY`, ...).
     fn builtinClass(self: *VM, name: []const u8) Error!*value.Class {
         if (self.named_constants.get(name)) |v| switch (v) {
             .class => |c| return c,
@@ -1403,9 +1540,16 @@ pub const VM = struct {
         self.classes.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
         self.named_constants.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
         const cls = self.allocator.create(value.Class) catch return error.OutOfMemory;
-        cls.* = .{ .name = entry.name, .superclass = superclass, .is_builtin = true };
+        cls.* = .{ .name = entry.name, .superclass = superclass, .is_module = entry.is_module, .is_builtin = true };
         self.classes.appendAssumeCapacity(cls);
         self.named_constants.putAssumeCapacity(entry.name, .{ .class = cls });
+        const own: []const struct { []const u8, f64 } = if (std.mem.eql(u8, entry.name, "Math"))
+            &.{ .{ "PI", std.math.pi }, .{ "E", std.math.e } }
+        else if (std.mem.eql(u8, entry.name, "Float"))
+            &.{ .{ "INFINITY", std.math.inf(f64) }, .{ "NAN", std.math.nan(f64) } }
+        else
+            &.{};
+        for (own) |c| cls.constants.put(self.allocator, c[0], .{ .float = c[1] }) catch return error.OutOfMemory;
         return cls;
     }
 
@@ -1803,6 +1947,10 @@ pub const VM = struct {
                 .exec_class_body => try self.execClassBody(),
                 .define_method => try self.execDefineMethod(),
                 .push_constant => try self.execPushConstant(),
+                .set_constant => try self.execSetConstant(),
+                .push_scoped_constant => try self.execPushScopedConstant(),
+                .push_class_var => try self.execPushClassVar(),
+                .set_class_var => try self.execSetClassVar(),
                 .push_global => try self.execPushGlobal(),
                 .jump_if_arg_given => {
                     const param = self.readByte();

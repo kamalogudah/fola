@@ -202,10 +202,9 @@ pub const OpCode = enum(u8) {
     /// any receiver can reach as a last resort. `singleton` installs it as
     /// a class method (`def self.foo`) instead. No stack effect.
     define_method,
-    /// Push the named constant (operand: u16 name-pool index). Reports
-    /// `error.UndefinedConstant` if no class/module of that name exists.
-    /// The core exception classes (`StandardError`, `RuntimeError`, ...)
-    /// are created on first use.
+    /// Push the named constant (operand: u16 name-pool index), looked up
+    /// as described under "-- Constants & Class Variables --" below.
+    /// Reports `error.UndefinedConstant` if there's none.
     push_constant,
 
     // -- Blocks & Exceptions from source --
@@ -297,6 +296,39 @@ pub const OpCode = enum(u8) {
     /// `[key, value]` pairs, a Range its Integers, `nil` nothing, and any
     /// other value adds itself.
     append_splat,
+
+    // -- Constants & Class Variables --
+    //
+    // Added for issue #217. A constant lives in the class or module whose
+    // body defined it (`Class.constants`), or at the top level. A bare
+    // constant is looked up from the running code's lexical class (its
+    // "cref": the class whose body is running, or the class owning the
+    // running method; blocks use their surrounding code's): first that
+    // class and each enclosing class body out (`Class.lexical_parent`),
+    // then the lexical class's ancestors, then the top level, then the
+    // core classes and modules (`Integer`, `StandardError`, `Math`, ...),
+    // which the VM creates on first use. Class variables live on a class
+    // (`Class.class_variables`) and are found through the lexical class's
+    // ancestors.
+
+    /// Pop a value and bind it as the named constant in the lexical
+    /// class's body, or at the top level (operand: u16 name-pool index).
+    set_constant,
+    /// Pop a class or module and push its constant `name` (operand: u16
+    /// name-pool index): `Parent::Name`. Searches `Parent` and its
+    /// ancestors, but not the top level (except for `::Name`, whose
+    /// `Parent` is `Object`). Reports `error.TypeMismatch` if the popped
+    /// value isn't a class or module, `error.UndefinedConstant` if the
+    /// constant isn't found.
+    push_scoped_constant,
+    /// Push class variable `name` (operand: u16 name-pool index). Raises
+    /// `NameError` if neither the lexical class nor its ancestors set it,
+    /// and `RuntimeError` at the top level.
+    push_class_var,
+    /// Pop a value and store it as class variable `name` (operand: u16
+    /// name-pool index), on the ancestor that already has it, or else on
+    /// the lexical class. Raises `RuntimeError` at the top level.
+    set_class_var,
 };
 
 /// `push_handler` class-pool index meaning "matches any exception", used
@@ -337,6 +369,10 @@ pub fn operands(op: OpCode) []const OperandKind {
         .define_module,
         .exec_class_body,
         .push_constant,
+        .set_constant,
+        .push_scoped_constant,
+        .push_class_var,
+        .set_class_var,
         => &.{.u16},
 
         .define_class => &.{ .u16, .u8 }, // name_idx, has_superclass
@@ -428,27 +464,37 @@ test "opcode fits in one byte and every variant has an operand layout" {
 }
 
 test "instruction count: 43 opcodes transcribed from fola_plan.md's Week 9 spec" {
-    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 20);
+    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 24);
 }
 
 test "instruction count: 4 exception-handling opcodes added for Week 11" {
-    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 16);
+    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 20);
 }
 
 test "instruction count: 5 class/module opcodes added for issue #209" {
-    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 11);
+    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 15);
 }
 
 test "instruction count: 6 block/exception opcodes added for issue #211" {
-    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 5);
+    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 9);
 }
 
 test "instruction count: 3 parameter opcodes added for issue #212" {
-    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 2);
+    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 6);
 }
 
 test "instruction count: 2 collection opcodes added for issue #215" {
-    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len);
+    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len - 4);
+}
+
+test "instruction count: 4 constant/class-variable opcodes added for issue #217" {
+    try std.testing.expectEqual(@as(usize, 67), std.meta.fields(OpCode).len);
+}
+
+test "operands: constant and class variable opcodes take a u16 name index" {
+    for ([_]OpCode{ .set_constant, .push_scoped_constant, .push_class_var, .set_class_var }) |op| {
+        try std.testing.expectEqualSlices(OperandKind, &.{.u16}, operands(op));
+    }
 }
 
 test "operands: build_range takes a u8 exclusive flag; append_splat takes none" {

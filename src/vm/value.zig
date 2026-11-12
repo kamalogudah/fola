@@ -33,6 +33,17 @@ pub const Class = struct {
     methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,
     singleton_methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,
     ivars: std.StringHashMapUnmanaged(Value) = .empty,
+    /// Constants defined in this class or module's body (`MAX = 10`, and
+    /// nested `class`/`module` statements). Top-level constants live with
+    /// the engine instead (the root scope, or the VM's `named_constants`).
+    constants: std.StringHashMapUnmanaged(Value) = .empty,
+    /// Class variables (`@@count`), keyed by name including the `@@`.
+    class_variables: std.StringHashMapUnmanaged(Value) = .empty,
+    /// The class or module whose body this one was first defined in
+    /// (`M` for `module M; class C; end; end`), or `null` at the top
+    /// level. Constant lookup walks this chain before the ancestors (see
+    /// `lookupConstant`).
+    lexical_parent: ?*Class = null,
     /// Owned byte buffers backing synthesized `attr_*` accessors: ivar keys
     /// (e.g. `@x`) and setter method names (e.g. `x=`). Allocated by the
     /// evaluator, freed wholesale in `deinit()`.
@@ -95,6 +106,69 @@ pub const Class = struct {
         for (self.retired_methods.items) |f| allocator.destroy(f);
         self.retired_methods.deinit(allocator);
         self.ivars.deinit(allocator);
+        self.constants.deinit(allocator);
+        self.class_variables.deinit(allocator);
+    }
+
+    /// Ruby's lookup of a bare constant `name` written inside `self`'s body
+    /// (or in a method of it): first the lexical scopes, innermost out (each
+    /// class's own constants, following `lexical_parent`), then `self`'s
+    /// ancestors. `null` if none has it; the engine then tries the top
+    /// level. Shared by the tree-walker and the VM.
+    pub fn lookupConstant(self: *Class, name: []const u8) ?Value {
+        var scope: ?*Class = self;
+        while (scope) |c| : (scope = c.lexical_parent) {
+            if (c.constants.get(name)) |v| return v;
+        }
+        return self.scopedConstant(name);
+    }
+
+    /// `Foo::name`: the constant in `self` or one of its ancestors (its
+    /// included modules, then its superclass and theirs), but not the top
+    /// level, as in Ruby.
+    pub fn scopedConstant(self: *Class, name: []const u8) ?Value {
+        var cls: ?*Class = self;
+        while (cls) |c| : (cls = c.superclass) {
+            if (c.constants.get(name)) |v| return v;
+            if (includedConstant(c, name)) |v| return v;
+        }
+        return null;
+    }
+
+    /// A constant of a module `self` includes (directly or through another
+    /// included module), the last included first.
+    fn includedConstant(self: *Class, name: []const u8) ?Value {
+        var i = self.included_modules.items.len;
+        while (i > 0) {
+            i -= 1;
+            const module = self.included_modules.items[i];
+            if (module.constants.get(name)) |v| return v;
+            if (includedConstant(module, name)) |v| return v;
+        }
+        return null;
+    }
+
+    /// The class holding class variable `name` as seen from `self`: `self`
+    /// or the nearest ancestor (included module or superclass) that has
+    /// it. `null` if none does; a write then defines it on `self`.
+    pub fn classVariableOwner(self: *Class, name: []const u8) ?*Class {
+        var cls: ?*Class = self;
+        while (cls) |c| : (cls = c.superclass) {
+            if (c.class_variables.contains(name)) return c;
+            if (includedClassVariableOwner(c, name)) |owner| return owner;
+        }
+        return null;
+    }
+
+    fn includedClassVariableOwner(self: *Class, name: []const u8) ?*Class {
+        var i = self.included_modules.items.len;
+        while (i > 0) {
+            i -= 1;
+            const module = self.included_modules.items[i];
+            if (module.class_variables.contains(name)) return module;
+            if (includedClassVariableOwner(module, name)) |owner| return owner;
+        }
+        return null;
     }
 };
 
