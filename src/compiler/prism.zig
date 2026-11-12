@@ -66,6 +66,32 @@ pub const pm_node_t = extern struct {
 pub const pm_node_type_t = u16;
 
 /// Common Prism node type constants (from `enum pm_node_type` in ast.h).
+pub const PM_BREAK_NODE: pm_node_type_t = 17;
+pub const PM_NEXT_NODE: pm_node_type_t = 107;
+pub const PM_REDO_NODE: pm_node_type_t = 125;
+pub const PM_MULTI_WRITE_NODE: pm_node_type_t = 106;
+pub const PM_MULTI_TARGET_NODE: pm_node_type_t = 105;
+pub const PM_IMPLICIT_REST_NODE: pm_node_type_t = 71;
+pub const PM_INSTANCE_VARIABLE_TARGET_NODE: pm_node_type_t = 81;
+pub const PM_GLOBAL_VARIABLE_TARGET_NODE: pm_node_type_t = 64;
+pub const PM_CLASS_VARIABLE_TARGET_NODE: pm_node_type_t = 31;
+pub const PM_INDEX_TARGET_NODE: pm_node_type_t = 76;
+pub const PM_CALL_TARGET_NODE: pm_node_type_t = 22;
+pub const PM_LOCAL_VARIABLE_OR_WRITE_NODE: pm_node_type_t = 96;
+pub const PM_LOCAL_VARIABLE_AND_WRITE_NODE: pm_node_type_t = 94;
+pub const PM_INSTANCE_VARIABLE_OR_WRITE_NODE: pm_node_type_t = 79;
+pub const PM_INSTANCE_VARIABLE_AND_WRITE_NODE: pm_node_type_t = 77;
+pub const PM_GLOBAL_VARIABLE_OR_WRITE_NODE: pm_node_type_t = 62;
+pub const PM_GLOBAL_VARIABLE_AND_WRITE_NODE: pm_node_type_t = 60;
+pub const PM_INDEX_OPERATOR_WRITE_NODE: pm_node_type_t = 74;
+pub const PM_INDEX_OR_WRITE_NODE: pm_node_type_t = 75;
+pub const PM_INDEX_AND_WRITE_NODE: pm_node_type_t = 73;
+pub const PM_CALL_OPERATOR_WRITE_NODE: pm_node_type_t = 20;
+pub const PM_CALL_OR_WRITE_NODE: pm_node_type_t = 21;
+pub const PM_CALL_AND_WRITE_NODE: pm_node_type_t = 18;
+/// `PM_WHILE_NODE`/`PM_UNTIL_NODE` flag for `begin ... end while cond`,
+/// whose body runs once before the condition is first checked.
+pub const PM_LOOP_FLAGS_BEGIN_MODIFIER: pm_node_flags_t = 4;
 pub const PM_PROGRAM_NODE: pm_node_type_t = 122;
 pub const PM_STATEMENTS_NODE: pm_node_type_t = 141;
 pub const PM_INTEGER_NODE: pm_node_type_t = 83;
@@ -610,6 +636,130 @@ pub const pm_for_node_t = extern struct {
     in_keyword_loc: pm_location_t,
     do_keyword_loc: pm_location_t,
     end_keyword_loc: pm_location_t,
+};
+
+/// BreakNode / NextNode — `break [value]` / `next [value]`. Several values
+/// arrive as several `arguments`.
+pub const pm_break_node_t = extern struct {
+    base: pm_node_t,
+    arguments: ?*pm_arguments_node_t,
+    keyword_loc: pm_location_t,
+};
+pub const pm_next_node_t = pm_break_node_t;
+
+/// MultiWriteNode — `a, (b, *c), d = value`. `rest` is a splat (whose
+/// `expression` may be null for a bare `*`) or an implicit rest (`a, = v`).
+pub const pm_multi_write_node_t = extern struct {
+    base: pm_node_t,
+    lefts: pm_node_list_t,
+    rest: ?*pm_node_t,
+    rights: pm_node_list_t,
+    lparen_loc: pm_location_t,
+    rparen_loc: pm_location_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+
+/// MultiTargetNode — a parenthesized target list nested in a multiple
+/// assignment or a `for` index (`for a, b in pairs`).
+pub const pm_multi_target_node_t = extern struct {
+    base: pm_node_t,
+    lefts: pm_node_list_t,
+    rest: ?*pm_node_t,
+    rights: pm_node_list_t,
+    lparen_loc: pm_location_t,
+    rparen_loc: pm_location_t,
+};
+
+/// IndexTargetNode — `recv[args]` as an assignment target.
+pub const pm_index_target_node_t = extern struct {
+    base: pm_node_t,
+    receiver: *pm_node_t,
+    opening_loc: pm_location_t,
+    arguments: ?*pm_arguments_node_t,
+    closing_loc: pm_location_t,
+    block: ?*pm_node_t,
+};
+
+/// CallTargetNode — `recv.name` as an assignment target.
+pub const pm_call_target_node_t = extern struct {
+    base: pm_node_t,
+    receiver: *pm_node_t,
+    call_operator_loc: pm_location_t,
+    name: pm_constant_id_t,
+    message_loc: pm_location_t,
+};
+
+/// LocalVariableOrWriteNode / LocalVariableAndWriteNode — `x ||= v`, `x &&= v`.
+pub const pm_local_variable_or_write_node_t = extern struct {
+    base: pm_node_t,
+    name_loc: pm_location_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
+    name: pm_constant_id_t,
+    depth: u32,
+};
+pub const pm_local_variable_and_write_node_t = pm_local_variable_or_write_node_t;
+
+/// The `||=` / `&&=` nodes for instance and global variables.
+pub const pm_variable_or_write_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+
+/// IndexOperatorWriteNode — `recv[args] op= value`. The `||=`/`&&=` forms
+/// (`pm_index_or_write_node_t`) have `operator_loc` in place of the two
+/// `binary_operator` fields.
+pub const pm_index_operator_write_node_t = extern struct {
+    base: pm_node_t,
+    receiver: ?*pm_node_t,
+    call_operator_loc: pm_location_t,
+    opening_loc: pm_location_t,
+    arguments: ?*pm_arguments_node_t,
+    closing_loc: pm_location_t,
+    block: ?*pm_node_t,
+    binary_operator: pm_constant_id_t,
+    binary_operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+pub const pm_index_or_write_node_t = extern struct {
+    base: pm_node_t,
+    receiver: ?*pm_node_t,
+    call_operator_loc: pm_location_t,
+    opening_loc: pm_location_t,
+    arguments: ?*pm_arguments_node_t,
+    closing_loc: pm_location_t,
+    block: ?*pm_node_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+
+/// CallOperatorWriteNode — `recv.name op= value`; the `||=`/`&&=` forms
+/// (`pm_call_or_write_node_t`) have `operator_loc` in place of the two
+/// `binary_operator` fields.
+pub const pm_call_operator_write_node_t = extern struct {
+    base: pm_node_t,
+    receiver: ?*pm_node_t,
+    call_operator_loc: pm_location_t,
+    message_loc: pm_location_t,
+    read_name: pm_constant_id_t,
+    write_name: pm_constant_id_t,
+    binary_operator: pm_constant_id_t,
+    binary_operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+pub const pm_call_or_write_node_t = extern struct {
+    base: pm_node_t,
+    receiver: ?*pm_node_t,
+    call_operator_loc: pm_location_t,
+    message_loc: pm_location_t,
+    read_name: pm_constant_id_t,
+    write_name: pm_constant_id_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
 };
 
 /// CaseNode — a `case ... when ... end` expression.

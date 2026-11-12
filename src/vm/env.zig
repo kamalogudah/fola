@@ -242,6 +242,15 @@ pub const Environment = struct {
     /// unwinds through any intermediate method calls (e.g. the method that
     /// yielded to the block) rather than stopping at the first one.
     pending_return_target: ?*Value = null,
+    /// The value a `break` or `next` carries while `error.Break` /
+    /// `error.Next` unwinds to the loop or block it ends (root scope only).
+    pending_jump_value: Value = .{ .nil = {} },
+    /// While a `break` unwinds out of a block (root scope only): the block
+    /// literal it was written in (`nodeKey` of its body, 0 while it's still
+    /// leaving a loop) and the scope that literal was evaluated in, which
+    /// together identify the call the `break` ends.
+    pending_break_block: usize = 0,
+    pending_break_env: ?*anyopaque = null,
     /// The exception object built by `raise`/`fail`, set on the root scope
     /// right before returning `error.RaisedException`. The host can inspect
     /// this after an exception propagates beyond all rescue clauses.

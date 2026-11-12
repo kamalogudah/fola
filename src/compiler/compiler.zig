@@ -6,17 +6,24 @@
 //!
 //! Scope: literals (including array and hash literals, with `*splat`
 //! elements, and ranges), indexing (`x[i]`, `x[i] = v`), binary/unary
-//! operators (except `~`), local variables, method calls, blocks
+//! operators, short-circuit `&&`/`||`, local variables, method calls, blocks
 //! (`do ... end` / `{ ... }` with positional params, closing over
 //! enclosing locals), `yield` and `block_given?`, `if`/`unless`/`while`
 //! control flow, `def`s with every parameter kind (see `compileDef`) and
 //! `return`, `class`/`module` definitions (with a superclass, `include`,
 //! instance and `def self.` methods), ivar reads and writes, global reads
 //! and writes, `self`, constants (`MAX = 10`, `MAX`, `Foo::Bar`), class
-//! variables (`@@count`), `raise`, and
-//! `begin`/`rescue`/`else`/`ensure`/`retry`. Everything else (`super`,
-//! `next`/`break`, `return` from a block, multi-assignment, etc.) compiles
-//! to `error.UnsupportedNode`.
+//! variables (`@@count`), `raise`,
+//! `begin`/`rescue`/`else`/`ensure`/`retry`, `case`/`when`, `for`,
+//! `break`/`next`/`redo` in loops, `next` in a block, multiple assignment
+//! (`compileDestructure`) and compound assignment (`compileOpAssign`).
+//! Everything else (`super`, `break`/`redo`/`return` in a block,
+//! `when *list`, etc.) compiles to `error.UnsupportedNode`.
+//!
+//! A value a construct keeps across its parts (a `case` subject, a `for`
+//! loop's list and position, a compound assignment's receiver, a loop's
+//! stack mark) lives in a hidden local, named by `hiddenName` and reserved
+//! like any other (see `countNewLocals`).
 //!
 //! A class or module body compiles like a `def` body: a zero-argument
 //! function guarded by a `jump`, run by `exec_class_body` with the class as
@@ -63,8 +70,8 @@ const ConstantPool = constant_pool.ConstantPool;
 pub const CompileError = error{
     OutOfMemory,
     /// An AST node kind this compiler does not yet lower (e.g. `super`, a
-    /// `&blk` block argument, bitwise-not), or `retry` outside a `rescue`
-    /// clause.
+    /// `&blk` block argument, `break` in a block), or `retry` outside a
+    /// `rescue` clause.
     UnsupportedNode,
     /// The constant pool (or method-name pool, which shares it) exceeded
     /// `u16` addressable slots.
@@ -129,17 +136,56 @@ pub const Compiler = struct {
     /// compiling its protected body, an `ensure` handler (with its code)
     /// until the `ensure` code runs. `return` unwinds through them.
     handler_scopes: std.ArrayListUnmanaged(HandlerScope) = .empty,
+    /// The `while`/`until`/`for` loops enclosing the code being compiled,
+    /// within the current `def` or block body, outermost first. `break`,
+    /// `next` and `redo` jump out of or within the innermost.
+    loops: std.ArrayListUnmanaged(LoopScope) = .empty,
+    /// While compiling a block body: how many `handler_scopes` were open
+    /// where the block starts, which a `next` in it leaves open. `null`
+    /// outside a block.
+    block_handler_base: ?usize = null,
+    /// Names of the hidden locals (see `hiddenName`) and of the setters
+    /// compound assignments call, alive as long as the compiler.
+    names: std.heap.ArenaAllocator,
 
     const HandlerScope = union(enum) {
         rescue,
         ensure: ast.Node,
     };
 
+    /// A loop `break`/`next`/`redo` can reach. Each loop stores the
+    /// operand stack height in a hidden local on entry (`mark_stack`), so
+    /// a jump from the middle of an expression drops that expression's
+    /// temporaries first (`reset_stack`).
+    const LoopScope = struct {
+        mark_slot: u16,
+        /// `handler_scopes.len` at the loop: a jump out of the body leaves
+        /// the handlers past it.
+        handler_depth: usize,
+        /// Where `redo` jumps: the body's start.
+        redo_target: usize,
+        /// Where `next` jumps, if already known (a `while`'s condition);
+        /// else (a `for`'s step) the `next`s are patched in `next_jumps`.
+        next_target: ?usize,
+        next_jumps: std.ArrayListUnmanaged(usize) = .empty,
+        /// `break`s, which jump with their value on the stack to just
+        /// past the loop's own end value.
+        break_jumps: std.ArrayListUnmanaged(usize) = .empty,
+
+        fn deinit(loop: *LoopScope, allocator: std.mem.Allocator) void {
+            loop.next_jumps.deinit(allocator);
+            loop.break_jumps.deinit(allocator);
+        }
+    };
+
     pub fn init(allocator: std.mem.Allocator) Compiler {
-        return .{ .allocator = allocator };
+        return .{ .allocator = allocator, .names = std.heap.ArenaAllocator.init(allocator) };
     }
 
     pub fn deinit(self: *Compiler) void {
+        self.names.deinit();
+        for (self.loops.items) |*loop| loop.deinit(self.allocator);
+        self.loops.deinit(self.allocator);
         self.chunk.deinit(self.allocator);
         self.locals.deinit(self.allocator);
         for (self.outer_scopes.items) |*scope| scope.deinit(self.allocator);
@@ -335,6 +381,54 @@ pub const Compiler = struct {
             .while_node => |n| {
                 try self.countNewLocals(n.condition, names);
                 try self.countNewLocals(n.body, names);
+                try names.put(self.allocator, try self.hiddenName(n, "loop"), {});
+            },
+            .and_node => |n| {
+                try self.countNewLocals(n.left, names);
+                try self.countNewLocals(n.right, names);
+            },
+            .or_node => |n| {
+                try self.countNewLocals(n.left, names);
+                try self.countNewLocals(n.right, names);
+            },
+            .break_node => |n| if (n.value) |v| try self.countNewLocals(v, names),
+            .next_node => |n| if (n.value) |v| try self.countNewLocals(v, names),
+            .for_node => |n| {
+                for (n.vars) |v| try self.countName(v.name, names);
+                try self.countNewLocals(n.iterable, names);
+                try self.countNewLocals(n.body, names);
+                for ([_][]const u8{ "loop", "for-value", "for-list", "for-index" }) |tag| {
+                    try names.put(self.allocator, try self.hiddenName(n, tag), {});
+                }
+            },
+            .case_node => |n| {
+                if (n.expression) |e| {
+                    try self.countNewLocals(e, names);
+                    try names.put(self.allocator, try self.hiddenName(n, "case"), {});
+                }
+                for (n.whens) |when| {
+                    for (when.conditions) |c| try self.countNewLocals(c, names);
+                    try self.countNewLocals(when.body, names);
+                }
+                if (n.else_branch) |e| try self.countNewLocals(e, names);
+            },
+            .multi_write => |n| {
+                for (n.lefts) |t| try self.countTarget(t, names);
+                if (n.rest) |t| try self.countTarget(t, names);
+                for (n.rights) |t| try self.countTarget(t, names);
+                if (n.value) |v| try self.countNewLocals(v, names);
+            },
+            .op_assign => |n| {
+                try self.countTarget(n.target, names);
+                try self.countNewLocals(n.value, names);
+                if (n.target == .call) {
+                    try names.put(self.allocator, try self.hiddenName(n, "recv"), {});
+                    try names.put(self.allocator, try self.hiddenName(n, "new"), {});
+                    if (n.target.call.args.len > op_assign_arg_tags.len) return error.UnsupportedNode;
+                    for (op_assign_arg_tags[0..n.target.call.args.len]) |tag| {
+                        try names.put(self.allocator, try self.hiddenName(n, tag), {});
+                    }
+                }
             },
             .begin => |n| {
                 try self.countNewLocals(n.body, names);
@@ -353,6 +447,35 @@ pub const Compiler = struct {
     fn countName(self: *Compiler, name: []const u8, names: *std.StringHashMapUnmanaged(void)) CompileError!void {
         if (try self.resolveVar(name) != null) return;
         try names.put(self.allocator, name, {});
+    }
+
+    /// The name of a hidden local `node` keeps a value in (`tag` says
+    /// which): a `case` subject, a loop's stack mark, a `for` loop's
+    /// position, a compound assignment's receiver. `<` keeps it apart from
+    /// every variable name.
+    fn hiddenName(self: *Compiler, node: anytype, tag: []const u8) CompileError![]const u8 {
+        return std.fmt.allocPrint(self.names.allocator(), "<{s}:{x}>", .{ tag, @intFromPtr(node) });
+    }
+
+    /// The slot of a hidden local, which `countNewLocals` reserved.
+    fn hiddenSlot(self: *Compiler, node: anytype, tag: []const u8) CompileError!u16 {
+        return self.declareLocal(try self.hiddenName(node, tag));
+    }
+
+    /// The hidden locals a compound assignment to `target` needs: its
+    /// receiver's, each argument's and the new value's.
+    const op_assign_arg_tags = [_][]const u8{ "arg0", "arg1", "arg2", "arg3", "arg4", "arg5", "arg6", "arg7" };
+
+    fn countTarget(self: *Compiler, target: ast.Node, names: *std.StringHashMapUnmanaged(void)) CompileError!void {
+        switch (target) {
+            .local_variable_read => |t| try self.countName(t.name, names),
+            .call => |t| {
+                if (t.receiver) |r| try self.countNewLocals(r, names);
+                for (t.args) |a| try self.countNewLocals(a, names);
+            },
+            .multi_write => try self.countNewLocals(target, names),
+            else => {},
+        }
     }
 
     //--------------------------------------------------------------------
@@ -462,6 +585,19 @@ pub const Compiler = struct {
             .if_node => |n| try self.compileIf(n),
             .unless_node => |n| try self.compileUnless(n),
             .while_node => |n| try self.compileWhile(n),
+            .for_node => |n| try self.compileFor(n),
+            .case_node => |n| try self.compileCase(n),
+            .and_node => |n| try self.compileShortCircuit(n.left, n.right, .jump_if_false),
+            .or_node => |n| try self.compileShortCircuit(n.left, n.right, .jump_if_true),
+            .break_node => |n| try self.compileBreak(n),
+            .next_node => |n| try self.compileNext(n),
+            .redo_node => try self.compileRedo(),
+            .multi_write => |n| {
+                try self.compileNode(n.value orelse return error.UnsupportedNode);
+                try self.emitOp(.dup); // the expression's value
+                try self.compileDestructure(n);
+            },
+            .op_assign => |n| try self.compileOpAssign(n),
 
             .yield_node => |n| {
                 if (n.args.len > std.math.maxInt(u8)) return error.UnsupportedNode;
@@ -523,21 +659,28 @@ pub const Compiler = struct {
         const saved_retry = self.retry_target;
         const saved_in_def = self.in_def;
         const saved_handlers = self.handler_scopes;
+        const saved_loops = self.loops;
+        const saved_block_base = self.block_handler_base;
         self.locals = .empty;
         self.outer_scopes = .empty;
         self.retry_target = null;
         self.in_def = is_def;
         self.handler_scopes = .empty;
+        self.loops = .empty;
+        self.block_handler_base = null;
         defer {
             self.locals.deinit(self.allocator);
             self.outer_scopes.deinit(self.allocator);
             self.handler_scopes.deinit(self.allocator);
+            self.loops.deinit(self.allocator); // empty: each loop pops itself
             self.locals = saved_locals;
             self.outer_scopes = saved_outer;
             self.reserved_locals = saved_reserved;
             self.retry_target = saved_retry;
             self.in_def = saved_in_def;
             self.handler_scopes = saved_handlers;
+            self.loops = saved_loops;
+            self.block_handler_base = saved_block_base;
         }
         self.reserved_locals = params.len;
         for (params) |p| _ = try self.declareLocal(paramSlotName(p));
@@ -660,9 +803,7 @@ pub const Compiler = struct {
         const op: OpCode = switch (n.op) {
             .neg => .negate,
             .not => .not_op,
-            // No bitwise-not opcode exists yet in the ISA (instructions.zig);
-            // flag as unsupported rather than silently mis-compiling.
-            .bitwise_not => return error.UnsupportedNode,
+            .bitwise_not => .bit_not,
         };
         try self.compileNode(n.operand);
         try self.emitOp(op);
@@ -764,13 +905,22 @@ pub const Compiler = struct {
             try self.outer_scopes.append(self.allocator, self.locals);
             const saved_reserved = self.reserved_locals;
             const saved_retry = self.retry_target;
+            const saved_loops = self.loops;
+            const saved_block_base = self.block_handler_base;
             self.locals = .empty;
             self.retry_target = null; // `retry` inside a block is invalid
+            // A loop around the block isn't the block's: `break`/`next`
+            // in the block act on the block (see `compileNext`).
+            self.loops = .empty;
+            self.block_handler_base = self.handler_scopes.items.len;
             defer {
                 self.locals.deinit(self.allocator);
                 self.locals = self.outer_scopes.pop().?;
                 self.reserved_locals = saved_reserved;
                 self.retry_target = saved_retry;
+                self.loops.deinit(self.allocator); // empty: each loop pops itself
+                self.loops = saved_loops;
+                self.block_handler_base = saved_block_base;
             }
             self.reserved_locals = n.params.len;
             for (n.params) |p| _ = try self.declareLocal(p.name);
@@ -977,9 +1127,17 @@ pub const Compiler = struct {
     fn compileReturn(self: *Compiler, n: *ast.ReturnNode) CompileError!void {
         if (!self.in_def or self.outer_scopes.items.len > 0) return error.UnsupportedNode;
         if (n.value) |v| try self.compileNode(v) else try self.emitOp(.push_nil);
+        try self.emitUnwindHandlers(0);
+        try self.emitOp(.return_op);
+    }
 
+    /// Pops the handlers of the `begin` blocks a jump leaves (those past
+    /// `down_to` in `handler_scopes`), innermost first, running the
+    /// `ensure` code of those that have one, with the value on top of the
+    /// stack kept beneath it.
+    fn emitUnwindHandlers(self: *Compiler, down_to: usize) CompileError!void {
         var i = self.handler_scopes.items.len;
-        while (i > 0) {
+        while (i > down_to) {
             i -= 1;
             try self.emitOp(.pop_handler);
             switch (self.handler_scopes.items[i]) {
@@ -996,7 +1154,6 @@ pub const Compiler = struct {
                 },
             }
         }
-        try self.emitOp(.return_op);
     }
 
     fn compileIf(self: *Compiler, n: *ast.IfNode) CompileError!void {
@@ -1042,20 +1199,409 @@ pub const Compiler = struct {
         try self.patchJump(end_jump);
     }
 
+    /// Compiles `while`/`until` (and `begin ... end while`, which skips
+    /// the first check):
+    ///
+    /// ```
+    ///     mark_stack loop
+    ///     jump body                     ; do-while only
+    /// cond:                             ; `next` jumps here
+    ///     <condition>; jump_if_false end
+    /// body:                             ; `redo` jumps here
+    ///     <body>; pop; jump cond
+    /// end:
+    ///     push_nil                      ; `while` evaluates to nil...
+    /// after:                            ; ...or to a `break`'s value
+    /// ```
     fn compileWhile(self: *Compiler, n: *ast.WhileNode) CompileError!void {
+        const mark_slot = try self.hiddenSlot(n, "loop");
+        try self.emitOp(.mark_stack);
+        try self.emitU16(mark_slot);
+        const skip_check: ?usize = if (n.do_while) try self.emitJump(.jump) else null;
+
         const loop_start = self.chunk.code.items.len;
         try self.compileNode(n.condition);
         const end_jump = try self.emitJump(.jump_if_false);
+        if (skip_check) |offset| try self.patchJump(offset);
 
-        try self.compileNode(n.body);
+        try self.loops.append(self.allocator, .{
+            .mark_slot = mark_slot,
+            .handler_depth = self.handler_scopes.items.len,
+            .redo_target = self.chunk.code.items.len,
+            .next_target = loop_start,
+        });
+        var loop = blk: {
+            errdefer {
+                var failed = self.loops.pop().?;
+                failed.deinit(self.allocator);
+            }
+            try self.compileNode(n.body);
+            break :blk self.loops.pop().?;
+        };
+        defer loop.deinit(self.allocator);
         try self.emitOp(.pop); // discard each iteration's body value
-
-        if (loop_start > std.math.maxInt(u16)) return error.JumpTooFar;
-        try self.emitOp(.jump);
-        try self.emitU16(@intCast(loop_start));
+        try self.emitJumpTo(loop_start);
 
         try self.patchJump(end_jump);
         try self.emitOp(.push_nil); // `while` evaluates to nil, matching Ruby
+        for (loop.break_jumps.items) |offset| try self.patchJump(offset);
+    }
+
+    /// Compiles `for vars in iterable ... end` like the tree-walker's
+    /// `evalFor`: walks `iterable.to_a` by index, assigning each element to
+    /// the loop variables (the enclosing scope's), and evaluates to
+    /// `iterable` (or a `break`'s value):
+    ///
+    /// ```
+    ///     <iterable>; set_local value
+    ///     push_local value; call_method to_a 0; set_local list
+    ///     push_const 0; set_local index
+    ///     mark_stack loop
+    /// cond:
+    ///     push_local index; push_local list; call_method size 0; lt
+    ///     jump_if_false end
+    ///     push_local list; push_local index; call_method [] 1
+    ///     <assign the element to vars>
+    /// body:                             ; `redo` jumps here
+    ///     <body>; pop
+    /// step:                             ; `next` jumps here
+    ///     push_local index; push_const 1; add; set_local index; jump cond
+    /// end:
+    ///     push_local value
+    /// after:                            ; a `break` jumps here
+    /// ```
+    fn compileFor(self: *Compiler, n: *ast.ForNode) CompileError!void {
+        if (n.vars.len == 0 or n.vars.len > std.math.maxInt(u8)) return error.UnsupportedNode;
+        const value_slot = try self.hiddenSlot(n, "for-value");
+        const list_slot = try self.hiddenSlot(n, "for-list");
+        const index_slot = try self.hiddenSlot(n, "for-index");
+        const mark_slot = try self.hiddenSlot(n, "loop");
+        var var_refs: std.ArrayListUnmanaged(VarRef) = .empty;
+        defer var_refs.deinit(self.allocator);
+        for (n.vars) |v| {
+            const ref = try self.resolveVar(v.name) orelse VarRef{ .depth = 0, .slot = try self.declareLocal(v.name) };
+            try var_refs.append(self.allocator, ref);
+        }
+
+        try self.compileNode(n.iterable);
+        try self.emitLocal(.set_local, value_slot);
+        try self.emitLocal(.push_local, value_slot);
+        try self.emitCallMethod("to_a", 0);
+        try self.emitLocal(.set_local, list_slot);
+        try self.emitConstant(.{ .integer = 0 });
+        try self.emitLocal(.set_local, index_slot);
+        try self.emitLocal(.mark_stack, mark_slot);
+
+        const loop_start = self.chunk.code.items.len;
+        try self.emitLocal(.push_local, index_slot);
+        try self.emitLocal(.push_local, list_slot);
+        try self.emitCallMethod("size", 0);
+        try self.emitOp(.lt);
+        const end_jump = try self.emitJump(.jump_if_false);
+        try self.emitLocal(.push_local, list_slot);
+        try self.emitLocal(.push_local, index_slot);
+        try self.emitCallMethod("[]", 1);
+        if (var_refs.items.len == 1) {
+            try self.emitStore(var_refs.items[0]);
+        } else {
+            try self.emitOp(.destructure);
+            try self.emitByte(@intCast(var_refs.items.len));
+            try self.emitByte(0);
+            try self.emitByte(0);
+            for (var_refs.items) |ref| try self.emitStore(ref);
+        }
+
+        try self.loops.append(self.allocator, .{
+            .mark_slot = mark_slot,
+            .handler_depth = self.handler_scopes.items.len,
+            .redo_target = self.chunk.code.items.len,
+            .next_target = null,
+        });
+        var loop = blk: {
+            errdefer {
+                var failed = self.loops.pop().?;
+                failed.deinit(self.allocator);
+            }
+            try self.compileNode(n.body);
+            break :blk self.loops.pop().?;
+        };
+        defer loop.deinit(self.allocator);
+        try self.emitOp(.pop);
+
+        for (loop.next_jumps.items) |offset| try self.patchJump(offset);
+        try self.emitLocal(.push_local, index_slot);
+        try self.emitConstant(.{ .integer = 1 });
+        try self.emitOp(.add);
+        try self.emitLocal(.set_local, index_slot);
+        try self.emitJumpTo(loop_start);
+
+        try self.patchJump(end_jump);
+        try self.emitLocal(.push_local, value_slot);
+        for (loop.break_jumps.items) |offset| try self.patchJump(offset);
+    }
+
+    /// Emits `op` (`push_local`, `set_local`, `mark_stack`, ...) with a
+    /// local slot operand.
+    fn emitLocal(self: *Compiler, op: OpCode, slot: u16) CompileError!void {
+        try self.emitOp(op);
+        try self.emitU16(slot);
+    }
+
+    fn emitCallMethod(self: *Compiler, name: []const u8, argc: u8) CompileError!void {
+        const idx = try self.addConstant(.{ .symbol = name });
+        try self.emitOp(.call_method);
+        try self.emitU16(idx);
+        try self.emitByte(argc);
+    }
+
+    /// Emits a `jump` back to `target`, which is already compiled.
+    fn emitJumpTo(self: *Compiler, target: usize) CompileError!void {
+        if (target > std.math.maxInt(u16)) return error.JumpTooFar;
+        try self.emitOp(.jump);
+        try self.emitU16(@intCast(target));
+    }
+
+    /// The innermost loop a `break`/`next`/`redo` here acts on, or `null`
+    /// if there's none in the current `def` or block body.
+    fn innermostLoop(self: *Compiler) ?*LoopScope {
+        if (self.loops.items.len == 0) return null;
+        return &self.loops.items[self.loops.items.len - 1];
+    }
+
+    /// `break [value]`: ends the innermost loop with `value` (or `nil`).
+    /// Drops the temporaries of any expression it's in, leaves the
+    /// `begin` blocks between it and the loop (running their `ensure`
+    /// code), then jumps past the loop's own end value. A `break` in a
+    /// block (which would end the method call the block was passed to) is
+    /// rejected.
+    fn compileBreak(self: *Compiler, n: *ast.BreakNode) CompileError!void {
+        const loop = self.innermostLoop() orelse return error.UnsupportedNode;
+        try self.emitLocal(.reset_stack, loop.mark_slot);
+        if (n.value) |v| try self.compileNode(v) else try self.emitOp(.push_nil);
+        // `compileNode` may have grown `loops`; look the loop up again.
+        const depth = self.innermostLoop().?.handler_depth;
+        try self.emitUnwindHandlers(depth);
+        const offset = try self.emitJump(.jump);
+        try self.innermostLoop().?.break_jumps.append(self.allocator, offset);
+    }
+
+    /// `next [value]`: in a loop, starts its next iteration (the value is
+    /// evaluated and dropped); in a block, ends this run of the block with
+    /// `value` (or `nil`). Either way it first leaves the `begin` blocks
+    /// it's in, back to the loop or block, running their `ensure` code.
+    fn compileNext(self: *Compiler, n: *ast.NextNode) CompileError!void {
+        if (self.innermostLoop()) |loop| {
+            try self.emitLocal(.reset_stack, loop.mark_slot);
+            if (n.value) |v| {
+                try self.compileNode(v);
+                try self.emitOp(.pop);
+            }
+            const current = self.innermostLoop().?;
+            try self.emitUnwindHandlers(current.handler_depth);
+            if (current.next_target) |target| {
+                try self.emitJumpTo(target);
+            } else {
+                const offset = try self.emitJump(.jump);
+                try self.innermostLoop().?.next_jumps.append(self.allocator, offset);
+            }
+            return;
+        }
+        const base = self.block_handler_base orelse return error.UnsupportedNode;
+        if (n.value) |v| try self.compileNode(v) else try self.emitOp(.push_nil);
+        try self.emitUnwindHandlers(base);
+        try self.emitOp(.return_block); // drops the block's temporaries
+    }
+
+    /// `redo`: restarts the innermost loop's body, skipping its condition.
+    fn compileRedo(self: *Compiler) CompileError!void {
+        const loop = self.innermostLoop() orelse return error.UnsupportedNode;
+        try self.emitLocal(.reset_stack, loop.mark_slot);
+        try self.emitUnwindHandlers(loop.handler_depth);
+        try self.emitJumpTo(loop.redo_target);
+    }
+
+    /// `left && right` (`jump_op` `jump_if_false`) or `left || right`
+    /// (`jump_if_true`): the right side runs only when the left doesn't
+    /// decide the result; the result is whichever side ran last.
+    fn compileShortCircuit(self: *Compiler, left: ast.Node, right: ast.Node, jump_op: OpCode) CompileError!void {
+        try self.compileNode(left);
+        try self.emitOp(.dup);
+        const end_jump = try self.emitJump(jump_op);
+        try self.emitOp(.pop);
+        try self.compileNode(right);
+        try self.patchJump(end_jump);
+    }
+
+    /// Compiles `case [subject] when ... end`, testing each condition in
+    /// turn with `condition === subject` (an ordinary `===` call), or with
+    /// no subject, for truthiness. The subject waits in a hidden local.
+    /// `when *list` is rejected.
+    fn compileCase(self: *Compiler, n: *ast.CaseNode) CompileError!void {
+        const subject_slot: ?u16 = if (n.expression) |e| blk: {
+            const slot = try self.hiddenSlot(n, "case");
+            try self.compileNode(e);
+            try self.emitLocal(.set_local, slot);
+            break :blk slot;
+        } else null;
+
+        var end_jumps: std.ArrayListUnmanaged(usize) = .empty;
+        defer end_jumps.deinit(self.allocator);
+        var body_jumps: std.ArrayListUnmanaged(usize) = .empty;
+        defer body_jumps.deinit(self.allocator);
+
+        for (n.whens) |when| {
+            body_jumps.clearRetainingCapacity();
+            for (when.conditions) |condition| {
+                if (condition == .splat) return error.UnsupportedNode;
+                try self.compileNode(condition);
+                if (subject_slot) |slot| {
+                    try self.emitLocal(.push_local, slot);
+                    try self.emitCallMethod("===", 1);
+                }
+                try body_jumps.append(self.allocator, try self.emitJump(.jump_if_true));
+            }
+            const next_when = try self.emitJump(.jump);
+            for (body_jumps.items) |offset| try self.patchJump(offset);
+            try self.compileNode(when.body);
+            try end_jumps.append(self.allocator, try self.emitJump(.jump));
+            try self.patchJump(next_when);
+        }
+        if (n.else_branch) |e| try self.compileNode(e) else try self.emitOp(.push_nil);
+        for (end_jumps.items) |offset| try self.patchJump(offset);
+    }
+
+    /// Pops the value on top of the stack and assigns its parts to `n`'s
+    /// targets (see `ast.MultiWriteNode`), with `destructure`.
+    fn compileDestructure(self: *Compiler, n: *ast.MultiWriteNode) CompileError!void {
+        if (n.lefts.len > std.math.maxInt(u8) or n.rights.len > std.math.maxInt(u8)) return error.UnsupportedNode;
+        try self.emitOp(.destructure);
+        try self.emitByte(@intCast(n.lefts.len));
+        try self.emitByte(@intFromBool(n.has_rest));
+        try self.emitByte(@intCast(n.rights.len));
+        for (n.lefts) |t| try self.emitAssignTarget(t);
+        if (n.has_rest) {
+            if (n.rest) |t| try self.emitAssignTarget(t) else try self.emitOp(.pop);
+        }
+        for (n.rights) |t| try self.emitAssignTarget(t);
+    }
+
+    /// Pops the value on top of the stack into a multiple or compound
+    /// assignment's target (see `ast.MultiWriteNode`).
+    fn emitAssignTarget(self: *Compiler, target: ast.Node) CompileError!void {
+        switch (target) {
+            .local_variable_read => |t| {
+                const ref = try self.resolveVar(t.name) orelse VarRef{ .depth = 0, .slot = try self.declareLocal(t.name) };
+                try self.emitStore(ref);
+            },
+            .instance_variable_read => |t| try self.emitNamed(.set_ivar, t.name),
+            .global_variable_read => |t| try self.emitNamed(.set_global, t.name),
+            .class_variable_read => |t| try self.emitNamed(.set_class_var, t.name),
+            .multi_write => |t| try self.compileDestructure(t),
+            // `recv.name = v` / `recv[args] = v`: slide the receiver and
+            // each argument under the value, then call the setter.
+            .call => |t| {
+                if (t.args.len >= std.math.maxInt(u8)) return error.UnsupportedNode;
+                try self.compileNode(t.receiver orelse return error.UnsupportedNode);
+                try self.emitOp(.swap);
+                for (t.args) |arg| {
+                    try self.compileNode(arg);
+                    try self.emitOp(.swap);
+                }
+                try self.emitCallMethod(try self.setterName(t.method), @intCast(t.args.len + 1));
+                try self.emitOp(.pop);
+            },
+            else => return error.UnsupportedNode,
+        }
+    }
+
+    /// `name=`, the setter a call target is assigned through.
+    fn setterName(self: *Compiler, name: []const u8) CompileError![]const u8 {
+        return std.fmt.allocPrint(self.names.allocator(), "{s}=", .{name});
+    }
+
+    /// Compiles `target op= value`, `||=` and `&&=` (see
+    /// `ast.OpAssignNode`). A variable target is read, combined and
+    /// written in place. A call target's receiver and arguments go to
+    /// hidden locals first, so they're evaluated once for both the read
+    /// (`recv[args]` / `recv.name`) and the write (`[]=` / `name=`):
+    ///
+    /// ```
+    ///     <recv>; set_local recv; <arg i>; set_local arg_i ...
+    ///     push_local recv; push_local arg_i ...; call_method name argc
+    ///     dup; jump_if_true end; pop        ; `||=` (`&&=`: jump_if_false)
+    ///     <value> [; op]                    ; `op=`: combined with the current value
+    ///     set_local new
+    ///     push_local recv; push_local arg_i ...; push_local new
+    ///     call_method name= argc+1; pop
+    ///     push_local new
+    /// end:
+    /// ```
+    fn compileOpAssign(self: *Compiler, n: *ast.OpAssignNode) CompileError!void {
+        var call_slots: ?struct { recv: u16, new: u16, args: [op_assign_arg_tags.len]u16 } = null;
+        switch (n.target) {
+            .local_variable_read => |t| {
+                // An unassigned local reads as nil (`x ||= 1`): its slot was
+                // reserved, so declare it here if no write came first.
+                const ref = try self.resolveVar(t.name) orelse VarRef{ .depth = 0, .slot = try self.declareLocal(t.name) };
+                if (ref.depth == 0) {
+                    try self.emitLocal(.push_local, ref.slot);
+                } else {
+                    try self.emitOp(.push_upvalue);
+                    try self.emitByte(ref.depth);
+                    try self.emitU16(ref.slot);
+                }
+            },
+            .instance_variable_read, .global_variable_read => try self.compileNode(n.target),
+            .call => |t| {
+                if (t.args.len > op_assign_arg_tags.len) return error.UnsupportedNode;
+                var slots: @TypeOf(call_slots.?) = .{ .recv = try self.hiddenSlot(n, "recv"), .new = try self.hiddenSlot(n, "new"), .args = undefined };
+                try self.compileNode(t.receiver orelse return error.UnsupportedNode);
+                try self.emitLocal(.set_local, slots.recv);
+                for (t.args, 0..) |arg, i| {
+                    slots.args[i] = try self.hiddenSlot(n, op_assign_arg_tags[i]);
+                    try self.compileNode(arg);
+                    try self.emitLocal(.set_local, slots.args[i]);
+                }
+                try self.emitLocal(.push_local, slots.recv);
+                for (slots.args[0..t.args.len]) |slot| try self.emitLocal(.push_local, slot);
+                try self.emitCallMethod(t.method, @intCast(t.args.len));
+                call_slots = slots;
+            },
+            else => return error.UnsupportedNode,
+        }
+
+        var end_jump: ?usize = null;
+        switch (n.op) {
+            .or_, .and_ => {
+                try self.emitOp(.dup);
+                end_jump = try self.emitJump(if (n.op == .or_) .jump_if_true else .jump_if_false);
+                try self.emitOp(.pop);
+                try self.compileNode(n.value);
+            },
+            .binary => |op| {
+                try self.compileNode(n.value);
+                try self.emitOp(binOpCode(op));
+            },
+            .method => |m| {
+                try self.compileNode(n.value);
+                try self.emitCallMethod(m, 1);
+            },
+        }
+
+        if (call_slots) |slots| {
+            const t = n.target.call;
+            try self.emitLocal(.set_local, slots.new);
+            try self.emitLocal(.push_local, slots.recv);
+            for (slots.args[0..t.args.len]) |slot| try self.emitLocal(.push_local, slot);
+            try self.emitLocal(.push_local, slots.new);
+            try self.emitCallMethod(try self.setterName(t.method), @intCast(t.args.len + 1));
+            try self.emitOp(.pop);
+            try self.emitLocal(.push_local, slots.new);
+        } else {
+            try self.emitOp(.dup);
+            try self.emitAssignTarget(n.target);
+        }
+        if (end_jump) |offset| try self.patchJump(offset);
     }
 };
 
@@ -1286,15 +1832,17 @@ test "while: condition re-checked each iteration, body value discarded, loop yie
     try c.compileProgram(ast.makeWhile(arena, ast.makeFalse(arena), ast.makeInteger(arena, 1)));
 
     const code = c.chunk.code.items;
-    // loop_start: push_false; jump_if_false -> end
-    try testing.expectEqual(@intFromEnum(OpCode.push_false), code[0]);
-    try testing.expectEqual(@intFromEnum(OpCode.jump_if_false), code[1]);
-    // body: push_const 0; pop; jump loop_start(0)
-    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[4]);
-    try testing.expectEqual(@intFromEnum(OpCode.pop), code[7]);
-    try testing.expectEqual(@intFromEnum(OpCode.jump), code[8]);
-    const back_target = (@as(u16, code[9]) << 8) | code[10];
-    try testing.expectEqual(@as(usize, 0), back_target);
+    // The loop's hidden stack-mark local is reserved, then marked on entry.
+    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.push_nil), @intFromEnum(OpCode.mark_stack), 0, 0 }, code[0..4]);
+    // loop_start (4): push_false; jump_if_false -> end
+    try testing.expectEqual(@intFromEnum(OpCode.push_false), code[4]);
+    try testing.expectEqual(@intFromEnum(OpCode.jump_if_false), code[5]);
+    // body: push_const 0; pop; jump loop_start
+    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[8]);
+    try testing.expectEqual(@intFromEnum(OpCode.pop), code[11]);
+    try testing.expectEqual(@intFromEnum(OpCode.jump), code[12]);
+    const back_target = (@as(u16, code[13]) << 8) | code[14];
+    try testing.expectEqual(@as(usize, 4), back_target);
     try testing.expectEqual(@intFromEnum(OpCode.push_nil), code[code.len - 1]);
 }
 
@@ -1811,4 +2359,77 @@ test "constants and class variables compile to their own opcodes; Foo::Bar to pu
     // The assignments leave their value as the expression's value.
     const S = @intFromEnum(OpCode.set_constant);
     try testing.expect(std.mem.indexOf(u8, code, &.{ @intFromEnum(OpCode.dup), S }) != null);
+}
+
+test "&& and || compile to dup and a conditional jump over the right side; ~ to bit_not" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "1 && 2\n");
+    const D = @intFromEnum(OpCode.dup);
+    const P = @intFromEnum(OpCode.pop);
+    const C = @intFromEnum(OpCode.push_const);
+    // push_const 1; dup; jump_if_false end; pop; push_const 2; end:
+    try testing.expectEqualSlices(u8, &.{ C, 0, 0, D, @intFromEnum(OpCode.jump_if_false), 0, 11, P, C, 0, 1 }, c.chunk.code.items);
+
+    var o = Compiler.init(gpa);
+    defer o.deinit();
+    try compileSource(gpa, &fola_ast, &o, "nil || ~5\n");
+    try testing.expect(containsOp(o.chunk.code.items, .jump_if_true));
+    try testing.expectEqual(@intFromEnum(OpCode.bit_not), o.chunk.code.items[o.chunk.code.items.len - 1]);
+}
+
+test "case/when keeps its subject in a hidden local and tests each condition with ===" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "case 5\nwhen 1, 2 then :a\nwhen Integer then :b\nelse :c\nend\n");
+    const code = c.chunk.code.items;
+    // One reserved hidden local (slot 0), set once, read per condition.
+    try testing.expectEqual(@intFromEnum(OpCode.push_nil), code[0]);
+    try testing.expectEqual(@as(usize, 1), countOp(code, .set_local));
+    try testing.expectEqual(@as(usize, 3), countOp(code, .push_local));
+    try testing.expectEqual(@as(usize, 3), countOp(code, .call_method));
+    try testing.expectEqual(@as(usize, 3), countOp(code, .jump_if_true));
+}
+
+test "loops mark the stack; break and next reset it and jump" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "i = 0\nwhile true\n  i += 1\n  next if i == 1\n  break i\nend\nfor x in [1] do redo if false end\n");
+    const code = c.chunk.code.items;
+    try testing.expectEqual(@as(usize, 2), countOp(code, .mark_stack));
+    try testing.expectEqual(@as(usize, 3), countOp(code, .reset_stack));
+}
+
+test "multiple assignment destructures into each target, keeping the value" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "a, *b, c = 1, 2, 3, 4\n");
+    const code = c.chunk.code.items;
+    const at = std.mem.indexOfScalar(u8, code, @intFromEnum(OpCode.destructure)).?;
+    try testing.expectEqual(@intFromEnum(OpCode.dup), code[at - 1]);
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 1 }, code[at + 1 .. at + 4]);
+    try testing.expectEqual(@as(usize, 3), countOp(code, .set_local));
+}
+
+test "break and redo in a block, and when *list, are unsupported" {
+    const gpa = testing.allocator;
+    for ([_][:0]const u8{ "[1].each { break }\n", "[1].each { redo }\n", "case 1\nwhen *[1] then 2\nend\n" }) |source| {
+        var fola_ast = ast.Ast.init(gpa);
+        defer fola_ast.deinit();
+        var c = Compiler.init(gpa);
+        defer c.deinit();
+        try testing.expectError(error.UnsupportedNode, compileSource(gpa, &fola_ast, &c, source));
+    }
 }

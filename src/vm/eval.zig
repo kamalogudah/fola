@@ -75,6 +75,13 @@ pub const EvalError = error{
     /// `eval`'s callers. See `Environment.return_slot`.
     Return,
     Retry,
+    /// Internal control-flow signals for `break`, `next` and `redo`,
+    /// caught by the enclosing loop, or for `next`/`break` in a block, by
+    /// the block's run / the call the block was passed to. The value is in
+    /// `Environment.pending_jump_value`.
+    Break,
+    Next,
+    Redo,
     /// Raised by `raise`/`fail`, caught by a matching `begin`/`rescue` or
     /// propagated to the host with `Environment.pending_exception` set.
     RaisedException,
@@ -157,7 +164,14 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .if_node => |n| evalIf(n, env, allocator, writer),
         .unless_node => |n| evalUnless(n, env, allocator, writer),
         .while_node => |n| evalWhile(n, env, allocator, writer),
+        .for_node => |n| evalFor(n, env, allocator, writer),
+        .case_node => |n| evalCase(n, env, allocator, writer),
         .case_match_node => |n| evalCaseMatch(n, env, allocator, writer),
+        .break_node => |n| evalJump(n.value, error.Break, env, allocator, writer),
+        .next_node => |n| evalJump(n.value, error.Next, env, allocator, writer),
+        .redo_node => error.Redo,
+        .multi_write => |n| evalMultiWrite(n, env, allocator, writer),
+        .op_assign => |n| evalOpAssign(n, env, allocator, writer),
         .unary => |n| evalUnary(n, env, allocator, writer),
         .def => |n| evalDef(n, env, allocator),
         .class_def => |n| if (env.insideActor()) actorError(env, allocator, "actors cannot define or reopen classes") else evalClassDef(n, env, allocator, writer),
@@ -565,10 +579,231 @@ fn evalUnless(n: *ast.UnlessNode, env: *Environment, allocator: std.mem.Allocato
 }
 
 fn evalWhile(n: *ast.WhileNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    while ((try eval(n.condition, env, allocator, writer)).isTruthy()) {
-        _ = try eval(n.body, env, allocator, writer);
+    var check = !n.do_while;
+    while (!check or (try eval(n.condition, env, allocator, writer)).isTruthy()) {
+        check = true;
+        switch (try evalLoopBody(n.body, env, allocator, writer)) {
+            .broke => |v| return v,
+            .done => {},
+        }
     }
     return .{ .nil = {} };
+}
+
+/// How a loop's body run ended (see `evalLoopBody`).
+const LoopStep = union(enum) { done, broke: Value };
+
+/// Run a loop's body once, handling the `break`, `next` and `redo` aimed at
+/// the loop: `redo` runs the body again, `next` ends this run, and `break`
+/// ends the loop with its value. A `break` leaving a block (see
+/// `invokeClosureScoped`) is for a call further out, not this loop.
+fn evalLoopBody(body: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!LoopStep {
+    while (true) {
+        _ = eval(body, env, allocator, writer) catch |err| switch (err) {
+            error.Redo => continue,
+            error.Next => {
+                _ = takeJumpValue(env);
+                return .done;
+            },
+            error.Break => {
+                if (env.root().pending_break_block != 0) return err;
+                return .{ .broke = takeJumpValue(env) };
+            },
+            else => return err,
+        };
+        return .done;
+    }
+}
+
+/// `break [value]` / `next [value]`: record the value and unwind with `signal`.
+fn evalJump(value_node: ?ast.Node, signal: EvalError, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const val = if (value_node) |v| try eval(v, env, allocator, writer) else Value{ .nil = {} };
+    const root = env.root();
+    root.pending_jump_value = val;
+    root.pending_break_block = 0;
+    root.pending_break_env = null;
+    return signal;
+}
+
+/// The value of the `break`/`next` just caught, clearing it.
+fn takeJumpValue(env: *Environment) Value {
+    const root = env.root();
+    const val = root.pending_jump_value;
+    root.pending_jump_value = .{ .nil = {} };
+    root.pending_break_block = 0;
+    root.pending_break_env = null;
+    return val;
+}
+
+/// `for vars in iterable ... end`: runs the body for each element, with
+/// the loop variables in the enclosing scope. An Array is walked by index,
+/// so the body sees changes to it, as `Array#each` does; anything else is
+/// walked through its `to_a`. Evaluates to `iterable` (or a `break`'s value).
+fn evalFor(n: *ast.ForNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const iterable = try eval(n.iterable, env, allocator, writer);
+    const list = switch (iterable) {
+        .array => |a| a,
+        else => switch (try callWithValues(iterable, "to_a", &.{}, null, env, allocator, writer)) {
+            .array => |a| a,
+            else => return error.TypeMismatch,
+        },
+    };
+    var i: usize = 0;
+    while (i < list.items.len) : (i += 1) {
+        const item = list.items[i];
+        if (n.vars.len == 1) {
+            env.assign(n.vars[0].name, item) catch return error.OutOfMemory;
+        } else {
+            const parts: []const Value = if (item == .array) item.array.items else &.{item};
+            for (n.vars, 0..) |v, j| {
+                env.assign(v.name, if (j < parts.len) parts[j] else .{ .nil = {} }) catch return error.OutOfMemory;
+            }
+        }
+        switch (try evalLoopBody(n.body, env, allocator, writer)) {
+            .broke => |v| return v,
+            .done => {},
+        }
+    }
+    return iterable;
+}
+
+/// `case [subject] when ... end`: the body of the first `when` with a
+/// condition that matches (`condition === subject`, or with no subject,
+/// a truthy condition). A `*list` condition matches if any element does.
+fn evalCase(n: *ast.CaseNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const subject: ?Value = if (n.expression) |e| try eval(e, env, allocator, writer) else null;
+    for (n.whens) |when| {
+        for (when.conditions) |condition| {
+            if (condition == .splat) {
+                const list = try eval(condition.splat.value, env, allocator, writer);
+                const items: []const Value = if (list == .array) list.array.items else &.{list};
+                for (items) |pattern| {
+                    if (try whenMatches(pattern, subject, env, allocator, writer)) return eval(when.body, env, allocator, writer);
+                }
+            } else if (try whenMatches(try eval(condition, env, allocator, writer), subject, env, allocator, writer)) {
+                return eval(when.body, env, allocator, writer);
+            }
+        }
+    }
+    if (n.else_branch) |e| return eval(e, env, allocator, writer);
+    return .{ .nil = {} };
+}
+
+fn whenMatches(pattern: Value, subject: ?Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!bool {
+    const s = subject orelse return pattern.isTruthy();
+    return (try callWithValues(pattern, "===", &.{s}, null, env, allocator, writer)).isTruthy();
+}
+
+/// `a, (b, *c), d = value` (see `ast.MultiWriteNode`). Evaluates to `value`.
+fn evalMultiWrite(n: *ast.MultiWriteNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const val = try eval(n.value orelse return error.UnsupportedNode, env, allocator, writer);
+    try destructureInto(n, val, env, allocator, writer);
+    return val;
+}
+
+/// Assign the parts of `val` (an Array's elements, or else `val` itself)
+/// to `n`'s targets.
+fn destructureInto(n: *ast.MultiWriteNode, val: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    // Copied, as assigning a target may change the Array.
+    const items = allocator.dupe(Value, if (val == .array) val.array.items else &.{val}) catch return error.OutOfMemory;
+    defer allocator.free(items);
+    const split = array.splitForTargets(items.len, n.lefts.len, n.rights.len);
+    for (n.lefts, 0..) |target, i| {
+        try assignTarget(target, if (i < items.len) items[i] else .{ .nil = {} }, env, allocator, writer);
+    }
+    if (n.rest) |target| {
+        const rest = array.copy(allocator, items[split.rest_start..split.rest_end]) catch return error.OutOfMemory;
+        try assignTarget(target, .{ .array = rest }, env, allocator, writer);
+    }
+    for (n.rights, 0..) |target, j| {
+        const i = split.rest_end + j;
+        try assignTarget(target, if (i < items.len) items[i] else .{ .nil = {} }, env, allocator, writer);
+    }
+}
+
+/// Assign `val` to a multiple or compound assignment's target (see
+/// `ast.MultiWriteNode`).
+fn assignTarget(target: ast.Node, val: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    switch (target) {
+        .local_variable_read => |t| env.assign(t.name, val) catch return error.OutOfMemory,
+        .multi_write => |t| try destructureInto(t, val, env, allocator, writer),
+        .call => |t| {
+            const receiver = try eval(t.receiver orelse return error.UnsupportedNode, env, allocator, writer);
+            const args = try evalArguments(t.args, env, allocator, writer);
+            defer allocator.free(args);
+            try callSetter(receiver, t.method, args, val, env, allocator, writer);
+        },
+        .instance_variable_read, .global_variable_read, .class_variable_read => {
+            // Assign through the ordinary write node, reading the value
+            // from a scratch local.
+            const scope = Environment.create(allocator, env) catch return error.OutOfMemory;
+            defer scope.release();
+            const temp = "__fola_assign";
+            scope.set(temp, val) catch return error.OutOfMemory;
+            var read: ast.LocalVariableReadNode = .{ .loc = ast.Location.none(), .name = temp };
+            const value_node: ast.Node = .{ .local_variable_read = &read };
+            _ = switch (target) {
+                .instance_variable_read => |t| blk: {
+                    var write: ast.InstanceVariableWriteNode = .{ .loc = t.loc, .name = t.name, .value = value_node };
+                    break :blk try evalIvarWrite(&write, scope, allocator, writer);
+                },
+                .global_variable_read => |t| blk: {
+                    var write: ast.GlobalVariableWriteNode = .{ .loc = t.loc, .name = t.name, .value = value_node };
+                    break :blk try evalGlobalWrite(&write, scope, allocator, writer);
+                },
+                .class_variable_read => |t| blk: {
+                    var write: ast.ClassVariableWriteNode = .{ .loc = t.loc, .name = t.name, .value = value_node };
+                    break :blk try evalClassVariableWrite(&write, scope, allocator, writer);
+                },
+                else => unreachable,
+            };
+        },
+        else => return error.UnsupportedNode,
+    }
+}
+
+/// `receiver.name = val` (`name=`), or `receiver[args] = val` (`[]=`).
+fn callSetter(receiver: Value, name: []const u8, args: []const Value, val: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    const setter = std.fmt.allocPrint(allocator, "{s}=", .{name}) catch return error.OutOfMemory;
+    defer allocator.free(setter);
+    const all = allocator.alloc(Value, args.len + 1) catch return error.OutOfMemory;
+    defer allocator.free(all);
+    @memcpy(all[0..args.len], args);
+    all[args.len] = val;
+    _ = try callWithValues(receiver, setter, all, null, env, allocator, writer);
+}
+
+/// `target op= value`, `||=` and `&&=` (see `ast.OpAssignNode`). A call
+/// target's receiver and arguments are evaluated once.
+fn evalOpAssign(n: *ast.OpAssignNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    var receiver: Value = .{ .nil = {} };
+    var args: []Value = &.{};
+    defer allocator.free(args);
+    const current: Value = switch (n.target) {
+        // An unassigned local reads as nil here, as in Ruby (`x ||= 1`).
+        .local_variable_read => |t| env.get(t.name) orelse .{ .nil = {} },
+        .call => |t| blk: {
+            receiver = try eval(t.receiver orelse return error.UnsupportedNode, env, allocator, writer);
+            args = try evalArguments(t.args, env, allocator, writer);
+            break :blk try callWithValues(receiver, t.method, args, null, env, allocator, writer);
+        },
+        else => try eval(n.target, env, allocator, writer),
+    };
+    const new_value = switch (n.op) {
+        .or_ => if (current.isTruthy()) return current else try eval(n.value, env, allocator, writer),
+        .and_ => if (!current.isTruthy()) return current else try eval(n.value, env, allocator, writer),
+        .binary => |op| blk: {
+            const right = try eval(n.value, env, allocator, writer);
+            var node: ast.BinaryNode = .{ .loc = n.loc, .op = op, .left = n.target, .right = n.value };
+            break :blk try evalBinaryValues(&node, current, right, env, allocator, writer);
+        },
+        .method => |m| try callWithValues(current, m, &.{try eval(n.value, env, allocator, writer)}, null, env, allocator, writer),
+    };
+    switch (n.target) {
+        .call => |t| try callSetter(receiver, t.method, args, new_value, env, allocator, writer),
+        else => try assignTarget(n.target, new_value, env, allocator, writer),
+    }
+    return new_value;
 }
 
 /// `not`/`!`, numeric negation (`-x`), and Integer complement (`~x`).
@@ -886,6 +1121,19 @@ fn evalSuper(n: *ast.SuperNode, env: *Environment, allocator: std.mem.Allocator,
 }
 
 fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    return evalCallInner(n, env, allocator, writer) catch |err| {
+        // A `break` in this call's block literal ends the call with its value.
+        if (err == error.Break) if (n.block) |b| if (b == .block) {
+            const root = env.root();
+            if (root.pending_break_block == nodeKey(b.block.body) and root.pending_break_env == @as(*anyopaque, @ptrCast(env))) {
+                return takeJumpValue(env);
+            }
+        };
+        return err;
+    };
+}
+
+fn evalCallInner(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const previous = env.call_frame;
     const frame = @import("env.zig").CallFrame{
         .previous = previous,
@@ -6598,6 +6846,9 @@ pub fn errorMessage(err: EvalError) []const u8 {
         error.WriteFailed => "write failed",
         error.Return => "unexpected return",
         error.Retry => "retry outside rescue",
+        error.Break => "break from proc-closure",
+        error.Next => "next used outside of a loop or block",
+        error.Redo => "redo used outside of a loop or block",
         error.RaisedException => "unhandled exception",
         error.Thrown => "uncaught throw",
         error.ThreadKilled => "thread killed",
@@ -8536,6 +8787,23 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             if (std.mem.eql(u8, n.method, "new")) return evalNew(class_obj, n, env, block, allocator, writer);
         },
         else => {},
+    }
+
+    // `pattern === value` (what `case`/`when` tests), unless the receiver
+    // defines its own: see `caseEquals`.
+    if (n.args.len == 1 and n.block == null and std.mem.eql(u8, n.method, "===")) {
+        // Objects of built-in classes other than Regexp (e.g. Date) answer
+        // `===` themselves, further on.
+        const has_own = switch (receiver) {
+            .object => |obj| findMethod(obj.class, "===") != null or
+                (!isBuiltinClass(env, obj.class, "Regexp") and (hasNativePayload(obj) or descendsFromBuiltin(obj.class))),
+            .class => |class_obj| findSingletonMethod(class_obj, "===") != null,
+            else => false,
+        };
+        if (!has_own) {
+            const item = try eval(n.args[0], env, allocator, writer);
+            return .{ .boolean = try caseEquals(receiver, item, env, allocator) };
+        }
     }
 
     // The standard library shared with the VM (`builtins.zig`).
@@ -10637,6 +10905,16 @@ fn collectAncestors(class_obj: *value.Class, list: *value.Array, allocator: std.
 /// the program, apart from the implicit `Object` superclass: no builtin
 /// ancestor, FFI binding, or native extension can give its instances special
 /// behavior, so `evalReceiverCall` may skip the builtin handlers for them.
+/// Whether `class_obj` is, or inherits from, a built-in class other than
+/// `Object`.
+fn descendsFromBuiltin(class_obj: *value.Class) bool {
+    var current: ?*value.Class = class_obj;
+    while (current) |cls| : (current = cls.superclass) {
+        if (cls.is_builtin and !(cls.superclass == null and std.mem.eql(u8, cls.name, "Object"))) return true;
+    }
+    return false;
+}
+
 fn isPlainUserClass(env: *Environment, class_obj: *value.Class) bool {
     if (env.root().native_extensions.items.len != 0) return false;
     var current: ?*value.Class = class_obj;
@@ -14088,7 +14366,24 @@ fn invokeClosureScoped(closure: *value.Closure, args: []const Value, self_value:
         }
     }
 
-    return eval(closure.body, block_env, allocator, writer);
+    while (true) {
+        return eval(closure.body, block_env, allocator, writer) catch |err| switch (err) {
+            // `next` ends this run of the block; `redo` starts it over.
+            error.Next => takeJumpValue(captured_env),
+            error.Redo => continue,
+            // A `break` leaving the block ends the call it was passed to
+            // (see `evalCall`); mark which one.
+            error.Break => {
+                const root = captured_env.root();
+                if (root.pending_break_block == 0) {
+                    root.pending_break_block = nodeKey(closure.body);
+                    root.pending_break_env = closure.env;
+                }
+                return err;
+            },
+            else => err,
+        };
+    }
 }
 
 fn writeValue(writer: *std.Io.Writer, val: Value, allocator: std.mem.Allocator) error{ WriteFailed, OutOfMemory }!void {
@@ -25066,7 +25361,7 @@ fn obsPendingError(env: *Environment, allocator: std.mem.Allocator, err: EvalErr
 /// control flow or fatal and pass straight through.
 fn obsReportable(err: EvalError) bool {
     return switch (err) {
-        error.OutOfMemory, error.Return, error.Retry, error.Thrown, error.ThreadKilled, error.WriteFailed => false,
+        error.OutOfMemory, error.Return, error.Retry, error.Break, error.Next, error.Redo, error.Thrown, error.ThreadKilled, error.WriteFailed => false,
         else => true,
     };
 }

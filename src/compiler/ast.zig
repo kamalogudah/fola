@@ -23,17 +23,17 @@
 //!   `LocalVariableReadNode`, `InstanceVariableReadNode`,
 //!   `ClassVariableReadNode`, `ClassVariableWriteNode`,
 //!   `GlobalVariableReadNode`, `ConstantReadNode`, `ConstantWriteNode`,
-//!   `SelfNode`, `AndNode`, `OrNode`, `YieldNode`
+//!   `SelfNode`, `AndNode`, `OrNode`, `YieldNode`, `OpAssignNode`
 //!
 //! **Statements** — nodes representing control flow or declarations:
 //!   `IfNode`, `WhileNode`, `ForNode`, `ReturnNode`,
 //!   `DefNode`, `ClassDefNode`, `ModuleDefNode`,
 //!   `CaseNode`, `WhenNode`, `UnlessNode`,
 //!   `BeginNode`, `RescueNode`, `EnsureNode`,
-//!   `NoOpNode`
+//!   `BreakNode`, `NextNode`, `RedoNode`, `NoOpNode`
 //!
 //! **Assignment targets**:
-//!   `LocalVariableWriteNode`, `InstanceVariableWriteNode`
+//!   `LocalVariableWriteNode`, `InstanceVariableWriteNode`, `MultiWriteNode`
 //!
 //! ## Helper types
 //!
@@ -247,6 +247,9 @@ pub const Node = union(enum) {
     case_match_node: *CaseMatchNode,
     and_node: *AndNode,
     or_node: *OrNode,
+    break_node: *BreakNode,
+    next_node: *NextNode,
+    redo_node: *RedoNode,
 
     // --- Rescue / Ensure ---
     begin: *BeginNode,
@@ -256,6 +259,8 @@ pub const Node = union(enum) {
 
     // --- Assignment ---
     assignment: *AssignmentNode,
+    multi_write: *MultiWriteNode,
+    op_assign: *OpAssignNode,
 
     // --- Other ---
     no_op: *NoOpNode,
@@ -555,20 +560,44 @@ pub const UnlessNode = struct {
     else_branch: ?Node,
 };
 
-/// A while loop.
+/// A while loop. `until` arrives as a `while` with a negated condition.
 pub const WhileNode = struct {
     loc: Location,
     condition: Node,
     body: Node,
+    /// `begin ... end while cond`: the body runs once before the condition
+    /// is first checked.
+    do_while: bool = false,
 };
 
-/// A for-in loop.
+/// A `for vars in iterable ... end` loop. The loop variables belong to the
+/// enclosing scope; several (`for k, v in hash`) destructure each element.
+/// The loop evaluates to `iterable`'s value (or a `break`'s).
 pub const ForNode = struct {
     loc: Location,
     vars: []LocalVariableReadNode,
     iterable: Node,
     body: Node,
 };
+
+/// `break [value]`: leaves the innermost `while`/`until`/`for` loop, which
+/// evaluates to `value` (or `nil`). In a block, it ends the call the block
+/// was passed to instead.
+pub const BreakNode = struct {
+    loc: Location,
+    value: ?Node,
+};
+
+/// `next [value]`: starts the innermost loop's next iteration, or, in a
+/// block, ends this run of the block with `value` (or `nil`).
+pub const NextNode = struct {
+    loc: Location,
+    value: ?Node,
+};
+
+/// `redo`: restarts the innermost loop's body without checking its
+/// condition again.
+pub const RedoNode = struct { loc: Location };
 
 /// A case/when expression (pattern matching).
 pub const CaseNode = struct {
@@ -578,7 +607,8 @@ pub const CaseNode = struct {
     else_branch: ?Node,
 };
 
-/// A single when clause within a CaseNode.
+/// A single when clause within a CaseNode. A condition may be a `splat`
+/// (`when *list`), which matches if any element of `list` does.
 pub const WhenNode = struct {
     loc: Location,
     conditions: []Node,
@@ -659,6 +689,53 @@ pub const AssignmentNode = struct {
     value: Node,
 };
 
+/// Multiple assignment, `a, (b, c), *rest, d = value`. Each target is a
+/// `local_variable_read`, `instance_variable_read`, `global_variable_read`,
+/// `class_variable_read`, a `call` (`recv.name` or `recv[args]`, assigned
+/// through `name=` / `[]=`), or a nested `multi_write` with no `value`.
+/// `value` is converted to an Array (an Array as itself, anything else as
+/// `[value]`), whose elements go to `lefts`, then `rights` from the end,
+/// with whatever is between collected into `rest`. The expression's value
+/// is `value`'s.
+pub const MultiWriteNode = struct {
+    loc: Location,
+    lefts: []Node,
+    /// Whether there's a splat target. Its target is `rest`, or none for a
+    /// bare `*`.
+    has_rest: bool,
+    rest: ?Node,
+    rights: []Node,
+    /// The right-hand side; `null` for a nested target list.
+    value: ?Node,
+};
+
+/// The operator of an `OpAssignNode`.
+pub const OpAssignOp = union(enum) {
+    /// `||=`: assigns only when the current value is falsy.
+    or_,
+    /// `&&=`: assigns only when the current value is truthy.
+    and_,
+    /// `+=`, `<<=`, ...: assigns `current op value`.
+    binary: BinOp,
+    /// An operator that isn't a `BinOp` (e.g. `&&` has none), called as a
+    /// method on the current value.
+    method: []const u8,
+};
+
+/// A compound assignment that can't be desugared into a plain write: any
+/// `||=`/`&&=` (which may skip the write), and any `op=` on a `call`
+/// target (`recv[i] += 1`, `obj.count += 1`), whose receiver and index
+/// must be evaluated only once. `target` is a `local_variable_read`,
+/// `instance_variable_read`, `global_variable_read`, or a `call` read
+/// (`recv[args]` / `recv.name`) written back through `[]=` / `name=`. The
+/// expression's value is the target's final value.
+pub const OpAssignNode = struct {
+    loc: Location,
+    target: Node,
+    op: OpAssignOp,
+    value: Node,
+};
+
 /// A no-op placeholder for unsupported or empty nodes.
 pub const NoOpNode = struct {
     loc: Location,
@@ -724,6 +801,11 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         EnsureNode => return .{ .ensure = ptr },
         RetryNode => return .{ .retry = ptr },
         AssignmentNode => return .{ .assignment = ptr },
+        BreakNode => return .{ .break_node = ptr },
+        NextNode => return .{ .next_node = ptr },
+        RedoNode => return .{ .redo_node = ptr },
+        MultiWriteNode => return .{ .multi_write = ptr },
+        OpAssignNode => return .{ .op_assign = ptr },
         NoOpNode => return .{ .no_op = ptr },
         else => @compileError("Unsupported AST node type: " ++ @typeName(T)),
     }
@@ -1162,6 +1244,27 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
         .retry => try writer.print("Retry\n", .{}),
         .assignment => |n| {
             try writer.print("Assign\n", .{});
+            try print(n.target, writer, indent + 1);
+            try print(n.value, writer, indent + 1);
+        },
+        .break_node => |n| {
+            try writer.print("Break\n", .{});
+            if (n.value) |v| try print(v, writer, indent + 1);
+        },
+        .next_node => |n| {
+            try writer.print("Next\n", .{});
+            if (n.value) |v| try print(v, writer, indent + 1);
+        },
+        .redo_node => try writer.print("Redo\n", .{}),
+        .multi_write => |n| {
+            try writer.print("MultiWrite\n", .{});
+            for (n.lefts) |t| try print(t, writer, indent + 1);
+            if (n.rest) |r| try print(r, writer, indent + 1);
+            for (n.rights) |t| try print(t, writer, indent + 1);
+            if (n.value) |v| try print(v, writer, indent + 1);
+        },
+        .op_assign => |n| {
+            try writer.print("OpAssign\n", .{});
             try print(n.target, writer, indent + 1);
             try print(n.value, writer, indent + 1);
         },

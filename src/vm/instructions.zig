@@ -329,6 +329,33 @@ pub const OpCode = enum(u8) {
     /// name-pool index), on the ancestor that already has it, or else on
     /// the lexical class. Raises `RuntimeError` at the top level.
     set_class_var,
+
+    // -- Loops & Assignment --
+    //
+    // Added for issue #218. `&&`/`||`, `break`/`next`/`redo`, `case`/`when`
+    // and `for` compile to jumps over existing opcodes; values a construct
+    // keeps across its parts (a `case` subject, a `for` loop's position, a
+    // compound assignment's receiver) live in hidden local slots. `===` is
+    // an ordinary `call_method`.
+
+    /// Pop a; push `~a` (Integers only, else `error.TypeMismatch`). No operand.
+    bit_not,
+    /// Store the current operand stack height, relative to the frame's
+    /// base, as an Integer in local `slot` (operand: u16 slot). A loop that
+    /// `break`/`next`/`redo` can leave runs it on entry.
+    mark_stack,
+    /// Cut the operand stack back to the height `mark_stack` stored in
+    /// local `slot` (operand: u16 slot), dropping the temporaries a
+    /// `break`/`next`/`redo` leaves from the middle of an expression.
+    reset_stack,
+    /// Pop a value and push the parts a multiple assignment gives its
+    /// targets (operands: u8 `lefts`, u8 `has_rest`, u8 `rights`): an
+    /// Array's elements, or else the value itself, split as
+    /// `array.splitForTargets` does, missing ones `nil`, with a new Array of
+    /// the middle ones for the splat. They're pushed so the first target's
+    /// part is on top: rights (last first), the rest Array, then lefts
+    /// (last first).
+    destructure,
 };
 
 /// `push_handler` class-pool index meaning "matches any exception", used
@@ -375,6 +402,9 @@ pub fn operands(op: OpCode) []const OperandKind {
         .set_class_var,
         => &.{.u16},
 
+        .mark_stack, .reset_stack => &.{.u16}, // slot
+        .destructure => &.{ .u8, .u8, .u8 }, // lefts, has_rest, rights
+
         .define_class => &.{ .u16, .u8 }, // name_idx, has_superclass
         .define_method => &.{ .u16, .u8 }, // func_idx, singleton
 
@@ -414,6 +444,7 @@ pub fn operands(op: OpCode) []const OperandKind {
         .block_given,
         .match_exception,
         .append_splat,
+        .bit_not,
         => &.{},
     };
 }
@@ -464,31 +495,42 @@ test "opcode fits in one byte and every variant has an operand layout" {
 }
 
 test "instruction count: 43 opcodes transcribed from fola_plan.md's Week 9 spec" {
-    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 24);
+    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 28);
 }
 
 test "instruction count: 4 exception-handling opcodes added for Week 11" {
-    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 20);
+    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 24);
 }
 
 test "instruction count: 5 class/module opcodes added for issue #209" {
-    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 15);
+    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 19);
 }
 
 test "instruction count: 6 block/exception opcodes added for issue #211" {
-    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 9);
+    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 13);
 }
 
 test "instruction count: 3 parameter opcodes added for issue #212" {
-    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 6);
+    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 10);
 }
 
 test "instruction count: 2 collection opcodes added for issue #215" {
-    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len - 4);
+    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len - 8);
 }
 
 test "instruction count: 4 constant/class-variable opcodes added for issue #217" {
-    try std.testing.expectEqual(@as(usize, 67), std.meta.fields(OpCode).len);
+    try std.testing.expectEqual(@as(usize, 67), std.meta.fields(OpCode).len - 4);
+}
+
+test "instruction count: 4 loop/assignment opcodes added for issue #218" {
+    try std.testing.expectEqual(@as(usize, 71), std.meta.fields(OpCode).len);
+}
+
+test "operands: stack marks take a u16 slot; destructure three u8 counts" {
+    try std.testing.expectEqualSlices(OperandKind, &.{.u16}, operands(.mark_stack));
+    try std.testing.expectEqualSlices(OperandKind, &.{.u16}, operands(.reset_stack));
+    try std.testing.expectEqualSlices(OperandKind, &.{ .u8, .u8, .u8 }, operands(.destructure));
+    try std.testing.expectEqual(@as(usize, 0), operands(.bit_not).len);
 }
 
 test "operands: constant and class variable opcodes take a u16 name index" {

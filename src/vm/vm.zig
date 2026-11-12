@@ -760,6 +760,23 @@ pub const VM = struct {
         if (try self.callSharedBuiltin(call_site, receiver, method_name, receiver_idx, block)) return;
         if (try self.execCollectionBuiltin(receiver, method_name, receiver_idx, has_block)) return;
 
+        // `pattern === value` (what `case`/`when` tests), unless the
+        // receiver's class defines its own. A Range's is handled above.
+        if (argc == 1 and !has_block and std.mem.eql(u8, method_name, "===")) {
+            const user_defined = switch (receiver) {
+                .object => |o| findInstanceMethod(o.class, "===") != null,
+                .class => |c| findSingletonMethod(c, "===") != null,
+                else => false,
+            };
+            if (!user_defined) {
+                const item = self.stack.items.items[receiver_idx + 1];
+                const result = try self.caseEquals(receiver, item);
+                self.stack.items.shrinkRetainingCapacity(receiver_idx);
+                try self.stack.push(self.allocator, .{ .boolean = result });
+                return;
+            }
+        }
+
         const class_obj: *value.Class = switch (receiver) {
             .object => |obj| obj.class,
             .class => |cls| cls,
@@ -1116,6 +1133,69 @@ pub const VM = struct {
         try self.stack.push(self.allocator, .{ .array = list });
     }
 
+    /// `pattern === item` for a pattern without its own `===`, as the
+    /// tree-walker's `caseEquals`: a class or module matches its instances
+    /// (and those of its subclasses and including classes), anything else
+    /// what it `==`s.
+    fn caseEquals(self: *VM, pattern: Value, item: Value) Error!bool {
+        const target = switch (pattern) {
+            .class => |c| c,
+            else => return pattern.equals(item),
+        };
+        const own: *value.Class = switch (item) {
+            .object => |o| o.class,
+            else => blk: {
+                const name = item.typeName();
+                for (builtin_classes) |entry| {
+                    if (std.mem.eql(u8, entry.name, name)) break :blk try self.builtinClass(name);
+                }
+                break :blk try self.builtinClass("Object");
+            },
+        };
+        return classIsA(own, target);
+    }
+
+    /// Whether `class` is `target`, or inherits from or includes it.
+    fn classIsA(class: *value.Class, target: *value.Class) bool {
+        if (class == target) return true;
+        for (class.included_modules.items) |m| {
+            if (classIsA(m, target)) return true;
+        }
+        return if (class.superclass) |sc| classIsA(sc, target) else false;
+    }
+
+    /// Execute `destructure lefts has_rest rights` (see `instructions.zig`).
+    fn execDestructure(self: *VM) Error!void {
+        const lefts: usize = self.readByte();
+        const has_rest = self.readByte() != 0;
+        const rights: usize = self.readByte();
+        // Kept on the stack until the rest Array is made.
+        const val = try self.stack.peek();
+        const single = [_]Value{val};
+        const items: []const Value = if (val == .array) val.array.items else &single;
+        const split = array_mod.splitForTargets(items.len, lefts, rights);
+        var rest: ?*value.Array = null;
+        if (has_rest) {
+            const list = array_mod.copy(self.allocator, items[split.rest_start..split.rest_end]) catch return error.OutOfMemory;
+            try self.trackArray(list);
+            rest = list;
+        }
+        _ = try self.stack.pop();
+        const nil: Value = .{ .nil = {} };
+        var j = rights;
+        while (j > 0) {
+            j -= 1;
+            const i = split.rest_end + j;
+            try self.stack.push(self.allocator, if (i < items.len) items[i] else nil);
+        }
+        if (rest) |list| try self.stack.push(self.allocator, .{ .array = list });
+        var i = lefts;
+        while (i > 0) {
+            i -= 1;
+            try self.stack.push(self.allocator, if (i < items.len) items[i] else nil);
+        }
+    }
+
     /// Execute `build_hash count`.
     fn execBuildHash(self: *VM) Error!void {
         const count = self.readU16();
@@ -1295,6 +1375,31 @@ pub const VM = struct {
         const args = self.stack.items.items[receiver_idx + 1 ..];
         const is_read = std.mem.eql(u8, method_name, "[]");
         const is_write = std.mem.eql(u8, method_name, "[]=");
+        // `size`/`length` and `to_a` on an Array or Hash, which a compiled
+        // `for` loop walks with (the rest of their methods are #216's).
+        if (args.len == 0 and !has_block and (receiver == .array or receiver == .hash)) {
+            const is_size = std.mem.eql(u8, method_name, "size") or std.mem.eql(u8, method_name, "length");
+            const result: ?Value = if (is_size) switch (receiver) {
+                .array => |list| Value{ .integer = @intCast(list.items.len) },
+                .hash => |table| Value{ .integer = @intCast(table.entries.count()) },
+                else => unreachable,
+            } else if (std.mem.eql(u8, method_name, "to_a")) switch (receiver) {
+                .array => receiver,
+                .hash => |table| blk: {
+                    const pairs = hash_mod.toArray(self.allocator, table) catch return error.OutOfMemory;
+                    try self.trackArray(pairs);
+                    // Each `[key, value]` pair is an Array of its own.
+                    for (pairs.items) |pair| if (pair == .array) try self.trackArray(pair.array);
+                    break :blk Value{ .array = pairs };
+                },
+                else => unreachable,
+            } else null;
+            if (result) |r| {
+                self.stack.items.shrinkRetainingCapacity(receiver_idx);
+                try self.stack.push(self.allocator, r);
+                return true;
+            }
+        }
         const result: Value = switch (receiver) {
             .array => |list| if (is_read) blk: {
                 if (args.len != 1) return error.ArgumentError;
@@ -1962,6 +2067,25 @@ pub const VM = struct {
                 .build_hash => try self.execBuildHash(),
                 .build_range => try self.execBuildRange(),
                 .append_splat => try self.execAppendSplat(),
+                .bit_not => {
+                    const a = try self.stack.pop();
+                    if (a != .integer) return error.TypeMismatch;
+                    try self.stack.push(self.allocator, .{ .integer = ~a.integer });
+                },
+                .mark_stack => {
+                    const slot = self.readU16();
+                    const height = self.stack.len() - self.currentFrame().?.bp;
+                    try self.setLocal(self.allocator, slot, .{ .integer = @intCast(height) });
+                },
+                .reset_stack => {
+                    const slot = self.readU16();
+                    const height: usize = switch (self.getLocal(slot)) {
+                        .integer => |h| @intCast(h),
+                        else => return error.InvalidOpcode,
+                    };
+                    self.stack.items.shrinkRetainingCapacity(self.currentFrame().?.bp + height);
+                },
+                .destructure => try self.execDestructure(),
                 .set_global => try self.execSetGlobal(),
                 // Unconditional jump: needed at runtime so `call`-compiled
                 // function bodies (guarded by a `jump` over them; see

@@ -2678,3 +2678,374 @@ test "e2e VM: objects held only by constants and class variables survive collect
         \\
     );
 }
+
+test "e2e VM: && || and or skip the right side when the left decides (issue #218)" {
+    try expectSameValue(
+        \\def t(v)
+        \\  $log << v
+        \\  v
+        \\end
+        \\$log = []
+        \\r = [t(nil) && t(1), t(false) || t(2), t(3) && t(4), t(nil) || t(false), (t(nil) or t(:x)), (t(1) and t(nil))]
+        \\[r, $log]
+    );
+}
+
+test "e2e VM: ||=, &&= and op= on locals, ivars, globals, index and attribute targets (issue #218)" {
+    try expectSameValue(
+        \\class Counter
+        \\  def n
+        \\    @n
+        \\  end
+        \\  def n=(v)
+        \\    @n = v
+        \\  end
+        \\  def initialize
+        \\    @n = 0
+        \\  end
+        \\  def bump
+        \\    @hits ||= 0
+        \\    @hits += 1
+        \\    @cache ||= {}
+        \\    @cache[:k] ||= @hits
+        \\    @flag &&= :never
+        \\    [@hits, @cache, @flag]
+        \\  end
+        \\end
+        \\def recv
+        \\  $calls += 1
+        \\  $arr
+        \\end
+        \\$calls = 0
+        \\$arr = [1, 2]
+        \\a = (recv[0] += 10)
+        \\b = (recv[1] ||= 99)
+        \\recv[2] ||= 5
+        \\recv[0] &&= recv[0] * 2
+        \\c = Counter.new
+        \\c.n += 3
+        \\c.n ||= 100
+        \\c.n &&= c.n * 2
+        \\c.bump
+        \\x = nil
+        \\x ||= 1
+        \\x &&= x + 1
+        \\y ||= :set
+        \\z = 5
+        \\z ||= 6
+        \\h = {a: [1]}
+        \\h[:a][0] += 1
+        \\h[:b] ||= []
+        \\h[:b] <<= 3
+        \\$g ||= 4
+        \\$g += 1
+        \\[$arr, $calls, a, b, c.n, c.bump, x, y, z, h, $g]
+    );
+}
+
+test "e2e VM: break, next and redo in while and until loops (issue #218)" {
+    try expectSameValue(
+        \\i = 0
+        \\r1 = while true
+        \\  i += 1
+        \\  next if i == 2
+        \\  break i * 10 if i > 3
+        \\end
+        \\n = 0
+        \\r2 = until n >= 3 do n += 1 end
+        \\tries = 0
+        \\j = 0
+        \\while j < 3
+        \\  j += 1
+        \\  tries += 1
+        \\  redo if tries == 2
+        \\end
+        \\k = 0
+        \\begin k += 1 end while false
+        \\m = 0
+        \\begin m += 1 end until true
+        \\outer = []
+        \\a = 0
+        \\while a < 3
+        \\  a += 1
+        \\  b = 0
+        \\  while true
+        \\    b += 1
+        \\    break if b >= a
+        \\    next
+        \\  end
+        \\  outer << [a, b]
+        \\end
+        \\r3 = while false do end
+        \\[i, r1, n, r2, j, tries, k, m, outer, r3]
+    );
+}
+
+test "e2e VM: break and next from the middle of an expression, and through ensure (issue #218)" {
+    try expectSameValue(
+        \\def pair(a, b)
+        \\  [a, b]
+        \\end
+        \\i = 0
+        \\r = while true
+        \\  i += 1
+        \\  x = pair(i, i > 2 ? (break [:out, i]) : 0)
+        \\end
+        \\log = []
+        \\k = 0
+        \\r2 = while true
+        \\  begin
+        \\    k += 1
+        \\    next if k == 1
+        \\    break k if k == 3
+        \\  ensure
+        \\    log << k
+        \\  end
+        \\end
+        \\caught = while true
+        \\  begin
+        \\    break :left
+        \\  rescue
+        \\    :never
+        \\  end
+        \\end
+        \\after = begin
+        \\  raise "boom"
+        \\rescue => e
+        \\  e.message
+        \\end
+        \\[r, x, r2, log, caught, after]
+    );
+}
+
+test "e2e VM: next in a block (issue #218)" {
+    try expectSameValue(
+        \\def each_of(list)
+        \\  i = 0
+        \\  out = []
+        \\  while i < list.size
+        \\    out << yield(list[i])
+        \\    i += 1
+        \\  end
+        \\  out
+        \\end
+        \\squares = each_of([1, 2, 3, 4]) do |e|
+        \\  next 0 if e % 2 == 0
+        \\  e * e
+        \\end
+        \\log = []
+        \\each_of([1, 2]) do |e|
+        \\  begin
+        \\    next
+        \\  ensure
+        \\    log << e
+        \\  end
+        \\end
+        \\inner = each_of([1, 2]) do |e|
+        \\  t = 0
+        \\  while true
+        \\    t += 1
+        \\    break if t == e
+        \\  end
+        \\  t
+        \\end
+        \\nested = each_of([1, 2]) { |x| each_of([x, 9]) { |y| next -y if y == 9; y } }
+        \\[squares, log, inner, nested]
+    );
+}
+
+test "e2e VM: break and redo in a block are rejected by the compiler (issue #218)" {
+    const gpa = testing.allocator;
+    try testing.expectError(error.UnsupportedNode, runVm(gpa, "[1, 2].each { |e| break e }\n"));
+    try testing.expectError(error.UnsupportedNode, runVm(gpa, "[1, 2].each { |e| redo }\n"));
+    // The tree-walker ends the call the block was passed to.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const walked = try runTreeWalker(arena.allocator(),
+        \\def twice
+        \\  i = 0
+        \\  while i < 2
+        \\    yield i
+        \\    i += 1
+        \\  end
+        \\  :finished
+        \\end
+        \\[[1, 2, 3].each { |e| break e * 100 if e == 2 }, twice { |i| break :early if i == 1 }, twice { |i| i }]
+    );
+    const parts = walked.value.array.items;
+    try testing.expectEqual(@as(i64, 200), parts[0].integer);
+    try testing.expectEqualStrings("early", parts[1].symbol);
+    try testing.expectEqualStrings("finished", parts[2].symbol);
+}
+
+test "e2e VM: return from inside loops, case and begin (issue #218)" {
+    try expectSameValue(
+        \\def find(list, want)
+        \\  i = 0
+        \\  while i < list.size
+        \\    return i if list[i] == want
+        \\    i += 1
+        \\  end
+        \\  nil
+        \\end
+        \\def kind(x)
+        \\  case x
+        \\  when Integer
+        \\    return :int if x > 0
+        \\    :non_positive
+        \\  else
+        \\    return
+        \\  end
+        \\end
+        \\def scan(list)
+        \\  for e in list
+        \\    begin
+        \\      return [e, $done] if e > 1
+        \\    ensure
+        \\      $done = e
+        \\    end
+        \\  end
+        \\end
+        \\def multi
+        \\  return 1, [2]
+        \\end
+        \\[find([5, 6, 7], 6), find([1], 9), kind(3), kind(-1), kind("s"), scan([1, 2, 3]), $done, multi]
+    );
+}
+
+test "e2e VM: case/when with ===, several conditions, no subject and else (issue #218)" {
+    try expectSameValue(
+        \\module Shape
+        \\end
+        \\class Sq
+        \\  include Shape
+        \\end
+        \\class Even
+        \\  def self.===(x)
+        \\    Integer === x && x % 2 == 0
+        \\  end
+        \\end
+        \\class Exact
+        \\  def initialize(v)
+        \\    @v = v
+        \\  end
+        \\  def ===(x)
+        \\    x == @v
+        \\  end
+        \\end
+        \\def classify(x)
+        \\  case x
+        \\  when 1, 2 then :small
+        \\  when Even then :even
+        \\  when 10..20 then :teen
+        \\  when Exact.new(:magic) then :magic
+        \\  when String, Symbol then :text
+        \\  when Shape then :shape
+        \\  when nil then :none
+        \\  when Float then :float
+        \\  else :other
+        \\  end
+        \\end
+        \\def sign(n)
+        \\  case
+        \\  when n < 0 then -1
+        \\  when n == 0 then 0
+        \\  else 1
+        \\  end
+        \\end
+        \\r = []
+        \\for x in [1, 2, 4, 13, :magic, "s", :t, Sq.new, nil, 2.5, 7, [1]] do r << classify(x) end
+        \\[r, sign(-3), sign(0), sign(9), (case 5 when 1 then :one end), Integer === 3, String === 3, 3 === 3, (1..2) === 5, Object === nil]
+    );
+}
+
+test "e2e VM: for loops over arrays, ranges and hashes (issue #218)" {
+    try expectSameValue(
+        \\s = 0
+        \\r1 = for v in [1, 2, 3] do s += v end
+        \\pairs = []
+        \\for k, val in {x: 1, y: 2}
+        \\  pairs << [k, val]
+        \\end
+        \\r2 = for q in 1..5 do break q * 10 if q == 3 end
+        \\odds = []
+        \\for o in 1...8
+        \\  next if o % 2 == 0
+        \\  odds << o
+        \\end
+        \\grid = []
+        \\for a in [1, 2]
+        \\  for b in [3, 4]
+        \\    grid << a * b
+        \\  end
+        \\end
+        \\tries = 0
+        \\for t in [1, 2]
+        \\  tries += 1
+        \\  redo if tries == 1
+        \\end
+        \\[s, v, r1, pairs, k, r2, q, odds, grid, tries]
+    );
+}
+
+test "e2e VM: multiple assignment and destructuring (issue #218)" {
+    try expectSameValue(
+        \\class Pt
+        \\  def x
+        \\    @x
+        \\  end
+        \\  def x=(v)
+        \\    @x = v
+        \\  end
+        \\  def y
+        \\    @y
+        \\  end
+        \\  def y=(v)
+        \\    @y = v
+        \\  end
+        \\end
+        \\a, b = 1, 2
+        \\a, b = b, a
+        \\h, *t = [1, 2, 3]
+        \\*init, last = [1, 2, 3]
+        \\f, (g1, g2), *m, l = 1, [2, 3], 4, 5, 6
+        \\c, d = 9
+        \\e1, e2, e3 = [1, 2]
+        \\p1, *p2, p3, p4 = [1, 2]
+        \\only, = [7, 8]
+        \\skip, * = [5, 6]
+        \\arr = [0, 0, 0]
+        \\arr[0], arr[2] = :p, :q
+        \\pt = Pt.new
+        \\pt.x, pt.y = 3, 4
+        \\$ga, $gb = :g, :h
+        \\v = (w1, w2 = 10, 20)
+        \\[a, b, h, t, init, last, f, g1, g2, m, l, c, d, e1, e2, e3, p1, p2, p3, p4, only, skip, arr, pt.x, pt.y, $ga, $gb, v, w1, w2]
+    );
+}
+
+test "e2e VM: multiple assignment into ivars and class variables (issue #218)" {
+    try expectSameValue(
+        \\class Box
+        \\  @@count = 0
+        \\  def fill(list)
+        \\    @first, *@rest = list
+        \\    @@count, @last = list.size, list[-1]
+        \\    [@first, @rest, @last, @@count]
+        \\  end
+        \\end
+        \\Box.new.fill([1, 2, 3])
+    );
+}
+
+test "e2e VM: ~, ternaries, until and statement modifiers (issue #218)" {
+    try expectSameValue(
+        \\x = 0
+        \\x += 1 until x == 5
+        \\y = x > 3 ? :big : :small
+        \\z = 2 unless false
+        \\out = []
+        \\out << x while out.size < 2
+        \\[~5, ~-1, ~0, x, y, z, out]
+    );
+}

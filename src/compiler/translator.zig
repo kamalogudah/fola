@@ -184,6 +184,35 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_WHEN_NODE => return translateWhenNode(ctx, node),
         prism.PM_AND_NODE => return translateAndNode(ctx, node),
         prism.PM_OR_NODE => return translateOrNode(ctx, node),
+        prism.PM_BREAK_NODE => {
+            const jump = @as(*prism.pm_break_node_t, @ptrCast(@alignCast(node)));
+            return ast.makeNode(ctx.arena, ast.BreakNode{ .loc = locationFromPrism(ctx.source, node.location), .value = translateJumpValue(ctx, jump.arguments) });
+        },
+        prism.PM_NEXT_NODE => {
+            const jump = @as(*prism.pm_next_node_t, @ptrCast(@alignCast(node)));
+            return ast.makeNode(ctx.arena, ast.NextNode{ .loc = locationFromPrism(ctx.source, node.location), .value = translateJumpValue(ctx, jump.arguments) });
+        },
+        prism.PM_REDO_NODE => return ast.makeNode(ctx.arena, ast.RedoNode{ .loc = locationFromPrism(ctx.source, node.location) }),
+
+        // Multiple and compound assignment
+        prism.PM_MULTI_WRITE_NODE => return translateMultiWrite(ctx, node),
+        prism.PM_LOCAL_VARIABLE_OR_WRITE_NODE, prism.PM_LOCAL_VARIABLE_AND_WRITE_NODE => {
+            const write = @as(*prism.pm_local_variable_or_write_node_t, @ptrCast(@alignCast(node)));
+            const target = ast.makeNode(ctx.arena, ast.LocalVariableReadNode{ .loc = locationFromPrism(ctx.source, write.name_loc), .name = prism.slice(ctx.source, write.name_loc) });
+            return makeLogicalOpAssign(ctx, node, target, write.value);
+        },
+        prism.PM_INSTANCE_VARIABLE_OR_WRITE_NODE, prism.PM_INSTANCE_VARIABLE_AND_WRITE_NODE => {
+            const write = @as(*prism.pm_variable_or_write_node_t, @ptrCast(@alignCast(node)));
+            const target = ast.makeNode(ctx.arena, ast.InstanceVariableReadNode{ .loc = locationFromPrism(ctx.source, write.name_loc), .name = prism.slice(ctx.source, write.name_loc) });
+            return makeLogicalOpAssign(ctx, node, target, write.value);
+        },
+        prism.PM_GLOBAL_VARIABLE_OR_WRITE_NODE, prism.PM_GLOBAL_VARIABLE_AND_WRITE_NODE => {
+            const write = @as(*prism.pm_variable_or_write_node_t, @ptrCast(@alignCast(node)));
+            const target = ast.makeNode(ctx.arena, ast.GlobalVariableReadNode{ .loc = locationFromPrism(ctx.source, write.name_loc), .name = prism.slice(ctx.source, write.name_loc) });
+            return makeLogicalOpAssign(ctx, node, target, write.value);
+        },
+        prism.PM_INDEX_OPERATOR_WRITE_NODE, prism.PM_INDEX_OR_WRITE_NODE, prism.PM_INDEX_AND_WRITE_NODE => return translateIndexOpAssign(ctx, node),
+        prism.PM_CALL_OPERATOR_WRITE_NODE, prism.PM_CALL_OR_WRITE_NODE, prism.PM_CALL_AND_WRITE_NODE => return translateCallOpAssign(ctx, node),
 
         // Begin / Rescue / Ensure
         prism.PM_BEGIN_NODE => return translateBeginNode(ctx, node),
@@ -939,16 +968,189 @@ fn translateBlockNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 fn translateReturnNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(ctx.source, node.location);
     const return_node = @as(*prism.pm_return_node_t, @ptrCast(@alignCast(node)));
-    // `return a, b` wraps multiple values in `arguments`; Fola's ReturnNode
-    // only holds a single value, so only the first is translated for now.
-    var value: ?ast.Node = null;
-    if (return_node.arguments) |arguments_node| {
-        const body = arguments_node.arguments;
-        if (body.size > 0) value = translateNode(ctx, body.nodes.?[0]);
-    }
     return ast.makeNode(ctx.arena, ast.ReturnNode{
         .loc = loc,
+        .value = translateJumpValue(ctx, return_node.arguments),
+    });
+}
+
+/// The value of a `return`, `break` or `next`: none, the one argument, or
+/// an Array of several (`return a, b` returns `[a, b]`).
+fn translateJumpValue(ctx: *Translator, arguments: ?*prism.pm_arguments_node_t) ?ast.Node {
+    const list = (arguments orelse return null).arguments;
+    if (list.size == 0) return null;
+    if (list.size == 1 and list.nodes.?[0].type != prism.PM_SPLAT_NODE) return translateNode(ctx, list.nodes.?[0]);
+    const elements = ctx.arena.alloc(ast.Node, list.size);
+    for (elements, 0..) |*element, i| element.* = translateArrayElement(ctx, list.nodes.?[i]);
+    return ast.makeNode(ctx.arena, ast.ArrayLiteralNode{ .loc = locationFromPrism(ctx.source, arguments.?.base.location), .elements = elements });
+}
+
+/// `for x in ...` binds one local; `for a, b in ...` several, which
+/// destructure each element. Other targets are rejected.
+fn translateForVars(ctx: *Translator, index: *prism.pm_node_t) []ast.LocalVariableReadNode {
+    if (index.type == prism.PM_LOCAL_VARIABLE_TARGET_NODE) {
+        const vars = ctx.arena.alloc(ast.LocalVariableReadNode, 1);
+        vars[0] = .{ .loc = locationFromPrism(ctx.source, index.location), .name = prism.slice(ctx.source, index.location) };
+        return vars;
+    }
+    if (index.type == prism.PM_MULTI_TARGET_NODE) {
+        const multi = @as(*prism.pm_multi_target_node_t, @ptrCast(@alignCast(index)));
+        const lefts = multi.lefts;
+        const simple = multi.rest == null and multi.rights.size == 0 and for (0..lefts.size) |i| {
+            if (lefts.nodes.?[i].type != prism.PM_LOCAL_VARIABLE_TARGET_NODE) break false;
+        } else true;
+        if (simple) {
+            const vars = ctx.arena.alloc(ast.LocalVariableReadNode, lefts.size);
+            for (vars, 0..) |*v, i| {
+                const target = lefts.nodes.?[i];
+                v.* = .{ .loc = locationFromPrism(ctx.source, target.location), .name = prism.slice(ctx.source, target.location) };
+            }
+            return vars;
+        }
+    }
+    ctx.reportError(.UnsupportedNode, locationFromPrism(ctx.source, index.location), "unsupported Ruby syntax: `for` variable other than local variables", .{});
+    return &.{};
+}
+
+/// `a, b = value` (and nested target lists, whose `value` is null).
+fn translateMultiWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const write = @as(*prism.pm_multi_write_node_t, @ptrCast(@alignCast(node)));
+    return translateTargetList(ctx, node, write.lefts, write.rest, write.rights, translateNode(ctx, write.value));
+}
+
+fn translateTargetList(ctx: *Translator, node: *prism.pm_node_t, lefts: prism.pm_node_list_t, rest: ?*prism.pm_node_t, rights: prism.pm_node_list_t, value: ?ast.Node) ast.Node {
+    const left_targets = ctx.arena.alloc(ast.Node, lefts.size);
+    for (left_targets, 0..) |*t, i| t.* = translateTarget(ctx, lefts.nodes.?[i]);
+    const right_targets = ctx.arena.alloc(ast.Node, rights.size);
+    for (right_targets, 0..) |*t, i| t.* = translateTarget(ctx, rights.nodes.?[i]);
+    var rest_target: ?ast.Node = null;
+    if (rest) |r| {
+        // `a, = list` (an implicit rest) and a bare `*` discard the rest.
+        if (r.type == prism.PM_SPLAT_NODE) {
+            const splat = @as(*prism.pm_splat_node_t, @ptrCast(@alignCast(r)));
+            if (splat.expression) |e| rest_target = translateTarget(ctx, e);
+        }
+    }
+    return ast.makeNode(ctx.arena, ast.MultiWriteNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .lefts = left_targets,
+        .has_rest = rest != null,
+        .rest = rest_target,
+        .rights = right_targets,
         .value = value,
+    });
+}
+
+/// One target of a multiple assignment (see `ast.MultiWriteNode`).
+fn translateTarget(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const name = prism.slice(ctx.source, node.location);
+    switch (node.type) {
+        prism.PM_LOCAL_VARIABLE_TARGET_NODE => return ast.makeNode(ctx.arena, ast.LocalVariableReadNode{ .loc = loc, .name = name }),
+        prism.PM_INSTANCE_VARIABLE_TARGET_NODE => return ast.makeNode(ctx.arena, ast.InstanceVariableReadNode{ .loc = loc, .name = name }),
+        prism.PM_GLOBAL_VARIABLE_TARGET_NODE => return ast.makeNode(ctx.arena, ast.GlobalVariableReadNode{ .loc = loc, .name = name }),
+        prism.PM_CLASS_VARIABLE_TARGET_NODE => return ast.makeNode(ctx.arena, ast.ClassVariableReadNode{ .loc = loc, .name = name }),
+        prism.PM_INDEX_TARGET_NODE => {
+            const target = @as(*prism.pm_index_target_node_t, @ptrCast(@alignCast(node)));
+            if (target.block == null) return makeCallTarget(ctx, loc, target.receiver, "[]", target.arguments);
+        },
+        prism.PM_CALL_TARGET_NODE => {
+            const target = @as(*prism.pm_call_target_node_t, @ptrCast(@alignCast(node)));
+            if (!isSafeNavigation(ctx, target.call_operator_loc)) {
+                return makeCallTarget(ctx, loc, target.receiver, prism.slice(ctx.source, target.message_loc), null);
+            }
+        },
+        prism.PM_MULTI_TARGET_NODE => {
+            const multi = @as(*prism.pm_multi_target_node_t, @ptrCast(@alignCast(node)));
+            return translateTargetList(ctx, node, multi.lefts, multi.rest, multi.rights, null);
+        },
+        else => {},
+    }
+    ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: assignment target {s}", .{prism.nodeTypeName(node)});
+    return ast.makeNoOp(ctx.arena);
+}
+
+fn isSafeNavigation(ctx: *Translator, call_operator_loc: prism.pm_location_t) bool {
+    return std.mem.eql(u8, prism.slice(ctx.source, call_operator_loc), "&.");
+}
+
+/// A `recv.name` / `recv[args]` read, as the target of a multiple or
+/// compound assignment.
+fn makeCallTarget(ctx: *Translator, loc: ast.Location, receiver: *prism.pm_node_t, method: []const u8, arguments: ?*prism.pm_arguments_node_t) ast.Node {
+    var args: []ast.Node = &.{};
+    if (arguments) |a| {
+        args = ctx.arena.alloc(ast.Node, a.arguments.size);
+        for (args, 0..) |*arg, i| arg.* = translateNode(ctx, a.arguments.nodes.?[i]);
+    }
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = loc, .receiver = translateNode(ctx, receiver), .method = method, .args = args, .block = null });
+}
+
+/// `target ||= value` or `target &&= value`, by `node`'s type.
+fn makeLogicalOpAssign(ctx: *Translator, node: *prism.pm_node_t, target: ast.Node, value: *prism.pm_node_t) ast.Node {
+    const is_or = switch (node.type) {
+        prism.PM_LOCAL_VARIABLE_OR_WRITE_NODE, prism.PM_INSTANCE_VARIABLE_OR_WRITE_NODE, prism.PM_GLOBAL_VARIABLE_OR_WRITE_NODE, prism.PM_INDEX_OR_WRITE_NODE, prism.PM_CALL_OR_WRITE_NODE => true,
+        else => false,
+    };
+    return ast.makeNode(ctx.arena, ast.OpAssignNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .target = target,
+        .op = if (is_or) .or_ else .and_,
+        .value = translateNode(ctx, value),
+    });
+}
+
+/// The operator of `op=` (`operator_loc` spans `op=`).
+fn opAssignOperator(ctx: *Translator, operator_loc: prism.pm_location_t) ast.OpAssignOp {
+    const text = prism.slice(ctx.source, operator_loc);
+    const operator = text[0 .. text.len - 1];
+    return if (binOpFromText(operator)) |op| .{ .binary = op } else .{ .method = operator };
+}
+
+/// `recv[args] op= value`, `||=` and `&&=`.
+fn translateIndexOpAssign(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    // The three node kinds share their layout up to `block`.
+    const write = @as(*prism.pm_index_or_write_node_t, @ptrCast(@alignCast(node)));
+    const receiver = write.receiver orelse {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: index assignment without a receiver", .{});
+        return ast.makeNoOp(ctx.arena);
+    };
+    if (write.block != null or isSafeNavigation(ctx, write.call_operator_loc)) {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: {s}", .{prism.nodeTypeName(node)});
+        return ast.makeNoOp(ctx.arena);
+    }
+    const target = makeCallTarget(ctx, loc, receiver, "[]", write.arguments);
+    if (node.type != prism.PM_INDEX_OPERATOR_WRITE_NODE) return makeLogicalOpAssign(ctx, node, target, write.value);
+    const op_write = @as(*prism.pm_index_operator_write_node_t, @ptrCast(@alignCast(node)));
+    return ast.makeNode(ctx.arena, ast.OpAssignNode{
+        .loc = loc,
+        .target = target,
+        .op = opAssignOperator(ctx, op_write.binary_operator_loc),
+        .value = translateNode(ctx, op_write.value),
+    });
+}
+
+/// `recv.name op= value`, `||=` and `&&=`.
+fn translateCallOpAssign(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    // The three node kinds share their layout up to `write_name`.
+    const write = @as(*prism.pm_call_or_write_node_t, @ptrCast(@alignCast(node)));
+    const receiver = write.receiver orelse {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: attribute assignment without a receiver", .{});
+        return ast.makeNoOp(ctx.arena);
+    };
+    if (isSafeNavigation(ctx, write.call_operator_loc)) {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: {s} with `&.`", .{prism.nodeTypeName(node)});
+        return ast.makeNoOp(ctx.arena);
+    }
+    const target = makeCallTarget(ctx, loc, receiver, prism.slice(ctx.source, write.message_loc), null);
+    if (node.type != prism.PM_CALL_OPERATOR_WRITE_NODE) return makeLogicalOpAssign(ctx, node, target, write.value);
+    const op_write = @as(*prism.pm_call_operator_write_node_t, @ptrCast(@alignCast(node)));
+    return ast.makeNode(ctx.arena, ast.OpAssignNode{
+        .loc = loc,
+        .target = target,
+        .op = opAssignOperator(ctx, op_write.binary_operator_loc),
+        .value = translateNode(ctx, op_write.value),
     });
 }
 
@@ -1031,6 +1233,7 @@ fn translateWhileNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .loc = loc,
         .condition = translateNode(ctx, while_node.predicate),
         .body = translateOptionalStatements(ctx, while_node.statements, loc),
+        .do_while = node.flags & prism.PM_LOOP_FLAGS_BEGIN_MODIFIER != 0,
     });
 }
 
@@ -1041,6 +1244,7 @@ fn translateUntilNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .loc = loc,
         .condition = ast.makeUnary(ctx.arena, .not, translateNode(ctx, until_node.predicate)),
         .body = translateOptionalStatements(ctx, until_node.statements, loc),
+        .do_while = node.flags & prism.PM_LOOP_FLAGS_BEGIN_MODIFIER != 0,
     });
 }
 
@@ -1049,9 +1253,7 @@ fn translateForNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const for_node = @as(*prism.pm_for_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.ForNode{
         .loc = loc,
-        // Simplified: `index` (the loop variable target, e.g. a
-        // PM_LOCAL_VARIABLE_TARGET_NODE) is not yet translated into `vars`.
-        .vars = &.{},
+        .vars = translateForVars(ctx, for_node.index),
         .iterable = translateNode(ctx, for_node.collection),
         .body = translateOptionalStatements(ctx, for_node.statements, loc),
     });
@@ -1172,7 +1374,8 @@ fn translateWhenNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const conditions = ctx.arena.alloc(ast.Node, body.size);
     var i: usize = 0;
     while (i < body.size) : (i += 1) {
-        conditions[i] = translateNode(ctx, body.nodes.?[i]);
+        // `when *list` keeps its splat (see `ast.CaseNode`).
+        conditions[i] = translateArrayElement(ctx, body.nodes.?[i]);
     }
 
     return ast.makeNode(ctx.arena, ast.WhenNode{
@@ -2741,8 +2944,8 @@ test "translate for loop" {
 
     const stmt = fola_ast.program.statements[0];
     try std.testing.expect(std.meta.activeTag(stmt) == .for_node);
-    // Simplified: the loop variable target is not yet translated into `vars`.
-    try std.testing.expectEqual(@as(usize, 0), stmt.for_node.vars.len);
+    try std.testing.expectEqual(@as(usize, 1), stmt.for_node.vars.len);
+    try std.testing.expectEqualStrings("x", stmt.for_node.vars[0].name);
     try std.testing.expect(std.meta.activeTag(stmt.for_node.iterable) == .array_literal);
     try std.testing.expectEqual(@as(usize, 2), stmt.for_node.iterable.array_literal.elements.len);
     try std.testing.expect(!translator.hasErrors());

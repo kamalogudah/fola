@@ -94,6 +94,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exception classes).
 - `Math` is a module constant on the tree-walker (it was only usable as a
   method receiver).
+- The remaining control flow (#218), on both the tree-walker and the
+  bytecode VM: `break`, `next` and `redo` in `while`/`until` loops (with a
+  value, from inside an expression, and through `ensure`), `next` in a
+  block, `begin ... end while` (the body runs once first), `for x in ...`
+  and `for k, v in hash` loops, `case`/`when` (several conditions, `when`
+  without a subject, `else`), multiple assignment and destructuring
+  (`a, b = b, a`, `first, *rest = list`, nested `(b, c)`, into locals,
+  ivars, globals, class variables, `obj.attr` and `list[i]`), `||=` and
+  `&&=` on locals, ivars, globals, indexes and attributes, and `op=` on
+  indexes and attributes (`counts[key] += 1`, `obj.total += n`, with the
+  receiver and index evaluated once). `return a, b` returns `[a, b]`.
+  The bytecode compiler also compiles `&&`/`||`/`and`/`or` (short-circuit)
+  and `~`. The VM gains the `bit_not`, `mark_stack`, `reset_stack` and
+  `destructure` opcodes, `===` for classes and modules (matching their
+  instances) and plain values, and `size`/`length`/`to_a` on Arrays and
+  Hashes. Not yet on the VM: `break` and `redo` in a block, and
+  `when *list`.
+- `pattern === value` works on the tree-walker for classes, Regexps and
+  plain values (it was an unknown method except on Ranges), and calls a
+  user-defined `===`. `break` in a block ends the method call the block
+  was passed to.
 
 ### Fixed
 - On the tree-walker, `p` and `puts` print an array or hash that contains
