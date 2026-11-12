@@ -140,6 +140,19 @@ pub const Location = struct {
     }
 };
 
+/// A source-level type expression. Names and argument slices are owned by the
+/// AST arena or borrow from the source buffer, just like other AST fields.
+/// Type checking resolves names and normalizes unions in a later pass.
+pub const TypeExpr = union(enum) {
+    named: NamedType,
+    union_type: []const *TypeExpr,
+};
+
+pub const NamedType = struct {
+    name: []const u8,
+    arguments: []const *TypeExpr = &.{},
+};
+
 //------------------------------------------------------------------------------
 // Operator types
 //------------------------------------------------------------------------------
@@ -201,6 +214,7 @@ pub const Node = union(enum) {
     instance_variable_write: *InstanceVariableWriteNode,
     class_variable_read: *ClassVariableReadNode,
     global_variable_read: *GlobalVariableReadNode,
+    global_variable_write: *GlobalVariableWriteNode,
     constant_read: *ConstantReadNode,
     self: *SelfNode,
 
@@ -227,6 +241,7 @@ pub const Node = union(enum) {
     for_node: *ForNode,
     case_node: *CaseNode,
     when_node: *WhenNode,
+    case_match_node: *CaseMatchNode,
     and_node: *AndNode,
     or_node: *OrNode,
 
@@ -234,6 +249,7 @@ pub const Node = union(enum) {
     begin: *BeginNode,
     rescue: *RescueNode,
     ensure: *EnsureNode,
+    retry: *RetryNode,
 
     // --- Assignment ---
     assignment: *AssignmentNode,
@@ -356,6 +372,8 @@ pub const LocalVariableWriteNode = struct {
     loc: Location,
     name: []const u8,
     value: Node,
+    /// Present on the declaration `name: Type = value`; absent on later writes.
+    type_annotation: ?*TypeExpr = null,
 };
 
 /// Read an instance variable (e.g. `@name`).
@@ -383,6 +401,13 @@ pub const GlobalVariableReadNode = struct {
     name: []const u8,
 };
 
+/// Write to a global variable (e.g. `$SAFE = 1`).
+pub const GlobalVariableWriteNode = struct {
+    loc: Location,
+    name: []const u8,
+    value: Node,
+};
+
 /// Read a constant (e.g. `Math::PI`).
 pub const ConstantReadNode = struct {
     loc: Location,
@@ -401,6 +426,7 @@ pub const DefNode = struct {
     params: []ParameterNode,
     body: Node,
     kind: MethodKind = .instance,
+    return_type: ?*TypeExpr = null,
 };
 
 pub const MethodKind = enum { instance, singleton };
@@ -411,6 +437,7 @@ pub const ParameterNode = struct {
     name: []const u8,
     default_value: ?Node,
     kind: ParamKind,
+    type_annotation: ?*TypeExpr = null,
 };
 
 /// The kind of a method parameter.
@@ -528,6 +555,34 @@ pub const WhenNode = struct {
     body: Node,
 };
 
+/// Patterns are kept separate from expressions so bindings cannot be
+/// evaluated as ordinary variable reads.
+pub const Pattern = union(enum) {
+    literal: Node,
+    binding: []const u8,
+    wildcard,
+    array: struct { requireds: []Pattern, has_rest: bool, rest: ?[]const u8, posts: []Pattern },
+    hash: []HashPatternEntry,
+    find: struct { requireds: []Pattern, left: ?[]const u8, right: ?[]const u8 },
+    alternative: struct { left: *Pattern, right: *Pattern },
+    unsupported,
+};
+
+pub const HashPatternEntry = struct { key: Node, pattern: Pattern };
+
+pub const InClause = struct {
+    pattern: Pattern,
+    guard: ?Node,
+    body: Node,
+};
+
+pub const CaseMatchNode = struct {
+    loc: Location,
+    expression: Node,
+    clauses: []InClause,
+    else_branch: ?Node,
+};
+
 /// A short-circuit `&&` / `and` expression.
 pub const AndNode = struct {
     loc: Location,
@@ -564,6 +619,8 @@ pub const EnsureNode = struct {
     loc: Location,
     body: Node,
 };
+
+pub const RetryNode = struct { loc: Location };
 
 /// A generic assignment (target = value). Supports destructuring.
 pub const AssignmentNode = struct {
@@ -605,6 +662,7 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         InstanceVariableWriteNode => return .{ .instance_variable_write = ptr },
         ClassVariableReadNode => return .{ .class_variable_read = ptr },
         GlobalVariableReadNode => return .{ .global_variable_read = ptr },
+        GlobalVariableWriteNode => return .{ .global_variable_write = ptr },
         ConstantReadNode => return .{ .constant_read = ptr },
         SelfNode => return .{ .self = ptr },
         BinaryNode => return .{ .binary = ptr },
@@ -625,11 +683,13 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         ForNode => return .{ .for_node = ptr },
         CaseNode => return .{ .case_node = ptr },
         WhenNode => return .{ .when_node = ptr },
+        CaseMatchNode => return .{ .case_match_node = ptr },
         AndNode => return .{ .and_node = ptr },
         OrNode => return .{ .or_node = ptr },
         BeginNode => return .{ .begin = ptr },
         RescueNode => return .{ .rescue = ptr },
         EnsureNode => return .{ .ensure = ptr },
+        RetryNode => return .{ .retry = ptr },
         AssignmentNode => return .{ .assignment = ptr },
         NoOpNode => return .{ .no_op = ptr },
         else => @compileError("Unsupported AST node type: " ++ @typeName(T)),
@@ -913,6 +973,10 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
         },
         .class_variable_read => |n| try writer.print("CVarRead({s})\n", .{n.name}),
         .global_variable_read => |n| try writer.print("GVarRead({s})\n", .{n.name}),
+        .global_variable_write => |n| {
+            try writer.print("GVarWrite({s})\n", .{n.name});
+            try print(n.value, writer, indent + 1);
+        },
         .constant_read => |n| try writer.print("ConstRead({s})\n", .{n.name}),
         .self => try writer.print("self\n", .{}),
         .binary => |n| {
@@ -1012,6 +1076,12 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
             for (n.conditions) |c| try print(c, writer, indent + 1);
             try print(n.body, writer, indent + 1);
         },
+        .case_match_node => |n| {
+            try writer.print("CaseMatch\n", .{});
+            try print(n.expression, writer, indent + 1);
+            for (n.clauses) |clause| try print(clause.body, writer, indent + 1);
+            if (n.else_branch) |e| try print(e, writer, indent + 1);
+        },
         .and_node => |n| {
             try writer.print("And\n", .{});
             try print(n.left, writer, indent + 1);
@@ -1034,6 +1104,7 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
             try writer.print("Ensure\n", .{});
             try print(n.body, writer, indent + 1);
         },
+        .retry => try writer.print("Retry\n", .{}),
         .assignment => |n| {
             try writer.print("Assign\n", .{});
             try print(n.target, writer, indent + 1);

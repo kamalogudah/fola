@@ -1,0 +1,12 @@
+</script><script>
+const entries=JSON.parse(document.getElementById('search-index').textContent);
+document.getElementById('search').addEventListener('input',event=>{
+ const query=event.target.value.trim().toLowerCase();
+ const results=document.getElementById('results');results.replaceChildren();
+ if(!query)return;
+ for(const entry of entries.filter(e=>(e.name+' '+e.summary).toLowerCase().includes(query)).slice(0,50)){
+  const li=document.createElement('li'),a=document.createElement('a');
+  a.href=entry.url.slice(entry.url.indexOf('#'));a.textContent=entry.name;li.append(a);results.append(li);
+ }
+});
+</script></body></html>

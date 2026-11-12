@@ -70,10 +70,15 @@ pub const PM_PROGRAM_NODE: pm_node_type_t = 122;
 pub const PM_STATEMENTS_NODE: pm_node_type_t = 141;
 pub const PM_INTEGER_NODE: pm_node_type_t = 83;
 pub const PM_FLOAT_NODE: pm_node_type_t = 55;
+pub const PM_RANGE_NODE: pm_node_type_t = 123;
+pub const PM_PARENTHESES_NODE: pm_node_type_t = 117;
 pub const PM_STRING_NODE: pm_node_type_t = 142;
+pub const PM_REGULAR_EXPRESSION_NODE: pm_node_type_t = 126;
+pub const PM_MATCH_WRITE_NODE: pm_node_type_t = 103;
 pub const PM_SYMBOL_NODE: pm_node_type_t = 144;
 pub const PM_ARRAY_NODE: pm_node_type_t = 6;
 pub const PM_HASH_NODE: pm_node_type_t = 66;
+pub const PM_KEYWORD_HASH_NODE: pm_node_type_t = 91;
 pub const PM_TRUE_NODE: pm_node_type_t = 145;
 pub const PM_FALSE_NODE: pm_node_type_t = 52;
 pub const PM_NIL_NODE: pm_node_type_t = 108;
@@ -81,9 +86,14 @@ pub const PM_LOCAL_VARIABLE_READ_NODE: pm_node_type_t = 97;
 pub const PM_LOCAL_VARIABLE_WRITE_NODE: pm_node_type_t = 99;
 pub const PM_INSTANCE_VARIABLE_READ_NODE: pm_node_type_t = 80;
 pub const PM_INSTANCE_VARIABLE_WRITE_NODE: pm_node_type_t = 82;
+pub const PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 95;
+pub const PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 78;
+pub const PM_BLOCK_ARGUMENT_NODE: pm_node_type_t = 12;
 pub const PM_CLASS_VARIABLE_READ_NODE: pm_node_type_t = 30;
 pub const PM_GLOBAL_VARIABLE_READ_NODE: pm_node_type_t = 63;
+pub const PM_GLOBAL_VARIABLE_WRITE_NODE: pm_node_type_t = 65;
 pub const PM_CONSTANT_READ_NODE: pm_node_type_t = 42;
+pub const PM_CONSTANT_PATH_NODE: pm_node_type_t = 37;
 pub const PM_SELF_NODE: pm_node_type_t = 134;
 pub const PM_DEF_NODE: pm_node_type_t = 45;
 pub const PM_FORWARDING_SUPER_NODE: pm_node_type_t = 59;
@@ -100,12 +110,23 @@ pub const PM_WHILE_NODE: pm_node_type_t = 150;
 pub const PM_UNTIL_NODE: pm_node_type_t = 148;
 pub const PM_FOR_NODE: pm_node_type_t = 56;
 pub const PM_CASE_NODE: pm_node_type_t = 25;
+pub const PM_CASE_MATCH_NODE: pm_node_type_t = 24;
+pub const PM_IN_NODE: pm_node_type_t = 72;
+pub const PM_ARRAY_PATTERN_NODE: pm_node_type_t = 7;
+pub const PM_ASSOC_NODE: pm_node_type_t = 8;
+pub const PM_FIND_PATTERN_NODE: pm_node_type_t = 53;
+pub const PM_HASH_PATTERN_NODE: pm_node_type_t = 67;
+pub const PM_IMPLICIT_NODE: pm_node_type_t = 70;
+pub const PM_SPLAT_NODE: pm_node_type_t = 140;
+pub const PM_ALTERNATION_PATTERN_NODE: pm_node_type_t = 3;
+pub const PM_LOCAL_VARIABLE_TARGET_NODE: pm_node_type_t = 98;
 pub const PM_WHEN_NODE: pm_node_type_t = 149;
 pub const PM_AND_NODE: pm_node_type_t = 4;
 pub const PM_OR_NODE: pm_node_type_t = 115;
 pub const PM_BEGIN_NODE: pm_node_type_t = 11;
 pub const PM_RESCUE_NODE: pm_node_type_t = 130;
 pub const PM_ENSURE_NODE: pm_node_type_t = 50;
+pub const PM_RETRY_NODE: pm_node_type_t = 132;
 pub const PM_ASSIGNMENT_NODE: pm_node_type_t = 5; // Actually PM_ARGUMENTS_NODE? No, there's no generic assignment node.
 pub const PM_ELSE_NODE: pm_node_type_t = 47;
 pub const PM_PARAMETERS_NODE: pm_node_type_t = 116;
@@ -141,6 +162,14 @@ pub const pm_constant_id_list_t = extern struct {
 
 /// A constant ID (reference into the constant pool).
 pub const pm_constant_id_t = u32;
+
+pub const pm_constant_path_node_t = extern struct {
+    base: pm_node_t,
+    parent: ?*pm_node_t,
+    name: pm_constant_id_t,
+    delimiter_loc: pm_location_t,
+    name_loc: pm_location_t,
+};
 
 /// ProgramNode — the root of every parse tree.
 pub const pm_program_node_t = extern struct {
@@ -189,6 +218,20 @@ pub const pm_float_node_t = extern struct {
     value: f64,
 };
 
+pub const pm_range_node_t = extern struct {
+    base: pm_node_t,
+    left: ?*pm_node_t,
+    right: ?*pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+pub const pm_parentheses_node_t = extern struct {
+    base: pm_node_t,
+    body: ?*pm_node_t,
+    opening_loc: pm_location_t,
+    closing_loc: pm_location_t,
+};
+
 /// StringNode — a string literal.
 pub const pm_string_node_t = extern struct {
     base: pm_node_t,
@@ -196,6 +239,20 @@ pub const pm_string_node_t = extern struct {
     content_loc: pm_location_t,
     closing_loc: pm_location_t,
     unescaped: pm_string_t,
+};
+
+pub const pm_regular_expression_node_t = extern struct {
+    base: pm_node_t,
+    opening_loc: pm_location_t,
+    content_loc: pm_location_t,
+    closing_loc: pm_location_t,
+    unescaped: pm_string_t,
+};
+
+pub const pm_match_write_node_t = extern struct {
+    base: pm_node_t,
+    call: *pm_node_t,
+    targets: pm_node_list_t,
 };
 
 /// SymbolNode — a symbol literal.
@@ -236,6 +293,36 @@ pub const pm_local_variable_write_node_t = extern struct {
     depth: u32,
     name_loc: pm_location_t,
     value: *pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// LocalVariableOperatorWriteNode — a compound assignment to a local
+/// variable (`x += 1`).
+pub const pm_local_variable_operator_write_node_t = extern struct {
+    base: pm_node_t,
+    name_loc: pm_location_t,
+    binary_operator_loc: pm_location_t,
+    value: *pm_node_t,
+    name: pm_constant_id_t,
+    binary_operator: pm_constant_id_t,
+    depth: u32,
+};
+
+/// InstanceVariableOperatorWriteNode — a compound assignment to an instance
+/// variable (`@x += 1`).
+pub const pm_instance_variable_operator_write_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    binary_operator_loc: pm_location_t,
+    value: *pm_node_t,
+    binary_operator: pm_constant_id_t,
+};
+
+/// BlockArgumentNode — a block passed as an argument (`map(&:to_s)`).
+pub const pm_block_argument_node_t = extern struct {
+    base: pm_node_t,
+    expression: ?*pm_node_t,
     operator_loc: pm_location_t,
 };
 
@@ -421,6 +508,15 @@ pub const pm_instance_variable_write_node_t = extern struct {
     operator_loc: pm_location_t,
 };
 
+/// GlobalVariableWriteNode — an assignment to a global variable.
+pub const pm_global_variable_write_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    value: *pm_node_t,
+    operator_loc: pm_location_t,
+};
+
 /// AssocNode — a `key => value` or `key: value` pair within a HashNode.
 pub const pm_assoc_node_t = extern struct {
     base: pm_node_t,
@@ -500,6 +596,70 @@ pub const pm_case_node_t = extern struct {
     else_clause: ?*pm_else_node_t,
     case_keyword_loc: pm_location_t,
     end_keyword_loc: pm_location_t,
+};
+
+pub const pm_case_match_node_t = extern struct {
+    base: pm_node_t,
+    predicate: ?*pm_node_t,
+    conditions: pm_node_list_t,
+    else_clause: ?*pm_else_node_t,
+    case_keyword_loc: pm_location_t,
+    end_keyword_loc: pm_location_t,
+};
+
+pub const pm_in_node_t = extern struct {
+    base: pm_node_t,
+    pattern: *pm_node_t,
+    statements: ?*pm_statements_node_t,
+    in_loc: pm_location_t,
+    then_loc: pm_location_t,
+};
+
+pub const pm_array_pattern_node_t = extern struct {
+    base: pm_node_t,
+    constant: ?*pm_node_t,
+    requireds: pm_node_list_t,
+    rest: ?*pm_node_t,
+    posts: pm_node_list_t,
+    opening_loc: pm_location_t,
+    closing_loc: pm_location_t,
+};
+
+pub const pm_splat_node_t = extern struct {
+    base: pm_node_t,
+    operator_loc: pm_location_t,
+    expression: ?*pm_node_t,
+};
+
+pub const pm_find_pattern_node_t = extern struct {
+    base: pm_node_t,
+    constant: ?*pm_node_t,
+    left: *pm_splat_node_t,
+    requireds: pm_node_list_t,
+    right: *pm_splat_node_t,
+    opening_loc: pm_location_t,
+    closing_loc: pm_location_t,
+};
+
+pub const pm_hash_pattern_node_t = extern struct {
+    base: pm_node_t,
+    constant: ?*pm_node_t,
+    elements: pm_node_list_t,
+    rest: ?*pm_node_t,
+    opening_loc: pm_location_t,
+    closing_loc: pm_location_t,
+};
+
+pub const pm_implicit_node_t = extern struct {
+    base: pm_node_t,
+    value: *pm_node_t,
+};
+
+pub const pm_alternation_pattern_node_t = extern struct {
+    base: pm_node_t,
+    left: *pm_node_t,
+    right: *pm_node_t,
+    operator_loc: pm_location_t,
 };
 
 /// WhenNode — a single `when` clause within a CaseNode.
@@ -672,6 +832,9 @@ pub extern fn pm_parser_new(
 /// Does not free the arena or the AST.
 pub extern fn pm_parser_free(parser: *pm_parser_t) void;
 
+/// Whether appending input could complete an otherwise invalid parse.
+pub extern fn pm_parser_continuable(parser: *const pm_parser_t) bool;
+
 /// Parse the source and return the root node. This is the function the C API
 /// historically called `pm_parser_parse()`; upstream it is simply `pm_parse()`.
 /// Prism always returns a `pm_program_node_t` root, even on syntax errors —
@@ -823,6 +986,7 @@ pub const ParseReport = struct {
     root: *pm_node_t,
     errors: []Diagnostic,
     warnings: []Diagnostic,
+    continuable: bool = false,
 
     /// True when the parse produced no errors.
     pub fn success(self: ParseReport) bool {
@@ -860,7 +1024,7 @@ pub fn parseChecked(
 
     const warns = try warnings(allocator, parser);
 
-    return .{ .root = root, .errors = errs, .warnings = warns };
+    return .{ .root = root, .errors = errs, .warnings = warns, .continuable = pm_parser_continuable(parser) };
 }
 
 const DiagnosticKind = enum { err, warn };

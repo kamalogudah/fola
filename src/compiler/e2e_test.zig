@@ -1,0 +1,79 @@
+//! True end-to-end tests for the bytecode compiler: real Ruby source text,
+//! parsed through Prism, translated to the Fola AST, compiled to bytecode,
+//! and disassembled back to text — verifying the whole pipeline produces
+//! the expected human-readable output.
+//!
+//! Every other test in `compiler.zig`/`disassembler.zig` builds its `Chunk`
+//! from a manually-constructed AST (`ast.make*` helpers); these tests are
+//! the only ones that go source text -> disassembly text.
+
+const std = @import("std");
+const testing = std.testing;
+const ast = @import("ast");
+const prism = @import("prism.zig");
+const translator = @import("translator.zig");
+const compiler = @import("compiler.zig");
+const disassembler = @import("disassembler.zig");
+
+/// Runs the full pipeline (Prism parse -> translate -> compile -> disassemble)
+/// on `source` and returns the disassembled text, owned by `gpa`.
+fn compileAndDisassemble(gpa: std.mem.Allocator, source: [:0]const u8) ![]u8 {
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const fola_node = translator.translate(&trans, root);
+    try testing.expect(!trans.hasErrors());
+
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(fola_node);
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try disassembler.disassemble(&c.chunk, &out.writer);
+    return out.toOwnedSlice();
+}
+
+test "e2e: arithmetic \"1 + 2\" disassembles to push_const, push_const, add" {
+    const gpa = testing.allocator;
+    const text = try compileAndDisassemble(gpa, "1 + 2\n");
+    defer gpa.free(text);
+
+    try testing.expectEqualStrings(
+        \\0000 push_const 0 ; 1
+        \\0003 push_const 1 ; 2
+        \\0006 add
+        \\
+    , text);
+}
+
+test "e2e: variable assignment and access \"x = 9\\nx\" disassembles correctly" {
+    const gpa = testing.allocator;
+    const text = try compileAndDisassemble(gpa, "x = 9\nx\n");
+    defer gpa.free(text);
+
+    try testing.expectEqualStrings(
+        \\0000 push_const 0 ; 9
+        \\0003 dup
+        \\0004 set_local 0
+        \\0007 push_local 0
+        \\
+    , text);
+}
+
+test "e2e: method call \"puts 5\" disassembles to implicit push_self and call_method" {
+    const gpa = testing.allocator;
+    const text = try compileAndDisassemble(gpa, "puts 5\n");
+    defer gpa.free(text);
+
+    try testing.expectEqualStrings(
+        \\0000 push_self
+        \\0001 push_const 0 ; 5
+        \\0004 call_method 1 ; :puts 1
+        \\
+    , text);
+}

@@ -1,0 +1,3272 @@
+//! Bytecode execution engine for the Fola VM.
+//!
+//! `VM.run()` walks a compiled `Chunk`'s instruction stream (see
+//! `compiler.zig`), dispatching each opcode via a `switch` and operating on
+//! a `Stack` of `Value`s (see `stack.zig`): stack operations (`push_const`,
+//! `push_local`, `push_self`, `set_local`, `pop`, `dup`, `swap`), literals
+//! (`push_nil`/`push_true`/`push_false`), arithmetic/comparison/logical
+//! binary ops, `negate`/`not_op`, conditional/unconditional jumps
+//! (`jump`, `jump_if_false`, `jump_if_true` — control flow for `if`,
+//! `unless`, `while`), method invocation (`call`, `return_op`), and
+//! `puts`/`print` (via `call_method`). `push_global`/`set_global` report
+//! `error.InvalidOpcode`, same as a raw byte that doesn't decode to any
+//! opcode at all: globals aren't compiled yet (`compiler.zig` still returns
+//! `error.UnsupportedNode` for them), so there's nothing that should ever
+//! emit these. `mul`/`lshift` only implement the numeric paths here
+//! (`Value.mul`/`Value.lshift`); the tree-walker's extra sugar for those
+//! two ops (`"ab" * 3` string-repeat, `array << x` in-place append,
+//! `"a" << "b"` string-concat — see `eval.zig`'s `evalBinary`) isn't
+//! replicated, so those specific operand types fail `TypeMismatch` here
+//! instead of doing what Ruby does; class-based method dispatch lands in
+//! later weeks (see `fola_plan.md`).
+//!
+//! Locals for every in-flight call live in the same operand stack (see
+//! `stack.zig`), each call claiming a window starting at its `CallFrame.bp`
+//! (base pointer). `pushFrame`/`popFrame` open and close that window:
+//! pushing captures the current stack depth as the new frame's `bp`;
+//! popping discards everything from `bp` onward, so a callee's locals never
+//! leak into its caller and are cleaned up automatically on return. `run()`
+//! pushes an implicit top-level frame (bp = 0) before executing any
+//! bytecode, since every `push_local`/`set_local` needs an active frame to
+//! resolve against.
+//!
+//! `call` (see `execCall`) instead opens its callee's locals window
+//! directly under its already-on-stack arguments (via `pushFrameAt`), so
+//! params land in locals 0..argc-1 with no extra copying, and saves the
+//! caller's resume point in the caller's (now second-from-top) frame's
+//! `ip` field. `return_op` reverses this: pop the return value, pop the
+//! callee's frame (which also discards its locals/args window down to its
+//! `bp`), and — unless that was the implicit top-level frame — resume at
+//! the new top frame's saved `ip` with the return value pushed back on.
+
+const std = @import("std");
+const value = @import("value");
+const ast = @import("ast");
+const instructions = @import("instructions");
+const compiler = @import("../compiler/compiler.zig");
+const stack_mod = @import("stack.zig");
+const frame_mod = @import("frame.zig");
+const gc_mod = @import("gc.zig");
+const intern_mod = @import("intern.zig");
+const inline_cache_mod = @import("inline_cache.zig");
+
+const Value = value.Value;
+const OpCode = instructions.OpCode;
+const Chunk = compiler.Chunk;
+const Stack = stack_mod.Stack;
+/// One activation on the frame stack.
+pub const CallFrame = frame_mod.CallFrame;
+
+/// Why bytecode execution failed.
+pub const Error = stack_mod.Error || error{
+    InvalidOpcode,
+    TypeMismatch,
+    /// `div`/`mod` by zero.
+    DivisionByZero,
+    /// `popFrame` called with no frames on the frame stack.
+    FrameUnderflow,
+    /// A local was accessed with no active call frame.
+    NoActiveFrame,
+    /// A `call` supplied a different number of arguments than the callee's
+    /// declared parameter count.
+    ArityMismatch,
+    /// A builtin (e.g. `puts`) failed to write to the VM's output writer.
+    WriteFailed,
+    /// `call_method` found no matching method on the receiver's class (or
+    /// singleton) chain, and no `method_missing` fallback either.
+    UnknownMethod,
+    /// `yield` executed with no block passed to the current call.
+    NoBlockGiven,
+    /// `raise` found no handler (pushed by `push_handler`) whose class
+    /// matched the raised value's class/superclass chain. The raised value
+    /// itself is left in `VM.uncaught_exception` for the caller to inspect.
+    UncaughtException,
+    /// `pop_handler` executed with no handler on the handler stack.
+    HandlerUnderflow,
+    /// `retry` executed outside a handler body (no handler has been
+    /// dispatched to yet).
+    InvalidRetry,
+};
+
+/// An exception handler registered by `push_handler`, covering the
+/// protected region that starts right after it. See `instructions.zig`'s
+/// "-- Exceptions --" section for the overall design (handler stack,
+/// class matching, `ensure`-as-catch-all, `retry`).
+pub const Handler = struct {
+    /// The class a raised value's class/superclass chain must reach to
+    /// match this handler. `null` (see `VM.CATCH_ALL_CLASS`) matches any
+    /// exception — used for both a bare `rescue` and for `ensure`.
+    class: ?*value.Class,
+    /// Absolute bytecode offset of this handler's body.
+    handler_ip: usize,
+    /// Absolute bytecode offset of the start of the protected region this
+    /// handler covers — where `retry` resumes.
+    retry_ip: usize,
+    /// Operand-stack depth to restore before pushing the raised value, and
+    /// call-frame depth to restore, when this handler catches. Captured at
+    /// `push_handler` time, i.e. before the protected region ran.
+    stack_len: usize,
+    frame_len: usize,
+};
+
+/// The bytecode interpreter: executes a compiled `Chunk` on an operand stack
+/// and a stack of call frames.
+pub const VM = struct {
+    allocator: std.mem.Allocator,
+    chunk: *const Chunk,
+    ip: usize = 0,
+    stack: Stack = .{},
+    frames: std.ArrayListUnmanaged(CallFrame) = .empty,
+    globals: std.StringHashMapUnmanaged(Value) = .empty,
+    /// Active exception handlers, innermost (most recently pushed) last.
+    /// `raise` pops from the top, discarding non-matching handlers as it
+    /// searches.
+    handlers: std.ArrayListUnmanaged(Handler) = .empty,
+    /// The handler most recently dispatched to by `raise`, i.e. the one
+    /// whose body is currently executing. `retry` re-registers it and
+    /// jumps back to its `retry_ip`. `null` outside a handler body.
+    active_handler: ?Handler = null,
+    /// The value `raise` was unwinding with when it found no matching
+    /// handler (see `Error.UncaughtException`). Only meaningful right
+    /// after `run()` reports that error.
+    uncaught_exception: Value = .{ .nil = {} },
+    /// Every heap `Object` the VM has allocated (via `allocateObject`,
+    /// e.g. dispatching the `new` builtin — see `execCallMethod`), in
+    /// allocation order. There's no real collector yet: this is the
+    /// bookkeeping hook a future mark-sweep pass would sweep against
+    /// (anything not reachable from `collectRoots` is garbage); for now
+    /// `deinit` just frees everything unconditionally, standing in for a
+    /// collection that never runs early.
+    allocated_objects: std.ArrayListUnmanaged(*value.Object) = .empty,
+    /// The mark-and-sweep collector (see `gc.zig`) that keeps
+    /// `allocated_objects` from growing unbounded. `allocateObject` checks
+    /// in with it before every allocation.
+    gc: gc_mod.GC = .{},
+    /// Runtime string interning table (see `intern.zig`): dedupes strings
+    /// produced after compilation (concatenation, `upcase`, etc.), on top
+    /// of `ConstantPool`'s compile-time literal interning. Use
+    /// `internString` rather than reaching in here directly.
+    strings: intern_mod.Interner = .{},
+    /// Runtime symbol table (see `intern.zig`): assigns each distinct
+    /// symbol name a stable `u32` id for fast (integer, not string)
+    /// comparison. Use `internSymbol`/`symbolName` rather than reaching in
+    /// here directly.
+    symbols: intern_mod.SymbolTable = .{},
+    /// Per-call-site polymorphic inline caches for `call_method` dispatch
+    /// (see `inline_cache.zig`), keyed by the call site's bytecode offset
+    /// (stable for the lifetime of `chunk`, since it never mutates once
+    /// compiled). Populated lazily by `execCallMethod` on its first visit
+    /// to each call site.
+    inline_caches: std.AutoHashMapUnmanaged(usize, inline_cache_mod.InlineCache) = .empty,
+    /// Output sink for builtins (`puts`/`print`).
+    writer: *std.Io.Writer,
+
+    /// Sentinel `push_handler` class-pool index meaning "matches any
+    /// exception" — used for a bare `rescue` and for `ensure`. Reserves the
+    /// very last constant-pool slot (index `maxInt(u16)`), which no
+    /// realistic program's constant pool reaches.
+    pub const CATCH_ALL_CLASS: u16 = std.math.maxInt(u16);
+
+    /// A VM ready to run `chunk`, printing to `writer`.
+    pub fn init(allocator: std.mem.Allocator, chunk: *const Chunk, writer: *std.Io.Writer) VM {
+        return .{ .allocator = allocator, .chunk = chunk, .writer = writer };
+    }
+
+    /// Free the stacks and globals.
+    pub fn deinit(self: *VM) void {
+        self.stack.deinit(self.allocator);
+        self.frames.deinit(self.allocator);
+        self.globals.deinit(self.allocator);
+        self.handlers.deinit(self.allocator);
+        for (self.allocated_objects.items) |obj| {
+            obj.deinit(self.allocator);
+            self.allocator.destroy(obj);
+        }
+        self.allocated_objects.deinit(self.allocator);
+        self.gc.deinit(self.allocator);
+        self.strings.deinit(self.allocator);
+        self.symbols.deinit(self.allocator);
+        self.inline_caches.deinit(self.allocator);
+    }
+
+    /// Deduplicate `s` against every runtime string seen so far, returning
+    /// the shared canonical copy (see `intern.Interner`). Intended for
+    /// runtime string-producing sites (concatenation, `upcase`, `gsub`, …)
+    /// that want repeated identical results to share memory instead of
+    /// each allocating their own copy.
+    pub fn internString(self: *VM, s: []const u8) Error![]const u8 {
+        return self.strings.intern(self.allocator, s) catch return error.OutOfMemory;
+    }
+
+    /// Resolve `s` to its stable symbol id, assigning one on first sight
+    /// (see `intern.SymbolTable`). Callers that hold onto the id can
+    /// compare two symbols with `==` instead of `std.mem.eql`.
+    pub fn internSymbol(self: *VM, s: []const u8) Error!u32 {
+        return self.symbols.idFor(self.allocator, s) catch return error.OutOfMemory;
+    }
+
+    /// The name registered for a symbol id previously returned by
+    /// `internSymbol`.
+    pub fn symbolName(self: *const VM, id: u32) []const u8 {
+        return self.symbols.nameFor(id);
+    }
+
+    /// Allocate a new, empty (no ivars set) `Object` of `class`, registering
+    /// it in `allocated_objects` so a future collection (or `deinit`, for
+    /// whatever's still live when the VM shuts down) frees it. Checks in
+    /// with `gc` first, which may run a collection to make room. The single
+    /// allocation choke-point every VM-created object passes through — e.g.
+    /// the `new` builtin in `execCallMethod`.
+    pub fn allocateObject(self: *VM, class: *value.Class) Error!*value.Object {
+        try self.gc.maybeCollect(self);
+        const obj = self.allocator.create(value.Object) catch return error.OutOfMemory;
+        obj.* = .{ .class = class };
+        self.allocated_objects.append(self.allocator, obj) catch return error.OutOfMemory;
+        self.gc.recordAlloc();
+        return obj;
+    }
+
+    /// The GC root set: every `Value` directly reachable from live VM
+    /// state right now — the operand stack, each call frame's `self`, and
+    /// every global — which is what a tracing collector's mark phase would
+    /// start from to find live objects among `allocated_objects`. Frame
+    /// `function`/`block` pointers aren't included: they reference
+    /// constant-pool-owned `UserFunction`/`Closure` values (or borrowed
+    /// test locals), never `allocated_objects` entries, so they're outside
+    /// this hook's scope. Returns a slice owned by `allocator` — the
+    /// caller frees it.
+    pub fn collectRoots(self: *const VM, allocator: std.mem.Allocator) Error![]Value {
+        var roots: std.ArrayListUnmanaged(Value) = .empty;
+        errdefer roots.deinit(allocator);
+        roots.appendSlice(allocator, self.stack.items.items) catch return error.OutOfMemory;
+        for (self.frames.items) |frame| roots.append(allocator, frame.self) catch return error.OutOfMemory;
+        var it = self.globals.valueIterator();
+        while (it.next()) |v| roots.append(allocator, v.*) catch return error.OutOfMemory;
+        return roots.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    }
+
+    /// Push a new call frame, opening a fresh local-variable window at the
+    /// current top of the operand stack.
+    pub fn pushFrame(
+        self: *VM,
+        allocator: std.mem.Allocator,
+        function: ?*value.UserFunction,
+        block: ?*value.Closure,
+        self_value: Value,
+    ) Error!void {
+        try self.pushFrameAt(allocator, self.stack.len(), function, block, self_value);
+    }
+
+    /// Push a new call frame with an explicit `bp`, rather than one derived
+    /// from the current stack depth. Used by `call` to reuse a callee's
+    /// already-on-stack arguments as its locals 0..argc-1, instead of
+    /// popping them and re-pushing.
+    fn pushFrameAt(
+        self: *VM,
+        allocator: std.mem.Allocator,
+        bp: usize,
+        function: ?*value.UserFunction,
+        block: ?*value.Closure,
+        self_value: Value,
+    ) Error!void {
+        self.frames.append(allocator, .{
+            .function = function,
+            .bp = bp,
+            .block = block,
+            .self = self_value,
+        }) catch return error.OutOfMemory;
+    }
+
+    /// Pop the current call frame, discarding its local-variable window
+    /// (everything on the operand stack from its `bp` onward) so the
+    /// caller's stack depth is restored exactly as it was before the call.
+    pub fn popFrame(self: *VM) Error!CallFrame {
+        const frame = self.frames.pop() orelse return error.FrameUnderflow;
+        self.stack.items.shrinkRetainingCapacity(frame.bp);
+        return frame;
+    }
+
+    /// The currently executing frame, or `null` if the frame stack is empty.
+    pub fn currentFrame(self: *const VM) ?*const CallFrame {
+        if (self.frames.items.len == 0) return null;
+        return &self.frames.items[self.frames.items.len - 1];
+    }
+
+    /// Read local slot `slot` of the current frame (`bp + slot` in the
+    /// operand stack). A slot never written this call reads as `nil`,
+    /// matching an uninitialized Ruby local.
+    pub fn getLocal(self: *const VM, slot: u16) Value {
+        const frame = self.currentFrame() orelse return .{ .nil = {} };
+        const idx = frame.bp + slot;
+        if (idx >= self.stack.len()) return .{ .nil = {} };
+        return self.stack.items.items[idx];
+    }
+
+    /// Write local slot `slot` of the current frame, growing the operand
+    /// stack (padding intervening slots with `nil`) if this is the first
+    /// write to a slot beyond the stack's current depth.
+    pub fn setLocal(self: *VM, allocator: std.mem.Allocator, slot: u16, val: Value) Error!void {
+        const frame = self.currentFrame() orelse return error.NoActiveFrame;
+        const idx = frame.bp + slot;
+        while (self.stack.len() <= idx) {
+            try self.stack.push(allocator, .{ .nil = {} });
+        }
+        self.stack.items.items[idx] = val;
+    }
+
+    /// Execute `push_local slot`: push the current frame's local `slot`
+    /// onto the top of the operand stack.
+    pub fn execGetLocal(self: *VM, allocator: std.mem.Allocator, slot: u16) Error!void {
+        try self.stack.push(allocator, self.getLocal(slot));
+    }
+
+    /// Execute `set_local slot`: pop the top of the operand stack and store
+    /// it into the current frame's local `slot`.
+    pub fn execSetLocal(self: *VM, allocator: std.mem.Allocator, slot: u16) Error!void {
+        const v = try self.stack.pop();
+        try self.setLocal(allocator, slot, v);
+    }
+
+    /// Execute `get_ivar name_idx`: push instance variable `name_idx`
+    /// (a `.symbol` constant, e.g. `@count`) of the current frame's `self`
+    /// — `.object`/`.class` both carry an `ivars` table (matching
+    /// `eval.zig`'s tree-walker). An unset ivar reads as `nil`, matching an
+    /// uninitialized Ruby ivar; any other `self` (e.g. the top-level
+    /// frame's `nil`) also reads as `nil` rather than erroring.
+    fn execGetIvar(self: *VM) Error!void {
+        const name_idx = self.readU16();
+        const name = self.chunk.constants.get(name_idx).symbol;
+        const self_value = self.currentFrame().?.self;
+        const val = switch (self_value) {
+            .object => |o| o.ivars.get(name) orelse Value{ .nil = {} },
+            .class => |c| c.ivars.get(name) orelse Value{ .nil = {} },
+            else => Value{ .nil = {} },
+        };
+        try self.stack.push(self.allocator, val);
+    }
+
+    /// Execute `set_ivar name_idx`: pop the top of the operand stack and
+    /// store it into instance variable `name_idx` of the current frame's
+    /// `self`. `self` must be `.object` or `.class` — anything else (e.g.
+    /// top-level `nil` self) reports `TypeMismatch`, since there's nowhere
+    /// to store the ivar.
+    fn execSetIvar(self: *VM) Error!void {
+        const name_idx = self.readU16();
+        const name = self.chunk.constants.get(name_idx).symbol;
+        const val = try self.stack.pop();
+        switch (self.currentFrame().?.self) {
+            .object => |o| o.ivars.put(self.allocator, name, val) catch return error.OutOfMemory,
+            .class => |c| c.ivars.put(self.allocator, name, val) catch return error.OutOfMemory,
+            else => return error.TypeMismatch,
+        }
+    }
+
+    /// Execute `call argc has_block`: invoke the function value sitting
+    /// below its `argc` arguments on the operand stack.
+    ///
+    /// When `has_block` is set, a block (`.closure`) value is expected on
+    /// top of the operand stack, above the args — i.e. the compiled call
+    /// site pushes it last, matching Ruby's `foo(a, b) { |x| ... }` syntax
+    /// (args, then the trailing block literal). It's popped and threaded
+    /// into the callee's frame, available there to `yield`.
+    ///
+    /// The callee slot is removed by shifting the arguments down over it
+    /// (rather than popping args into a temporary buffer and re-pushing),
+    /// so the arguments end up occupying exactly the callee frame's locals
+    /// 0..argc-1 with no copying beyond the shift — `pushFrameAt` then opens
+    /// the new frame's window right there. `self` is inherited from the
+    /// caller's frame: this ISA slice has no receiver-based dispatch yet
+    /// (see `execCallMethod`), so a plain function call doesn't rebind it.
+    fn execCall(self: *VM) Error!void {
+        const argc: usize = self.readByte();
+        const has_block = self.readByte() != 0;
+
+        var block: ?*value.Closure = null;
+        if (has_block) {
+            block = switch (try self.stack.pop()) {
+                .closure => |c| c,
+                else => return error.TypeMismatch,
+            };
+        }
+
+        if (self.stack.len() < argc + 1) return error.StackUnderflow;
+        const callee_idx = self.stack.len() - argc - 1;
+        const callee = self.stack.items.items[callee_idx];
+        const func = switch (callee) {
+            .function => |f| f,
+            else => return error.TypeMismatch,
+        };
+        const caller_self = self.currentFrame().?.self;
+        try self.invokeBytecodeMethod(func, argc, callee_idx, caller_self, block);
+    }
+
+    /// Drop the value at `slot_idx` by shifting everything above it down by
+    /// one slot. Used to remove the callee/receiver value from in front of
+    /// its already-on-stack arguments, so the arguments end up occupying
+    /// exactly `slot_idx..` — the callee's locals window.
+    fn removeSlot(self: *VM, slot_idx: usize) void {
+        var i = slot_idx;
+        while (i + 1 < self.stack.len()) : (i += 1) {
+            self.stack.items.items[i] = self.stack.items.items[i + 1];
+        }
+        self.stack.items.shrinkRetainingCapacity(self.stack.len() - 1);
+    }
+
+    /// Invoke a resolved bytecode `UserFunction` whose `argc` arguments
+    /// already sit on the operand stack directly above `slot_idx` (which
+    /// itself holds the callee/receiver value being replaced). Checks
+    /// arity, opens the callee's locals window in place of the removed
+    /// slot, saves the caller's resume point, and jumps `ip` to the
+    /// callee's bytecode. `block` (if any) becomes the new frame's block,
+    /// available there to `yield`.
+    fn invokeBytecodeMethod(self: *VM, func: *value.UserFunction, argc: usize, slot_idx: usize, self_value: Value, block: ?*value.Closure) Error!void {
+        if (func.params.len != argc) return error.ArityMismatch;
+        const start = func.bytecode_start orelse return error.TypeMismatch;
+
+        self.removeSlot(slot_idx);
+        self.frames.items[self.frames.items.len - 1].ip = self.ip;
+        try self.pushFrameAt(self.allocator, slot_idx, func, block, self_value);
+        self.ip = start;
+    }
+
+    /// Execute `call_method name_idx argc`: dispatch a method call by name
+    /// on the receiver sitting below its `argc` arguments.
+    ///
+    /// `puts`/`print` are handled as builtins regardless of receiver. For an
+    /// `.object` receiver, resolution walks the receiver's class, its
+    /// included modules, and the superclass chain (`findInstanceMethod`).
+    /// For a `.class` receiver, resolution walks singleton methods up the
+    /// superclass chain (`findSingletonMethod`) — i.e. class methods. If no
+    /// method is found, `method_missing` is looked up the same way and
+    /// invoked with the missing method's name prepended (as a symbol) to
+    /// the original arguments; if that's not defined either, reports
+    /// `error.UnknownMethod`. Any other receiver type (still Week 11 scope
+    /// for built-in-type methods) reports `InvalidOpcode`.
+    ///
+    /// Real (non-builtin, non-`method_missing`) resolution is backed by a
+    /// per-call-site `InlineCache` (see `inline_cache.zig`): `call_site` is
+    /// this instruction's bytecode offset, captured before its operands
+    /// are consumed, which stays fixed for the lifetime of `chunk` and so
+    /// uniquely identifies this `call_method` among every other one. A
+    /// cache hit on the receiver's class skips `findInstanceMethod`/
+    /// `findSingletonMethod` entirely; a miss falls through to the full
+    /// walk and then records the result for next time.
+    fn execCallMethod(self: *VM) Error!void {
+        const call_site = self.ip;
+        const name_idx = self.readU16();
+        const argc: usize = self.readByte();
+        const method_name = self.chunk.constants.get(name_idx).symbol;
+
+        if (self.stack.len() < argc + 1) return error.StackUnderflow;
+        const receiver_idx = self.stack.len() - argc - 1;
+        const receiver = self.stack.items.items[receiver_idx];
+
+        if (std.mem.eql(u8, method_name, "puts") or std.mem.eql(u8, method_name, "print")) {
+            const newline = std.mem.eql(u8, method_name, "puts");
+            const args = self.stack.items.items[receiver_idx + 1 ..];
+            try self.execPuts(args, newline);
+            self.stack.items.shrinkRetainingCapacity(receiver_idx);
+            try self.stack.push(self.allocator, .{ .nil = {} });
+            return;
+        }
+
+        // `ClassName.new`: a builtin, like `puts`/`print` above — this ISA
+        // slice doesn't support a user `def self.new` override. Allocates
+        // a bare instance only; running `initialize` is left to ordinary
+        // `call_method` dispatch that the caller's bytecode issues right
+        // after (mirroring how a compiler would lower `Foo.new(a, b)` as
+        // `allocate; dup; call_method "initialize", argc; pop`), so this
+        // takes no arguments itself.
+        if (receiver == .class and std.mem.eql(u8, method_name, "new")) {
+            if (argc != 0) return error.ArityMismatch;
+            const obj = try self.allocateObject(receiver.class);
+            self.stack.items.shrinkRetainingCapacity(receiver_idx);
+            try self.stack.push(self.allocator, .{ .object = obj });
+            return;
+        }
+
+        // `obj.instance_variable_get(:@name)`: a builtin available on any
+        // `.object` receiver, matching Ruby's `Object#instance_variable_get`.
+        // An unset ivar reads as `nil`, matching `get_ivar`.
+        if (receiver == .object and std.mem.eql(u8, method_name, "instance_variable_get")) {
+            if (argc != 1) return error.ArityMismatch;
+            const name = switch (self.stack.items.items[receiver_idx + 1]) {
+                .symbol => |s| s,
+                else => return error.TypeMismatch,
+            };
+            const val = receiver.object.ivars.get(name) orelse Value{ .nil = {} };
+            self.stack.items.shrinkRetainingCapacity(receiver_idx);
+            try self.stack.push(self.allocator, val);
+            return;
+        }
+
+        const class_obj: *value.Class = switch (receiver) {
+            .object => |obj| obj.class,
+            .class => |cls| cls,
+            else => return error.InvalidOpcode,
+        };
+
+        const cache_gop = self.inline_caches.getOrPut(self.allocator, call_site) catch return error.OutOfMemory;
+        if (!cache_gop.found_existing) cache_gop.value_ptr.* = .{};
+        const cache = cache_gop.value_ptr;
+
+        const found: ?*value.UserFunction = cache.lookup(class_obj) orelse switch (receiver) {
+            .object => findInstanceMethod(class_obj, method_name),
+            .class => findSingletonMethod(class_obj, method_name),
+            else => unreachable,
+        };
+
+        if (found) |func| {
+            cache.insert(class_obj, func);
+            // `call_method` carries no `has_block` operand (see
+            // `instructions.zig`) — block-passing method calls aren't part
+            // of this ISA slice yet, only bare `call`s (see `execCall`).
+            try self.invokeBytecodeMethod(func, argc, receiver_idx, receiver, null);
+            return;
+        }
+
+        const missing: *value.UserFunction = (switch (receiver) {
+            .object => findInstanceMethod(class_obj, "method_missing"),
+            .class => findSingletonMethod(class_obj, "method_missing"),
+            else => unreachable,
+        }) orelse return error.UnknownMethod;
+
+        self.stack.items.insert(self.allocator, receiver_idx + 1, .{ .symbol = method_name }) catch return error.OutOfMemory;
+        try self.invokeBytecodeMethod(missing, argc + 1, receiver_idx, receiver, null);
+    }
+
+    /// Execute `yield argc`: invoke the current call's block with `argc`
+    /// arguments already sitting on top of the operand stack.
+    ///
+    /// Unlike `call`/`call_method`, there's no callee/receiver slot to
+    /// remove first — the args already sit exactly where the block's
+    /// locals window (`0..argc-1`) needs to start. The block's own `block`
+    /// (i.e. what a nested `yield` *inside* the block body would resolve
+    /// to) and `self` are inherited from the yielding frame, matching
+    /// Ruby's block semantics (blocks share their enclosing method's `self`
+    /// and can still `yield` to that same method's block).
+    fn execYield(self: *VM) Error!void {
+        const argc: usize = self.readByte();
+        if (self.stack.len() < argc) return error.StackUnderflow;
+        const args_idx = self.stack.len() - argc;
+
+        const frame = self.currentFrame().?;
+        const block = frame.block orelse return error.NoBlockGiven;
+        if (block.params.len != argc) return error.ArityMismatch;
+        const start = block.bytecode_start orelse return error.TypeMismatch;
+        const self_value = frame.self;
+
+        self.frames.items[self.frames.items.len - 1].ip = self.ip;
+        self.frames.append(self.allocator, .{
+            .closure = block,
+            .bp = args_idx,
+            .block = block,
+            .self = self_value,
+        }) catch return error.OutOfMemory;
+        self.ip = start;
+    }
+
+    /// Execute `push_handler class_idx handler_ip`: register a new,
+    /// innermost exception handler for the protected region that starts
+    /// right after this instruction's operands (which is also where
+    /// `retry` resumes).
+    fn execPushHandler(self: *VM) Error!void {
+        const class_idx = self.readU16();
+        const handler_ip = self.readU16();
+        const class: ?*value.Class = if (class_idx == CATCH_ALL_CLASS) null else switch (self.chunk.constants.get(class_idx)) {
+            .class => |c| c,
+            else => return error.TypeMismatch,
+        };
+        self.handlers.append(self.allocator, .{
+            .class = class,
+            .handler_ip = handler_ip,
+            .retry_ip = self.ip,
+            .stack_len = self.stack.len(),
+            .frame_len = self.frames.items.len,
+        }) catch return error.OutOfMemory;
+    }
+
+    /// Execute `pop_handler`: discard the innermost handler, leaving its
+    /// protected region's outer handlers (if any) in place. Used on a
+    /// protected region's normal-completion path.
+    fn execPopHandler(self: *VM) Error!void {
+        _ = self.handlers.pop() orelse return error.HandlerUnderflow;
+    }
+
+    /// Execute `raise`: pop the top of stack as the exception value and
+    /// unwind to the nearest matching handler (see `instructions.zig`'s
+    /// `raise` doc comment for the full search/unwind/dispatch behavior).
+    fn execRaise(self: *VM) Error!void {
+        const exc = try self.stack.pop();
+        while (self.handlers.pop()) |handler| {
+            if (!exceptionMatches(exc, handler.class)) continue;
+            self.stack.items.shrinkRetainingCapacity(handler.stack_len);
+            self.frames.shrinkRetainingCapacity(handler.frame_len);
+            try self.stack.push(self.allocator, exc);
+            self.active_handler = handler;
+            self.ip = handler.handler_ip;
+            return;
+        }
+        self.uncaught_exception = exc;
+        return error.UncaughtException;
+    }
+
+    /// Execute `retry`: re-enter the most recently dispatched handler's
+    /// protected region from the top, re-registering the handler so its
+    /// `rescue` clause still applies to the retried attempt.
+    fn execRetry(self: *VM) Error!void {
+        const handler = self.active_handler orelse return error.InvalidRetry;
+        self.stack.items.shrinkRetainingCapacity(handler.stack_len);
+        self.frames.shrinkRetainingCapacity(handler.frame_len);
+        self.handlers.append(self.allocator, handler) catch return error.OutOfMemory;
+        self.ip = handler.retry_ip;
+    }
+
+    /// Whether a raised value matches a handler's class: `handler_class ==
+    /// null` (the `ensure`/bare-`rescue` catch-all) always matches;
+    /// otherwise the raised value's class (an `.object`'s `class`, or the
+    /// `.class` itself if a class was raised directly) or any of its
+    /// superclasses must be `handler_class`, matching Ruby's "`rescue X`
+    /// also catches subclasses of `X`".
+    fn exceptionMatches(exc: Value, handler_class: ?*value.Class) bool {
+        const class = handler_class orelse return true;
+        var current: ?*value.Class = switch (exc) {
+            .object => |o| o.class,
+            .class => |c| c,
+            else => return false,
+        };
+        while (current) |cls| {
+            if (cls == class) return true;
+            current = cls.superclass;
+        }
+        return false;
+    }
+
+    /// Look up `name` on an instance receiver using Ruby's method resolution
+    /// order: the class's own methods first, then its included modules
+    /// (most-recently-included first), then its superclass chain.
+    fn findInstanceMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
+        if (class_obj.methods.get(name)) |func| return func;
+        var i = class_obj.included_modules.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (findInstanceMethod(class_obj.included_modules.items[i], name)) |func| return func;
+        }
+        return if (class_obj.superclass) |superclass| findInstanceMethod(superclass, name) else null;
+    }
+
+    /// Look up `name` as a class/singleton method: `class_obj`'s own
+    /// singleton methods first, then each superclass's, up to the root.
+    fn findSingletonMethod(class_obj: *value.Class, name: []const u8) ?*value.UserFunction {
+        var current: ?*value.Class = class_obj;
+        while (current) |cls| {
+            if (cls.singleton_methods.get(name)) |func| return func;
+            current = cls.superclass;
+        }
+        return null;
+    }
+
+    /// Ruby-ish rendering of `puts`/`print` output. Deliberately minimal
+    /// (scalars only) — this ISA slice has no array/hash opcodes yet, so
+    /// there's nothing richer to render.
+    fn writeValue(self: *VM, val: Value) Error!void {
+        switch (val) {
+            .integer => |v| self.writer.print("{d}", .{v}) catch return error.WriteFailed,
+            .float => |v| self.writer.print("{d}", .{v}) catch return error.WriteFailed,
+            .string => |v| self.writer.writeAll(v) catch return error.WriteFailed,
+            .symbol => |v| self.writer.writeAll(v) catch return error.WriteFailed,
+            .boolean => |v| self.writer.writeAll(if (v) "true" else "false") catch return error.WriteFailed,
+            .nil => {},
+            else => self.writer.print("#<{s}>", .{val.typeName()}) catch return error.WriteFailed,
+        }
+    }
+
+    fn execPuts(self: *VM, args: []const Value, newline: bool) Error!void {
+        if (args.len == 0) {
+            if (newline) self.writer.writeAll("\n") catch return error.WriteFailed;
+            return;
+        }
+        for (args) |arg| {
+            try self.writeValue(arg);
+            if (newline) self.writer.writeAll("\n") catch return error.WriteFailed;
+        }
+    }
+
+    fn readByte(self: *VM) u8 {
+        const b = self.chunk.code.items[self.ip];
+        self.ip += 1;
+        return b;
+    }
+
+    fn readU16(self: *VM) u16 {
+        const hi = self.readByte();
+        const lo = self.readByte();
+        return (@as(u16, hi) << 8) | lo;
+    }
+
+    /// Pops `b` then `a`, applies an allocator-taking `Value.OpError`-
+    /// returning binary op (`sub`/`mul`/`div`/`mod`/`pow`), and pushes the
+    /// result. Shared by every arithmetic opcode whose Zig signature takes
+    /// an allocator (mirrors `.add`'s inline handling above, minus the
+    /// `unreachable` on `DivisionByZero` that only `add` can claim).
+    fn execBinaryOpValue(
+        self: *VM,
+        comptime op: fn (Value, Value, std.mem.Allocator) Value.OpError!Value,
+    ) Error!void {
+        const b = try self.stack.pop();
+        const a = try self.stack.pop();
+        const result = op(a, b, self.allocator) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TypeMismatch => error.TypeMismatch,
+            error.DivisionByZero => error.DivisionByZero,
+        };
+        try self.stack.push(self.allocator, result);
+    }
+
+    /// Same as `execBinaryOpValue`, for the bitwise ops, whose Zig
+    /// signature doesn't take an allocator (they never allocate). Shifts
+    /// can promote to a big integer, so they go through `execBinaryOpValue`.
+    fn execBinaryOpBitwise(
+        self: *VM,
+        comptime op: fn (Value, Value) Value.OpError!Value,
+    ) Error!void {
+        const b = try self.stack.pop();
+        const a = try self.stack.pop();
+        const result = op(a, b) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TypeMismatch => error.TypeMismatch,
+            error.DivisionByZero => unreachable, // bitwise/shift ops never divide
+        };
+        try self.stack.push(self.allocator, result);
+    }
+
+    /// Runs the chunk to completion, returning the value left on top of the
+    /// stack (or `nil` if the stack ended up empty), matching how a
+    /// top-level program's compiled statement list always leaves exactly
+    /// one value on the stack (see `compiler.zig`'s `compileStatements`).
+    pub fn run(self: *VM) Error!Value {
+        try self.pushFrame(self.allocator, null, null, .{ .nil = {} });
+        defer _ = self.popFrame() catch {};
+
+        while (self.ip < self.chunk.code.items.len) {
+            const byte = self.readByte();
+            if (byte >= std.meta.fields(OpCode).len) return error.InvalidOpcode;
+            const op: OpCode = @enumFromInt(byte);
+            switch (op) {
+                .push_const => {
+                    const idx = self.readU16();
+                    try self.stack.push(self.allocator, self.chunk.constants.get(idx));
+                },
+                .push_local => {
+                    const slot = self.readU16();
+                    try self.execGetLocal(self.allocator, slot);
+                },
+                .set_local => {
+                    const slot = self.readU16();
+                    try self.execSetLocal(self.allocator, slot);
+                },
+                .pop => _ = try self.stack.pop(),
+                .dup => try self.stack.dup(self.allocator),
+                .swap => try self.stack.swap(),
+
+                .add => {
+                    const b = try self.stack.pop();
+                    const a = try self.stack.pop();
+                    const result = a.add(b, self.allocator) catch |err| return switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.TypeMismatch => error.TypeMismatch,
+                        error.DivisionByZero => unreachable, // add never divides
+                    };
+                    try self.stack.push(self.allocator, result);
+                },
+                .sub => try self.execBinaryOpValue(Value.sub),
+                .mul => try self.execBinaryOpValue(Value.mul),
+                .div => try self.execBinaryOpValue(Value.div),
+                .mod => try self.execBinaryOpValue(Value.mod),
+                .pow => try self.execBinaryOpValue(Value.pow),
+                .bit_and => try self.execBinaryOpBitwise(Value.bitwiseAnd),
+                .bit_or => try self.execBinaryOpBitwise(Value.bitwiseOr),
+                .bit_xor => try self.execBinaryOpBitwise(Value.bitwiseXor),
+                .lshift => try self.execBinaryOpValue(Value.lshift),
+                .rshift => try self.execBinaryOpValue(Value.rshift),
+
+                .eq => {
+                    const b = try self.stack.pop();
+                    const a = try self.stack.pop();
+                    try self.stack.push(self.allocator, .{ .boolean = a.equals(b) });
+                },
+                .neq => {
+                    const b = try self.stack.pop();
+                    const a = try self.stack.pop();
+                    try self.stack.push(self.allocator, .{ .boolean = !a.equals(b) });
+                },
+                .lt, .gt, .leq, .geq => {
+                    const b = try self.stack.pop();
+                    const a = try self.stack.pop();
+                    const order = a.compare(b) catch return error.TypeMismatch;
+                    const result = switch (op) {
+                        .lt => order == .lt,
+                        .gt => order == .gt,
+                        .leq => order != .gt,
+                        .geq => order != .lt,
+                        else => unreachable,
+                    };
+                    try self.stack.push(self.allocator, .{ .boolean = result });
+                },
+                .and_op => {
+                    const b = try self.stack.pop();
+                    const a = try self.stack.pop();
+                    try self.stack.push(self.allocator, .{ .boolean = a.isTruthy() and b.isTruthy() });
+                },
+                .or_op => {
+                    const b = try self.stack.pop();
+                    const a = try self.stack.pop();
+                    try self.stack.push(self.allocator, .{ .boolean = a.isTruthy() or b.isTruthy() });
+                },
+                .not_op => {
+                    const a = try self.stack.pop();
+                    try self.stack.push(self.allocator, .{ .boolean = !a.isTruthy() });
+                },
+                .negate => {
+                    const a = try self.stack.pop();
+                    const result: Value = switch (a) {
+                        .integer => |n| .{ .integer = -n },
+                        .float => |f| .{ .float = -f },
+                        else => return error.TypeMismatch,
+                    };
+                    try self.stack.push(self.allocator, result);
+                },
+
+                .push_nil => try self.stack.push(self.allocator, .{ .nil = {} }),
+                .push_true => try self.stack.push(self.allocator, .{ .boolean = true }),
+                .push_false => try self.stack.push(self.allocator, .{ .boolean = false }),
+
+                .jump_if_false => {
+                    const target = self.readU16();
+                    const cond = try self.stack.pop();
+                    if (!cond.isTruthy()) self.ip = target;
+                },
+                .jump_if_true => {
+                    const target = self.readU16();
+                    const cond = try self.stack.pop();
+                    if (cond.isTruthy()) self.ip = target;
+                },
+
+                .return_op => {
+                    const result = try self.stack.pop();
+                    const frame = try self.popFrame();
+                    // A block frame (`closure != null`) must never take the
+                    // top-level short-circuit below — only `return_block`
+                    // ends a block, always resuming its yielding caller.
+                    if (frame.function == null and frame.closure == null) return result;
+                    self.ip = self.currentFrame().?.ip;
+                    try self.stack.push(self.allocator, result);
+                },
+
+                .return_block => {
+                    const result = try self.stack.pop();
+                    _ = try self.popFrame();
+                    self.ip = self.currentFrame().?.ip;
+                    try self.stack.push(self.allocator, result);
+                },
+
+                .call => try self.execCall(),
+                .call_method => try self.execCallMethod(),
+                .yield_op => try self.execYield(),
+                .push_handler => try self.execPushHandler(),
+                .pop_handler => try self.execPopHandler(),
+                .raise => try self.execRaise(),
+                .retry_op => try self.execRetry(),
+                .push_self => try self.stack.push(self.allocator, self.currentFrame().?.self),
+                .get_ivar => try self.execGetIvar(),
+                .set_ivar => try self.execSetIvar(),
+                // Unconditional jump: needed at runtime so `call`-compiled
+                // function bodies (guarded by a `jump` over them; see
+                // `compiler.zig`'s `compileDef`) are stepped over rather
+                // than fallen into during ordinary top-level execution.
+                .jump => self.ip = self.readU16(),
+
+                .push_global,
+                .set_global,
+                => return error.InvalidOpcode,
+            }
+        }
+        return self.stack.pop() catch .{ .nil = {} };
+    }
+};
+
+//------------------------------------------------------------------------------
+// Tests
+//------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn emitOp(chunk: *Chunk, allocator: std.mem.Allocator, op: OpCode) !void {
+    try chunk.code.append(allocator, @intFromEnum(op));
+}
+
+fn emitU16(chunk: *Chunk, allocator: std.mem.Allocator, v: u16) !void {
+    try chunk.code.append(allocator, @intCast((v >> 8) & 0xff));
+    try chunk.code.append(allocator, @intCast(v & 0xff));
+}
+
+fn emitByte(chunk: *Chunk, allocator: std.mem.Allocator, v: u8) !void {
+    try chunk.code.append(allocator, v);
+}
+
+/// Patches a previously emitted (placeholder) u16 operand at byte offset
+/// `pos` once its real value (typically a forward-referenced jump/handler
+/// target) is known. Same technique `emitFunction`'s jump-guard uses
+/// inline, factored out for exception-handling tests that patch more than
+/// one forward reference.
+fn patchU16At(chunk: *Chunk, pos: usize, v: u16) void {
+    chunk.code.items[pos] = @intCast((v >> 8) & 0xff);
+    chunk.code.items[pos + 1] = @intCast(v & 0xff);
+}
+
+const Instr = struct { op: OpCode, u16_operand: ?u16 = null, u8_operands: []const u8 = &.{} };
+
+/// Compiles a bytecode body inline into `chunk` (guarded by a `jump` so it
+/// isn't fallen into), returning the start ip callers wrap in their own
+/// callable value (`UserFunction.bytecode_start` via `emitFunction`, or
+/// `Closure.bytecode_start` via `makeClosure`).
+fn emitBytecodeBody(chunk: *Chunk, allocator: std.mem.Allocator, body: []const Instr) !usize {
+    try emitOp(chunk, allocator, .jump);
+    const skip_operand = chunk.code.items.len;
+    try emitU16(chunk, allocator, 0);
+
+    const start_ip = chunk.code.items.len;
+    for (body) |instr| {
+        try emitOp(chunk, allocator, instr.op);
+        if (instr.u16_operand) |v| try emitU16(chunk, allocator, v);
+        for (instr.u8_operands) |b| try emitByte(chunk, allocator, b);
+    }
+
+    const after_body: u16 = @intCast(chunk.code.items.len);
+    chunk.code.items[skip_operand] = @intCast((after_body >> 8) & 0xff);
+    chunk.code.items[skip_operand + 1] = @intCast(after_body & 0xff);
+
+    return start_ip;
+}
+
+/// Compiles a bytecode function body inline into `chunk`, returning its
+/// constant-pool index. Lets `call`-opcode tests build a callable
+/// `.function` value without going through `compiler.zig`.
+fn emitFunction(
+    chunk: *Chunk,
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    params: []const ast.ParameterNode,
+    body: []const Instr,
+) !u16 {
+    const start_ip = try emitBytecodeBody(chunk, allocator, body);
+    return chunk.constants.addFunction(allocator, .{
+        .name = name,
+        .params = params,
+        .body = undefined,
+        .bytecode_start = start_ip,
+    });
+}
+
+/// Compiles a bytecode block body inline into `chunk`, returning a
+/// `Closure` value (not owned by the constant pool — unlike functions,
+/// blocks aren't deduped/pooled constants in this ISA slice; tests hold it
+/// as a local and push it directly via `addConstantValue` or `execCall`).
+/// Lets `yield`-opcode tests build a callable `.closure` block without
+/// going through `compiler.zig` (which doesn't compile blocks at all yet).
+fn makeClosure(
+    chunk: *Chunk,
+    allocator: std.mem.Allocator,
+    params: []const ast.ParameterNode,
+    body: []const Instr,
+) !value.Closure {
+    const start_ip = try emitBytecodeBody(chunk, allocator, body);
+    return .{ .params = params, .body = undefined, .env = undefined, .bytecode_start = start_ip };
+}
+
+fn positionalParam(name: []const u8) ast.ParameterNode {
+    return .{ .loc = ast.Location.none(), .name = name, .default_value = null, .kind = .positional };
+}
+
+test "acceptance: push_const 1, push_const 2, add, pop runs to nil with 3 popped mid-flight" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const a = try chunk.constants.addInteger(gpa, 1);
+    const b = try chunk.constants.addInteger(gpa, 2);
+
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, a);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, b);
+    try emitOp(&chunk, gpa, .add);
+    try emitOp(&chunk, gpa, .pop);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(Value{ .nil = {} }, result);
+}
+
+test "push_const, add: leaving the sum on the stack for an implicit return" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const a = try chunk.constants.addInteger(gpa, 1);
+    const b = try chunk.constants.addInteger(gpa, 2);
+
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, a);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, b);
+    try emitOp(&chunk, gpa, .add);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 3), result.integer);
+}
+
+test "return_op: pops and returns immediately, ignoring trailing bytecode" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const a = try chunk.constants.addInteger(gpa, 42);
+
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, a);
+    try emitOp(&chunk, gpa, .return_op);
+    try emitOp(&chunk, gpa, .push_nil); // unreachable
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 42), result.integer);
+}
+
+test "set_local then push_local round-trips through the same slot" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const c = try chunk.constants.addInteger(gpa, 9);
+
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, c);
+    try emitOp(&chunk, gpa, .set_local);
+    try emitU16(&chunk, gpa, 0);
+    try emitOp(&chunk, gpa, .push_local);
+    try emitU16(&chunk, gpa, 0);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 9), result.integer);
+}
+
+test "push_local on an unset slot yields nil" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    try emitOp(&chunk, gpa, .push_local);
+    try emitU16(&chunk, gpa, 0);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expect(result == .nil);
+}
+
+test "dup duplicates the top of stack" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const c = try chunk.constants.addInteger(gpa, 7);
+
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, c);
+    try emitOp(&chunk, gpa, .dup);
+    try emitOp(&chunk, gpa, .add);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 14), result.integer);
+}
+
+test "swap exchanges the top two values" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const a = try chunk.constants.addInteger(gpa, 10);
+    const b = try chunk.constants.addInteger(gpa, 3);
+
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, a);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, b);
+    try emitOp(&chunk, gpa, .swap);
+    try emitOp(&chunk, gpa, .pop); // after swap, top is 10; pop discards it
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 3), result.integer);
+}
+
+test "pop on an empty stack reports StackUnderflow" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    try emitOp(&chunk, gpa, .pop);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.StackUnderflow, vm.run());
+}
+
+test "add with fewer than two operands reports StackUnderflow" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const c = try chunk.constants.addInteger(gpa, 1);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, c);
+    try emitOp(&chunk, gpa, .add);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.StackUnderflow, vm.run());
+}
+
+test "a raw byte with no matching OpCode tag reports InvalidOpcode" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    try chunk.code.append(gpa, 0xff);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.InvalidOpcode, vm.run());
+}
+
+test "an unimplemented (but valid) opcode reports InvalidOpcode" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    try emitOp(&chunk, gpa, .push_global);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.InvalidOpcode, vm.run());
+}
+
+test "running on an empty chunk returns nil" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(Value{ .nil = {} }, result);
+}
+
+test "pushFrame: captures the current stack depth as bp" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.stack.push(gpa, .{ .integer = 1 });
+    try vm.stack.push(gpa, .{ .integer = 2 });
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+
+    try testing.expectEqual(@as(usize, 2), vm.currentFrame().?.bp);
+}
+
+test "popFrame: returns the frame and restores stack depth to its bp" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.stack.push(gpa, .{ .integer = 1 });
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.stack.push(gpa, .{ .integer = 2 });
+    try vm.stack.push(gpa, .{ .integer = 3 });
+
+    const popped = try vm.popFrame();
+    try testing.expectEqual(@as(usize, 1), popped.bp);
+    try testing.expectEqual(@as(usize, 1), vm.stack.len());
+    try testing.expectEqual(@as(usize, 0), vm.frames.items.len);
+}
+
+test "popFrame: underflow on an empty frame stack" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.FrameUnderflow, vm.popFrame());
+}
+
+test "getLocal: an unwritten slot within the current frame reads as nil" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try testing.expect(vm.getLocal(0) == .nil);
+}
+
+test "setLocal/getLocal: round-trips a value through the current frame" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 0, .{ .integer = 42 });
+
+    try testing.expectEqual(@as(i64, 42), vm.getLocal(0).integer);
+}
+
+test "setLocal: writing a slot past the stack depth pads intervening slots with nil" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 2, .{ .integer = 9 });
+
+    try testing.expectEqual(@as(usize, 3), vm.stack.len());
+    try testing.expect(vm.getLocal(0) == .nil);
+    try testing.expect(vm.getLocal(1) == .nil);
+    try testing.expectEqual(@as(i64, 9), vm.getLocal(2).integer);
+}
+
+test "execGetLocal/execSetLocal: GET_LOCAL/SET_LOCAL opcode semantics" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+
+    // SET_LOCAL 0: push a value, then pop it into local slot 0.
+    try vm.stack.push(gpa, .{ .integer = 7 });
+    try vm.execSetLocal(gpa, 0);
+    try testing.expectEqual(@as(usize, 1), vm.stack.len());
+    try testing.expectEqual(@as(i64, 7), vm.getLocal(0).integer);
+
+    // GET_LOCAL 0: push local slot 0 back onto the operand stack.
+    try vm.execGetLocal(gpa, 0);
+    try testing.expectEqual(@as(usize, 2), vm.stack.len());
+    try testing.expectEqual(@as(i64, 7), (try vm.stack.pop()).integer);
+}
+
+test "nested calls: each frame's locals are isolated from its caller's" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    // Caller frame: local 0 = 100.
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 0, .{ .integer = 100 });
+
+    // Callee frame (simulating a nested call): local 0 = 999 must not
+    // clobber the caller's local 0.
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 0, .{ .integer = 999 });
+    try testing.expectEqual(@as(i64, 999), vm.getLocal(0).integer);
+
+    _ = try vm.popFrame();
+    try testing.expectEqual(@as(i64, 100), vm.getLocal(0).integer);
+}
+
+test "nested calls: three levels deep push/pop correctly and isolate locals" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 0, .{ .integer = 1 });
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 0, .{ .integer = 2 });
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.setLocal(gpa, 0, .{ .integer = 3 });
+    try testing.expectEqual(@as(usize, 3), vm.frames.items.len);
+    try testing.expectEqual(@as(i64, 3), vm.getLocal(0).integer);
+
+    _ = try vm.popFrame();
+    try testing.expectEqual(@as(i64, 2), vm.getLocal(0).integer);
+
+    _ = try vm.popFrame();
+    try testing.expectEqual(@as(i64, 1), vm.getLocal(0).integer);
+
+    _ = try vm.popFrame();
+    try testing.expectEqual(@as(usize, 0), vm.frames.items.len);
+    try testing.expectEqual(@as(usize, 0), vm.stack.len());
+}
+
+test "pushFrame: carries function, block, and self through to the frame" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    var func = value.UserFunction{ .name = "f", .params = &.{}, .body = undefined };
+    var closure = value.Closure{ .params = &.{}, .body = undefined, .env = undefined };
+    const self_val = Value{ .integer = 5 };
+
+    try vm.pushFrame(gpa, &func, &closure, self_val);
+
+    const frame = vm.currentFrame().?;
+    try testing.expectEqual(&func, frame.function.?);
+    try testing.expectEqual(&closure, frame.block.?);
+    try testing.expectEqual(@as(i64, 5), frame.self.integer);
+}
+
+test "getLocal/setLocal: NoActiveFrame when no frame is pushed" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expect(vm.getLocal(0) == .nil);
+    try testing.expectError(error.NoActiveFrame, vm.setLocal(gpa, 0, .{ .integer = 1 }));
+}
+
+//------------------------------------------------------------------------------
+// call / return_op
+//------------------------------------------------------------------------------
+
+test "call: zero-arity function returns its constant body value" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const forty_two = try chunk.constants.addInteger(gpa, 42);
+    const func_idx = try emitFunction(&chunk, gpa, "answer", &.{}, &.{
+        .{ .op = .push_const, .u16_operand = forty_two },
+        .{ .op = .return_op },
+    });
+
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, func_idx);
+    try emitOp(&chunk, gpa, .call);
+    try emitByte(&chunk, gpa, 0); // argc
+    try emitByte(&chunk, gpa, 0); // has_block
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 42), result.integer);
+    try testing.expectEqual(@as(usize, 0), vm.stack.len());
+}
+
+test "acceptance: def add(a, b); a + b; end; add(3, 4) returns 7 and resumes the caller" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const params = [_]ast.ParameterNode{ positionalParam("a"), positionalParam("b") };
+    const func_idx = try emitFunction(&chunk, gpa, "add", &params, &.{
+        .{ .op = .push_local, .u16_operand = 0 },
+        .{ .op = .push_local, .u16_operand = 1 },
+        .{ .op = .add },
+        .{ .op = .return_op },
+    });
+
+    const three = try chunk.constants.addInteger(gpa, 3);
+    const four = try chunk.constants.addInteger(gpa, 4);
+    const hundred = try chunk.constants.addInteger(gpa, 100);
+
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, func_idx);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, three);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, four);
+    try emitOp(&chunk, gpa, .call);
+    try emitByte(&chunk, gpa, 2); // argc
+    try emitByte(&chunk, gpa, 0); // has_block
+    // Prove the caller resumes right after the call (rather than the VM
+    // just returning the callee's value straight out of `run`) by using
+    // the result in one more instruction.
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, hundred);
+    try emitOp(&chunk, gpa, .add);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 107), result.integer);
+    try testing.expectEqual(@as(usize, 0), vm.stack.len());
+    try testing.expectEqual(@as(usize, 0), vm.frames.items.len);
+}
+
+test "call: a call from inside a function body nests correctly (various arities)" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const add_params = [_]ast.ParameterNode{ positionalParam("a"), positionalParam("b") };
+    const add_idx = try emitFunction(&chunk, gpa, "add", &add_params, &.{
+        .{ .op = .push_local, .u16_operand = 0 },
+        .{ .op = .push_local, .u16_operand = 1 },
+        .{ .op = .add },
+        .{ .op = .return_op },
+    });
+
+    // double(x) = add(x, x) -- a one-arg function whose body itself calls
+    // the two-arg `add`, exercising nested frames and mixed arities.
+    const double_params = [_]ast.ParameterNode{positionalParam("x")};
+    const double_idx = try emitFunction(&chunk, gpa, "double", &double_params, &.{
+        .{ .op = .push_const, .u16_operand = add_idx },
+        .{ .op = .push_local, .u16_operand = 0 },
+        .{ .op = .push_local, .u16_operand = 0 },
+        .{ .op = .call, .u8_operands = &.{ 2, 0 } },
+        .{ .op = .return_op },
+    });
+
+    const five = try chunk.constants.addInteger(gpa, 5);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, double_idx);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, five);
+    try emitOp(&chunk, gpa, .call);
+    try emitByte(&chunk, gpa, 1); // argc
+    try emitByte(&chunk, gpa, 0); // has_block
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 10), result.integer);
+    try testing.expectEqual(@as(usize, 0), vm.stack.len());
+    try testing.expectEqual(@as(usize, 0), vm.frames.items.len);
+}
+
+test "call: argc mismatched against the callee's declared arity reports ArityMismatch" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const params = [_]ast.ParameterNode{ positionalParam("a"), positionalParam("b") };
+    const func_idx = try emitFunction(&chunk, gpa, "add", &params, &.{
+        .{ .op = .push_local, .u16_operand = 0 },
+        .{ .op = .push_local, .u16_operand = 1 },
+        .{ .op = .add },
+        .{ .op = .return_op },
+    });
+
+    const one = try chunk.constants.addInteger(gpa, 1);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, func_idx);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, one);
+    try emitOp(&chunk, gpa, .call);
+    try emitByte(&chunk, gpa, 1); // argc: only 1, but add wants 2
+    try emitByte(&chunk, gpa, 0);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.ArityMismatch, vm.run());
+}
+
+test "call: calling a non-function value reports TypeMismatch" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const five = try chunk.constants.addInteger(gpa, 5);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, five);
+    try emitOp(&chunk, gpa, .call);
+    try emitByte(&chunk, gpa, 0);
+    try emitByte(&chunk, gpa, 0);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.TypeMismatch, vm.run());
+}
+
+test "call: self is inherited from the caller's frame (receiver binding)" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const func_idx = try chunk.constants.addFunction(gpa, .{
+        .name = "whoami",
+        .params = &.{},
+        .body = undefined,
+        .bytecode_start = 0,
+    });
+    // The two operand bytes `execCall` reads (argc, has_block); its opcode
+    // byte is assumed already consumed by `run`'s dispatch, so this drives
+    // `execCall` directly rather than going through a full `.call` opcode.
+    try chunk.code.append(gpa, 0);
+    try chunk.code.append(gpa, 0);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .integer = 99 });
+    try vm.stack.push(gpa, chunk.constants.get(func_idx));
+    try vm.execCall();
+
+    try testing.expectEqual(@as(i64, 99), vm.currentFrame().?.self.integer);
+}
+
+test "call: has_block=1 pops a trailing closure and threads it into the callee's frame.block" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const func_idx = try chunk.constants.addFunction(gpa, .{
+        .name = "f",
+        .params = &.{},
+        .body = undefined,
+        .bytecode_start = 0,
+    });
+    // The three operand bytes `execCall` reads (argc, has_block); its
+    // opcode byte is assumed already consumed, same pattern as the
+    // self-binding test above.
+    try chunk.code.append(gpa, 0); // argc
+    try chunk.code.append(gpa, 1); // has_block
+
+    var closure = value.Closure{ .params = &.{}, .body = undefined, .env = undefined };
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.stack.push(gpa, chunk.constants.get(func_idx));
+    try vm.stack.push(gpa, .{ .closure = &closure });
+    try vm.execCall();
+
+    try testing.expectEqual(&closure, vm.currentFrame().?.block.?);
+    try testing.expectEqual(@as(usize, 0), vm.stack.len());
+}
+
+test "call: has_block=0 leaves the callee's frame.block unset" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const func_idx = try chunk.constants.addFunction(gpa, .{
+        .name = "f",
+        .params = &.{},
+        .body = undefined,
+        .bytecode_start = 0,
+    });
+    try chunk.code.append(gpa, 0); // argc
+    try chunk.code.append(gpa, 0); // has_block
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.stack.push(gpa, chunk.constants.get(func_idx));
+    try vm.execCall();
+
+    try testing.expectEqual(@as(?*value.Closure, null), vm.currentFrame().?.block);
+}
+
+//------------------------------------------------------------------------------
+// call_method: puts/print
+//------------------------------------------------------------------------------
+
+test "call_method: puts writes each arg on its own line and returns nil" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "puts");
+    const seven = try chunk.constants.addInteger(gpa, 7);
+    const hi = try chunk.constants.addString(gpa, "hi");
+
+    try emitOp(&chunk, gpa, .push_self);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, seven);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, hi);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 2); // argc
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var vm = VM.init(gpa, &chunk, &out.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expect(result == .nil);
+    try testing.expectEqualStrings("7\nhi\n", out.written());
+}
+
+test "call_method: an unimplemented method name reports InvalidOpcode" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "frobnicate");
+
+    try emitOp(&chunk, gpa, .push_self);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.InvalidOpcode, vm.run());
+}
+
+//------------------------------------------------------------------------------
+// call_method: method dispatch (issue #11)
+//------------------------------------------------------------------------------
+
+/// Appends `v` to `chunk`'s constant pool directly (bypassing the
+/// type-specific `add*` helpers, none of which accept `.object`/`.class`
+/// values), returning its index for use with `push_const`.
+fn addConstantValue(chunk: *Chunk, allocator: std.mem.Allocator, v: Value) !u16 {
+    const idx: u16 = @intCast(chunk.constants.items.items.len);
+    try chunk.constants.items.append(allocator, v);
+    return idx;
+}
+
+test "call_method: dispatches to a method defined directly on the receiver's class, binding self" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    // greet() = self
+    const greet_idx = try emitFunction(&chunk, gpa, "greet", &.{}, &.{
+        .{ .op = .push_self },
+        .{ .op = .return_op },
+    });
+
+    // The class's method table only borrows this function (it's owned by
+    // `chunk.constants`, which frees it), so tear down just the map itself
+    // (`class_obj.deinit` would double-free it, assuming ownership).
+    var class_obj = value.Class{ .name = "Widget" };
+    defer class_obj.methods.deinit(gpa);
+    try class_obj.methods.put(gpa, "greet", chunk.constants.get(greet_idx).function);
+
+    var obj = value.Object{ .class = &class_obj };
+    defer obj.deinit(gpa);
+    const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "greet");
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, obj_idx);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0); // argc
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(&obj, result.object);
+    try testing.expectEqual(@as(usize, 0), vm.stack.len());
+    try testing.expectEqual(@as(usize, 0), vm.frames.items.len);
+}
+
+test "call_method: walks the superclass chain when the method isn't on the receiver's own class" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const forty_two = try chunk.constants.addInteger(gpa, 42);
+    const answer_idx = try emitFunction(&chunk, gpa, "answer", &.{}, &.{
+        .{ .op = .push_const, .u16_operand = forty_two },
+        .{ .op = .return_op },
+    });
+
+    // See the borrowed-function note above: skip the owning `deinit`.
+    var base = value.Class{ .name = "Base" };
+    defer base.methods.deinit(gpa);
+    try base.methods.put(gpa, "answer", chunk.constants.get(answer_idx).function);
+
+    var derived = value.Class{ .name = "Derived", .superclass = &base };
+
+    var obj = value.Object{ .class = &derived };
+    defer obj.deinit(gpa);
+    const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "answer");
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, obj_idx);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 42), result.integer);
+}
+
+test "call_method: resolves methods contributed by an included module" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const nine = try chunk.constants.addInteger(gpa, 9);
+    const speak_idx = try emitFunction(&chunk, gpa, "speak", &.{}, &.{
+        .{ .op = .push_const, .u16_operand = nine },
+        .{ .op = .return_op },
+    });
+
+    // See the borrowed-function note above: skip the owning `deinit`.
+    var greeting_module = value.Class{ .name = "Greeting", .is_module = true };
+    defer greeting_module.methods.deinit(gpa);
+    try greeting_module.methods.put(gpa, "speak", chunk.constants.get(speak_idx).function);
+
+    var class_obj = value.Class{ .name = "Widget" };
+    defer class_obj.included_modules.deinit(gpa);
+    try class_obj.included_modules.append(gpa, &greeting_module);
+
+    var obj = value.Object{ .class = &class_obj };
+    defer obj.deinit(gpa);
+    const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "speak");
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, obj_idx);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 9), result.integer);
+}
+
+test "call_method: a .class receiver dispatches through singleton methods, walking the superclass chain" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const five = try chunk.constants.addInteger(gpa, 5);
+    const create_idx = try emitFunction(&chunk, gpa, "create", &.{}, &.{
+        .{ .op = .push_const, .u16_operand = five },
+        .{ .op = .return_op },
+    });
+
+    // See the borrowed-function note above: skip the owning `deinit`.
+    var parent = value.Class{ .name = "Parent" };
+    defer parent.singleton_methods.deinit(gpa);
+    try parent.singleton_methods.put(gpa, "create", chunk.constants.get(create_idx).function);
+
+    var child = value.Class{ .name = "Child", .superclass = &parent };
+    const class_idx = try addConstantValue(&chunk, gpa, .{ .class = &child });
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "create");
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, class_idx);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 5), result.integer);
+}
+
+test "call_method: falls back to method_missing, prepending the missing method's name" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    // method_missing(name) = name
+    const params = [_]ast.ParameterNode{positionalParam("name")};
+    const missing_idx = try emitFunction(&chunk, gpa, "method_missing", &params, &.{
+        .{ .op = .push_local, .u16_operand = 0 },
+        .{ .op = .return_op },
+    });
+
+    // See the borrowed-function note above: skip the owning `deinit`.
+    var class_obj = value.Class{ .name = "Ghost" };
+    defer class_obj.methods.deinit(gpa);
+    try class_obj.methods.put(gpa, "method_missing", chunk.constants.get(missing_idx).function);
+
+    var obj = value.Object{ .class = &class_obj };
+    defer obj.deinit(gpa);
+    const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "mystery");
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, obj_idx);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0); // argc: 0 real args; method_missing still gets the name
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqualStrings("mystery", result.symbol);
+}
+
+test "call_method: no method and no method_missing reports UnknownMethod" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "Empty" };
+    defer class_obj.deinit(gpa);
+
+    var obj = value.Object{ .class = &class_obj };
+    defer obj.deinit(gpa);
+    const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "nope");
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, obj_idx);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.UnknownMethod, vm.run());
+}
+
+//------------------------------------------------------------------------------
+// yield / return_block: block execution (issue #11)
+//------------------------------------------------------------------------------
+
+test "yield: invokes the passed block with its args, resuming the caller after return_block" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    // each_like(n) = yield n
+    const params = [_]ast.ParameterNode{positionalParam("n")};
+    const each_like_idx = try emitFunction(&chunk, gpa, "each_like", &params, &.{
+        .{ .op = .push_local, .u16_operand = 0 },
+        .{ .op = .yield_op, .u8_operands = &.{1} },
+        .{ .op = .return_op },
+    });
+
+    // { |x| x + 1 }
+    const one = try chunk.constants.addInteger(gpa, 1);
+    const block_params = [_]ast.ParameterNode{positionalParam("x")};
+    var closure = try makeClosure(&chunk, gpa, &block_params, &.{
+        .{ .op = .push_local, .u16_operand = 0 },
+        .{ .op = .push_const, .u16_operand = one },
+        .{ .op = .add },
+        .{ .op = .return_block },
+    });
+    const closure_idx = try addConstantValue(&chunk, gpa, .{ .closure = &closure });
+
+    const five = try chunk.constants.addInteger(gpa, 5);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, each_like_idx);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, five);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, closure_idx);
+    try emitOp(&chunk, gpa, .call);
+    try emitByte(&chunk, gpa, 1); // argc
+    try emitByte(&chunk, gpa, 1); // has_block
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 6), result.integer);
+    try testing.expectEqual(@as(usize, 0), vm.stack.len());
+    try testing.expectEqual(@as(usize, 0), vm.frames.items.len);
+}
+
+test "yield: a block frame inherits self from the yielding frame" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    try chunk.code.append(gpa, 0); // argc for the directly-invoked yield_op
+
+    var closure = try makeClosure(&chunk, gpa, &.{}, &.{
+        .{ .op = .push_self },
+        .{ .op = .return_block },
+    });
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    // The two operand bytes `execYield` reads (argc); its opcode byte is
+    // assumed already consumed, same pattern as `execCall`'s direct-drive
+    // tests above.
+    try vm.pushFrame(gpa, null, &closure, .{ .integer = 42 });
+    try vm.execYield();
+
+    try testing.expectEqual(@as(i64, 42), vm.currentFrame().?.self.integer);
+    try testing.expectEqual(&closure, vm.currentFrame().?.closure.?);
+}
+
+test "yield: with no block passed to the current call reports NoBlockGiven" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const no_block_idx = try emitFunction(&chunk, gpa, "no_block", &.{}, &.{
+        .{ .op = .yield_op, .u8_operands = &.{0} },
+        .{ .op = .return_op },
+    });
+
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, no_block_idx);
+    try emitOp(&chunk, gpa, .call);
+    try emitByte(&chunk, gpa, 0); // argc
+    try emitByte(&chunk, gpa, 0); // has_block
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.NoBlockGiven, vm.run());
+}
+
+test "yield: argc mismatched against the block's declared arity reports ArityMismatch" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    // wrong_arity() = yield (0 args)
+    const wrong_arity_idx = try emitFunction(&chunk, gpa, "wrong_arity", &.{}, &.{
+        .{ .op = .yield_op, .u8_operands = &.{0} },
+        .{ .op = .return_op },
+    });
+
+    // { |x| x } -- expects 1 arg
+    const block_params = [_]ast.ParameterNode{positionalParam("x")};
+    var closure = try makeClosure(&chunk, gpa, &block_params, &.{
+        .{ .op = .push_local, .u16_operand = 0 },
+        .{ .op = .return_block },
+    });
+    const closure_idx = try addConstantValue(&chunk, gpa, .{ .closure = &closure });
+
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, wrong_arity_idx);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, closure_idx);
+    try emitOp(&chunk, gpa, .call);
+    try emitByte(&chunk, gpa, 0); // argc
+    try emitByte(&chunk, gpa, 1); // has_block
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.ArityMismatch, vm.run());
+}
+
+test "yield: a nested yield inside a block body resolves to the same block (not NoBlockGiven)" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    try chunk.code.append(gpa, 0); // argc for the directly-invoked outer yield_op
+
+    // outer's block body: `yield` (0 args), i.e. a block that itself yields
+    // to whatever block is in scope -- which must still be `outer`'s own
+    // block, propagated into the block frame by `execYield`.
+    var closure = try makeClosure(&chunk, gpa, &.{}, &.{
+        .{ .op = .yield_op, .u8_operands = &.{0} },
+        .{ .op = .return_block },
+    });
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, &closure, .{ .nil = {} });
+    try vm.execYield();
+
+    // The pushed block frame must carry the same block forward, so a
+    // `yield` inside its body doesn't immediately fail with NoBlockGiven.
+    try testing.expectEqual(&closure, vm.currentFrame().?.block.?);
+}
+
+//------------------------------------------------------------------------------
+// push_handler / pop_handler / raise / retry: exception handling (issue #11)
+//------------------------------------------------------------------------------
+
+test "push_handler: records the handler's class, target, and current stack/frame depths" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "MyError" };
+    const class_idx = try addConstantValue(&chunk, gpa, .{ .class = &class_obj });
+
+    // The three operand bytes `execPushHandler` reads (class_idx,
+    // handler_ip); its opcode byte is assumed already consumed, same
+    // pattern as `execCall`'s direct-drive tests.
+    try emitU16(&chunk, gpa, class_idx);
+    try emitU16(&chunk, gpa, 42); // handler_ip
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.stack.push(gpa, .{ .integer = 1 });
+    try vm.execPushHandler();
+
+    try testing.expectEqual(@as(usize, 1), vm.handlers.items.len);
+    const handler = vm.handlers.items[0];
+    try testing.expectEqual(&class_obj, handler.class.?);
+    try testing.expectEqual(@as(usize, 42), handler.handler_ip);
+    try testing.expectEqual(@as(usize, 4), handler.retry_ip); // right after the 4 operand bytes
+    try testing.expectEqual(@as(usize, 1), handler.stack_len);
+    try testing.expectEqual(@as(usize, 1), handler.frame_len);
+}
+
+test "push_handler: VM.CATCH_ALL_CLASS records a null (match-anything) class" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    try emitU16(&chunk, gpa, VM.CATCH_ALL_CLASS);
+    try emitU16(&chunk, gpa, 0);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.execPushHandler();
+
+    try testing.expectEqual(@as(?*value.Class, null), vm.handlers.items[0].class);
+}
+
+test "pop_handler: discards the innermost handler" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.handlers.append(gpa, .{ .class = null, .handler_ip = 0, .retry_ip = 0, .stack_len = 0, .frame_len = 0 });
+    try vm.execPopHandler();
+
+    try testing.expectEqual(@as(usize, 0), vm.handlers.items.len);
+}
+
+test "pop_handler: with no handler on the stack reports HandlerUnderflow" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.HandlerUnderflow, vm.execPopHandler());
+}
+
+test "raise: a matching handler unwinds the stack, pushes the exception, and jumps ip" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "MyError" };
+    var obj = value.Object{ .class = &class_obj };
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.handlers.append(gpa, .{ .class = &class_obj, .handler_ip = 99, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
+    try vm.stack.push(gpa, .{ .integer = 111 }); // junk left on the protected region's stack
+    try vm.stack.push(gpa, .{ .object = &obj }); // the raised value
+
+    try vm.execRaise();
+
+    try testing.expectEqual(@as(usize, 99), vm.ip);
+    try testing.expectEqual(@as(usize, 0), vm.handlers.items.len); // the matched handler is consumed
+    try testing.expectEqual(@as(usize, 1), vm.stack.len()); // unwound past the junk, exception re-pushed
+    try testing.expectEqual(&obj, (try vm.stack.pop()).object);
+}
+
+test "raise: a handler's class also matches the raised object's subclasses" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var base = value.Class{ .name = "StandardError" };
+    var derived = value.Class{ .name = "MyError", .superclass = &base };
+    var obj = value.Object{ .class = &derived };
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.handlers.append(gpa, .{ .class = &base, .handler_ip = 7, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
+    try vm.stack.push(gpa, .{ .object = &obj });
+
+    try vm.execRaise();
+
+    try testing.expectEqual(@as(usize, 7), vm.ip);
+}
+
+test "raise: skips a non-matching handler, discarding it, and matches an outer one" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_a = value.Class{ .name = "ClassA" };
+    var class_b = value.Class{ .name = "ClassB" };
+    var obj = value.Object{ .class = &class_b };
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    // Pushed in reverse source order: `rescue ClassB` (outer, written
+    // second) first, then `rescue ClassA` (written first) on top, so
+    // `ClassA`'s clause is tried first — matching `instructions.zig`'s
+    // documented `push_handler` convention.
+    try vm.handlers.append(gpa, .{ .class = &class_b, .handler_ip = 20, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
+    try vm.handlers.append(gpa, .{ .class = &class_a, .handler_ip = 10, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
+    try vm.stack.push(gpa, .{ .object = &obj });
+
+    try vm.execRaise();
+
+    try testing.expectEqual(@as(usize, 20), vm.ip); // ClassA's clause didn't match and was discarded
+    try testing.expectEqual(@as(usize, 0), vm.handlers.items.len);
+}
+
+test "raise: with no matching handler reports UncaughtException and records the value" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "MyError" };
+    var other_class = value.Class{ .name = "OtherError" };
+    var obj = value.Object{ .class = &other_class };
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.handlers.append(gpa, .{ .class = &class_obj, .handler_ip = 5, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
+    try vm.stack.push(gpa, .{ .object = &obj });
+
+    try testing.expectError(error.UncaughtException, vm.execRaise());
+
+    try testing.expectEqual(@as(usize, 0), vm.handlers.items.len);
+    try testing.expectEqual(&obj, vm.uncaught_exception.object);
+}
+
+test "retry: restores the handler's snapshot depths, re-registers it, and jumps to retry_ip" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.stack.push(gpa, .{ .integer = 1 });
+    try vm.stack.push(gpa, .{ .integer = 2 }); // pushed after the handler snapshot below
+
+    vm.active_handler = .{ .class = null, .handler_ip = 50, .retry_ip = 3, .stack_len = 1, .frame_len = 1 };
+
+    try vm.execRetry();
+
+    try testing.expectEqual(@as(usize, 3), vm.ip);
+    try testing.expectEqual(@as(usize, 1), vm.stack.len());
+    try testing.expectEqual(@as(usize, 1), vm.handlers.items.len);
+    try testing.expectEqual(@as(usize, 50), vm.handlers.items[0].handler_ip);
+}
+
+test "retry: outside a handler body reports InvalidRetry" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.InvalidRetry, vm.execRetry());
+}
+
+test "acceptance: begin/raise/rescue by exception class, end to end through run()" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "MyError" };
+    const class_idx = try addConstantValue(&chunk, gpa, .{ .class = &class_obj });
+    var obj = value.Object{ .class = &class_obj };
+    const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
+    const answer = try chunk.constants.addInteger(gpa, 42);
+
+    try emitOp(&chunk, gpa, .push_handler);
+    try emitU16(&chunk, gpa, class_idx);
+    const handler_ip_operand = chunk.code.items.len;
+    try emitU16(&chunk, gpa, 0); // placeholder, patched below
+
+    // Protected region: unconditionally raises `obj`.
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, obj_idx);
+    try emitOp(&chunk, gpa, .raise);
+
+    const handler_ip: u16 = @intCast(chunk.code.items.len);
+    patchU16At(&chunk, handler_ip_operand, handler_ip);
+
+    // Handler body: discard the caught exception, produce 42.
+    try emitOp(&chunk, gpa, .pop);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, answer);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 42), result.integer);
+    try testing.expectEqual(@as(usize, 0), vm.stack.len());
+    try testing.expectEqual(@as(usize, 0), vm.handlers.items.len);
+}
+
+test "acceptance: an ensure body (a catch-all push_handler + duplicated code) runs on normal completion" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const one = try chunk.constants.addInteger(gpa, 1);
+    const ten = try chunk.constants.addInteger(gpa, 10);
+
+    try emitOp(&chunk, gpa, .push_handler);
+    try emitU16(&chunk, gpa, VM.CATCH_ALL_CLASS);
+    try emitU16(&chunk, gpa, 0); // never reached: nothing raises in this test
+
+    // Protected region: just a value, no exception.
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, one);
+    try emitOp(&chunk, gpa, .pop_handler);
+
+    // The `ensure` body, inlined on the normal-completion path (see
+    // `instructions.zig`'s `push_handler` doc comment): adds 10 to prove
+    // it ran, regardless of the (unmatched) protected-region value.
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, ten);
+    try emitOp(&chunk, gpa, .add);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 11), result.integer);
+}
+
+test "acceptance: an ensure body still runs when its exception propagates past it to an outer rescue" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_x = value.Class{ .name = "ClassX" };
+    const class_x_idx = try addConstantValue(&chunk, gpa, .{ .class = &class_x });
+    var obj_x = value.Object{ .class = &class_x };
+    const obj_x_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj_x });
+    const ran_marker = try chunk.constants.addString(gpa, "ensure ran");
+    const puts_idx = try chunk.constants.addSymbol(gpa, "puts");
+    const answer = try chunk.constants.addInteger(gpa, 42);
+
+    // Outer handler: catches ClassX specifically.
+    try emitOp(&chunk, gpa, .push_handler);
+    try emitU16(&chunk, gpa, class_x_idx);
+    const outer_handler_operand = chunk.code.items.len;
+    try emitU16(&chunk, gpa, 0);
+
+    // Inner "ensure" handler: catches everything, runs the ensure body,
+    // then re-raises to let the outer handler above take over.
+    try emitOp(&chunk, gpa, .push_handler);
+    try emitU16(&chunk, gpa, VM.CATCH_ALL_CLASS);
+    const ensure_handler_operand = chunk.code.items.len;
+    try emitU16(&chunk, gpa, 0);
+
+    // Protected region: unconditionally raises a ClassX instance.
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, obj_x_idx);
+    try emitOp(&chunk, gpa, .raise);
+
+    const ensure_handler_ip: u16 = @intCast(chunk.code.items.len);
+    patchU16At(&chunk, ensure_handler_operand, ensure_handler_ip);
+
+    // Ensure body: `puts "ensure ran"` — a side effect on the VM's writer,
+    // deliberately not the operand stack/locals, since propagating on to
+    // the outer handler truncates the stack straight back down to *its*
+    // entry depth (see `execRaise`), which would wipe out anything the
+    // ensure body left there. Then re-raise the same exception (still on
+    // top of stack, untouched by `puts`) to keep propagating outward.
+    try emitOp(&chunk, gpa, .push_self);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, ran_marker);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, puts_idx);
+    try emitByte(&chunk, gpa, 1); // argc
+    try emitOp(&chunk, gpa, .pop); // discard puts's nil return
+    try emitOp(&chunk, gpa, .raise);
+
+    const outer_handler_ip: u16 = @intCast(chunk.code.items.len);
+    patchU16At(&chunk, outer_handler_operand, outer_handler_ip);
+
+    // Outer handler body: discard the exception, produce 42.
+    try emitOp(&chunk, gpa, .pop);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, answer);
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var vm = VM.init(gpa, &chunk, &out.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 42), result.integer);
+    try testing.expectEqualStrings("ensure ran\n", out.written());
+    try testing.expectEqual(@as(usize, 0), vm.handlers.items.len);
+}
+
+test "acceptance: retry re-executes the protected region, and the second attempt succeeds" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "MyError" };
+    var obj = value.Object{ .class = &class_obj };
+    const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
+
+    // fail() = raise obj -- what local 0 (the "action") initially holds.
+    const fail_idx = try emitFunction(&chunk, gpa, "fail", &.{}, &.{
+        .{ .op = .push_const, .u16_operand = obj_idx },
+        .{ .op = .raise },
+    });
+    // succeed() = 99 -- what the handler swaps local 0 to before retrying.
+    const ninety_nine = try chunk.constants.addInteger(gpa, 99);
+    const succeed_idx = try emitFunction(&chunk, gpa, "succeed", &.{}, &.{
+        .{ .op = .push_const, .u16_operand = ninety_nine },
+        .{ .op = .return_op },
+    });
+
+    // local 0 = fail, initially.
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, fail_idx);
+    try emitOp(&chunk, gpa, .set_local);
+    try emitU16(&chunk, gpa, 0);
+
+    try emitOp(&chunk, gpa, .push_handler);
+    try emitU16(&chunk, gpa, VM.CATCH_ALL_CLASS);
+    const handler_operand = chunk.code.items.len;
+    try emitU16(&chunk, gpa, 0);
+
+    // Protected region: call whatever action local 0 currently holds.
+    // `retry` jumps back to exactly here, so the second pass reads
+    // whatever the handler body just stored into local 0.
+    try emitOp(&chunk, gpa, .push_local);
+    try emitU16(&chunk, gpa, 0);
+    try emitOp(&chunk, gpa, .call);
+    try emitByte(&chunk, gpa, 0); // argc
+    try emitByte(&chunk, gpa, 0); // has_block
+    try emitOp(&chunk, gpa, .pop_handler);
+    try emitOp(&chunk, gpa, .jump);
+    const after_operand = chunk.code.items.len;
+    try emitU16(&chunk, gpa, 0);
+
+    const handler_ip: u16 = @intCast(chunk.code.items.len);
+    patchU16At(&chunk, handler_operand, handler_ip);
+
+    // Handler body: swap local 0 to `succeed`, then retry the call above.
+    try emitOp(&chunk, gpa, .pop); // discard the caught exception
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, succeed_idx);
+    try emitOp(&chunk, gpa, .set_local);
+    try emitU16(&chunk, gpa, 0);
+    try emitOp(&chunk, gpa, .retry_op);
+
+    const after_ip: u16 = @intCast(chunk.code.items.len);
+    patchU16At(&chunk, after_operand, after_ip);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 99), result.integer);
+    try testing.expectEqual(@as(usize, 0), vm.handlers.items.len);
+}
+
+//------------------------------------------------------------------------------
+// GC hooks: object allocation and root tracking (issue #11)
+//------------------------------------------------------------------------------
+
+test "allocateObject: registers the object in allocated_objects and returns it usable" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "Widget" };
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit(); // frees the allocated object too — testing.allocator catches a leak otherwise
+
+    const obj = try vm.allocateObject(&class_obj);
+
+    try testing.expectEqual(&class_obj, obj.class);
+    try testing.expectEqual(@as(usize, 1), vm.allocated_objects.items.len);
+    try testing.expectEqual(obj, vm.allocated_objects.items[0]);
+}
+
+test "allocateObject: each call produces a distinct, independently mutable object" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "Widget" };
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const a = try vm.allocateObject(&class_obj);
+    const b = try vm.allocateObject(&class_obj);
+    try a.ivars.put(gpa, "@x", .{ .integer = 1 });
+
+    try testing.expect(a != b);
+    try testing.expectEqual(@as(usize, 2), vm.allocated_objects.items.len);
+    try testing.expectEqual(@as(?Value, null), b.ivars.get("@x"));
+}
+
+test "collectRoots: includes every operand-stack value" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.stack.push(gpa, .{ .integer = 1 });
+    try vm.stack.push(gpa, .{ .integer = 2 });
+    try vm.stack.push(gpa, .{ .integer = 3 });
+
+    const roots = try vm.collectRoots(gpa);
+    defer gpa.free(roots);
+
+    try testing.expectEqual(@as(usize, 3), roots.len);
+    try testing.expectEqual(@as(i64, 1), roots[0].integer);
+    try testing.expectEqual(@as(i64, 2), roots[1].integer);
+    try testing.expectEqual(@as(i64, 3), roots[2].integer);
+}
+
+test "collectRoots: includes each call frame's self and every global" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .integer = 10 });
+    try vm.pushFrame(gpa, null, null, .{ .integer = 20 });
+    try vm.globals.put(gpa, "$g", .{ .integer = 30 });
+
+    const roots = try vm.collectRoots(gpa);
+    defer gpa.free(roots);
+
+    // 2 frame-self roots + 1 global root; no stack values were pushed.
+    try testing.expectEqual(@as(usize, 3), roots.len);
+    var saw10 = false;
+    var saw20 = false;
+    var saw30 = false;
+    for (roots) |r| {
+        if (r == .integer and r.integer == 10) saw10 = true;
+        if (r == .integer and r.integer == 20) saw20 = true;
+        if (r == .integer and r.integer == 30) saw30 = true;
+    }
+    try testing.expect(saw10 and saw20 and saw30);
+}
+
+test "collectRoots: an allocated object stays reachable only while something roots it" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "Widget" };
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const obj = try vm.allocateObject(&class_obj);
+
+    // Not yet rooted: allocateObject only registers it for cleanup, it
+    // doesn't itself put the object anywhere a collector would trace from.
+    var roots = try vm.collectRoots(gpa);
+    try testing.expectEqual(@as(usize, 0), roots.len);
+    gpa.free(roots);
+
+    // Now root it via the operand stack, as `new`'s builtin does.
+    try vm.stack.push(gpa, .{ .object = obj });
+    roots = try vm.collectRoots(gpa);
+    defer gpa.free(roots);
+    try testing.expectEqual(@as(usize, 1), roots.len);
+    try testing.expectEqual(obj, roots[0].object);
+}
+
+//------------------------------------------------------------------------------
+// get_ivar / set_ivar (issue #11)
+//------------------------------------------------------------------------------
+
+test "get_ivar: an unset ivar reads as nil" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "@count");
+    try emitU16(&chunk, gpa, name_idx); // operand for the direct-drive execGetIvar call below
+
+    var class_obj = value.Class{ .name = "Widget" };
+    var obj = value.Object{ .class = &class_obj };
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .object = &obj });
+    try vm.execGetIvar();
+
+    try testing.expect((try vm.stack.pop()) == .nil);
+}
+
+test "set_ivar then get_ivar: round-trips a value through the same object" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "@count");
+    try emitU16(&chunk, gpa, name_idx); // the u16 operand both direct-drive calls below read
+
+    var class_obj = value.Class{ .name = "Widget" };
+    var obj = value.Object{ .class = &class_obj };
+    defer obj.deinit(gpa);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .object = &obj });
+
+    try vm.stack.push(gpa, .{ .integer = 42 });
+    try vm.execSetIvar();
+
+    vm.ip = 0; // rewind: execSetIvar advanced past the same u16 operand
+    try vm.execGetIvar();
+    try testing.expectEqual(@as(i64, 42), (try vm.stack.pop()).integer);
+    try testing.expectEqual(@as(i64, 42), obj.ivars.get("@count").?.integer);
+}
+
+test "set_ivar: with a non-object/class self reports TypeMismatch" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "@count");
+    try emitU16(&chunk, gpa, name_idx);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.stack.push(gpa, .{ .integer = 1 });
+
+    try testing.expectError(error.TypeMismatch, vm.execSetIvar());
+}
+
+//------------------------------------------------------------------------------
+// call_method: "new" and "instance_variable_get" builtins (issue #11)
+//------------------------------------------------------------------------------
+
+test "call_method: \"new\" on a class allocates a tracked, empty instance of that class" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "Widget" };
+    const class_idx = try addConstantValue(&chunk, gpa, .{ .class = &class_obj });
+    const name_idx = try chunk.constants.addSymbol(gpa, "new");
+
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, class_idx);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0); // argc
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expect(result == .object);
+    try testing.expectEqual(&class_obj, result.object.class);
+    try testing.expectEqual(@as(usize, 1), vm.allocated_objects.items.len);
+}
+
+test "call_method: \"new\" with arguments reports ArityMismatch (initialize args aren't forwarded)" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "Widget" };
+    const class_idx = try addConstantValue(&chunk, gpa, .{ .class = &class_obj });
+    const name_idx = try chunk.constants.addSymbol(gpa, "new");
+    const one = try chunk.constants.addInteger(gpa, 1);
+
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, class_idx);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, one);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 1); // argc
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectError(error.ArityMismatch, vm.run());
+}
+
+test "call_method: \"instance_variable_get\" reads an ivar by symbol, nil if unset" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "Widget" };
+    var obj = value.Object{ .class = &class_obj };
+    obj.ivars.put(gpa, "@count", .{ .integer = 7 }) catch unreachable;
+    defer obj.deinit(gpa);
+    const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
+    const count_sym = try chunk.constants.addSymbol(gpa, "@count");
+    const missing_sym = try chunk.constants.addSymbol(gpa, "@missing");
+    const name_idx = try chunk.constants.addSymbol(gpa, "instance_variable_get");
+
+    // obj.instance_variable_get(:@count)
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, obj_idx);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, count_sym);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 1);
+    try emitOp(&chunk, gpa, .pop);
+
+    // obj.instance_variable_get(:@missing)
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, obj_idx);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, missing_sym);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 1);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expect(result == .nil); // :@missing
+}
+
+//------------------------------------------------------------------------------
+// Counter integration test (issue #11's acceptance criteria)
+//------------------------------------------------------------------------------
+
+test "acceptance: Counter class -- new/initialize, two increments, instance_variable_get, puts -- prints 2" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const zero = try chunk.constants.addInteger(gpa, 0);
+    const one = try chunk.constants.addInteger(gpa, 1);
+    const count_ivar = try chunk.constants.addSymbol(gpa, "@count");
+
+    // def initialize
+    //   @count = 0
+    // end
+    const initialize_idx = try emitFunction(&chunk, gpa, "initialize", &.{}, &.{
+        .{ .op = .push_const, .u16_operand = zero },
+        .{ .op = .dup },
+        .{ .op = .set_ivar, .u16_operand = count_ivar },
+        .{ .op = .return_op },
+    });
+
+    // def increment
+    //   @count += 1
+    // end
+    const increment_idx = try emitFunction(&chunk, gpa, "increment", &.{}, &.{
+        .{ .op = .get_ivar, .u16_operand = count_ivar },
+        .{ .op = .push_const, .u16_operand = one },
+        .{ .op = .add },
+        .{ .op = .dup },
+        .{ .op = .set_ivar, .u16_operand = count_ivar },
+        .{ .op = .return_op },
+    });
+
+    var counter_class = value.Class{ .name = "Counter" };
+    defer counter_class.methods.deinit(gpa); // methods are chunk-owned constants (see [[borrowed-function]] note elsewhere in this file)
+    try counter_class.methods.put(gpa, "initialize", chunk.constants.get(initialize_idx).function);
+    try counter_class.methods.put(gpa, "increment", chunk.constants.get(increment_idx).function);
+    const class_idx = try addConstantValue(&chunk, gpa, .{ .class = &counter_class });
+
+    const new_sym = try chunk.constants.addSymbol(gpa, "new");
+    const initialize_sym = try chunk.constants.addSymbol(gpa, "initialize");
+    const increment_sym = try chunk.constants.addSymbol(gpa, "increment");
+    const ivar_get_sym = try chunk.constants.addSymbol(gpa, "instance_variable_get");
+    const puts_sym = try chunk.constants.addSymbol(gpa, "puts");
+
+    // c = Counter.new  (allocate, then explicitly run initialize and
+    // discard its return value — see execCallMethod's "new" doc comment)
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, class_idx);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, new_sym);
+    try emitByte(&chunk, gpa, 0);
+    try emitOp(&chunk, gpa, .dup);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, initialize_sym);
+    try emitByte(&chunk, gpa, 0);
+    try emitOp(&chunk, gpa, .pop);
+    try emitOp(&chunk, gpa, .set_local);
+    try emitU16(&chunk, gpa, 0); // local 0 = c
+
+    // c.increment; c.increment
+    for (0..2) |_| {
+        try emitOp(&chunk, gpa, .push_local);
+        try emitU16(&chunk, gpa, 0);
+        try emitOp(&chunk, gpa, .call_method);
+        try emitU16(&chunk, gpa, increment_sym);
+        try emitByte(&chunk, gpa, 0);
+        try emitOp(&chunk, gpa, .pop);
+    }
+
+    // puts c.instance_variable_get(:@count)
+    try emitOp(&chunk, gpa, .push_self);
+    try emitOp(&chunk, gpa, .push_local);
+    try emitU16(&chunk, gpa, 0);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, count_ivar);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, ivar_get_sym);
+    try emitByte(&chunk, gpa, 1);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, puts_sym);
+    try emitByte(&chunk, gpa, 1);
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var vm = VM.init(gpa, &chunk, &out.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expect(result == .nil); // puts's return value
+    try testing.expectEqualStrings("2\n", out.written());
+    try testing.expectEqual(@as(usize, 1), vm.allocated_objects.items.len); // the one Counter, GC-tracked
+}
+
+test "acceptance: Counter class semantics match the tree-walker's ivar result" {
+    const gpa = testing.allocator;
+
+    // Same program as the VM integration test above, run through
+    // `eval.zig` instead (whose tree-walker already supports class_def,
+    // `new`, and ivars — see eval.zig's "Point.new" tests) — the compiler
+    // doesn't lower classes/ivars yet (see compiler.zig's `compileDef`/
+    // `compileCall` doc comments), so this can't go through the shared
+    // source-text pipeline `vm_e2e_test.zig` uses; comparing the two
+    // engines' *semantics* on an equivalent hand-built program is this
+    // slice's stand-in for that until compiler support lands.
+    const ast_mod = @import("ast");
+    const eval_mod = @import("eval.zig");
+    const env_mod = @import("env.zig");
+
+    var arena_impl = std.heap.ArenaAllocator.init(gpa);
+    defer arena_impl.deinit();
+    const arena = ast_mod.AstArena.init(arena_impl.allocator());
+
+    const init_body = ast_mod.makeInstanceVarWrite(arena, "@count", ast_mod.makeInteger(arena, 0));
+    const init_def = ast_mod.makeDef(arena, "initialize", &.{}, init_body);
+
+    const inc_body = ast_mod.makeInstanceVarWrite(
+        arena,
+        "@count",
+        ast_mod.makeBinary(arena, .add, ast_mod.makeInstanceVarRead(arena, "@count"), ast_mod.makeInteger(arena, 1)),
+    );
+    const inc_def = ast_mod.makeDef(arena, "increment", &.{}, inc_body);
+
+    const class_body = arena.alloc(ast_mod.Node, 2);
+    class_body[0] = init_def;
+    class_body[1] = inc_def;
+
+    var env = env_mod.Environment.init(gpa, null);
+    defer env.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+
+    _ = try eval_mod.eval(ast_mod.makeClassDef(arena, "Counter", null, ast_mod.makeStatements(arena, class_body)), &env, gpa, &discard.writer);
+
+    const new_call = ast_mod.makeCall(arena, ast_mod.makeConstantRead(arena, "Counter"), "new", &.{}, null);
+    const c = try eval_mod.eval(new_call, &env, gpa, &discard.writer);
+    try env.set("c", c);
+
+    const increment_call = ast_mod.makeCall(arena, ast_mod.makeLocalVarRead(arena, "c"), "increment", &.{}, null);
+    _ = try eval_mod.eval(increment_call, &env, gpa, &discard.writer);
+    _ = try eval_mod.eval(increment_call, &env, gpa, &discard.writer);
+
+    try testing.expectEqual(@as(i64, 2), c.object.ivars.get("@count").?.integer);
+    // Matches the VM's hand-built Counter test above exactly: both engines
+    // agree the final `@count` is 2.
+}
+
+//------------------------------------------------------------------------------
+// Exception handling through method dispatch (issue #11)
+//------------------------------------------------------------------------------
+
+test "acceptance: an exception raised inside a call_method-dispatched method unwinds to an outer rescue" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    var class_obj = value.Class{ .name = "Boom" };
+    defer class_obj.methods.deinit(gpa);
+    var error_class = value.Class{ .name = "BoomError" };
+    const error_class_idx = try addConstantValue(&chunk, gpa, .{ .class = &error_class });
+    var error_obj = value.Object{ .class = &error_class };
+    const error_obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &error_obj });
+    const answer = try chunk.constants.addInteger(gpa, 99);
+
+    // def explode
+    //   raise BoomError.new  -- stands in for `raise BoomError.new`; here
+    //   just raises a pre-built instance, since constructor args aren't
+    //   this test's concern
+    // end
+    const explode_idx = try emitFunction(&chunk, gpa, "explode", &.{}, &.{
+        .{ .op = .push_const, .u16_operand = error_obj_idx },
+        .{ .op = .raise },
+    });
+    try class_obj.methods.put(gpa, "explode", chunk.constants.get(explode_idx).function);
+
+    var obj = value.Object{ .class = &class_obj };
+    const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
+    const explode_sym = try chunk.constants.addSymbol(gpa, "explode");
+
+    try emitOp(&chunk, gpa, .push_handler);
+    try emitU16(&chunk, gpa, error_class_idx);
+    const handler_operand = chunk.code.items.len;
+    try emitU16(&chunk, gpa, 0);
+
+    // Protected region: dispatches through call_method (not a bare `call`)
+    // into a user-defined method that raises — proving the handler stack
+    // correctly unwinds across a `call_method`-opened frame too.
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, obj_idx);
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, explode_sym);
+    try emitByte(&chunk, gpa, 0);
+
+    const handler_ip: u16 = @intCast(chunk.code.items.len);
+    patchU16At(&chunk, handler_operand, handler_ip);
+
+    try emitOp(&chunk, gpa, .pop); // discard the caught exception
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, answer);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    const result = try vm.run();
+    try testing.expectEqual(@as(i64, 99), result.integer);
+    try testing.expectEqual(@as(usize, 0), vm.frames.items.len);
+    try testing.expectEqual(@as(usize, 0), vm.handlers.items.len);
+}
+
+test "acceptance: \"def add(a, b)\\n a + b\\nend\\nputs add(3, 4)\" compiles and runs, printing 7" {
+    const gpa = testing.allocator;
+    const prism = @import("../compiler/prism.zig");
+    const translator = @import("../compiler/translator.zig");
+    const source = "def add(a, b)\n  a + b\nend\nputs add(3, 4)\n";
+
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const fola_node = translator.translate(&trans, root);
+    try testing.expect(!trans.hasErrors());
+
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(fola_node);
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var machine = VM.init(gpa, &c.chunk, &out.writer);
+    defer machine.deinit();
+
+    const result = try machine.run();
+    try testing.expect(result == .nil); // `puts`'s return value, matching Ruby
+    try testing.expectEqualStrings("7\n", out.written());
+}
+
+//------------------------------------------------------------------------------
+// Inline caches for call_method dispatch (issue #12)
+//------------------------------------------------------------------------------
+
+test "execCallMethod: a fresh call site's cache starts uninitialized" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const greet_idx = try emitFunction(&chunk, gpa, "greet", &.{}, &.{
+        .{ .op = .push_self },
+        .{ .op = .return_op },
+    });
+
+    var class_obj = value.Class{ .name = "Widget" };
+    defer class_obj.methods.deinit(gpa);
+    try class_obj.methods.put(gpa, "greet", chunk.constants.get(greet_idx).function);
+
+    var obj = value.Object{ .class = &class_obj };
+    defer obj.deinit(gpa);
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "greet");
+    const call_site = chunk.code.items.len + 1; // past the call_method opcode byte
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0); // argc
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectEqual(@as(usize, 0), vm.inline_caches.count());
+
+    try vm.frames.append(gpa, .{ .bp = 0 });
+    try vm.stack.push(gpa, .{ .object = &obj });
+    vm.ip = call_site;
+    try vm.execCallMethod();
+
+    const cache = vm.inline_caches.get(call_site).?;
+    try testing.expectEqual(inline_cache_mod.State.monomorphic, cache.state());
+    try testing.expectEqual(@as(usize, 1), cache.misses);
+    try testing.expectEqual(@as(usize, 0), cache.hits);
+}
+
+test "execCallMethod: repeated calls at the same call site hit the inline cache after the first miss" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const greet_idx = try emitFunction(&chunk, gpa, "greet", &.{}, &.{
+        .{ .op = .push_self },
+        .{ .op = .return_op },
+    });
+
+    var class_obj = value.Class{ .name = "Widget" };
+    defer class_obj.methods.deinit(gpa);
+    try class_obj.methods.put(gpa, "greet", chunk.constants.get(greet_idx).function);
+
+    var obj = value.Object{ .class = &class_obj };
+    defer obj.deinit(gpa);
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "greet");
+    const call_site = chunk.code.items.len + 1;
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0); // argc
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    // Mirrors the implicit top-level frame `run()` pushes before executing
+    // any bytecode — needed since we're calling `execCallMethod` directly
+    // rather than through `run()`'s dispatch loop, to hammer one call site
+    // repeatedly without building a real bytecode loop.
+    try vm.frames.append(gpa, .{ .bp = 0 });
+
+    const repeats = 5;
+    var i: usize = 0;
+    while (i < repeats) : (i += 1) {
+        try vm.stack.push(gpa, .{ .object = &obj });
+        vm.ip = call_site;
+        try vm.execCallMethod();
+    }
+
+    const cache = vm.inline_caches.get(call_site).?;
+    try testing.expectEqual(inline_cache_mod.State.monomorphic, cache.state());
+    try testing.expectEqual(@as(usize, 1), cache.misses);
+    try testing.expectEqual(@as(usize, repeats - 1), cache.hits);
+}
+
+test "execCallMethod: distinct classes at the same call site make its cache polymorphic, then megamorphic" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const greet_idx = try emitFunction(&chunk, gpa, "greet", &.{}, &.{
+        .{ .op = .push_self },
+        .{ .op = .return_op },
+    });
+    const func = chunk.constants.get(greet_idx).function;
+
+    const class_count = inline_cache_mod.max_entries + 2;
+    var classes: [class_count]value.Class = undefined;
+    for (&classes) |*c| {
+        c.* = .{ .name = "Widget" };
+        try c.methods.put(gpa, "greet", func);
+    }
+    defer for (&classes) |*c| c.methods.deinit(gpa);
+
+    var objs: [class_count]value.Object = undefined;
+    for (&objs, 0..) |*o, idx| o.* = .{ .class = &classes[idx] };
+    defer for (&objs) |*o| o.deinit(gpa);
+
+    const name_idx = try chunk.constants.addSymbol(gpa, "greet");
+    const call_site = chunk.code.items.len + 1;
+    try emitOp(&chunk, gpa, .call_method);
+    try emitU16(&chunk, gpa, name_idx);
+    try emitByte(&chunk, gpa, 0); // argc
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+    try vm.frames.append(gpa, .{ .bp = 0 });
+
+    for (&objs) |*o| {
+        try vm.stack.push(gpa, .{ .object = o });
+        vm.ip = call_site;
+        try vm.execCallMethod();
+    }
+
+    const cache = vm.inline_caches.get(call_site).?;
+    try testing.expectEqual(inline_cache_mod.State.megamorphic, cache.state());
+}
+
+/// Monotonic nanosecond timestamp for the benchmark below. `std.time` in
+/// this Zig version no longer exposes a `Timer`/`Instant` (moved behind
+/// the new async `Io` interface), so this reaches straight for libc's
+/// `clock_gettime` instead — simplest thing that works without pulling in
+/// an `Io` implementation just to time a loop.
+fn nowNs() i128 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+// Benchmark: prints how much faster a cache hit resolves a method than a
+// full `findInstanceMethod` walk, on a superclass chain deep enough that
+// the walk isn't free. Not a correctness test on its own (see the
+// `execCallMethod` tests above for that) — this is the "with/without
+// caching" measurement the inline-cache task asked for; it prints its
+// numbers rather than asserting a hard speedup ratio, since wall-clock
+// timing under `zig build test` is too noisy (shared CI runners, thermal
+// throttling, etc.) to make a strict threshold reliable.
+test "benchmark: inline cache hit vs. full method resolution on a deep superclass chain" {
+    const gpa = testing.allocator;
+
+    const depth = 8;
+    var classes: [depth]value.Class = undefined;
+    for (&classes, 0..) |*c, i| {
+        c.* = .{ .name = "C", .superclass = if (i == 0) null else &classes[i - 1] };
+    }
+    defer classes[0].methods.deinit(gpa);
+
+    var func = value.UserFunction{ .name = "value", .params = &.{}, .body = undefined };
+    try classes[0].methods.put(gpa, "value", &func);
+    const leaf = &classes[depth - 1];
+
+    const iterations = 200_000;
+
+    const start_uncached = nowNs();
+    var i: usize = 0;
+    var uncached_found: ?*value.UserFunction = null;
+    while (i < iterations) : (i += 1) {
+        uncached_found = VM.findInstanceMethod(leaf, "value");
+        std.mem.doNotOptimizeAway(uncached_found);
+    }
+    const uncached_ns = nowNs() - start_uncached;
+
+    var cache: inline_cache_mod.InlineCache = .{};
+    cache.insert(leaf, &func);
+
+    const start_cached = nowNs();
+    i = 0;
+    var cached_found: ?*value.UserFunction = null;
+    while (i < iterations) : (i += 1) {
+        cached_found = cache.lookup(leaf);
+        std.mem.doNotOptimizeAway(cached_found);
+    }
+    const cached_ns = nowNs() - start_cached;
+
+    std.debug.print(
+        "\n[inline cache benchmark] {d} iterations, superclass depth {d}: " ++
+            "uncached={d}ns ({d:.1}ns/call) cached={d}ns ({d:.1}ns/call), {d:.2}x faster\n",
+        .{
+            iterations,
+            depth,
+            uncached_ns,
+            @as(f64, @floatFromInt(uncached_ns)) / iterations,
+            cached_ns,
+            @as(f64, @floatFromInt(cached_ns)) / iterations,
+            @as(f64, @floatFromInt(uncached_ns)) / @as(f64, @floatFromInt(@max(cached_ns, 1))),
+        },
+    );
+
+    // Both paths must still agree on the answer — a "faster but wrong"
+    // cache would defeat the point.
+    try testing.expectEqual(@as(?*value.UserFunction, &func), uncached_found);
+    try testing.expectEqual(@as(?*value.UserFunction, &func), cached_found);
+}
+
+test "lshift past 64 bits promotes to a big integer; rshift saturates" {
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    const gpa = arena_impl.allocator();
+    var chunk: Chunk = .{};
+
+    const one = try chunk.constants.addInteger(gpa, 1);
+    const seventy = try chunk.constants.addInteger(gpa, 70);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, one);
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, seventy);
+    try emitOp(&chunk, gpa, .lshift);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    const result = try vm.run();
+    try testing.expectEqualStrings("1180591620717411303424", try result.big_integer.managed.toString(gpa, 10, .lower));
+
+    var chunk2: Chunk = .{};
+    const minus = try chunk2.constants.addInteger(gpa, -5);
+    const big_count = try chunk2.constants.addInteger(gpa, 100);
+    try emitOp(&chunk2, gpa, .push_const);
+    try emitU16(&chunk2, gpa, minus);
+    try emitOp(&chunk2, gpa, .push_const);
+    try emitU16(&chunk2, gpa, big_count);
+    try emitOp(&chunk2, gpa, .rshift);
+    var vm2 = VM.init(gpa, &chunk2, &discard.writer);
+    try testing.expectEqual(@as(i64, -1), (try vm2.run()).integer);
+}

@@ -9,24 +9,30 @@
 //! directly from this file.
 
 const std = @import("std");
-const value = @import("value.zig");
+const profiler = @import("profiler.zig");
+const value = @import("value");
 
 const Value = value.Value;
 const List = value.Array;
 
+/// Errors the Array helpers return; `eval.zig` maps each to the Ruby exception
+/// of the same name (`TypeMismatch` is `TypeError`).
 pub const Error = error{ OutOfMemory, TypeMismatch, ArgumentError, IndexError };
 
 /// Allocate a fresh empty list.
 pub fn create(allocator: std.mem.Allocator) Error!*List {
     const list = allocator.create(List) catch return error.OutOfMemory;
     list.* = .empty;
+    profiler.noteObject("Array", @sizeOf(List));
     return list;
 }
 
 /// A new list holding copies of `items`.
 pub fn copy(allocator: std.mem.Allocator, items: []const Value) Error!*List {
     const list = try create(allocator);
-    list.appendSlice(allocator, items) catch return error.OutOfMemory;
+    // Exactly as much room as needed: a copy is usually not appended to.
+    list.ensureTotalCapacityPrecise(allocator, items.len) catch return error.OutOfMemory;
+    list.appendSliceAssumeCapacity(items);
     return list;
 }
 
@@ -76,29 +82,81 @@ pub fn includes(items: []const Value, needle: Value) bool {
     return indexOf(items, needle) != null;
 }
 
-/// In-place insertion sort by `Value.compare` order (numeric or string).
+/// In-place stable sort by `Value.compare` order (numeric or string).
 /// Mixed or non-comparable element types are a `TypeMismatch`.
 pub fn sort(items: []Value) error{TypeMismatch}!void {
-    var i: usize = 1;
-    while (i < items.len) : (i += 1) {
-        const key = items[i];
-        var j = i;
-        while (j > 0 and (items[j - 1].compare(key) catch return error.TypeMismatch) == .gt) {
-            items[j] = items[j - 1];
-            j -= 1;
+    const Context = struct {
+        failed: bool = false,
+        fn lessThan(ctx: *@This(), a: Value, b: Value) bool {
+            if (ctx.failed) return false;
+            const order = a.compare(b) catch {
+                ctx.failed = true;
+                return false;
+            };
+            return order == .lt;
         }
-        items[j] = key;
-    }
+    };
+    var ctx: Context = .{};
+    std.sort.block(Value, items, &ctx, Context.lessThan);
+    if (ctx.failed) return error.TypeMismatch;
 }
+
+/// A hash consistent with `Value.equals`: values it calls equal hash the
+/// same. Numbers compare equal across Integer, big Integer and Float
+/// (`1 == 1.0`), so any number with an exact `i64` value hashes as that
+/// Integer and every other number shares one hash. Arrays, Hashes and other
+/// values all share another (comparing those stays linear, as before).
+const EqualsContext = struct {
+    pub fn hash(_: EqualsContext, v: Value) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        switch (v) {
+            .integer => |i| hashInteger(&hasher, i),
+            .big_integer => |b| if (b.managed.toConst().toInt(i64)) |i| hashInteger(&hasher, i) else |_| hasher.update("n"),
+            .float => |f| if (exactInteger(f)) |i| hashInteger(&hasher, i) else hasher.update("n"),
+            .string => |bytes| {
+                hasher.update("s");
+                hasher.update(bytes);
+            },
+            .symbol => |bytes| {
+                hasher.update("y");
+                hasher.update(bytes);
+            },
+            .boolean => |b| hasher.update(if (b) "t" else "f"),
+            .nil => hasher.update("0"),
+            else => hasher.update("o"),
+        }
+        return hasher.final();
+    }
+    pub fn eql(_: EqualsContext, a: Value, b: Value) bool {
+        return a.equals(b);
+    }
+    fn hashInteger(hasher: *std.hash.Wyhash, i: i64) void {
+        hasher.update("i");
+        hasher.update(std.mem.asBytes(&i));
+    }
+    fn exactInteger(f: f64) ?i64 {
+        if (!(f >= -0x1p63 and f < 0x1p63) or @trunc(f) != f) return null;
+        return @intFromFloat(f);
+    }
+};
 
 /// `array.uniq`: a new list keeping the first occurrence of each element
 /// (by structural equality).
 pub fn uniq(allocator: std.mem.Allocator, items: []const Value) Error!*List {
     const result = try create(allocator);
-    for (items) |item| {
-        if (!includes(result.items, item)) {
-            result.append(allocator, item) catch return error.OutOfMemory;
+    // A linear scan beats setting up a hash set for short arrays.
+    if (items.len <= 16) {
+        for (items) |item| {
+            if (!includes(result.items, item)) result.append(allocator, item) catch return error.OutOfMemory;
         }
+        return result;
+    }
+    var seen: std.HashMapUnmanaged(Value, void, EqualsContext, std.hash_map.default_max_load_percentage) = .empty;
+    defer seen.deinit(allocator);
+    seen.ensureTotalCapacity(allocator, @intCast(items.len)) catch return error.OutOfMemory;
+    for (items) |item| {
+        if (seen.getOrPutAssumeCapacity(item).found_existing) continue;
+        result.append(allocator, item) catch return error.OutOfMemory;
     }
     return result;
 }
@@ -184,6 +242,169 @@ pub fn split(allocator: std.mem.Allocator, items: []const Value, separator: Valu
         allocator.destroy(chunk);
     }
     return result;
+}
+
+/// Mutating filters used by bang variants.
+pub fn compactInPlace(items: *List) void {
+    var write: usize = 0;
+    for (items.items) |item| if (item != .nil) { items.items[write] = item; write += 1; };
+    items.items.len = write;
+}
+
+/// `Array#flatten!`: replace `items` with its fully flattened contents.
+pub fn flattenInPlace(items: *List, allocator: std.mem.Allocator) Error!void {
+    const result = try create(allocator);
+    try flattenInto(result, allocator, items.items, -1);
+    items.clearRetainingCapacity();
+    items.appendSlice(allocator, result.items) catch return error.OutOfMemory;
+}
+
+/// `Array#uniq!`: drop later duplicates (by `==`), keeping first occurrences
+/// in order.
+pub fn uniqInPlace(items: *List) void {
+    var write: usize = 0;
+    var i: usize = 0;
+    while (i < items.items.len) : (i += 1) {
+        if (indexOf(items.items[0..write], items.items[i]) == null) { items.items[write] = items.items[i]; write += 1; }
+    }
+    items.items.len = write;
+}
+
+/// `Array#&` (`intersection_mode`) or `Array#|`: a new list without
+/// duplicates, in first-occurrence order. Intersection keeps the elements of
+/// `left` also in `right`; union is `left` followed by the new elements of `right`.
+pub fn setOperation(allocator: std.mem.Allocator, left: []const Value, right: []const Value, intersection_mode: bool) Error!*List {
+    const result = try create(allocator);
+    if (intersection_mode) {
+        for (left) |item| if (includes(right, item) and !includes(result.items, item)) result.append(allocator, item) catch return error.OutOfMemory;
+    } else {
+        for (left) |item| if (!includes(result.items, item)) result.append(allocator, item) catch return error.OutOfMemory;
+        for (right) |item| if (!includes(result.items, item)) result.append(allocator, item) catch return error.OutOfMemory;
+    }
+    return result;
+}
+
+/// `Array#rotate(count)`: a copy rotated left by `count` (right when
+/// negative), modulo the length.
+pub fn rotate(allocator: std.mem.Allocator, items: []const Value, count: i64) Error!*List {
+    const result = try copy(allocator, items);
+    if (result.items.len == 0) return result;
+    const n: i64 = @intCast(result.items.len);
+    const normalized = @mod(count, n);
+    const shift: usize = @intCast(if (normalized < 0) normalized + n else normalized);
+    if (shift != 0) {
+        std.mem.reverse(Value, result.items[0..shift]);
+        std.mem.reverse(Value, result.items[shift..]);
+        std.mem.reverse(Value, result.items);
+    }
+    return result;
+}
+
+/// `Array#transpose`: rows become columns. Every row must be an Array
+/// (`TypeMismatch`) of the same length (`ArgumentError`).
+pub fn transpose(allocator: std.mem.Allocator, rows: []const Value) Error!*List {
+    if (rows.len == 0) return create(allocator);
+    var width: usize = 0;
+    var initialized = false;
+    for (rows) |row| switch (row) {
+        .array => |a| {
+            if (!initialized) { width = a.items.len; initialized = true; } else if (width != a.items.len) return error.ArgumentError;
+        },
+        else => return error.TypeMismatch,
+    };
+    const result = try create(allocator);
+    for (0..width) |column| {
+        const out = try create(allocator);
+        for (rows) |row| out.append(allocator, row.array.items[column]) catch return error.OutOfMemory;
+        result.append(allocator, .{ .array = out }) catch return error.OutOfMemory;
+    }
+    return result;
+}
+
+fn appendTuple(allocator: std.mem.Allocator, result: *List, tuple: []const Value) Error!void {
+    const copy_tuple = try copy(allocator, tuple);
+    result.append(allocator, .{ .array = copy_tuple }) catch return error.OutOfMemory;
+}
+
+fn combinationsRec(allocator: std.mem.Allocator, result: *List, items: []const Value, choose: usize, start: usize, tuple: *List) Error!void {
+    if (tuple.items.len == choose) return appendTuple(allocator, result, tuple.items);
+    var i = start;
+    while (i < items.len) : (i += 1) { tuple.append(allocator, items[i]) catch return error.OutOfMemory; try combinationsRec(allocator, result, items, choose, i + 1, tuple); _ = tuple.pop(); }
+}
+
+/// `Array#combination(choose).to_a`: every `choose`-element subset, in index
+/// order. Choosing 0 gives one empty tuple; more than the length gives none.
+pub fn combination(allocator: std.mem.Allocator, items: []const Value, choose: i64) Error!*List {
+    if (choose < 0) return error.ArgumentError;
+    const k: usize = @intCast(choose);
+    const result = try create(allocator);
+    if (k == 0) { const empty = [_]Value{}; try appendTuple(allocator, result, &empty); return result; }
+    if (k <= items.len) { const tuple = try create(allocator); try combinationsRec(allocator, result, items, k, 0, tuple); }
+    return result;
+}
+
+fn permutationsRec(allocator: std.mem.Allocator, result: *List, items: []const Value, used: []bool, tuple: *List) Error!void {
+    if (tuple.items.len == items.len) return appendTuple(allocator, result, tuple.items);
+    for (items, 0..) |item, i| if (!used[i]) { used[i] = true; tuple.append(allocator, item) catch return error.OutOfMemory; try permutationsRec(allocator, result, items, used, tuple); _ = tuple.pop(); used[i] = false; };
+}
+
+/// `Array#permutation.to_a`: every ordering of all the elements.
+pub fn permutation(allocator: std.mem.Allocator, items: []const Value) Error!*List {
+    const result = try create(allocator);
+    const used = allocator.alloc(bool, items.len) catch return error.OutOfMemory;
+    @memset(used, false);
+    const tuple = try create(allocator);
+    try permutationsRec(allocator, result, items, used, tuple);
+    return result;
+}
+
+/// `Array#product`: the Cartesian product of `arrays`, varying the last fastest.
+pub fn product(allocator: std.mem.Allocator, arrays: []const *List) Error!*List {
+    const result = try create(allocator);
+    const tuple = try create(allocator);
+    const rec = struct { fn go(a: std.mem.Allocator, out: *List, sources: []const *List, level: usize, tuple_: *List) Error!void {
+        if (level == sources.len) return appendTuple(a, out, tuple_.items);
+        for (sources[level].items) |item| { tuple_.append(a, item) catch return error.OutOfMemory; try go(a, out, sources, level + 1, tuple_); _ = tuple_.pop(); }
+    } };
+    try rec.go(allocator, result, arrays, 0, tuple);
+    return result;
+}
+
+/// `Array#zip`: one row per element of `items`, followed by the element at
+/// the same index of each of `others` (nil past their end).
+pub fn zip(allocator: std.mem.Allocator, items: []const Value, others: []const *List) Error!*List {
+    const result = try create(allocator);
+    for (items, 0..) |item, i| {
+        const row = try create(allocator);
+        row.append(allocator, item) catch return error.OutOfMemory;
+        for (others) |other| row.append(allocator, if (i < other.items.len) other.items[i] else .{ .nil = {} }) catch return error.OutOfMemory;
+        result.append(allocator, .{ .array = row }) catch return error.OutOfMemory;
+    }
+    return result;
+}
+
+/// `Array#pack` for Integer elements: `C`/`c` (8-bit), `n` (16-bit big
+/// endian), `N` (32-bit big endian) and `x` (a NUL byte, consuming nothing).
+/// Whitespace is ignored; any other directive is an `ArgumentError`.
+pub fn pack(allocator: std.mem.Allocator, items: []const Value, format: []const u8) Error!Value {
+    var out: std.ArrayList(u8) = .empty;
+    var item_index: usize = 0;
+    var i: usize = 0;
+    while (i < format.len) : (i += 1) {
+        const code = format[i];
+        if (code == ' ' or code == '\t' or code == '\n') continue;
+        if (code == 'x') { out.append(allocator, 0) catch return error.OutOfMemory; continue; }
+        if (item_index >= items.len) return error.ArgumentError;
+        const number: i64 = switch (items[item_index]) { .integer => |v| v, else => return error.TypeMismatch };
+        item_index += 1;
+        switch (code) {
+            'C', 'c' => out.append(allocator, @truncate(@as(u64, @bitCast(number)))) catch return error.OutOfMemory,
+            'n' => { out.append(allocator, @truncate(@as(u64, @bitCast(number)) >> 8)) catch return error.OutOfMemory; out.append(allocator, @truncate(@as(u64, @bitCast(number)))) catch return error.OutOfMemory; },
+            'N' => { out.append(allocator, @truncate(@as(u64, @bitCast(number)) >> 24)) catch return error.OutOfMemory; out.append(allocator, @truncate(@as(u64, @bitCast(number)) >> 16)) catch return error.OutOfMemory; out.append(allocator, @truncate(@as(u64, @bitCast(number)) >> 8)) catch return error.OutOfMemory; out.append(allocator, @truncate(@as(u64, @bitCast(number)))) catch return error.OutOfMemory; },
+            else => return error.ArgumentError,
+        }
+    }
+    return .{ .string = out.toOwnedSlice(allocator) catch return error.OutOfMemory };
 }
 
 /// Render a scalar in `to_s` form (used by `join`): strings and symbols raw,
@@ -428,4 +649,188 @@ test "writeToS: scalar rendering for join" {
     try writeToS(&w, .{ .boolean = true }, std.testing.allocator);
     try writeToS(&w, .{ .nil = {} }, std.testing.allocator);
     try std.testing.expectEqualStrings("42abctrue", w.buffered());
+}
+
+
+test "advanced array combinatorics and set operations" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    const inner = try create(allocator);
+    try inner.appendSlice(allocator, &.{ .{ .integer = 2 }, .{ .integer = 3 } });
+    const items = [_]Value{ .{ .integer = 1 }, .{ .array = inner } };
+    const flattened = try create(allocator);
+    try flattenInto(flattened, allocator, &items, -1);
+    try expectElements(&.{ 1, 2, 3 }, flattened);
+
+    const left = [_]Value{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 2 } };
+    const right = [_]Value{ .{ .integer = 2 }, .{ .integer = 3 } };
+    const common = try setOperation(allocator, &left, &right, true);
+    try expectElements(&.{2}, common);
+    const combined = try setOperation(allocator, &left, &right, false);
+    try expectElements(&.{ 1, 2, 3 }, combined);
+
+    const combinations = try combination(allocator, &.{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 3 } }, 2);
+    try std.testing.expectEqual(@as(usize, 3), combinations.items.len);
+    const permutations = try permutation(allocator, &.{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 3 } });
+    try std.testing.expectEqual(@as(usize, 6), permutations.items.len);
+}
+
+fn ints(comptime values: []const i64) [values.len]Value {
+    var out: [values.len]Value = undefined;
+    for (values, 0..) |v, i| out[i] = .{ .integer = v };
+    return out;
+}
+
+test "compactInPlace and uniqInPlace filter in place, keeping order" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    const list = try create(allocator);
+    try list.appendSlice(allocator, &.{ .{ .integer = 1 }, .{ .nil = {} }, .{ .integer = 2 }, .{ .nil = {} } });
+    compactInPlace(list);
+    try expectElements(&.{ 1, 2 }, list);
+
+    const dupes = try copy(allocator, &ints(&.{ 3, 1, 3, 2, 1 }));
+    uniqInPlace(dupes);
+    try expectElements(&.{ 3, 1, 2 }, dupes);
+
+    const nested = try create(allocator);
+    try nested.appendSlice(allocator, &.{ .{ .integer = 1 }, .{ .array = try copy(allocator, &ints(&.{ 2, 3 })) } });
+    try flattenInPlace(nested, allocator);
+    try expectElements(&.{ 1, 2, 3 }, nested);
+}
+
+test "rotate: left for positive counts, right for negative, modulo the length" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    const items = ints(&.{ 1, 2, 3, 4 });
+    try expectElements(&.{ 2, 3, 4, 1 }, try rotate(allocator, &items, 1));
+    try expectElements(&.{ 4, 1, 2, 3 }, try rotate(allocator, &items, -1));
+    try expectElements(&.{ 3, 4, 1, 2 }, try rotate(allocator, &items, 6));
+    try expectElements(&.{ 1, 2, 3, 4 }, try rotate(allocator, &items, 4));
+    try expectElements(&.{}, try rotate(allocator, &.{}, 3));
+}
+
+test "transpose: rows to columns, rejecting ragged rows and non-arrays" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    const rows = [_]Value{ .{ .array = try copy(allocator, &ints(&.{ 1, 2, 3 })) }, .{ .array = try copy(allocator, &ints(&.{ 4, 5, 6 })) } };
+    const columns = try transpose(allocator, &rows);
+    try std.testing.expectEqual(@as(usize, 3), columns.items.len);
+    try expectElements(&.{ 1, 4 }, columns.items[0].array);
+    try expectElements(&.{ 3, 6 }, columns.items[2].array);
+    try std.testing.expectEqual(@as(usize, 0), (try transpose(allocator, &.{})).items.len);
+
+    const ragged = [_]Value{ .{ .array = try copy(allocator, &ints(&.{1})) }, .{ .array = try copy(allocator, &ints(&.{ 1, 2 })) } };
+    try std.testing.expectError(error.ArgumentError, transpose(allocator, &ragged));
+    try std.testing.expectError(error.TypeMismatch, transpose(allocator, &ints(&.{1})));
+}
+
+test "product varies the last array fastest; zip pads short arrays with nil" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    const a = try copy(allocator, &ints(&.{ 1, 2 }));
+    const b = try copy(allocator, &ints(&.{ 3, 4 }));
+    const pairs = try product(allocator, &.{ a, b });
+    try std.testing.expectEqual(@as(usize, 4), pairs.items.len);
+    try expectElements(&.{ 1, 3 }, pairs.items[0].array);
+    try expectElements(&.{ 1, 4 }, pairs.items[1].array);
+    try expectElements(&.{ 2, 3 }, pairs.items[2].array);
+    // The product of no arrays is one empty tuple; with an empty array, none.
+    try std.testing.expectEqual(@as(usize, 1), (try product(allocator, &.{})).items.len);
+    try std.testing.expectEqual(@as(usize, 0), (try product(allocator, &.{ a, try create(allocator) })).items.len);
+
+    const short = try copy(allocator, &ints(&.{9}));
+    const zipped = try zip(allocator, &ints(&.{ 1, 2 }), &.{short});
+    try std.testing.expectEqual(@as(usize, 2), zipped.items.len);
+    try expectElements(&.{ 1, 9 }, zipped.items[0].array);
+    try std.testing.expectEqual(@as(i64, 2), zipped.items[1].array.items[0].integer);
+    try std.testing.expect(zipped.items[1].array.items[1] == .nil);
+}
+
+test "pack: 8-, 16- and 32-bit big-endian integers, NUL padding, and errors" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const allocator = arena_impl.allocator();
+    try std.testing.expectEqualStrings("AB", (try pack(allocator, &ints(&.{ 65, 66 }), "C c")).string);
+    // Values wrap to the field width, as in Ruby.
+    try std.testing.expectEqualStrings("\xff", (try pack(allocator, &ints(&.{-1}), "C")).string);
+    try std.testing.expectEqualStrings("\x01\x02", (try pack(allocator, &ints(&.{258}), "n")).string);
+    try std.testing.expectEqualStrings("\x00\x01\x00\x00\x00\x07", (try pack(allocator, &ints(&.{ 65536, 7 }), "N\tx\nC")).string);
+    try std.testing.expectError(error.ArgumentError, pack(allocator, &ints(&.{1}), "CC"));
+    try std.testing.expectError(error.ArgumentError, pack(allocator, &ints(&.{1}), "Q"));
+    try std.testing.expectError(error.TypeMismatch, pack(allocator, &.{.{ .string = "a" }}, "C"));
+}
+
+test "writeToS: big integers, floats and other values" {
+    var big = try std.math.big.int.Managed.initSet(std.testing.allocator, std.math.maxInt(i64));
+    defer big.deinit();
+    try big.addScalar(&big, 1);
+    var big_value: value.BigInteger = .{ .managed = big };
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeToS(&w, .{ .big_integer = &big_value }, std.testing.allocator);
+    try writeToS(&w, .{ .float = 1.5 }, std.testing.allocator);
+    try std.testing.expectEqualStrings("92233720368547758081.5", w.buffered());
+}
+
+test "sort and uniq on long arrays agree with the simple quadratic versions" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(1);
+    const random = prng.random();
+    const nested_a = try create(alloc);
+    defer alloc.destroy(nested_a);
+    const nested_b = try create(alloc);
+    defer alloc.destroy(nested_b);
+    // Both empty, so equal to each other: uniq keeps only the first.
+    const pool = [_]Value{
+        .{ .integer = 1 },      .{ .float = 1.0 },      .{ .integer = -3 },  .{ .float = 2.5 },
+        .{ .float = 0x1p70 },   .{ .string = "a" },     .{ .symbol = "a" },  .{ .string = "b" },
+        .{ .boolean = true },   .{ .nil = {} },         .{ .array = nested_a }, .{ .array = nested_b },
+        .{ .integer = 0 },      .{ .float = -0.0 },
+    };
+    for (0..200) |_| {
+        var items: [64]Value = undefined;
+        const len = random.uintLessThan(usize, items.len);
+        for (items[0..len]) |*item| item.* = pool[random.uintLessThan(usize, pool.len)];
+
+        const fast = try uniq(alloc, items[0..len]);
+        defer {
+            fast.deinit(alloc);
+            alloc.destroy(fast);
+        }
+        var slow: List = .empty;
+        defer slow.deinit(alloc);
+        for (items[0..len]) |item| if (!includes(slow.items, item)) try slow.append(alloc, item);
+        try std.testing.expectEqual(slow.items.len, fast.items.len);
+        for (slow.items, fast.items) |a, b| try std.testing.expect(std.meta.eql(a, b));
+
+        // `1` and `1.0` compare equal, so a stable sort must keep each run of
+        // equal numbers in its original Integer/Float order.
+        var mixed: [64]Value = undefined;
+        for (mixed[0..len]) |*item| {
+            const n: i64 = random.intRangeAtMost(i64, -3, 3);
+            item.* = if (random.boolean()) .{ .integer = n } else .{ .float = @floatFromInt(n) };
+        }
+        var expected: [64]Value = undefined;
+        @memcpy(expected[0..len], mixed[0..len]);
+        // Reference: insertion sort, which is stable.
+        var i: usize = 1;
+        while (i < len) : (i += 1) {
+            const key = expected[i];
+            var j = i;
+            while (j > 0 and (try expected[j - 1].compare(key)) == .gt) : (j -= 1) expected[j] = expected[j - 1];
+            expected[j] = key;
+        }
+        try sort(mixed[0..len]);
+        for (expected[0..len], mixed[0..len]) |a, b| try std.testing.expect(std.meta.eql(a, b));
+    }
+    var big: [1000]Value = undefined;
+    for (&big, 0..) |*item, i| item.* = .{ .integer = @intCast((i * 7919) % 1000) };
+    try sort(&big);
+    for (&big, 0..) |item, i| try std.testing.expectEqual(@as(i64, @intCast(i)), item.integer);
 }

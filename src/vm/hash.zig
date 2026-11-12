@@ -15,13 +15,16 @@
 //! directly from this file.
 
 const std = @import("std");
-const value = @import("value.zig");
+const profiler = @import("profiler.zig");
+const value = @import("value");
 const array = @import("array.zig");
 
 const Value = value.Value;
 const Table = value.Hash;
 const List = value.Array;
 
+/// Errors the Hash helpers return; `eval.zig` maps each to the Ruby exception
+/// of the same name (`TypeMismatch` is `TypeError`).
 pub const Error = error{ OutOfMemory, TypeMismatch, ArgumentError, KeyError, IndexError };
 
 /// Type-preserving key encoding tag. The first byte of every stored key is
@@ -53,6 +56,7 @@ fn tagByte(key: Value) ?u8 {
 pub fn create(allocator: std.mem.Allocator) Error!*Table {
     const table = allocator.create(Table) catch return error.OutOfMemory;
     table.* = .{};
+    profiler.noteObject("Hash", @sizeOf(Table));
     return table;
 }
 
@@ -60,7 +64,7 @@ pub fn create(allocator: std.mem.Allocator) Error!*Table {
 /// (arrays, hashes, objects, …) are a `TypeMismatch`. Callers that use the
 /// result only transiently (a lookup) must free it; callers that insert it
 /// into a map must keep it, because the backing map references key bytes.
-fn encodeKey(allocator: std.mem.Allocator, key: Value) Error![]const u8 {
+pub fn encodeKey(allocator: std.mem.Allocator, key: Value) Error![]const u8 {
     const tag = tagByte(key) orelse return error.TypeMismatch;
     const extra: usize = switch (key) {
         .symbol, .string => |s| s.len,
@@ -225,12 +229,8 @@ pub fn toArray(allocator: std.mem.Allocator, table: *const Table) Error!*List {
 /// `other`'s (other wins on conflict). Neither input is modified. Keys are
 /// deep-copied so the result owns its storage independently.
 pub fn merge(allocator: std.mem.Allocator, table: *const Table, other: *const Table) Error!*Table {
-    const result = try create(allocator);
-    var iter = table.entries.iterator();
-    while (iter.next()) |entry| {
-        const copy = try cloneKey(allocator, entry.key_ptr.*);
-        result.entries.put(allocator, copy, entry.value_ptr.*) catch return error.OutOfMemory;
-    }
+    const result = try copy(allocator, table);
+    result.entries.ensureUnusedCapacity(allocator, other.entries.count()) catch return error.OutOfMemory;
     var other_iter = other.entries.iterator();
     while (other_iter.next()) |entry| {
         // An existing match reuses the stored key buffer, so a fresh copy
@@ -239,9 +239,21 @@ pub fn merge(allocator: std.mem.Allocator, table: *const Table, other: *const Ta
             existing.* = entry.value_ptr.*;
             continue;
         }
-        const copy = try cloneKey(allocator, entry.key_ptr.*);
-        result.entries.put(allocator, copy, entry.value_ptr.*) catch return error.OutOfMemory;
+        const key_copy = try cloneKey(allocator, entry.key_ptr.*);
+        result.entries.put(allocator, key_copy, entry.value_ptr.*) catch return error.OutOfMemory;
     }
+    return result;
+}
+
+/// `Object#dup`/`#clone` for a Hash: a new hash with the same entries,
+/// independent of `table` — mutating one afterward doesn't affect the other.
+pub fn copy(allocator: std.mem.Allocator, table: *const Table) Error!*Table {
+    const result = try create(allocator);
+    // Cloning copies the entries and their index in one go, with no
+    // rehashing; each key then gets its own buffer. A copy has the same
+    // bytes, so it hashes the same and the index stays valid.
+    result.entries = table.entries.clone(allocator) catch return error.OutOfMemory;
+    for (result.entries.keys()) |*key| key.* = try cloneKey(allocator, key.*);
     return result;
 }
 
@@ -254,8 +266,8 @@ pub fn mergeInPlace(table: *Table, allocator: std.mem.Allocator, other: *const T
             existing.* = entry.value_ptr.*;
             continue;
         }
-        const copy = try cloneKey(allocator, entry.key_ptr.*);
-        table.entries.put(allocator, copy, entry.value_ptr.*) catch return error.OutOfMemory;
+        const key_copy = try cloneKey(allocator, entry.key_ptr.*);
+        table.entries.put(allocator, key_copy, entry.value_ptr.*) catch return error.OutOfMemory;
     }
 }
 

@@ -1,0 +1,121 @@
+# VM vs. tree-walker benchmarks
+
+Week 12's milestone (`fola_plan.md`) is:
+
+> The factorial(20) benchmark runs 10x faster in bytecode VM than tree-walker.
+
+This doc covers how that's measured, what each benchmark isolates, a known
+gap, and the current results.
+
+## Methodology
+
+Benchmarks live in `src/vm/bench_e2e.zig`. Each one:
+
+1. Parses and translates a Fola source string once (Prism parse ->
+   `translator.translate`), **outside** any timed region -- front-end work
+   isn't part of what's being compared.
+2. Times the tree-walker: a fresh `Environment`, then only the
+   `eval.zig` `eval(...)` call.
+3. Times the VM: compiles the same AST to a `Chunk` (untimed, same reasoning
+   as parsing), then only `VM.init(...)` + `.run()`.
+4. Asserts both strategies produced the same result value -- a "faster but
+   wrong" VM defeats the point.
+5. Prints wall-clock nanoseconds for each and the speedup ratio, using the
+   same `clock_gettime(MONOTONIC)`-based timer as the existing inline-cache
+   benchmark in `vm.zig` (this Zig version's `std.time` doesn't expose a
+   `Timer`/`Instant` outside the async `Io` interface).
+6. Asserts a lenient sanity floor (VM at least 2x faster) rather than the
+   10x milestone target itself, so the test fails loudly on a broken
+   benchmark or a severe regression without being flaky about hitting
+   exactly 10x under noisy timing.
+
+Iteration counts are baked into the Fola source itself via a `while` loop
+(for the two benchmarks cheap enough that a single call wouldn't be
+measurable), rather than re-invoking parse/compile/run from the host in a
+loop -- that would reintroduce front-end overhead into the measurement.
+
+### How to run
+
+```
+zig build bench -Doptimize=ReleaseFast
+```
+
+`-Doptimize=ReleaseFast` matters here specifically: the `bench` step's test
+module is the only one in `build.zig` that forwards `-Doptimize` (the
+others default to Debug regardless of the flag), and fibonacci(35) alone is
+~29.8M recursive calls -- Debug timings aren't representative and the run
+takes much longer. `bench` is a separate, opt-in step, not part of the
+default `zig build test`, for the same reason: it would make the default
+test suite unacceptably slow.
+
+## The three benchmarks
+
+- **`factorial(20)` x100,000** -- a single `factorial(20)` call is too cheap
+  to time reliably, so the Fola source loops it 100,000 times. Isolates
+  arithmetic-heavy shallow recursion (depth 20, one multiply per frame).
+- **`fibonacci(35)`** -- naive recursive fib, called once (~29.8M calls is
+  plenty on its own). Isolates call volume under exponential branching
+  recursion.
+- **`recursive function call` (count_down(30) x50,000)** -- a proxy for
+  "recursive method call" (see Known limitation below): a single
+  self-recursive function with minimal arithmetic (`n <= 0` check, `n - 1`),
+  looped 50,000 times. Isolates call/return overhead specifically, distinct
+  from factorial/fibonacci's arithmetic.
+
+## Known limitation: no VM class support yet
+
+`compiler.zig`'s `compileNode` switch has no `class_def` case -- it's the
+one AST node still unimplemented there -- so the VM cannot compile or run
+real `class ... def ... end` instance methods. Only the tree-walker
+(`eval.zig`) supports OOP method dispatch today. A true
+`receiver.method()` benchmark can't run on the VM yet, so benchmark #3 above
+uses a recursive top-level *function* call instead, as the closest available
+proxy for "recursive method call" overhead.
+
+## Bug found and fixed while building these benchmarks
+
+Writing these surfaced two pre-existing VM bugs that had gone unnoticed
+because no existing test exercised recursion, `if`, or `while` through the
+full compiled pipeline:
+
+1. **`compiler.zig`'s `compileDef`** registered a top-level function into
+   `top_level_functions` (the table `compileCall` checks to emit a direct
+   `push_const`/`call` instead of the unsupported `call_method` dynamic
+   -dispatch path) only *after* compiling its body. A self-recursive
+   function's call to itself was therefore always compiled *before* its own
+   entry existed, so it fell through to `call_method` -- which has no
+   `self` to dispatch on at top level, misresolving instantly to
+   `error.InvalidOpcode`. Fixed by registering the function before
+   compiling its body (the function's `bytecode_start` is already known at
+   that point).
+2. **`vm.zig`'s `run()`** main opcode switch was missing handlers for
+   `sub`/`mul`/`div`/`mod`/`pow`, all comparisons, `and_op`/`or_op`/`not_op`,
+   bitwise/shift ops, `negate`, `push_nil`/`push_true`/`push_false`, and
+   `jump_if_false`/`jump_if_true` -- every one of them fell through to
+   `error.InvalidOpcode` despite `compiler.zig` already compiling them.
+   Existing VM e2e tests only exercised `add`, locals, and non-recursive
+   calls, so this was never caught. Fixed by wiring each through the
+   existing `Value` arithmetic/comparison methods (mirroring the pattern
+   already used for `.add`), matching `eval.zig`'s semantics for booleans,
+   comparisons, and short-circuit-free `and`/`or`. `mul`/`lshift` only cover
+   the numeric paths -- the tree-walker's extra sugar for those two
+   (string-repeat, array/string append) isn't replicated; see the doc
+   comment atop `vm.zig`.
+
+Without both fixes, none of these three benchmarks -- or any Fola program
+using recursion, `if`, or `while` -- could run on the VM at all.
+
+## Results
+
+Measured via `zig build bench -Doptimize=ReleaseFast` on the development
+machine (native x86_64 Linux). Absolute numbers will vary by hardware; the
+ratios are the meaningful part.
+
+```
+[benchmark] factorial(20) x100_000: tree-walker=16640369109ns vm=336400057ns, 49.47x faster
+[benchmark] fibonacci(35): tree-walker=255133527024ns vm=5555026627ns, 45.93x faster
+[benchmark] recursive function call x50_000: tree-walker=12093153497ns vm=237137001ns, 51.00x faster
+```
+
+**Milestone met**: factorial(20) is ~49x faster in the VM than the
+tree-walker, well past the 10x target.

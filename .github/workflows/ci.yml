@@ -24,6 +24,16 @@ jobs:
         with:
           version: 0.16.0
 
+      - name: Install Readline (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libreadline-dev libffi-dev
+
+      - name: Install Readline (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install readline libffi
+          echo "PKG_CONFIG_PATH=$(brew --prefix readline)/lib/pkgconfig:$(brew --prefix libffi)/lib/pkgconfig" >> "$GITHUB_ENV"
+
       - name: Generate Prism template sources
         # Several prism sources (node.c, diagnostic.c, serialize.c, tokens.c,
         # json.c, prettyprint.c, ast.h, ...) are ERB-template generated and are
@@ -31,8 +41,50 @@ jobs:
         working-directory: vendor/prism
         run: ruby templates/template.rb
 
+      - name: Setup wasmtime
+        # `zig build test` runs tests/wasi_runtime.py, which compiles Fola
+        # programs to WebAssembly and runs them on wasmtime.
+        uses: bytecodealliance/actions/wasmtime/setup@v1
+
+      - name: Setup Node.js
+        # `zig build test` runs tests/web_runtime.mjs: the browser runtime
+        # through web/fola.mjs, and the DOM and playground in the runner's
+        # preinstalled Chrome (Node 22+ for its WebSocket client).
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Build
         run: zig build
 
       - name: Test
         run: zig build test
+
+      - name: Test interactive REPL
+        run: python3 tests/repl_terminal.py zig-out/bin/fola
+
+      - name: Test package manager CLI and registry
+        run: |
+          python3 tests/folagem_cli.py zig-out/bin/folagem zig-out/bin/fola
+          zig build test-folagem-registry
+
+      - name: Install kcov (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y kcov
+
+      - name: Coverage (Linux)
+        # Fails below 90% for the standard library or any module in it; see
+        # CONTRIBUTING.md#test-coverage.
+        if: runner.os == 'Linux'
+        run: |
+          zig build coverage
+          cat zig-out/coverage/merged/kcov-merged/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report (Linux)
+        if: runner.os == 'Linux' && always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: zig-out/coverage/merged/kcov-merged
+          if-no-files-found: ignore

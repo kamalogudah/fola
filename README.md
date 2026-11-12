@@ -40,6 +40,10 @@ Fola aims to combine the expressive, developer-friendly syntax of Ruby with the 
 | **Arena allocation for AST** | Entire parse trees freed at once, no individual node tracking |
 | **Optional gradual typing** | Type annotations where you want them, inference where you don't |
 
+The proposed annotation grammar and typing rules are specified in
+[docs/type-system.md](docs/type-system.md). Source-level annotations are not
+accepted by the current Prism frontend yet.
+
 ---
 
 ## Getting Started
@@ -52,6 +56,8 @@ platform-specific notes and troubleshooting, see
 
 - [Zig](https://ziglang.org/download/) `0.16.0` or later
 - `git` (for submodule management)
+- GNU Readline development library (`libreadline-dev` on Debian/Ubuntu, `readline` with Homebrew)
+- libffi development library (`libffi-dev` on Debian/Ubuntu, `libffi` with Homebrew)
 - [Ruby](https://www.ruby-lang.org/) — any recent version; used once to generate Prism's template-based C sources
 - No separate C toolchain needed — Zig's bundled clang compiles Prism's C sources
 
@@ -75,6 +81,227 @@ zig build test
 zig build run -- --version    # => Fola compiler (using Prism 1.9.0)
 ```
 
+### Generate API documentation
+
+```bash
+zig-out/bin/fola doc --title "My API" -o doc lib/*.fola
+zig-out/bin/fola doc --format markdown -o doc-markdown lib/*.fola
+```
+
+Open `doc/index.html` for browsable documentation with symbol links and search.
+See [documentation extraction and generation](docs/documentation-extraction.md)
+for supported annotations, references, and generator APIs.
+
+### FolaSpec tests
+
+Use `fola spec` to run `spec/**/*_spec.fola`, or pass selected files and
+folders. FolaSpec supports nested `describe`/`context` groups, `it`, per-example
+`before`/`after` hooks, lazy `let` helpers, and `subject`.
+See [the FolaSpec guide](docs/folaspec.md) for examples and execution rules.
+Run its focused regression tests with `zig build test-spec`.
+
+### Interactive shell
+
+Run `zig build run` or `zig-out/bin/fola` without arguments to start the REPL.
+Expressions print their result with `=>`; variables and method definitions remain
+available for the session. Incomplete expressions show a `...>` continuation prompt.
+Use Readline's arrow keys and editing shortcuts to recall and edit input, and
+Ctrl-D on an empty line to leave (or evaluate `exit`).
+
+Tab completes session variables, constants, top-level methods and commands.
+After a bound variable or constant, use `receiver.` and Tab to discover its
+methods, without executing the receiver. Input uses syntax colors on ANSI
+terminals; set `NO_COLOR=1` to disable them. Wrapped lines and non-ASCII input
+use Readline's plain display to preserve cursor positioning.
+
+Results use quoted, escaped strings and indented collections when they exceed
+76 columns; deeply nested or cyclic values stop at eight levels with `...`.
+Use `inspect expression` to display a value (including an object's fields),
+`help` for shell commands, or `help String`, `help Array`, `help Hash` and
+`help variable` to list methods. `load "file.fola"` evaluates a file each time
+and makes its top-level methods and constants available in the session.
+
+History is saved after each nonblank input line to `~/.fola_history`, retaining
+up to 1,000 lines. Set `FOLA_HISTFILE` to choose another path. Multiline input is
+stored as individual lines. Piped input also works, without prompts or history.
+Run the focused tests with `zig build test-repl`.
+After `zig build`, run `python3 tests/repl_terminal.py zig-out/bin/fola` to
+check terminal prompts, arrow-key recall, and history across sessions.
+
+### Packages (Folagems)
+
+`zig build` also installs `zig-out/bin/folagem`. Run `folagem init hello` to
+create a package scaffold, then edit its JSON `fola.gemspec` and run
+`folagem install` inside the package to resolve dependencies and write `fola.lock`.
+`folagem install <name>` installs a specific package and its dependencies.
+Use `folagem update` to refresh locked versions, and `folagem search <query>` or
+`folagem publish` with a configured `FOLAGEM_REGISTRY`. Version constraints such
+as `~> 1.0` and `>= 2.0` work with local stores and registries.
+See the [package format and CLI guide](docs/folagem-format.md) for metadata,
+registry configuration, loading installed libraries, and current limitations.
+
+### Profile a program
+
+`require 'profile'` adds a built-in profiler. It reports the hottest
+functions (calls, self and total time, and sampled hotspots), which functions
+allocate the most memory, and how many objects of each class were created:
+
+```ruby
+require 'profile'
+
+Profile.start
+# ... code to profile ...
+Profile.stop
+Profile.print_report
+```
+
+To profile a whole program, run it with `fola run --profile=profile.html
+app.fola`. That writes an HTML report with the hotspots, a flame graph and the
+allocation tables. `--profile=app.folded` writes collapsed stacks for
+`flamegraph.pl`, and a bare `--profile` prints the text report to stderr.
+
+See [Profiling](docs/profiling.md) for the report, `Profile.result`'s raw
+data, and what is measured.
+
+### Logging and observability
+
+`require 'fola/logger'` adds structured JSON logging, OpenTelemetry tracing,
+Prometheus metrics, and health checks:
+
+```ruby
+require 'fola/logger'
+
+logger = Fola::Logger.new("myapp")
+logger.info "Starting up", version: "1.0.0", env: "production"
+# {"timestamp":"2024-01-15T10:30:00Z","level":"INFO","message":"Starting up","version":"1.0.0","env":"production"}
+
+Fola::Telemetry.tracer("myapp").in_span("boot") { logger.info "traced" } # adds trace_id/span_id
+Fola::Metrics.counter(:boots_total).increment
+Fola::Health.check(:database) { DB.connection.execute("SELECT 1") }
+```
+
+See [Logging and observability](docs/observability.md) for levels,
+rotation, exporters, and the `/metrics` and health endpoints.
+
+### Sandbox untrusted code
+
+Sandbox mode denies file changes, processes, network access, and native
+code. Run a whole program sandboxed with `fola run` options, or one block
+with `Fola::Sandbox.run`:
+
+```sh
+fola run --sandbox untrusted.fola
+fola run --sandbox-root=./data --sandbox-writable --allow-net=localhost untrusted.fola
+```
+
+```ruby
+require 'fola/sandbox'
+
+Fola::Sandbox.run(root: "jail", network: ["api.example.com:443"]) do
+  File.read("jail/input.txt")   # allowed
+  File.delete("jail/input.txt") # SecurityError: filesystem change denied by sandbox
+end
+
+$SAFE = 1
+File.read(ARGV[0])              # SecurityError: Insecure operation - File.read
+```
+
+See [Sandbox mode and taint checking](docs/security.md) for the filesystem
+root, network allow lists, taint tracking, and what each `$SAFE` level
+denies.
+
+### Hash, sign, and generate secrets
+
+```ruby
+Fola::Crypto::SHA256.hexdigest("hello")         # => "2cf24dba…9824"
+Fola::Crypto::HMAC.hexdigest(:sha256, key, body)
+Fola::Crypto.secure_compare(signature, expected) # constant-time
+
+hash = Fola::Crypto::Password.create(password)  # Argon2id PHC string
+Fola::Crypto::Password.verify(attempt, hash)     # => true / false
+
+Random::Secure.hex(32)   # 64 hex digits from the OS's CSPRNG
+Random::Secure.uuid
+```
+
+See [Cryptography and secure random](docs/crypto.md).
+
+### Translate and pluralize
+
+```ruby
+require 'fola/i18n'
+
+I18n.locale = :de
+I18n.load_path << "locales/de.yml"     # or .json, or a directory
+
+I18n.t("hello")                        # => "Hallo"
+I18n.t("messages.count", count: 5)     # => "5 Nachrichten" (CLDR plural rules)
+I18n.t(:greeting, name: "Ada")         # => "Hallo, Ada!"  ("Hallo, %{name}!")
+
+I18n.locale = I18n.detect_locale(env["HTTP_ACCEPT_LANGUAGE"])
+
+I18n.l(Date.today, format: :long)      # => "5. März 2026"
+I18n.format_currency(1234.5)           # => "1.234,50 €"
+I18n.sort(%w[öga zebra åsna], locale: :sv)  # => ["zebra", "åsna", "öga"] (ICU)
+```
+
+See [Internationalization](docs/i18n.md) for locale detection, fallbacks,
+plural rules, loading translations, localized dates and numbers, and ICU
+collation and normalization.
+
+### Compile to a standalone executable
+
+`folac` compiles a script into a single native executable that runs without
+Fola installed. It can cross-compile to Linux and macOS on x86_64 and aarch64,
+and to WebAssembly:
+
+```bash
+zig-out/bin/folac --target x86_64-linux --release --static -o myapp myapp.fola
+zig-out/bin/folac --target aarch64-macos --release -o myapp-mac myapp.fola
+```
+
+`--static` links nothing at all (musl), `--release` uses the optimized,
+stripped runtime, and `--upx` compresses the result. Build the release and
+cross-target runtimes with `zig build runtimes -Druntime-targets=all`, and
+install everything with `scripts/install.sh`. See
+[Compilation and distribution](docs/compilation.md).
+
+### Compile to WebAssembly
+
+`zig build` also installs `zig-out/bin/fola-wasi.wasm`, the interpreter built
+for `wasm32-wasi`. `fola build` compiles a script into a standalone module
+that runs on wasmtime, wasmer, Node's `node:wasi`, or any other WASI host:
+
+```bash
+zig-out/bin/fola build --target wasm32-wasi -o app.wasm app.fola
+wasmtime --dir . app.wasm
+```
+
+`require 'wasi'` adds `WASI::File`, `WASI.environ`, `WASI.preopens` and the
+rest of the WASI interface. See [WebAssembly target](docs/webassembly.md)
+for how modules are built, how paths map onto preopened directories, and what
+WASI can't do.
+
+For the browser, `--target web` builds on `zig-out/bin/fola-web.wasm`, and the
+`JS` module reaches the page's JavaScript and DOM:
+
+```ruby
+require 'js'
+
+button = JS.document.createElement("button")
+button.textContent = "Click me"
+button.addEventListener("click") { |event| puts "clicked" }
+JS.document.body.appendChild(button)
+```
+
+```bash
+zig-out/bin/fola build --target web -o site/app.html app.fola
+python3 -m http.server -d site    # open http://localhost:8000/app.html
+```
+
+There is also a playground that runs Fola in the browser:
+`zig build playground`, then serve `zig-out/playground` the same way.
+
 ### Your first parse
 
 ```bash
@@ -84,6 +311,16 @@ zig build run -- parse hello.fola
 # => Integer(42)
 ```
 
+### Debug a running script
+
+Run a script with `zig build run -- run hello.fola`. Add `debugger` or
+`binding.irb` at a point where execution should pause. The `(fola)` prompt
+evaluates one expression at a time in a snapshot of the current locals;
+`continue` or `exit` resumes the script. `binding.eval("expression")` can
+evaluate a string without opening the prompt. `caller` returns readable call
+sites, and `caller_locations` returns objects with `path`, `lineno`, `label`,
+and `to_s` methods. Uncaught exceptions print those call sites to stderr.
+
 Or run the first parse test directly (it lives in `src/compiler/prism.zig`,
 reusing the `libprism.a` produced by `zig build`):
 
@@ -91,6 +328,30 @@ reusing the `libprism.a` produced by `zig build`):
 zig test src/compiler/prism.zig -I vendor/prism/include -L zig-out/lib -lprism -lc \
   --test-filter "end-to-end: parse and walk '1 + 2'"
 ```
+
+### Experimental actors
+
+The tree-walking runtime provides `Ractor` (also available as `Actor`). An
+actor starts with a block, receives messages through `Ractor.receive`, and
+sends results through `Ractor.yield` or its final block value:
+
+```ruby
+worker = Ractor.new do
+  value = Ractor.receive
+  Ractor.yield(value * 2)
+end
+worker.send(21)
+puts worker.take # 42
+```
+
+`Ractor.new` can pass copied arguments to the block. Messages and results copy
+strings, arrays, and hashes recursively; numbers, symbols, booleans, and `nil`
+also pass. Actor handles may be sent so actors can address each other. Other
+objects and cyclic collections raise `Ractor::IsolationError`. The actor block
+cannot access the creator's local variables, functions, constants, or mutable
+runtime globals. They cannot access `Thread` or synchronization classes or
+reopen shared classes. Actors currently run on the tree walker under its existing
+thread scheduler; the bytecode VM does not implement this API yet.
 
 ---
 
@@ -160,8 +421,11 @@ See [Getting Started](#getting-started) above for the short list, or
 [docs/getting-started.md](docs/getting-started.md) for platform-specific
 install instructions. In brief: Zig `0.16.0+`, `git`, and any recent Ruby —
 Zig's bundled clang compiles Prism, so no separate C toolchain is required.
+Readline and libffi development headers and libraries must also be installed.
 
 ---
+
+See [C FFI](docs/ffi.md) for loading shared libraries and binding C functions.
 
 ## Vendored Dependencies
 
@@ -218,8 +482,16 @@ After completing the [Getting Started](#getting-started) steps (clone,
 submodules, template generation):
 
 ```bash
-# Build the fola executable (also libprism.a and libfola.a)
+# Build the fola executable (also libprism.a, libfola.a, fola-wasi.wasm and
+# fola-web.wasm; pass -Dwasm=false to skip the WebAssembly runtimes)
 zig build
+
+# Just the WebAssembly runtimes: zig-out/bin/fola-wasi.wasm, fola-web.wasm
+zig build wasm
+zig build web
+
+# The web playground, in zig-out/playground
+zig build playground
 
 # Run the executable
 zig build run
@@ -350,6 +622,7 @@ fola/
 │   └── folacli/                 # CLI framework
 │
 ├── test/                        # Test suites
+├── bench/                       # Fola-vs-Ruby benchmarks (bench/run.sh)
 ├── docs/                        # Documentation
 │   ├── getting-started.md       # Dev environment setup guide
 │   ├── architecture.md          # Compiler pipeline overview
@@ -380,3 +653,9 @@ MIT License — see LICENSE file for details.
 ---
 
 *Fola — a Ruby-like language implemented in Zig, leveraging Prism for parsing.*
+
+### Native extensions
+
+Compile a Zig shared library with `fola extension build SOURCE.zig -o LIBRARY.so`,
+then load it using `require './LIBRARY.so'`. See [the native extension guide](docs/native_extensions.md)
+and [the Zig example](examples/native_math.zig) for ABI v2 values, class and method registration, and exceptions.

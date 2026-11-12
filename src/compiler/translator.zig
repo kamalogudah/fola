@@ -125,10 +125,21 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         // Literals
         prism.PM_INTEGER_NODE => return translateIntegerNode(ctx, node),
         prism.PM_FLOAT_NODE => return translateFloatNode(ctx, node),
+        prism.PM_RANGE_NODE => return translateRangeNode(ctx, node),
+        prism.PM_PARENTHESES_NODE => {
+            const parens = @as(*prism.pm_parentheses_node_t, @ptrCast(@alignCast(node)));
+            return if (parens.body) |body| translateNode(ctx, body) else ast.makeNil(ctx.arena);
+        },
         prism.PM_STRING_NODE => return translateStringNode(ctx, node),
+        prism.PM_REGULAR_EXPRESSION_NODE => return translateRegexpNode(ctx, node),
+        prism.PM_MATCH_WRITE_NODE => {
+            const match = @as(*prism.pm_match_write_node_t, @ptrCast(@alignCast(node)));
+            return translateCallNode(ctx, match.call);
+        },
         prism.PM_SYMBOL_NODE => return translateSymbolNode(ctx, node),
         prism.PM_ARRAY_NODE => return translateArrayNode(ctx, node),
         prism.PM_HASH_NODE => return translateHashNode(ctx, node),
+        prism.PM_KEYWORD_HASH_NODE => return translateKeywordHashNode(ctx, node),
         prism.PM_TRUE_NODE => return translateTrueNode(ctx, node),
         prism.PM_FALSE_NODE => return translateFalseNode(ctx, node),
         prism.PM_NIL_NODE => return translateNilNode(ctx, node),
@@ -138,9 +149,13 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_LOCAL_VARIABLE_WRITE_NODE => return translateLocalVariableWrite(ctx, node),
         prism.PM_INSTANCE_VARIABLE_READ_NODE => return translateInstanceVariableRead(ctx, node),
         prism.PM_INSTANCE_VARIABLE_WRITE_NODE => return translateInstanceVariableWrite(ctx, node),
+        prism.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => return translateLocalVariableOperatorWrite(ctx, node),
+        prism.PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE => return translateInstanceVariableOperatorWrite(ctx, node),
         prism.PM_CLASS_VARIABLE_READ_NODE => return translateClassVariableRead(ctx, node),
         prism.PM_GLOBAL_VARIABLE_READ_NODE => return translateGlobalVariableRead(ctx, node),
+        prism.PM_GLOBAL_VARIABLE_WRITE_NODE => return translateGlobalVariableWrite(ctx, node),
         prism.PM_CONSTANT_READ_NODE => return translateConstantRead(ctx, node),
+        prism.PM_CONSTANT_PATH_NODE => return translateConstantPath(ctx, node),
         prism.PM_SELF_NODE => return translateSelfNode(ctx, node),
 
         // Methods
@@ -161,6 +176,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_UNTIL_NODE => return translateUntilNode(ctx, node),
         prism.PM_FOR_NODE => return translateForNode(ctx, node),
         prism.PM_CASE_NODE => return translateCaseNode(ctx, node),
+        prism.PM_CASE_MATCH_NODE => return translateCaseMatchNode(ctx, node),
         prism.PM_WHEN_NODE => return translateWhenNode(ctx, node),
         prism.PM_AND_NODE => return translateAndNode(ctx, node),
         prism.PM_OR_NODE => return translateOrNode(ctx, node),
@@ -169,6 +185,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_BEGIN_NODE => return translateBeginNode(ctx, node),
         prism.PM_RESCUE_NODE => return translateRescueNode(ctx, node),
         prism.PM_ENSURE_NODE => return translateEnsureNode(ctx, node),
+        prism.PM_RETRY_NODE => return ast.makeNode(ctx.arena, ast.RetryNode{ .loc = locationFromPrism(ctx.source, node.location) }),
 
         // Fallback for anything we haven't handled yet.
         else => {
@@ -176,7 +193,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
             // the rest of the tree can still be translated.
             ctx.reportError(
                 .UnsupportedNode,
-                locationFromPrism(node.location),
+                locationFromPrism(ctx.source, node.location),
                 "unsupported Ruby syntax: {s}",
                 .{prism.nodeTypeName(node)},
             );
@@ -196,7 +213,7 @@ fn translateProgramNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     else
         &.{};
     return ast.makeNode(ctx.arena, ast.ProgramNode{
-        .loc = locationFromPrism(node.location),
+        .loc = locationFromPrism(ctx.source, node.location),
         .statements = statements,
     });
 }
@@ -223,7 +240,7 @@ fn translateStatementsNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     }
 
     return ast.makeNode(ctx.arena, ast.StatementsNode{
-        .loc = locationFromPrism(node.location),
+        .loc = locationFromPrism(ctx.source, node.location),
         .statements = statements,
     });
 }
@@ -236,7 +253,7 @@ fn translateOptionalStatements(ctx: *Translator, stmts: ?*prism.pm_statements_no
 }
 
 fn translateIntegerNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const int_node = @as(*prism.pm_integer_node_t, @ptrCast(@alignCast(node)));
     const integer = int_node.value;
 
@@ -255,7 +272,7 @@ fn translateIntegerNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateFloatNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const float_node = @as(*prism.pm_float_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.FloatLiteralNode{
         .loc = loc,
@@ -263,8 +280,23 @@ fn translateFloatNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     });
 }
 
+fn translateRangeNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const range = @as(*prism.pm_range_node_t, @ptrCast(@alignCast(node)));
+    const loc = locationFromPrism(ctx.source, node.location);
+    if (range.left == null or range.right == null) {
+        ctx.reportError(.UnsupportedNode, loc, "beginless and endless ranges are unsupported", .{});
+        return ast.makeNode(ctx.arena, ast.NoOpNode{ .loc = loc });
+    }
+    return ast.makeNode(ctx.arena, ast.RangeNode{
+        .loc = loc,
+        .start = translateNode(ctx, range.left.?),
+        .end = translateNode(ctx, range.right.?),
+        .inclusive = range.operator_loc.length == 2,
+    });
+}
+
 fn translateStringNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const string_node = @as(*prism.pm_string_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.StringLiteralNode{
         .loc = loc,
@@ -272,8 +304,21 @@ fn translateStringNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     });
 }
 
+fn translateRegexpNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const regex = @as(*prism.pm_regular_expression_node_t, @ptrCast(@alignCast(node)));
+    const args = ctx.arena.alloc(ast.Node, 1);
+    args[0] = ast.makeString(ctx.arena, prism.stringValue(regex.unescaped));
+    return ast.makeNode(ctx.arena, ast.CallNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .receiver = ast.makeConstantRead(ctx.arena, "Regexp"),
+        .method = "new",
+        .args = args,
+        .block = null,
+    });
+}
+
 fn translateSymbolNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const symbol_node = @as(*prism.pm_symbol_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.SymbolLiteralNode{
         .loc = loc,
@@ -289,14 +334,25 @@ fn translateArrayNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         elements[i] = translateNode(ctx, body.nodes.?[i]);
     }
     return ast.makeNode(ctx.arena, ast.ArrayLiteralNode{
-        .loc = locationFromPrism(node.location),
+        .loc = locationFromPrism(ctx.source, node.location),
         .elements = elements,
     });
 }
 
 fn translateHashNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     // pm_hash_node_t layout: base, opening_loc (pm_location_t), elements.
-    const body = getNodeList(node, @sizeOf(prism.pm_node_t) + @sizeOf(prism.pm_location_t));
+    return translateHashElements(ctx, node, getNodeList(node, @sizeOf(prism.pm_node_t) + @sizeOf(prism.pm_location_t)));
+}
+
+/// Bare keyword arguments (`f(a, use_ssl: true)`) become a trailing Hash
+/// argument, the way Ruby passes them to a method without keyword
+/// parameters.
+fn translateKeywordHashNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    // pm_keyword_hash_node_t layout: base, elements.
+    return translateHashElements(ctx, node, getNodeList(node, @sizeOf(prism.pm_node_t)));
+}
+
+fn translateHashElements(ctx: *Translator, node: *prism.pm_node_t, body: prism.pm_node_list_t) ast.Node {
     const elements = ctx.arena.alloc(ast.HashPair, body.size);
     var i: usize = 0;
     while (i < body.size) : (i += 1) {
@@ -306,7 +362,7 @@ fn translateHashNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         // UnsupportedNode diagnostic).
         const assoc_node = body.nodes.?[i];
         const assoc = @as(*prism.pm_assoc_node_t, @ptrCast(@alignCast(assoc_node)));
-        const value_loc = locationFromPrism(assoc_node.location);
+        const value_loc = locationFromPrism(ctx.source, assoc_node.location);
         elements[i] = .{
             .key = translateNode(ctx, assoc.key),
             // `value` is only omitted for the `{x:}` shorthand (value defaults
@@ -315,31 +371,31 @@ fn translateHashNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         };
     }
     return ast.makeNode(ctx.arena, ast.HashLiteralNode{
-        .loc = locationFromPrism(node.location),
+        .loc = locationFromPrism(ctx.source, node.location),
         .elements = elements,
     });
 }
 
 fn translateTrueNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     return ast.makeNode(ctx.arena, ast.TrueNode{
-        .loc = locationFromPrism(node.location),
+        .loc = locationFromPrism(ctx.source, node.location),
     });
 }
 
 fn translateFalseNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     return ast.makeNode(ctx.arena, ast.FalseNode{
-        .loc = locationFromPrism(node.location),
+        .loc = locationFromPrism(ctx.source, node.location),
     });
 }
 
 fn translateNilNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     return ast.makeNode(ctx.arena, ast.NilNode{
-        .loc = locationFromPrism(node.location),
+        .loc = locationFromPrism(ctx.source, node.location),
     });
 }
 
 fn translateLocalVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const name = ctx.source[loc.offset..][0..loc.length];
     return ast.makeNode(ctx.arena, ast.LocalVariableReadNode{
         .loc = loc,
@@ -348,7 +404,7 @@ fn translateLocalVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node
 }
 
 fn translateLocalVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const write_node = @as(*prism.pm_local_variable_write_node_t, @ptrCast(@alignCast(node)));
     const name = prism.slice(ctx.source, write_node.name_loc);
     return ast.makeNode(ctx.arena, ast.LocalVariableWriteNode{
@@ -358,8 +414,49 @@ fn translateLocalVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Nod
     });
 }
 
+/// `x += v` (and `-=`, `*=`, ...) desugars to `x = x + v`, so the read and
+/// the write stay two separate steps, as in Ruby.
+fn translateLocalVariableOperatorWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const write_node = @as(*prism.pm_local_variable_operator_write_node_t, @ptrCast(@alignCast(node)));
+    const name = prism.slice(ctx.source, write_node.name_loc);
+    const read = ast.makeNode(ctx.arena, ast.LocalVariableReadNode{ .loc = locationFromPrism(ctx.source, write_node.name_loc), .name = name });
+    return ast.makeNode(ctx.arena, ast.LocalVariableWriteNode{
+        .loc = loc,
+        .name = name,
+        .value = translateCompoundValue(ctx, loc, read, write_node.binary_operator_loc, write_node.value),
+    });
+}
+
+/// `@x += v` desugars to `@x = @x + v`.
+fn translateInstanceVariableOperatorWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const write_node = @as(*prism.pm_instance_variable_operator_write_node_t, @ptrCast(@alignCast(node)));
+    const name = prism.slice(ctx.source, write_node.name_loc);
+    const read = ast.makeNode(ctx.arena, ast.InstanceVariableReadNode{ .loc = locationFromPrism(ctx.source, write_node.name_loc), .name = name });
+    return ast.makeNode(ctx.arena, ast.InstanceVariableWriteNode{
+        .loc = loc,
+        .name = name,
+        .value = translateCompoundValue(ctx, loc, read, write_node.binary_operator_loc, write_node.value),
+    });
+}
+
+/// The right-hand side of a compound assignment: `current op value`, where
+/// `operator_loc` spans the operator with its `=` (e.g. `+=`).
+fn translateCompoundValue(ctx: *Translator, loc: ast.Location, current: ast.Node, operator_loc: prism.pm_location_t, value_node: *prism.pm_node_t) ast.Node {
+    const operator_text = prism.slice(ctx.source, operator_loc);
+    const operator = operator_text[0 .. operator_text.len - 1];
+    const value = translateNode(ctx, value_node);
+    if (binOpFromText(operator)) |op| {
+        return ast.makeNode(ctx.arena, ast.BinaryNode{ .loc = loc, .op = op, .left = current, .right = value });
+    }
+    const args = ctx.arena.alloc(ast.Node, 1);
+    args[0] = value;
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = loc, .receiver = current, .method = operator, .args = args, .block = null });
+}
+
 fn translateInstanceVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const name = ctx.source[loc.offset..][0..loc.length];
     return ast.makeNode(ctx.arena, ast.InstanceVariableReadNode{
         .loc = loc,
@@ -368,7 +465,7 @@ fn translateInstanceVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.N
 }
 
 fn translateInstanceVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const write_node = @as(*prism.pm_instance_variable_write_node_t, @ptrCast(@alignCast(node)));
     const name = prism.slice(ctx.source, write_node.name_loc);
     return ast.makeNode(ctx.arena, ast.InstanceVariableWriteNode{
@@ -379,7 +476,7 @@ fn translateInstanceVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.
 }
 
 fn translateClassVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const name = ctx.source[loc.offset..][0..loc.length];
     return ast.makeNode(ctx.arena, ast.ClassVariableReadNode{
         .loc = loc,
@@ -388,7 +485,7 @@ fn translateClassVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node
 }
 
 fn translateGlobalVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const name = ctx.source[loc.offset..][0..loc.length];
     return ast.makeNode(ctx.arena, ast.GlobalVariableReadNode{
         .loc = loc,
@@ -396,8 +493,18 @@ fn translateGlobalVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Nod
     });
 }
 
+fn translateGlobalVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const write_node = @as(*prism.pm_global_variable_write_node_t, @ptrCast(@alignCast(node)));
+    return ast.makeNode(ctx.arena, ast.GlobalVariableWriteNode{
+        .loc = loc,
+        .name = prism.slice(ctx.source, write_node.name_loc),
+        .value = translateNode(ctx, write_node.value),
+    });
+}
+
 fn translateConstantRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const name = ctx.source[loc.offset..][0..loc.length];
     return ast.makeNode(ctx.arena, ast.ConstantReadNode{
         .loc = loc,
@@ -405,21 +512,29 @@ fn translateConstantRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     });
 }
 
+fn translateConstantPath(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const path = @as(*prism.pm_constant_path_node_t, @ptrCast(@alignCast(node)));
+    const name_loc = locationFromPrism(ctx.source, path.name_loc);
+    const name = ctx.source[name_loc.offset..][0..name_loc.length];
+    const receiver = if (path.parent) |parent| translateNode(ctx, parent) else ast.makeNode(ctx.arena, ast.ConstantReadNode{ .loc = name_loc, .name = "Object" });
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = locationFromPrism(ctx.source, node.location), .receiver = receiver, .method = name, .args = &.{}, .block = null });
+}
+
 fn translateSelfNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     return ast.makeNode(ctx.arena, ast.SelfNode{
-        .loc = locationFromPrism(node.location),
+        .loc = locationFromPrism(ctx.source, node.location),
     });
 }
 
 fn translateMethodDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const def = @as(*prism.pm_def_node_t, @ptrCast(@alignCast(node)));
     const name = prism.slice(ctx.source, def.name_loc);
 
     var kind: ast.MethodKind = .instance;
     if (def.receiver) |receiver| {
         if (receiver.type != prism.PM_SELF_NODE) {
-            ctx.reportError(.UnsupportedNode, locationFromPrism(receiver.location), "singleton method receiver must be self", .{});
+            ctx.reportError(.UnsupportedNode, locationFromPrism(ctx.source, receiver.location), "singleton method receiver must be self", .{});
             return ast.makeNoOp(ctx.arena);
         }
         kind = .singleton;
@@ -437,7 +552,7 @@ fn translateMethodDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 fn translateForwardingSuperNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const n = @as(*prism.pm_forwarding_super_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.SuperNode{
-        .loc = locationFromPrism(node.location),
+        .loc = locationFromPrism(ctx.source, node.location),
         .args = &.{},
         .block = if (n.block) |b| translateNode(ctx, &b.base) else null,
         .forward_args = true,
@@ -452,7 +567,7 @@ fn translateSuperNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         for (0..arguments.arguments.size) |i| args[i] = translateNode(ctx, arguments.arguments.nodes.?[i]);
     }
     return ast.makeNode(ctx.arena, ast.SuperNode{
-        .loc = locationFromPrism(node.location),
+        .loc = locationFromPrism(ctx.source, node.location),
         .args = args,
         .block = if (n.block) |b| translateNode(ctx, b) else null,
         .forward_args = false,
@@ -465,13 +580,13 @@ fn translateSuperNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 
 fn paramFromRequired(ctx: *Translator, node: *prism.pm_node_t) ast.ParameterNode {
     _ = @as(*prism.pm_required_parameter_node_t, @ptrCast(@alignCast(node)));
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     return .{ .loc = loc, .name = ctx.source[loc.offset..][0..loc.length], .default_value = null, .kind = .positional };
 }
 
 fn paramFromOptional(ctx: *Translator, node: *prism.pm_node_t) ast.ParameterNode {
     const n = @as(*prism.pm_optional_parameter_node_t, @ptrCast(@alignCast(node)));
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     return .{
         .loc = loc,
         .name = prism.slice(ctx.source, n.name_loc),
@@ -482,21 +597,21 @@ fn paramFromOptional(ctx: *Translator, node: *prism.pm_node_t) ast.ParameterNode
 
 fn paramFromRest(ctx: *Translator, node: *prism.pm_node_t) ast.ParameterNode {
     const n = @as(*prism.pm_rest_parameter_node_t, @ptrCast(@alignCast(node)));
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const name: []const u8 = if (n.name_loc.length != 0) prism.slice(ctx.source, n.name_loc) else "";
     return .{ .loc = loc, .name = name, .default_value = null, .kind = .rest };
 }
 
 fn paramFromKeywordRest(ctx: *Translator, node: *prism.pm_node_t) ast.ParameterNode {
     const n = @as(*prism.pm_keyword_rest_parameter_node_t, @ptrCast(@alignCast(node)));
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const name: []const u8 = if (n.name_loc.length != 0) prism.slice(ctx.source, n.name_loc) else "";
     return .{ .loc = loc, .name = name, .default_value = null, .kind = .keyword_rest };
 }
 
 fn paramFromBlock(ctx: *Translator, node: *prism.pm_node_t) ast.ParameterNode {
     const n = @as(*prism.pm_block_parameter_node_t, @ptrCast(@alignCast(node)));
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const name: []const u8 = if (n.name_loc.length != 0) prism.slice(ctx.source, n.name_loc) else "";
     return .{ .loc = loc, .name = name, .default_value = null, .kind = .block };
 }
@@ -511,7 +626,7 @@ fn keywordParamName(ctx: *Translator, name_loc: prism.pm_location_t) []const u8 
 /// A keyword parameter is either required or optional; both live in the
 /// same `keywords` list on `ParametersNode`, distinguished by node type.
 fn paramFromKeyword(ctx: *Translator, node: *prism.pm_node_t) ?ast.ParameterNode {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     switch (node.type) {
         prism.PM_REQUIRED_KEYWORD_PARAMETER_NODE => {
             const n = @as(*prism.pm_required_keyword_parameter_node_t, @ptrCast(@alignCast(node)));
@@ -584,7 +699,7 @@ fn translateParameters(ctx: *Translator, params_ptr: ?*prism.pm_parameters_node_
 }
 
 fn translateClassDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const class = @as(*prism.pm_class_node_t, @ptrCast(@alignCast(node)));
     // `constant_path` is the class's own name expression (e.g. `Foo` or
     // `Foo::Bar`); its location covers just the name, not the whole
@@ -599,7 +714,7 @@ fn translateClassDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateModuleDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const module = @as(*prism.pm_module_node_t, @ptrCast(@alignCast(node)));
     const name = ctx.source[module.constant_path.location.start..][0..module.constant_path.location.length];
     return ast.makeNode(ctx.arena, ast.ModuleDefNode{
@@ -640,7 +755,7 @@ fn unOpFromText(text: []const u8) ?ast.UnOp {
 }
 
 fn translateCallNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const call = @as(*prism.pm_call_node_t, @ptrCast(@alignCast(node)));
     var message = prism.slice(ctx.source, call.message_loc);
 
@@ -701,12 +816,43 @@ fn translateCallNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .receiver = if (call.receiver) |r| translateNode(ctx, r) else null,
         .method = message,
         .args = args,
-        .block = if (call.block) |b| translateNode(ctx, b) else null,
+        .block = if (call.block) |b| translateCallBlock(ctx, b) else null,
     });
 }
 
+/// The parameter a `&:name` block binds its argument to; not a valid Ruby
+/// identifier, so it can't shadow or be shadowed by a user variable.
+const symbol_block_param = "&receiver";
+
+/// A call's block: a literal block, or `&:name`, which becomes the block
+/// `{ |receiver| receiver.name }`.
+fn translateCallBlock(ctx: *Translator, node: *prism.pm_node_t) ?ast.Node {
+    if (node.type != prism.PM_BLOCK_ARGUMENT_NODE) return translateNode(ctx, node);
+    const loc = locationFromPrism(ctx.source, node.location);
+    const block_arg = @as(*prism.pm_block_argument_node_t, @ptrCast(@alignCast(node)));
+    const expression = block_arg.expression orelse {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: anonymous block argument", .{});
+        return null;
+    };
+    if (expression.type != prism.PM_SYMBOL_NODE) {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: block argument other than a Symbol", .{});
+        return null;
+    }
+    const symbol_node = @as(*prism.pm_symbol_node_t, @ptrCast(@alignCast(expression)));
+    const params = ctx.arena.alloc(ast.ParameterNode, 1);
+    params[0] = .{ .loc = loc, .name = symbol_block_param, .default_value = null, .kind = .positional };
+    const body = ast.makeNode(ctx.arena, ast.CallNode{
+        .loc = loc,
+        .receiver = ast.makeNode(ctx.arena, ast.LocalVariableReadNode{ .loc = loc, .name = symbol_block_param }),
+        .method = prism.stringValue(symbol_node.unescaped),
+        .args = &.{},
+        .block = null,
+    });
+    return ast.makeNode(ctx.arena, ast.BlockNode{ .loc = loc, .params = params, .body = body });
+}
+
 fn translateBlockNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const block = @as(*prism.pm_block_node_t, @ptrCast(@alignCast(node)));
 
     var params: []ast.ParameterNode = &.{};
@@ -727,7 +873,7 @@ fn translateBlockNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateReturnNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const return_node = @as(*prism.pm_return_node_t, @ptrCast(@alignCast(node)));
     // `return a, b` wraps multiple values in `arguments`; Fola's ReturnNode
     // only holds a single value, so only the first is translated for now.
@@ -743,7 +889,7 @@ fn translateReturnNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateYieldNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const yield_node = @as(*prism.pm_yield_node_t, @ptrCast(@alignCast(node)));
     var args: []ast.Node = &.{};
     if (yield_node.arguments) |arguments_node| {
@@ -761,7 +907,7 @@ fn translateYieldNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateIfNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const if_node = @as(*prism.pm_if_node_t, @ptrCast(@alignCast(node)));
 
     const condition = translateNode(ctx, if_node.predicate);
@@ -775,7 +921,7 @@ fn translateIfNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     while (subsequent) |subs| {
         if (subs.type == prism.PM_IF_NODE) {
             const elsif_node = @as(*prism.pm_if_node_t, @ptrCast(@alignCast(subs)));
-            const elsif_loc = locationFromPrism(subs.location);
+            const elsif_loc = locationFromPrism(ctx.source, subs.location);
             elsif_list.append(ctx.allocator, .{
                 .loc = elsif_loc,
                 .condition = translateNode(ctx, elsif_node.predicate),
@@ -784,7 +930,7 @@ fn translateIfNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
             subsequent = elsif_node.subsequent;
         } else if (subs.type == prism.PM_ELSE_NODE) {
             const else_node = @as(*prism.pm_else_node_t, @ptrCast(@alignCast(subs)));
-            else_branch = translateOptionalStatements(ctx, else_node.statements, locationFromPrism(subs.location));
+            else_branch = translateOptionalStatements(ctx, else_node.statements, locationFromPrism(ctx.source, subs.location));
             subsequent = null;
         } else {
             subsequent = null;
@@ -804,18 +950,18 @@ fn translateIfNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateUnlessNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const unless_node = @as(*prism.pm_unless_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.UnlessNode{
         .loc = loc,
         .condition = translateNode(ctx, unless_node.predicate),
         .then_branch = translateOptionalStatements(ctx, unless_node.statements, loc),
-        .else_branch = if (unless_node.else_clause) |e| translateOptionalStatements(ctx, e.statements, locationFromPrism(e.base.location)) else null,
+        .else_branch = if (unless_node.else_clause) |e| translateOptionalStatements(ctx, e.statements, locationFromPrism(ctx.source, e.base.location)) else null,
     });
 }
 
 fn translateWhileNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const while_node = @as(*prism.pm_while_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.WhileNode{
         .loc = loc,
@@ -825,7 +971,7 @@ fn translateWhileNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateUntilNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const until_node = @as(*prism.pm_until_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.WhileNode{
         .loc = loc,
@@ -835,7 +981,7 @@ fn translateUntilNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateForNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const for_node = @as(*prism.pm_for_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.ForNode{
         .loc = loc,
@@ -848,7 +994,7 @@ fn translateForNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateCaseNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const case_node = @as(*prism.pm_case_node_t, @ptrCast(@alignCast(node)));
 
     const body = case_node.conditions;
@@ -863,12 +1009,99 @@ fn translateCaseNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .loc = loc,
         .expression = if (case_node.predicate) |p| translateNode(ctx, p) else null,
         .whens = whens,
-        .else_branch = if (case_node.else_clause) |e| translateOptionalStatements(ctx, e.statements, locationFromPrism(e.base.location)) else null,
+        .else_branch = if (case_node.else_clause) |e| translateOptionalStatements(ctx, e.statements, locationFromPrism(ctx.source, e.base.location)) else null,
     });
 }
 
+fn translateCaseMatchNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const match = @as(*prism.pm_case_match_node_t, @ptrCast(@alignCast(node)));
+    const clauses = ctx.arena.alloc(ast.InClause, match.conditions.size);
+    for (clauses, 0..) |*clause, i| {
+        const in_node = @as(*prism.pm_in_node_t, @ptrCast(@alignCast(match.conditions.nodes.?[i])));
+        var pattern = in_node.pattern;
+        var guard: ?ast.Node = null;
+        if (pattern.type == prism.PM_IF_NODE) {
+            const guarded = @as(*prism.pm_if_node_t, @ptrCast(@alignCast(pattern)));
+            if (guarded.statements) |statements| {
+                if (statements.body.size == 1) {
+                    pattern = statements.body.nodes.?[0];
+                    guard = translateNode(ctx, guarded.predicate);
+                }
+            }
+        }
+        clause.* = .{
+            .pattern = translatePattern(ctx, pattern),
+            .guard = guard,
+            .body = translateOptionalStatements(ctx, in_node.statements, locationFromPrism(ctx.source, in_node.base.location)),
+        };
+    }
+    return ast.makeNode(ctx.arena, ast.CaseMatchNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .expression = if (match.predicate) |p| translateNode(ctx, p) else ast.makeNil(ctx.arena),
+        .clauses = clauses,
+        .else_branch = if (match.else_clause) |e| translateOptionalStatements(ctx, e.statements, locationFromPrism(ctx.source, e.base.location)) else null,
+    });
+}
+
+fn translatePattern(ctx: *Translator, node: *prism.pm_node_t) ast.Pattern {
+    switch (node.type) {
+        prism.PM_IMPLICIT_NODE => return translatePattern(ctx, @as(*prism.pm_implicit_node_t, @ptrCast(@alignCast(node))).value),
+        prism.PM_LOCAL_VARIABLE_TARGET_NODE => {
+            const name = prism.slice(ctx.source, node.location);
+            return if (std.mem.eql(u8, name, "_")) .wildcard else .{ .binding = name };
+        },
+        prism.PM_ARRAY_PATTERN_NODE => {
+            const array_pattern = @as(*prism.pm_array_pattern_node_t, @ptrCast(@alignCast(node)));
+            if (array_pattern.constant != null) return .unsupported;
+            const elements = ctx.arena.alloc(ast.Pattern, array_pattern.requireds.size);
+            for (elements, 0..) |*element, i| element.* = translatePattern(ctx, array_pattern.requireds.nodes.?[i]);
+            const posts = ctx.arena.alloc(ast.Pattern, array_pattern.posts.size);
+            for (posts, 0..) |*element, i| element.* = translatePattern(ctx, array_pattern.posts.nodes.?[i]);
+            return .{ .array = .{ .requireds = elements, .has_rest = array_pattern.rest != null, .rest = if (array_pattern.rest) |rest| patternRestName(ctx, rest) else null, .posts = posts } };
+        },
+        prism.PM_HASH_PATTERN_NODE => {
+            const hash_pattern = @as(*prism.pm_hash_pattern_node_t, @ptrCast(@alignCast(node)));
+            if (hash_pattern.constant != null or hash_pattern.rest != null) return .unsupported;
+            const entries = ctx.arena.alloc(ast.HashPatternEntry, hash_pattern.elements.size);
+            for (entries, 0..) |*entry, i| {
+                const item = hash_pattern.elements.nodes.?[i];
+                if (item.type != prism.PM_ASSOC_NODE) return .unsupported;
+                const assoc = @as(*prism.pm_assoc_node_t, @ptrCast(@alignCast(item)));
+                entry.* = .{ .key = translateNode(ctx, assoc.key), .pattern = if (assoc.value) |v| translatePattern(ctx, v) else .unsupported };
+            }
+            return .{ .hash = entries };
+        },
+        prism.PM_FIND_PATTERN_NODE => {
+            const find = @as(*prism.pm_find_pattern_node_t, @ptrCast(@alignCast(node)));
+            if (find.constant != null) return .unsupported;
+            const requireds = ctx.arena.alloc(ast.Pattern, find.requireds.size);
+            for (requireds, 0..) |*element, i| element.* = translatePattern(ctx, find.requireds.nodes.?[i]);
+            return .{ .find = .{ .requireds = requireds, .left = patternRestName(ctx, &find.left.base), .right = patternRestName(ctx, &find.right.base) } };
+        },
+        prism.PM_ALTERNATION_PATTERN_NODE => {
+            const alt = @as(*prism.pm_alternation_pattern_node_t, @ptrCast(@alignCast(node)));
+            const left = ctx.arena.create(ast.Pattern);
+            const right = ctx.arena.create(ast.Pattern);
+            left.* = translatePattern(ctx, alt.left);
+            right.* = translatePattern(ctx, alt.right);
+            return .{ .alternative = .{ .left = left, .right = right } };
+        },
+        prism.PM_INTEGER_NODE, prism.PM_FLOAT_NODE, prism.PM_STRING_NODE, prism.PM_SYMBOL_NODE, prism.PM_TRUE_NODE, prism.PM_FALSE_NODE, prism.PM_NIL_NODE, prism.PM_CONSTANT_READ_NODE => return .{ .literal = translateNode(ctx, node) },
+        else => return .unsupported,
+    }
+}
+
+fn patternRestName(ctx: *Translator, node: *prism.pm_node_t) ?[]const u8 {
+    if (node.type != prism.PM_SPLAT_NODE) return null;
+    const splat = @as(*prism.pm_splat_node_t, @ptrCast(@alignCast(node)));
+    const target = splat.expression orelse return null;
+    if (target.type != prism.PM_LOCAL_VARIABLE_TARGET_NODE) return null;
+    const name = prism.slice(ctx.source, target.location);
+    return if (std.mem.eql(u8, name, "_")) null else name;
+}
+
 fn translateWhenNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const when_node = @as(*prism.pm_when_node_t, @ptrCast(@alignCast(node)));
 
     const body = when_node.conditions;
@@ -886,7 +1119,7 @@ fn translateWhenNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateAndNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const and_node = @as(*prism.pm_and_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.AndNode{
         .loc = loc,
@@ -896,7 +1129,7 @@ fn translateAndNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateOrNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const or_node = @as(*prism.pm_or_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.OrNode{
         .loc = loc,
@@ -906,35 +1139,55 @@ fn translateOrNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateBeginNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const begin_node = @as(*prism.pm_begin_node_t, @ptrCast(@alignCast(node)));
+    var rescues: std.ArrayList(ast.RescueNode) = .empty;
+    defer rescues.deinit(ctx.allocator);
+    var current = begin_node.rescue_clause;
+    while (current) |clause| {
+        const translated = translateRescueNode(ctx, &clause.base);
+        rescues.append(ctx.allocator, translated.rescue.*) catch unreachable;
+        current = clause.subsequent;
+    }
+    const else_branch: ?ast.Node = if (begin_node.else_clause) |clause|
+        translateOptionalStatements(ctx, clause.statements, locationFromPrism(ctx.source, clause.base.location))
+    else
+        null;
+    const ensure_branch: ?ast.EnsureNode = if (begin_node.ensure_clause) |clause|
+        translateEnsureNode(ctx, &clause.base).ensure.*
+    else
+        null;
     return ast.makeNode(ctx.arena, ast.BeginNode{
         .loc = loc,
         .body = translateOptionalStatements(ctx, begin_node.statements, loc),
-        // Simplified: the rescue/else/ensure clauses are not yet threaded
-        // through into the Fola AST beyond their own direct translation.
-        .rescues = &.{},
-        .else_branch = null,
-        .ensure_branch = null,
+        .rescues = ctx.arena.allocator.dupe(ast.RescueNode, rescues.items) catch unreachable,
+        .else_branch = else_branch,
+        .ensure_branch = ensure_branch,
     });
 }
 
 fn translateRescueNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const rescue_node = @as(*prism.pm_rescue_node_t, @ptrCast(@alignCast(node)));
+    const exceptions = ctx.arena.alloc(ast.Node, rescue_node.exceptions.size);
+    for (exceptions, 0..) |*exception, i| exception.* = translateNode(ctx, rescue_node.exceptions.nodes.?[i]);
+    const variable: ?ast.LocalVariableReadNode = if (rescue_node.reference) |reference| blk: {
+        if (reference.type != prism.PM_LOCAL_VARIABLE_TARGET_NODE) {
+            ctx.reportError(.UnsupportedNode, locationFromPrism(ctx.source, reference.location), "unsupported rescue binding", .{});
+            break :blk null;
+        }
+        break :blk .{ .loc = locationFromPrism(ctx.source, reference.location), .name = prism.slice(ctx.source, reference.location) };
+    } else null;
     return ast.makeNode(ctx.arena, ast.RescueNode{
         .loc = loc,
-        // Simplified: the list of rescued exception classes and the
-        // exception-binding variable (`rescue Foo => e`) are not yet
-        // translated.
-        .exceptions = &.{},
-        .variable = null,
+        .exceptions = exceptions,
+        .variable = variable,
         .body = translateOptionalStatements(ctx, rescue_node.statements, loc),
     });
 }
 
 fn translateEnsureNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const ensure_node = @as(*prism.pm_ensure_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.EnsureNode{
         .loc = loc,
@@ -943,7 +1196,7 @@ fn translateEnsureNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateAssignmentNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
-    const loc = locationFromPrism(node.location);
+    const loc = locationFromPrism(ctx.source, node.location);
     const target_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t)));
     const value_ptr = @as(*prism.pm_node_t, @ptrFromInt(@intFromPtr(node) + @sizeOf(prism.pm_node_t) + @sizeOf(*prism.pm_node_t)));
     return ast.makeNode(ctx.arena, ast.AssignmentNode{
@@ -958,12 +1211,13 @@ fn translateAssignmentNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 //------------------------------------------------------------------------------
 
 /// Convert a Prism `pm_location_t` into a Fola `Location`.
-fn locationFromPrism(ploc: prism.pm_location_t) ast.Location {
+fn locationFromPrism(source: []const u8, ploc: prism.pm_location_t) ast.Location {
+    const position = lineColumnAt(source, ploc.start);
     return .{
         .offset = ploc.start,
         .length = ploc.length,
-        .line = 0,
-        .column = 0,
+        .line = position.line,
+        .column = position.column,
     };
 }
 
@@ -1493,13 +1747,7 @@ test "unsupported node reports a diagnostic with line/column info" {
     try std.testing.expectEqual(@as(u32, 2), diag.line);
 }
 
-// Range has no translator support yet — `1..5` parses fine in Prism but has
-// no case in `translate`, so it reports `UnsupportedNode` like any other
-// unhandled construct (see `alias` above). `RangeNode`/`makeRange` exist in
-// the AST layer for when Range gets built out (see fola_plan.md's Range
-// entry), but nothing produces or evaluates them yet. This test documents
-// the current gap; it should be revisited once Range support lands.
-test "range literals have no translator support yet" {
+test "translate range literal" {
     const gpa = std.testing.allocator;
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
@@ -1514,9 +1762,7 @@ test "range literals have no translator support yet" {
     defer translator.deinit();
     _ = translate(&translator, root);
 
-    try std.testing.expect(translator.hasErrors());
-    const diag = translator.errors.items[0];
-    try std.testing.expectEqual(TranslationError.UnsupportedNode, diag.kind);
+    try std.testing.expect(!translator.hasErrors());
 }
 
 test "translate program wraps statements in a ProgramNode" {
@@ -2006,9 +2252,32 @@ test "translate class variable read" {
     try std.testing.expect(!translator.hasErrors());
 }
 
+test "translate global variable write" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "$SAFE = 1";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    const program = @as(*prism.pm_program_node_t, @ptrCast(@alignCast(root)));
+    const statements = program.statements orelse return error.TestUnexpectedResult;
+    const write_node = statements.body.nodes.?[0];
+    try std.testing.expectEqual(prism.PM_GLOBAL_VARIABLE_WRITE_NODE, write_node.type);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_node = translateNode(&translator, write_node);
+
+    try std.testing.expect(std.meta.activeTag(fola_node) == .global_variable_write);
+    try std.testing.expectEqualStrings("$SAFE", fola_node.global_variable_write.name);
+    try std.testing.expectEqual(@as(i64, 1), fola_node.global_variable_write.value.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
 test "translate global variable read" {
-    // Global variable assignment (PM_GLOBAL_VARIABLE_WRITE_NODE) has no
-    // translator support yet, so isolate the read as above.
+    // Isolate the read from the assignment before it, as above.
     const gpa = std.testing.allocator;
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
@@ -2570,10 +2839,8 @@ test "translate rescue node directly" {
 
     try std.testing.expect(std.meta.activeTag(fola_node) == .rescue);
     try std.testing.expectEqual(@as(i64, 2), fola_node.rescue.body.integer_literal.value);
-    // Simplified: exception classes and the `=> e` binding variable are not
-    // yet translated.
     try std.testing.expectEqual(@as(usize, 0), fola_node.rescue.exceptions.len);
-    try std.testing.expect(fola_node.rescue.variable == null);
+    try std.testing.expectEqualStrings("e", fola_node.rescue.variable.?.name);
     try std.testing.expect(!translator.hasErrors());
 }
 
@@ -2868,8 +3135,7 @@ test "translate deeply nested arithmetic expression" {
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
 
-    // Parentheses (PM_PARENTHESES_NODE) have no translator support yet, so
-    // nesting here comes from `-`'s left-associativity rather than parens.
+    // Left-associative subtraction produces the nested expression here.
     const source = "1 - 2 - 3 - 4 - 5";
     const prism_arena = prism.pm_arena_new();
     defer prism.pm_arena_free(prism_arena);

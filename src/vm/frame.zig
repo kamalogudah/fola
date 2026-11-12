@@ -1,0 +1,59 @@
+//! Call frame representation for the Fola VM.
+//!
+//! A `CallFrame` is pushed onto the VM's frame stack for every method/block
+//! invocation. Its `bp` (base pointer) marks where that call's locals begin
+//! within the shared operand stack (see `vm.zig`), so nested calls each get
+//! an isolated local-variable window without needing a separate locals
+//! array per call.
+
+const std = @import("std");
+const value = @import("value");
+
+const Value = value.Value;
+
+/// One activation on the VM's frame stack: a method call, a block invocation,
+/// or the top-level script.
+pub const CallFrame = struct {
+    /// The function being executed by this frame. `null` for the top-level
+    /// (script) frame, which has no enclosing `UserFunction`.
+    function: ?*value.UserFunction = null,
+    /// Instruction pointer: this frame's offset into its function's
+    /// bytecode. Saved/restored across nested calls by `vm.pushFrame`/`popFrame`.
+    ip: usize = 0,
+    /// Base pointer: the operand-stack index where this frame's local
+    /// variable slots begin. `push_local`/`set_local` operands are added to
+    /// this to find the local's absolute stack slot.
+    bp: usize,
+    /// The block (if any) passed to this call, available to `yield`.
+    block: ?*value.Closure = null,
+    /// Set when this frame is a block body invoked via `yield` (as opposed
+    /// to a method call or the top-level frame): the closure it's
+    /// executing. Distinguishes `return_block`'s target from `return_op`'s
+    /// — a block frame must resume its yielding caller, never terminate
+    /// `VM.run()` the way returning from the top-level frame does.
+    closure: ?*value.Closure = null,
+    /// The method receiver (`self`) for this call.
+    self: Value = .{ .nil = {} },
+};
+
+//------------------------------------------------------------------------------
+// Tests
+//------------------------------------------------------------------------------
+
+test "CallFrame: defaults leave function/block unset and self nil" {
+    const frame = CallFrame{ .bp = 0 };
+    try std.testing.expectEqual(@as(?*value.UserFunction, null), frame.function);
+    try std.testing.expectEqual(@as(?*value.Closure, null), frame.block);
+    try std.testing.expect(frame.self == .nil);
+    try std.testing.expectEqual(@as(usize, 0), frame.bp);
+    try std.testing.expectEqual(@as(usize, 0), frame.ip);
+}
+
+test "CallFrame: fields round-trip" {
+    var func = value.UserFunction{ .name = "f", .params = &.{}, .body = undefined };
+    const frame = CallFrame{ .function = &func, .ip = 12, .bp = 4, .self = .{ .integer = 7 } };
+    try std.testing.expectEqual(&func, frame.function.?);
+    try std.testing.expectEqual(@as(usize, 12), frame.ip);
+    try std.testing.expectEqual(@as(usize, 4), frame.bp);
+    try std.testing.expectEqual(@as(i64, 7), frame.self.integer);
+}

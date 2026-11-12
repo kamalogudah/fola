@@ -1,11 +1,14 @@
 //! Runtime value system for the Fola tree-walking interpreter.
 //!
 //! `Value` is the tagged union every expression evaluates to. `Object`/`Class`
-//! are intentionally minimal placeholders until `object.zig`/`gc.zig` exist —
-//! they carry just enough (`class`, `ivars`) for `typeName()` to work.
+//! are intentionally minimal placeholders until `object.zig` exists — they
+//! carry just enough (`class`, `ivars`, and, on `Object`, `marked` for
+//! `gc.zig`) for `typeName()` to work.
 
 const std = @import("std");
 const ast = @import("ast");
+/// The generic data structures behind `Collection`, re-exported.
+pub const collections = @import("collections.zig");
 
 /// Heap-allocated arbitrary-precision integer. Stored by pointer so that `Value`
 /// copies remain cheap and the backing `std.math.big.int.Managed` is not
@@ -15,9 +18,16 @@ pub const BigInteger = struct {
     managed: std.math.big.int.Managed,
 };
 
+/// A Fola class or module: its methods, constants, superclass and mixins.
 pub const Class = struct {
     name: []const u8,
+    native_ffi: ?*anyopaque = null,
+    native_ffi_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
     is_module: bool = false,
+    /// Set on classes made by the evaluator's `getBuiltinClass` (`Object`,
+    /// `Time`, `Thread`, ...), whose instances may get native behavior
+    /// before user methods are looked up.
+    is_builtin: bool = false,
     superclass: ?*Class = null,
     included_modules: std.ArrayListUnmanaged(*Class) = .empty,
     methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,
@@ -33,10 +43,16 @@ pub const Class = struct {
     accessor_bodies: std.ArrayListUnmanaged(ast.Node) = .empty,
     /// Parameter slices for synthesized setter methods. Freed in `deinit()`.
     accessor_params: std.ArrayListUnmanaged([]ast.ParameterNode) = .empty,
+    /// Lazily created by `Object#singleton_class` (introspection only — there
+    /// is no `def SomeClass.singleton_class.foo` syntax to populate it).
+    /// Owned by the root scope's `classes` list like any other runtime
+    /// class, so it's freed by `Environment.deinit()`, not by `Class.deinit`.
+    singleton_class: ?*Class = null,
 
     /// Free the accessor support allocations, then the method table,
     /// including every `*UserFunction` it owns.
     pub fn deinit(self: *Class, allocator: std.mem.Allocator) void {
+        if (self.native_ffi) |data| self.native_ffi_deinit.?(data, allocator);
         self.included_modules.deinit(allocator);
         for (self.accessor_keys.items) |key| allocator.free(key);
         self.accessor_keys.deinit(allocator);
@@ -59,21 +75,128 @@ pub const Class = struct {
     }
 };
 
+/// An instance of a Fola class: its class, instance variables, and the
+/// native state some builtin classes attach (ranges, lazy enumerators,
+/// collections, threads, FFI memory, ...).
 pub const Object = struct {
     class: *Class,
+    native_ffi: ?*anyopaque = null,
+    native_ffi_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
     ivars: std.StringHashMapUnmanaged(Value) = .empty,
+    native_range: ?Range = null,
+    native_lazy: ?*Lazy = null,
+    native_collection: ?*Collection = null,
+    native_match_data: ?*anyopaque = null,
+    native_match_data_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
+    /// A `Thread`'s `thread.Thread`, owned by the interpreter's scheduler.
+    native_thread: ?*anyopaque = null,
+    /// An actor's mailbox and private scope, owned by this object.
+    native_actor: ?*anyopaque = null,
+    native_actor_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
+    /// A `Mutex`'s `thread.Mutex`, owned by the interpreter's scheduler.
+    native_mutex: ?*anyopaque = null,
+    /// Queue and ConditionVariable storage, owned by this object.
+    native_sync: ?*anyopaque = null,
+    native_sync_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
+    /// Fiber storage is owned by the scheduler, like native_thread.
+    native_fiber: ?*anyopaque = null,
+    /// Set by `gc.GC`'s mark phase while an object is reachable from a
+    /// root; cleared again by the sweep phase once it's used (see
+    /// `gc.zig`). Always `false` outside of a collection in progress.
+    marked: bool = false,
+    /// Lazily created by `Object#singleton_class` (introspection only, see
+    /// `Class.singleton_class`). Owned by the root scope's `classes` list;
+    /// freed by `Environment.deinit()`, not by `Object.deinit`.
+    singleton_class: ?*Class = null,
 
+    /// Free the native state attached to this object.
     pub fn deinit(self: *Object, allocator: std.mem.Allocator) void {
+        if (self.native_ffi) |data| self.native_ffi_deinit.?(data, allocator);
+        if (self.native_lazy) |lazy| {
+            if (lazy.zip_sources.len > 0) allocator.free(lazy.zip_sources);
+            allocator.destroy(lazy);
+        }
+        if (self.native_collection) |collection| {
+            collection.deinit(allocator);
+            allocator.destroy(collection);
+        }
+        if (self.native_match_data) |data| self.native_match_data_deinit.?(data, allocator);
+        if (self.native_actor) |data| self.native_actor_deinit.?(data, allocator);
+        if (self.native_sync) |data| self.native_sync_deinit.?(data, allocator);
         self.ivars.deinit(allocator);
     }
 };
 
+/// An Integer range; `end` is null for an endless range (`1..`).
+pub const Range = struct {
+    start: i64,
+    end: ?i64,
+    inclusive: bool,
+};
+
+/// A lazy stage stores its source and operation; iteration state belongs to
+/// a fresh cursor, so repeated terminal calls start at the beginning.
+pub const Lazy = struct {
+    source: Value,
+    operation: Operation = .source,
+    block: ?Closure = null,
+    count: usize = 0,
+    zip_sources: []const Value = &.{},
+
+    /// What a lazy stage does to the elements of its source.
+    pub const Operation = enum { source, map, select, reject, flat_map, take, drop, zip };
+};
+
+/// The native storage behind `Heap`/`MinHeap`/`MaxHeap`/`PriorityQueue`,
+/// `SortedSet`, `SortedMap`, `LRUCache`, and `Trie` (see `collections.zig`).
+pub const Collection = struct {
+    data: Data,
+    /// Heaps only: whether the greatest element comes out first.
+    descending: bool = false,
+    /// Heaps only: a `{ |a, b| ... }` ordering block, overriding `<=>`.
+    block: ?Closure = null,
+    /// Heaps only: the next insertion number, which breaks ties so equal
+    /// elements come out first in, first out.
+    next_seq: u64 = 0,
+
+    /// A heap element: its ordering key, the stored item, and its insertion
+    /// number.
+    pub const HeapEntry = struct { key: Value, item: Value, seq: u64 };
+    /// A map entry.
+    pub const Pair = struct { key: Value, value: Value };
+
+    /// The structure behind each collection class.
+    pub const Data = union(enum) {
+        heap: collections.BinaryHeap(HeapEntry),
+        priority_queue: collections.BinaryHeap(HeapEntry),
+        sorted_set: collections.SortedList(Value),
+        sorted_map: collections.SortedList(Pair),
+        /// Keyed by `hash.zig`'s encoding of the key; `Pair.key` keeps the
+        /// original for `keys`/`each`.
+        lru: collections.LruCache(Pair),
+        trie: collections.Trie(Value),
+    };
+
+    /// Free the structure's storage.
+    pub fn deinit(self: *Collection, allocator: std.mem.Allocator) void {
+        switch (self.data) {
+            inline else => |*data| data.deinit(allocator),
+        }
+    }
+};
+
+/// A method or function defined in Fola code: its name, parameters, body,
+/// and the class it belongs to.
 pub const UserFunction = struct {
     name: []const u8,
     params: []const ast.ParameterNode,
     body: ast.Node,
     owner: ?*Class = null,
     kind: ast.MethodKind = .instance,
+    /// Bytecode entry point for a VM-compiled function: an offset into its
+    /// `Chunk`'s code buffer where `call` should jump. `null` for
+    /// tree-walker functions, whose `body` is interpreted directly instead.
+    bytecode_start: ?usize = null,
 };
 
 /// A block/closure passed to a method call (e.g. `foo { |x| x * 2 }`).
@@ -86,9 +209,37 @@ pub const Closure = struct {
     params: []const ast.ParameterNode,
     body: ast.Node,
     env: *anyopaque,
+    /// Bytecode entry point for a VM-compiled block: an offset into its
+    /// `Chunk`'s code buffer where `yield` should jump. `null` for
+    /// tree-walker closures, whose `body`/`env` are interpreted directly
+    /// instead. Mirrors `UserFunction.bytecode_start`.
+    bytecode_start: ?usize = null,
 };
 
+/// A host function callable from Fola with already-evaluated arguments.
 pub const BuiltinFunction = *const fn (allocator: std.mem.Allocator, args: []const Value) anyerror!Value;
+
+/// A `Method` (bound, `receiver` present) or `UnboundMethod` (`receiver ==
+/// null`) object, e.g. from `obj.method(:foo)` or `SomeClass.instance_method
+/// (:foo)`. `unbind`/`bind` convert between the two by copying this struct
+/// with `receiver` cleared/set.
+pub const MethodObject = struct {
+    func: *UserFunction,
+    owner: *Class,
+    receiver: ?Value = null,
+};
+
+/// An execution-context capture from `Kernel#binding`. `env` is the
+/// `env.Environment` active at the point `binding` was called, stored as
+/// `*anyopaque` to avoid a circular import between this module and
+/// `env.zig`, exactly like `Closure.env` above; callers cast it back via
+/// `@ptrCast`/`@alignCast`.
+pub const BindingObject = struct {
+    env: *anyopaque,
+    /// Where `binding` was called, for `Binding#source_location`.
+    path: []const u8 = "(eval)",
+    line: u32 = 0,
+};
 
 /// Heap-allocated array element storage. Arrays are reference types: a
 /// `*Array` is shared by every `Value` copy that mentions it, so in-place
@@ -106,6 +257,8 @@ pub const Hash = struct {
     entries: std.StringArrayHashMapUnmanaged(Value) = .empty,
 };
 
+/// A Fola value. Scalars are stored inline; strings, arrays, hashes and
+/// objects are references, so copying a `Value` aliases the same data.
 pub const Value = union(enum) {
     integer: i64,
     big_integer: *BigInteger,
@@ -121,6 +274,8 @@ pub const Value = union(enum) {
     function: *UserFunction,
     closure: *Closure,
     builtin: BuiltinFunction,
+    method: *MethodObject,
+    binding: *BindingObject,
 
     /// Ruby-like truthiness: only `false` and `nil` are falsy.
     pub fn isTruthy(self: Value) bool {
@@ -131,6 +286,7 @@ pub const Value = union(enum) {
         };
     }
 
+    /// The name of the value's class (`Integer`, `String`, ...).
     pub fn typeName(self: Value) []const u8 {
         return switch (self) {
             .integer, .big_integer => "Integer",
@@ -146,9 +302,12 @@ pub const Value = union(enum) {
             .function => "Proc",
             .closure => "Proc",
             .builtin => "Builtin",
+            .method => |m| if (m.receiver == null) "UnboundMethod" else "Method",
+            .binding => "Binding",
         };
     }
 
+    /// Errors from the arithmetic and comparison operators.
     pub const OpError = error{ TypeMismatch, DivisionByZero, OutOfMemory };
 
     /// Helpers for arbitrary-precision integer arithmetic. Big integers are
@@ -658,30 +817,58 @@ pub const Value = union(enum) {
         };
     }
 
-    /// Left shift. Integers only.
-    pub fn lshift(self: Value, other: Value) OpError!Value {
-        return switch (self) {
-            .integer => |a| switch (other) {
-                .integer => |b| .{ .integer = a << @intCast(b) },
-                else => error.TypeMismatch,
-            },
-            else => error.TypeMismatch,
+    /// Left shift (`Integer#<<`), as in Ruby: a result that overflows 64
+    /// bits becomes a big integer, and a negative count shifts right.
+    /// Integers only.
+    pub fn lshift(self: Value, other: Value, allocator: std.mem.Allocator) OpError!Value {
+        const count = switch (other) {
+            .integer => |b| b,
+            else => return error.TypeMismatch,
         };
+        if (count < 0) return self.rshift(.{ .integer = if (count == std.math.minInt(i64)) std.math.maxInt(i64) else -count }, allocator);
+        switch (self) {
+            .integer => |a| {
+                if (a == 0 or count == 0) return self;
+                if (count < 63) {
+                    if (std.math.shlExact(i64, a, @intCast(count))) |result| return .{ .integer = result } else |_| {}
+                }
+                const big = try createBigInt(allocator, a);
+                big.managed.shiftLeft(&big.managed, std.math.cast(usize, count) orelse return error.OutOfMemory) catch return error.OutOfMemory;
+                return .{ .big_integer = big };
+            },
+            .big_integer => |a| {
+                const result = try createBigIntEmpty(allocator);
+                result.managed.shiftLeft(&a.managed, std.math.cast(usize, count) orelse return error.OutOfMemory) catch return error.OutOfMemory;
+                return .{ .big_integer = result };
+            },
+            else => return error.TypeMismatch,
+        }
     }
 
-    /// Right shift. Integers only.
-    pub fn rshift(self: Value, other: Value) OpError!Value {
-        return switch (self) {
-            .integer => |a| switch (other) {
-                .integer => |b| .{ .integer = a >> @intCast(b) },
-                else => error.TypeMismatch,
-            },
-            else => error.TypeMismatch,
+    /// Arithmetic right shift (`Integer#>>`), as in Ruby: rounds toward
+    /// negative infinity, so a large count gives 0 or -1, and a negative
+    /// count shifts left. Integers only.
+    pub fn rshift(self: Value, other: Value, allocator: std.mem.Allocator) OpError!Value {
+        const count = switch (other) {
+            .integer => |b| b,
+            else => return error.TypeMismatch,
         };
+        if (count < 0) return self.lshift(.{ .integer = if (count == std.math.minInt(i64)) std.math.maxInt(i64) else -count }, allocator);
+        switch (self) {
+            .integer => |a| return .{ .integer = if (count >= 64) (if (a < 0) -1 else 0) else a >> @intCast(count) },
+            .big_integer => |a| {
+                const result = try createBigIntEmpty(allocator);
+                result.managed.shiftRight(&a.managed, std.math.cast(usize, count) orelse std.math.maxInt(usize)) catch return error.OutOfMemory;
+                return .{ .big_integer = result };
+            },
+            else => return error.TypeMismatch,
+        }
     }
 
-    /// Structural equality. Numeric types compare across int/float. Objects
-    /// and functions compare by identity (pointer equality).
+    /// Structural equality. Numeric types compare across int/float; Arrays
+    /// compare element by element and Hashes by their key/value pairs, in
+    /// any order (Ruby's `Array#==` and `Hash#==`). Objects and functions
+    /// compare by identity (pointer equality).
     pub fn equals(self: Value, other: Value) bool {
         return switch (self) {
             .integer => |a| switch (other) {
@@ -742,14 +929,42 @@ pub const Value = union(enum) {
                 else => false,
             },
             .array => |a| switch (other) {
-                .array => |b| a == b,
+                .array => |b| a == b or itemsEqual(a.items, b.items),
                 else => false,
             },
             .hash => |a| switch (other) {
-                .hash => |b| a == b,
+                .hash => |b| a == b or hashesEqual(a, b),
+                else => false,
+            },
+            .method => |a| switch (other) {
+                .method => |b| a == b,
+                else => false,
+            },
+            .binding => |a| switch (other) {
+                .binding => |b| a == b,
                 else => false,
             },
         };
+    }
+
+    fn itemsEqual(a: []const Value, b: []const Value) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (!x.equals(y)) return false;
+        }
+        return true;
+    }
+
+    /// Hash keys are stored type-tagged (see `hash.zig`), so matching
+    /// stored keys means `eql?` keys, as Ruby requires.
+    fn hashesEqual(a: *const Hash, b: *const Hash) bool {
+        if (a.entries.count() != b.entries.count()) return false;
+        var it = a.entries.iterator();
+        while (it.next()) |entry| {
+            const other = b.entries.get(entry.key_ptr.*) orelse return false;
+            if (!entry.value_ptr.equals(other)) return false;
+        }
+        return true;
     }
 
     /// Numeric (cross int/float) or lexicographic string ordering.
@@ -883,9 +1098,43 @@ test "bitwise ops: and/or/xor/shifts on integers, TypeMismatch otherwise" {
     try std.testing.expectEqual(@as(i64, 0b1000), (try (Value{ .integer = 0b1100 }).bitwiseAnd(.{ .integer = 0b1001 })).integer);
     try std.testing.expectEqual(@as(i64, 0b1101), (try (Value{ .integer = 0b1100 }).bitwiseOr(.{ .integer = 0b0001 })).integer);
     try std.testing.expectEqual(@as(i64, 0b0101), (try (Value{ .integer = 0b1100 }).bitwiseXor(.{ .integer = 0b1001 })).integer);
-    try std.testing.expectEqual(@as(i64, 8), (try (Value{ .integer = 1 }).lshift(.{ .integer = 3 })).integer);
-    try std.testing.expectEqual(@as(i64, 1), (try (Value{ .integer = 8 }).rshift(.{ .integer = 3 })).integer);
+    try std.testing.expectEqual(@as(i64, 8), (try (Value{ .integer = 1 }).lshift(.{ .integer = 3 }, std.testing.allocator)).integer);
+    try std.testing.expectEqual(@as(i64, 1), (try (Value{ .integer = 8 }).rshift(.{ .integer = 3 }, std.testing.allocator)).integer);
     try std.testing.expectError(error.TypeMismatch, (Value{ .string = "x" }).bitwiseAnd(.{ .integer = 1 }));
+}
+
+test "shifts promote to big integers, saturate, and reverse on negative counts" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const a = arena_impl.allocator();
+    const one: Value = .{ .integer = 1 };
+
+    // 1 << 70 overflows i64 and becomes 2^70.
+    const big = try one.lshift(.{ .integer = 70 }, a);
+    const text = try big.big_integer.managed.toString(a, 10, .lower);
+    try std.testing.expectEqualStrings("1180591620717411303424", text);
+    // 1 << 63 doesn't fit in i64 either (it would wrap to the minimum).
+    try std.testing.expect((try one.lshift(.{ .integer = 63 }, a)) == .big_integer);
+    try std.testing.expectEqual(@as(i64, -4), (try (Value{ .integer = -1 }).lshift(.{ .integer = 2 }, a)).integer);
+    try std.testing.expectEqual(@as(i64, 0), (try (Value{ .integer = 0 }).lshift(.{ .integer = 1000 }, a)).integer);
+
+    // Right shifts round toward negative infinity and saturate.
+    try std.testing.expectEqual(@as(i64, -4), (try (Value{ .integer = -7 }).rshift(.{ .integer = 1 }, a)).integer);
+    try std.testing.expectEqual(@as(i64, 0), (try (Value{ .integer = 5 }).rshift(.{ .integer = 64 }, a)).integer);
+    try std.testing.expectEqual(@as(i64, -1), (try (Value{ .integer = -5 }).rshift(.{ .integer = 1000 }, a)).integer);
+
+    // A negative count shifts the other way.
+    try std.testing.expectEqual(@as(i64, 2), (try (Value{ .integer = 8 }).lshift(.{ .integer = -2 }, a)).integer);
+    try std.testing.expectEqual(@as(i64, 32), (try (Value{ .integer = 8 }).rshift(.{ .integer = -2 }, a)).integer);
+
+    // Big integers shift both ways; 2^70 >> 69 is 2 again.
+    const back = try big.rshift(.{ .integer = 69 }, a);
+    try std.testing.expectEqual(@as(i64, 2), try back.big_integer.managed.toInt(i64));
+    const further = try big.lshift(.{ .integer = 1 }, a);
+    try std.testing.expectEqualStrings("2361183241434822606848", try further.big_integer.managed.toString(a, 10, .lower));
+
+    try std.testing.expectError(error.TypeMismatch, one.lshift(.{ .float = 1.0 }, a));
+    try std.testing.expectError(error.TypeMismatch, (Value{ .float = 1.0 }).rshift(.{ .integer = 1 }, a));
 }
 
 test "equals: same and cross-type numeric equality" {

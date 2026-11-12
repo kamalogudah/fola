@@ -1,0 +1,164 @@
+//! Bytecode disassembler for debugging compiled `Chunk`s.
+//!
+//! Walks `chunk.code` using `instructions.operands()` to know each
+//! instruction's operand layout (so this never duplicates that hand
+//! -maintained switch) and `instructions.mnemonic()` for opcode names.
+//! `u16` operands are decoded big-endian, matching `compiler.zig`'s
+//! `emitU16`. Constant-pool index operands (`push_const`, and
+//! `call_method`'s name index) also print a short preview of the
+//! referenced constant, e.g.:
+//!
+//! ```
+//! 0000 push_const 0 ; 42
+//! 0003 push_const 1 ; 2
+//! 0006 add
+//! ```
+
+const std = @import("std");
+const instructions = @import("instructions");
+const compiler = @import("compiler.zig");
+const value = @import("value");
+
+const OpCode = instructions.OpCode;
+const Chunk = compiler.Chunk;
+const Value = value.Value;
+
+fn readU16(code: []const u8, at: usize) u16 {
+    return (@as(u16, code[at]) << 8) | code[at + 1];
+}
+
+fn writeConstantPreview(v: Value, writer: *std.Io.Writer) !void {
+    switch (v) {
+        .integer => |n| try writer.print("{d}", .{n}),
+        .float => |f| try writer.print("{d}", .{f}),
+        .string => |s| try writer.print("\"{s}\"", .{s}),
+        .symbol => |s| try writer.print(":{s}", .{s}),
+        else => try writer.writeAll("<const>"),
+    }
+}
+
+/// Disassembles the single instruction starting at `offset`, writing its
+/// text form (without a trailing newline handled by the caller — this
+/// function writes its own) to `writer`. Returns the offset of the next
+/// instruction.
+pub fn disassembleInstruction(chunk: *const Chunk, offset: usize, writer: *std.Io.Writer) !usize {
+    const code = chunk.code.items;
+    const op: OpCode = @enumFromInt(code[offset]);
+    try writer.print("{d:0>4} {s}", .{ offset, instructions.mnemonic(op) });
+
+    var cur = offset + 1;
+    const kinds = instructions.operands(op);
+    for (kinds, 0..) |kind, i| {
+        switch (kind) {
+            .u8 => {
+                try writer.print(" {d}", .{code[cur]});
+                cur += 1;
+            },
+            .u16 => {
+                const idx = readU16(code, cur);
+                try writer.print(" {d}", .{idx});
+                cur += 2;
+
+                const is_const_index = op == .push_const or (op == .call_method and i == 0);
+                if (is_const_index) {
+                    try writer.writeAll(" ; ");
+                    try writeConstantPreview(chunk.constants.get(idx), writer);
+                }
+            },
+        }
+    }
+    try writer.writeAll("\n");
+    return cur;
+}
+
+/// Disassembles the whole chunk to human-readable text, one instruction
+/// per line.
+pub fn disassemble(chunk: *const Chunk, writer: *std.Io.Writer) !void {
+    var offset: usize = 0;
+    while (offset < chunk.code.items.len) {
+        offset = try disassembleInstruction(chunk, offset, writer);
+    }
+}
+
+//------------------------------------------------------------------------------
+// Tests
+//------------------------------------------------------------------------------
+
+const testing = std.testing;
+const ast = @import("ast");
+
+test "disassemble: \"1 + 2\" prints push_const with constant previews, then add" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+
+    const expr = ast.makeBinary(arena, .add, ast.makeInteger(arena, 1), ast.makeInteger(arena, 2));
+    try c.compileProgram(expr);
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try disassemble(&c.chunk, &out.writer);
+
+    try testing.expectEqualStrings(
+        \\0000 push_const 0 ; 1
+        \\0003 push_const 1 ; 2
+        \\0006 add
+        \\
+    , out.written());
+}
+
+test "disassemble: call_method prints its name-index preview and argc" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+
+    const args = arena.alloc(ast.Node, 1);
+    args[0] = ast.makeInteger(arena, 5);
+    try c.compileProgram(ast.makeCall(arena, null, "puts", args, null));
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try disassemble(&c.chunk, &out.writer);
+
+    try testing.expectEqualStrings(
+        \\0000 push_self
+        \\0001 push_const 0 ; 5
+        \\0004 call_method 1 ; :puts 1
+        \\
+    , out.written());
+}
+
+test "disassemble: no-operand and local-index opcodes format without a constant preview" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+
+    const statements = arena.alloc(ast.Node, 2);
+    statements[0] = ast.makeLocalVarWrite(arena, "x", ast.makeInteger(arena, 9));
+    statements[1] = ast.makeLocalVarRead(arena, "x");
+    try c.compileProgram(ast.makeProgram(arena, statements));
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try disassemble(&c.chunk, &out.writer);
+
+    try testing.expectEqualStrings(
+        \\0000 push_const 0 ; 9
+        \\0003 dup
+        \\0004 set_local 0
+        \\0007 push_local 0
+        \\
+    , out.written());
+}

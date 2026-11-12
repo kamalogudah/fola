@@ -26,6 +26,33 @@ direction. If you are not sure about this, open an issue first so we can discuss
   custom tests to the `tests/` directory, especially if such tests are specific to a Fola
   feature or quirk.
 
+## Test coverage
+
+- `zig build coverage` runs the runtime and standard library tests under
+  [kcov](https://github.com/SimonKagstrom/kcov) (install it first, e.g.
+  `brew install kcov` or `apt install kcov`) and prints line coverage for
+  every file in `src/vm/`. It writes an HTML report to
+  `zig-out/coverage/merged/kcov-merged/index.html` and a summary to
+  `summary.md` beside it.
+- The step fails when the standard library as a whole, or any one standard
+  library module, is below 90% (`-Dcoverage-threshold=N` changes the
+  floor). Modules whose untested code can only run on another host
+  (`js.zig`, `wasi.zig`, `icu.zig`; see `HOST_DEPENDENT` in
+  `scripts/coverage_report.py`) are exempt from the per-module floor.
+- Zig compiles only the functions some test references, so code no test
+  calls at all doesn't count against coverage: test a new function
+  directly, not just through the code that will eventually use it.
+
+## Documentation
+
+- Every public declaration in `src/vm/` needs a `///` doc comment, and
+  every file a `//!` module comment.
+- Every builtin method a class answers must be documented on its page in
+  `docs/stdlib/` (or the subsystem guide in `docs/`). When you add a
+  method enum to `src/vm/eval.zig`, map it to its page in
+  `scripts/check_docs.py`.
+- `zig build check-docs` (run by `zig build test`) enforces both.
+
 ## Code submission policy
 
 - Split your changes into separate, atomic commits (i.e. A commit per feature or fix, where the

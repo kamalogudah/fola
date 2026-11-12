@@ -1,0 +1,9 @@
+# Repeated string concatenation.
+# NOTE: uses s = s + "ab" because Fola's String#<< does not mutate yet.
+s = ""
+i = 0
+while i < 20000
+  s = s + "ab"
+  i = i + 1
+end
+puts s.length
