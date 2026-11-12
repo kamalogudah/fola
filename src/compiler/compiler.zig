@@ -8,10 +8,10 @@
 //! method calls (no blocks yet), `if`/`unless`/`while` control flow,
 //! `def`s with required positional params, `class`/`module` definitions
 //! (with a superclass, `include`, instance and `def self.` methods), ivar
-//! reads and writes, `self`, and constant reads. Everything else (globals,
-//! blocks, `super`, `begin`/`rescue`, multi-assignment, etc.) compiles to
-//! `error.UnsupportedNode`, even where the VM already implements the
-//! matching opcodes.
+//! reads and writes, global reads and writes, `self`, and constant reads.
+//! Everything else (blocks, `super`, `begin`/`rescue`, multi-assignment,
+//! etc.) compiles to `error.UnsupportedNode`, even where the VM already
+//! implements the matching opcodes.
 //!
 //! A class or module body compiles like a `def` body: a zero-argument
 //! function guarded by a `jump`, run by `exec_class_body` with the class as
@@ -230,6 +230,12 @@ pub const Compiler = struct {
                 try self.emitOp(.dup);
                 try self.emitNamed(.set_ivar, n.name);
             },
+            .global_variable_read => |n| try self.emitNamed(.push_global, n.name),
+            .global_variable_write => |n| {
+                try self.compileNode(n.value);
+                try self.emitOp(.dup);
+                try self.emitNamed(.set_global, n.name);
+            },
             .self => try self.emitOp(.push_self),
             .constant_read => |n| try self.emitNamed(.push_constant, n.name),
 
@@ -247,7 +253,7 @@ pub const Compiler = struct {
         }
     }
 
-    /// Emits `op` with a `.symbol` constant operand naming an ivar or constant.
+    /// Emits `op` with a `.symbol` constant operand naming an ivar, global or constant.
     fn emitNamed(self: *Compiler, op: OpCode, name: []const u8) CompileError!void {
         const idx = try self.addConstant(.{ .symbol = name });
         try self.emitOp(op);
@@ -852,6 +858,29 @@ test "ivar write compiles to push_const, dup, set_ivar; read to get_ivar" {
         @intFromEnum(OpCode.push_self),
     }, c.chunk.code.items);
     try testing.expectEqualStrings("@x", c.chunk.constants.get(1).symbol);
+}
+
+test "global write compiles to push_const, dup, set_global; read to push_global" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+
+    const statements = arena.alloc(ast.Node, 2);
+    statements[0] = ast.makeGlobalVarWrite(arena, "$x", ast.makeInteger(arena, 1));
+    statements[1] = ast.makeGlobalVarRead(arena, "$x");
+    try c.compileProgram(ast.makeProgram(arena, statements));
+
+    try testing.expectEqualSlices(u8, &.{
+        @intFromEnum(OpCode.push_const), 0x00,                            0x00,
+        @intFromEnum(OpCode.dup),        @intFromEnum(OpCode.set_global), 0x00,
+        0x01,                            @intFromEnum(OpCode.pop),        @intFromEnum(OpCode.push_global),
+        0x00,                            0x01,
+    }, c.chunk.code.items);
+    try testing.expectEqualStrings("$x", c.chunk.constants.get(1).symbol);
 }
 
 test "class Foo < Bar: superclass, define_class, jumped-over body, exec_class_body" {

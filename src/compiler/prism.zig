@@ -90,6 +90,7 @@ pub const PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 95;
 pub const PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 78;
 pub const PM_BLOCK_ARGUMENT_NODE: pm_node_type_t = 12;
 pub const PM_CLASS_VARIABLE_READ_NODE: pm_node_type_t = 30;
+pub const PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 61;
 pub const PM_GLOBAL_VARIABLE_READ_NODE: pm_node_type_t = 63;
 pub const PM_GLOBAL_VARIABLE_WRITE_NODE: pm_node_type_t = 65;
 pub const PM_CONSTANT_READ_NODE: pm_node_type_t = 42;
@@ -311,6 +312,17 @@ pub const pm_local_variable_operator_write_node_t = extern struct {
 /// InstanceVariableOperatorWriteNode — a compound assignment to an instance
 /// variable (`@x += 1`).
 pub const pm_instance_variable_operator_write_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    binary_operator_loc: pm_location_t,
+    value: *pm_node_t,
+    binary_operator: pm_constant_id_t,
+};
+
+/// GlobalVariableOperatorWriteNode — a compound assignment to a global
+/// variable (`$x += 1`).
+pub const pm_global_variable_operator_write_node_t = extern struct {
     base: pm_node_t,
     name: pm_constant_id_t,
     name_loc: pm_location_t,

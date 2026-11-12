@@ -805,6 +805,11 @@ pub fn makeGlobalVarRead(arena: AstArena, name: []const u8) Node {
     return makeNode(arena, GlobalVariableReadNode{ .loc = Location.none(), .name = name });
 }
 
+/// Build a GlobalVariableWriteNode and wrap it as a Node.
+pub fn makeGlobalVarWrite(arena: AstArena, name: []const u8, value: Node) Node {
+    return makeNode(arena, GlobalVariableWriteNode{ .loc = Location.none(), .name = name, .value = value });
+}
+
 /// Build a ConstantReadNode and wrap it as a Node.
 pub fn makeConstantRead(arena: AstArena, name: []const u8) Node {
     return makeNode(arena, ConstantReadNode{ .loc = Location.none(), .name = name });

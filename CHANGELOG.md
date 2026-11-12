@@ -16,8 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `exec_class_body`, `define_method` and `push_constant` opcodes, so
   reopening a class adds to it, and redefining a method clears the VM's
   inline caches. `zig build bench` gains a recursive method-call benchmark.
+- The bytecode compiler and VM support global variables (#210): `$x`,
+  `$x = ...` and compound assignment such as `$count += 1` compile to the
+  `push_global`/`set_global` opcodes, which the VM now executes. `$0` and
+  `$PROGRAM_NAME` read the VM's new `program_name` field (`nil` when unset).
+- Compound assignment to a global (`$x += 1`, `$x -= 1`, ...) works on the
+  tree-walker too; it was previously rejected by the translator.
 
 ### Fixed
+- Reading a global variable that was never assigned returns `nil`, as in
+  Ruby, instead of failing with an unsupported-node error.
 - Reopening a class or module (`class Foo ... end` a second time) now adds to
   the existing one instead of replacing it with a new, empty class, so
   existing instances see methods added or redefined later. Reopening with a

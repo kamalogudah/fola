@@ -8306,8 +8306,9 @@ fn loadedFeatures(env: *Environment, allocator: std.mem.Allocator) EvalError!*va
     return list;
 }
 
-/// Read one of the global variables the runtime defines. Any other global
-/// is unsupported until global assignment is.
+/// Read a global variable: one the runtime defines, or one assigned with
+/// `$name = value`. A global that was never assigned reads as `nil`, as in
+/// Ruby.
 fn evalGlobalRead(name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
     if (env.insideActor()) return actorError(env, allocator, "global variables are not available inside an actor");
     if (std.mem.eql(u8, name, "$!")) return env.root().current_exception;
@@ -8328,8 +8329,7 @@ fn evalGlobalRead(name: []const u8, env: *Environment, allocator: std.mem.Alloca
         return if (env.root().script_path) |p| .{ .string = p } else .{ .nil = {} };
     }
     if (std.mem.eql(u8, name, "$SAFE")) return .{ .integer = env.root().security.policy.safe_level };
-    if (env.root().globals.get(name)) |v| return v;
-    return error.UnsupportedNode;
+    return env.root().globals.get(name) orelse .{ .nil = {} };
 }
 
 /// `DATA`: the main script opened for reading, positioned just past its

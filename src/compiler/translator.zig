@@ -154,6 +154,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_CLASS_VARIABLE_READ_NODE => return translateClassVariableRead(ctx, node),
         prism.PM_GLOBAL_VARIABLE_READ_NODE => return translateGlobalVariableRead(ctx, node),
         prism.PM_GLOBAL_VARIABLE_WRITE_NODE => return translateGlobalVariableWrite(ctx, node),
+        prism.PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE => return translateGlobalVariableOperatorWrite(ctx, node),
         prism.PM_CONSTANT_READ_NODE => return translateConstantRead(ctx, node),
         prism.PM_CONSTANT_PATH_NODE => return translateConstantPath(ctx, node),
         prism.PM_SELF_NODE => return translateSelfNode(ctx, node),
@@ -500,6 +501,18 @@ fn translateGlobalVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.No
         .loc = loc,
         .name = prism.slice(ctx.source, write_node.name_loc),
         .value = translateNode(ctx, write_node.value),
+    });
+}
+
+fn translateGlobalVariableOperatorWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const write_node = @as(*prism.pm_global_variable_operator_write_node_t, @ptrCast(@alignCast(node)));
+    const name = prism.slice(ctx.source, write_node.name_loc);
+    const read = ast.makeNode(ctx.arena, ast.GlobalVariableReadNode{ .loc = locationFromPrism(ctx.source, write_node.name_loc), .name = name });
+    return ast.makeNode(ctx.arena, ast.GlobalVariableWriteNode{
+        .loc = loc,
+        .name = name,
+        .value = translateCompoundValue(ctx, loc, read, write_node.binary_operator_loc, write_node.value),
     });
 }
 
@@ -2299,6 +2312,34 @@ test "translate global variable read" {
 
     try std.testing.expect(std.meta.activeTag(fola_node) == .global_variable_read);
     try std.testing.expectEqualStrings("$x", fola_node.global_variable_read.name);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate global variable compound assignment" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "$count += 2";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    const program = @as(*prism.pm_program_node_t, @ptrCast(@alignCast(root)));
+    const statements = program.statements orelse return error.TestUnexpectedResult;
+    const write_node = statements.body.nodes.?[0];
+    try std.testing.expectEqual(prism.PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE, write_node.type);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_node = translateNode(&translator, write_node);
+
+    // `$count += 2` becomes `$count = $count + 2`.
+    try std.testing.expect(std.meta.activeTag(fola_node) == .global_variable_write);
+    try std.testing.expectEqualStrings("$count", fola_node.global_variable_write.name);
+    const sum = fola_node.global_variable_write.value.binary;
+    try std.testing.expectEqual(ast.BinOp.add, sum.op);
+    try std.testing.expectEqualStrings("$count", sum.left.global_variable_read.name);
+    try std.testing.expectEqual(@as(i64, 2), sum.right.integer_literal.value);
     try std.testing.expect(!translator.hasErrors());
 }
 

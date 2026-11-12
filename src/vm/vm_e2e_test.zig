@@ -1290,3 +1290,47 @@ test "tree-walker: a reopened module adds methods seen by classes that already i
 test "e2e VM: an undefined constant reports UndefinedConstant" {
     try testing.expectError(error.UndefinedConstant, runVm(testing.allocator, "Missing.new\n"));
 }
+
+test "e2e VM: $count = 0; $count += 1 (issue #210 acceptance)" {
+    try expectBothInteger("$count = 0\n$count += 1\n$count\n", 1, "");
+}
+
+test "e2e VM: globals are shared across methods, class bodies and loops" {
+    try expectBothInteger(
+        \\$calls = 0
+        \\def tick
+        \\  $calls += 1
+        \\end
+        \\class Tracker
+        \\  $calls = $calls + 10
+        \\  def bump
+        \\    tick
+        \\    $calls
+        \\  end
+        \\end
+        \\i = 0
+        \\while i < 3
+        \\  tick
+        \\  i += 1
+        \\end
+        \\puts $calls
+        \\Tracker.new.bump
+        \\
+    , 14, "13\n");
+}
+
+test "e2e VM: a global assignment evaluates to the assigned value" {
+    try expectBothInteger("x = ($g = 5) + 1\nx + $g\n", 11, "");
+}
+
+test "e2e VM: an unset global reads as nil" {
+    try expectSameResult(testing.allocator, "$never_set\n");
+    const result = try runVm(testing.allocator, "$never_set\n");
+    defer testing.allocator.free(result.output);
+    try testing.expect(result.value == .nil);
+}
+
+test "e2e VM: $PROGRAM_NAME and $0 are nil without a script path, as on the tree-walker" {
+    try expectSameResult(testing.allocator, "$0\n");
+    try expectSameResult(testing.allocator, "$PROGRAM_NAME\n");
+}

@@ -14,13 +14,10 @@
 //! (`yield_op`/`return_block`), exceptions (`raise`, `push_handler`,
 //! `pop_handler`, `retry_op`), and runtime class/module definition
 //! (`define_class`, `define_module`, `exec_class_body`, `define_method`,
-//! `push_constant`). The compiler emits the class, ivar and method-call
-//! opcodes; it doesn't emit the block or exception opcodes yet, so tests
-//! for those build bytecode by hand. `push_global`/`set_global` report
-//! `error.InvalidOpcode`, same as a raw byte that doesn't decode to any
-//! opcode at all: globals aren't compiled yet (`compiler.zig` still returns
-//! `error.UnsupportedNode` for them), so there's nothing that should ever
-//! emit these. `mul`/`lshift` only implement the numeric paths here
+//! `push_constant`), and globals (`push_global`/`set_global`). The compiler
+//! emits the class, ivar, global and method-call opcodes; it doesn't emit
+//! the block or exception opcodes yet, so tests for those build bytecode
+//! by hand. `mul`/`lshift` only implement the numeric paths here
 //! (`Value.mul`/`Value.lshift`); the tree-walker's extra sugar for those
 //! two ops (`"ab" * 3` string-repeat, `array << x` in-place append,
 //! `"a" << "b"` string-concat — see `eval.zig`'s `evalBinary`) isn't
@@ -130,7 +127,14 @@ pub const VM = struct {
     ip: usize = 0,
     stack: Stack = .{},
     frames: std.ArrayListUnmanaged(CallFrame) = .empty,
+    /// User-defined global variables (`$name = value`), keyed by name
+    /// including the `$`. Read by `push_global`, written by `set_global`.
+    /// An unset global reads as `nil`, as in Ruby.
     globals: std.StringHashMapUnmanaged(Value) = .empty,
+    /// What `$0`/`$PROGRAM_NAME` read as: the running script's path, set
+    /// by whoever embeds the VM. `null` reads as `nil`, as on the
+    /// tree-walker when it has no script path.
+    program_name: ?[]const u8 = null,
     /// Active exception handlers, innermost (most recently pushed) last.
     /// `raise` pops from the top, discarding non-matching handlers as it
     /// searches.
@@ -687,6 +691,30 @@ pub const VM = struct {
         self.inline_caches.clearRetainingCapacity();
     }
 
+    /// Execute `push_global name_idx`: push global `name_idx`'s value, or
+    /// `nil` if it was never assigned. `$0`/`$PROGRAM_NAME` read
+    /// `program_name` instead.
+    fn execPushGlobal(self: *VM) Error!void {
+        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const v: Value = if (isProgramNameGlobal(name))
+            if (self.program_name) |p| .{ .string = p } else .{ .nil = {} }
+        else
+            self.globals.get(name) orelse .{ .nil = {} };
+        try self.stack.push(self.allocator, v);
+    }
+
+    /// Execute `set_global name_idx`: pop the top of the operand stack and
+    /// store it into global `name_idx`.
+    fn execSetGlobal(self: *VM) Error!void {
+        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const v = try self.stack.pop();
+        self.globals.put(self.allocator, name, v) catch return error.OutOfMemory;
+    }
+
+    fn isProgramNameGlobal(name: []const u8) bool {
+        return std.mem.eql(u8, name, "$0") or std.mem.eql(u8, name, "$PROGRAM_NAME");
+    }
+
     /// Execute `push_constant name_idx`.
     fn execPushConstant(self: *VM) Error!void {
         const name = self.chunk.constants.get(self.readU16()).symbol;
@@ -1044,15 +1072,13 @@ pub const VM = struct {
                 .exec_class_body => try self.execClassBody(),
                 .define_method => try self.execDefineMethod(),
                 .push_constant => try self.execPushConstant(),
+                .push_global => try self.execPushGlobal(),
+                .set_global => try self.execSetGlobal(),
                 // Unconditional jump: needed at runtime so `call`-compiled
                 // function bodies (guarded by a `jump` over them; see
                 // `compiler.zig`'s `compileDef`) are stepped over rather
                 // than fallen into during ordinary top-level execution.
                 .jump => self.ip = self.readU16(),
-
-                .push_global,
-                .set_global,
-                => return error.InvalidOpcode,
             }
         }
         return self.stack.pop() catch .{ .nil = {} };
@@ -1343,18 +1369,100 @@ test "a raw byte with no matching OpCode tag reports InvalidOpcode" {
     try testing.expectError(error.InvalidOpcode, vm.run());
 }
 
-test "an unimplemented (but valid) opcode reports InvalidOpcode" {
+test "set_global then push_global round-trips a value through a global" {
     const gpa = testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
 
+    const forty_two = try chunk.constants.addInteger(gpa, 42);
+    const name = try chunk.constants.addSymbol(gpa, "$answer");
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, forty_two);
+    try emitOp(&chunk, gpa, .set_global);
+    try emitU16(&chunk, gpa, name);
     try emitOp(&chunk, gpa, .push_global);
+    try emitU16(&chunk, gpa, name);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try testing.expectError(error.InvalidOpcode, vm.run());
+    try testing.expectEqual(@as(i64, 42), (try vm.run()).integer);
+    try testing.expectEqual(@as(i64, 42), vm.globals.get("$answer").?.integer);
+}
+
+test "push_global of a never-assigned global pushes nil" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const name = try chunk.constants.addSymbol(gpa, "$unset");
+    try emitOp(&chunk, gpa, .push_global);
+    try emitU16(&chunk, gpa, name);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expect((try vm.run()) == .nil);
+}
+
+test "a global set inside a function is visible after it returns" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const seven = try chunk.constants.addInteger(gpa, 7);
+    const name = try chunk.constants.addSymbol(gpa, "$g");
+    // def f; $g = 7; end
+    const f_idx = try emitFunction(&chunk, gpa, "f", &.{}, &.{
+        .{ .op = .push_const, .u16_operand = seven },
+        .{ .op = .dup },
+        .{ .op = .set_global, .u16_operand = name },
+        .{ .op = .return_op },
+    });
+    // f(); $g
+    try emitOp(&chunk, gpa, .push_const);
+    try emitU16(&chunk, gpa, f_idx);
+    try emitOp(&chunk, gpa, .call);
+    try emitByte(&chunk, gpa, 0);
+    try emitByte(&chunk, gpa, 0);
+    try emitOp(&chunk, gpa, .pop);
+    try emitOp(&chunk, gpa, .push_global);
+    try emitU16(&chunk, gpa, name);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vm = VM.init(gpa, &chunk, &discard.writer);
+    defer vm.deinit();
+
+    try testing.expectEqual(@as(i64, 7), (try vm.run()).integer);
+}
+
+test "$0 and $PROGRAM_NAME read program_name, or nil without one" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    const zero = try chunk.constants.addSymbol(gpa, "$0");
+    const program_name = try chunk.constants.addSymbol(gpa, "$PROGRAM_NAME");
+    try emitOp(&chunk, gpa, .push_global);
+    try emitU16(&chunk, gpa, zero);
+    try emitOp(&chunk, gpa, .pop);
+    try emitOp(&chunk, gpa, .push_global);
+    try emitU16(&chunk, gpa, program_name);
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    {
+        var vm = VM.init(gpa, &chunk, &discard.writer);
+        defer vm.deinit();
+        try testing.expect((try vm.run()) == .nil);
+    }
+    {
+        var vm = VM.init(gpa, &chunk, &discard.writer);
+        defer vm.deinit();
+        vm.program_name = "script.fola";
+        try testing.expectEqualStrings("script.fola", (try vm.run()).string);
+    }
 }
 
 test "running on an empty chunk returns nil" {
