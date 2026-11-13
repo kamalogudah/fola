@@ -1880,7 +1880,7 @@ pub const VM = struct {
     /// `retry` resumes).
     fn execPushHandler(self: *VM) Error!void {
         const class_idx = self.readU16();
-        const handler_ip = self.readU16();
+        const handler_ip = self.readU32();
         const class: ?*value.Class = if (class_idx == CATCH_ALL_CLASS) null else switch (self.chunk.constants.get(class_idx)) {
             .class => |c| c,
             else => return error.TypeMismatch,
@@ -1992,6 +1992,11 @@ pub const VM = struct {
         const b = self.chunk.code.items[self.ip];
         self.ip += 1;
         return b;
+    }
+
+    fn readU32(self: *VM) u32 {
+        const hi: u32 = self.readU16();
+        return (hi << 16) | self.readU16();
     }
 
     fn readU16(self: *VM) u16 {
@@ -2454,12 +2459,12 @@ pub const VM = struct {
                 .push_false => try self.stack.push(self.allocator, .{ .boolean = false }),
 
                 .jump_if_false => {
-                    const target = self.readU16();
+                    const target = self.readU32();
                     const cond = try self.stack.pop();
                     if (!cond.isTruthy()) self.ip = target;
                 },
                 .jump_if_true => {
-                    const target = self.readU16();
+                    const target = self.readU32();
                     const cond = try self.stack.pop();
                     if (cond.isTruthy()) self.ip = target;
                 },
@@ -2513,7 +2518,7 @@ pub const VM = struct {
                 .push_global => try self.execPushGlobal(),
                 .jump_if_arg_given => {
                     const param = self.readByte();
-                    const target = self.readU16();
+                    const target = self.readU32();
                     const missing = self.currentFrame().?.missing_args;
                     if (param >= 64 or missing & (@as(u64, 1) << @intCast(param)) == 0) self.ip = target;
                 },
@@ -2551,7 +2556,7 @@ pub const VM = struct {
                 // function bodies (guarded by a `jump` over them; see
                 // `compiler.zig`'s `compileDef`) are stepped over rather
                 // than fallen into during ordinary top-level execution.
-                .jump => self.ip = self.readU16(),
+                .jump => self.ip = self.readU32(),
             }
         }
         return self.stack.pop() catch .{ .nil = {} };
@@ -2637,6 +2642,11 @@ fn emitU16(chunk: *Chunk, allocator: std.mem.Allocator, v: u16) !void {
     try chunk.code.append(allocator, @intCast(v & 0xff));
 }
 
+fn emitU32(chunk: *Chunk, allocator: std.mem.Allocator, v: u32) !void {
+    try emitU16(chunk, allocator, @intCast(v >> 16));
+    try emitU16(chunk, allocator, @intCast(v & 0xffff));
+}
+
 fn emitByte(chunk: *Chunk, allocator: std.mem.Allocator, v: u8) !void {
     try chunk.code.append(allocator, v);
 }
@@ -2646,9 +2656,8 @@ fn emitByte(chunk: *Chunk, allocator: std.mem.Allocator, v: u8) !void {
 /// target) is known. Same technique `emitFunction`'s jump-guard uses
 /// inline, factored out for exception-handling tests that patch more than
 /// one forward reference.
-fn patchU16At(chunk: *Chunk, pos: usize, v: u16) void {
-    chunk.code.items[pos] = @intCast((v >> 8) & 0xff);
-    chunk.code.items[pos + 1] = @intCast(v & 0xff);
+fn patchU16At(chunk: *Chunk, pos: usize, v: u32) void {
+    std.mem.writeInt(u32, chunk.code.items[pos..][0..4], v, .big);
 }
 
 const Instr = struct { op: OpCode, u16_operand: ?u16 = null, u8_operands: []const u8 = &.{} };
@@ -2660,18 +2669,21 @@ const Instr = struct { op: OpCode, u16_operand: ?u16 = null, u8_operands: []cons
 fn emitBytecodeBody(chunk: *Chunk, allocator: std.mem.Allocator, body: []const Instr) !usize {
     try emitOp(chunk, allocator, .jump);
     const skip_operand = chunk.code.items.len;
-    try emitU16(chunk, allocator, 0);
+    try emitU32(chunk, allocator, 0);
 
     const start_ip = chunk.code.items.len;
     for (body) |instr| {
         try emitOp(chunk, allocator, instr.op);
-        if (instr.u16_operand) |v| try emitU16(chunk, allocator, v);
+        if (instr.u16_operand) |v| {
+            switch (instr.op) {
+                .jump, .jump_if_false, .jump_if_true => try emitU32(chunk, allocator, v),
+                else => try emitU16(chunk, allocator, v),
+            }
+        }
         for (instr.u8_operands) |b| try emitByte(chunk, allocator, b);
     }
 
-    const after_body: u16 = @intCast(chunk.code.items.len);
-    chunk.code.items[skip_operand] = @intCast((after_body >> 8) & 0xff);
-    chunk.code.items[skip_operand + 1] = @intCast(after_body & 0xff);
+    patchU16At(chunk, skip_operand, @intCast(chunk.code.items.len));
 
     return start_ip;
 }
@@ -3935,7 +3947,7 @@ test "push_handler: records the handler's class, target, and current stack/frame
     // handler_ip); its opcode byte is assumed already consumed, same
     // pattern as `execCall`'s direct-drive tests.
     try emitU16(&chunk, gpa, class_idx);
-    try emitU16(&chunk, gpa, 42); // handler_ip
+    try emitU32(&chunk, gpa, 42); // handler_ip
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = try VM.init(gpa, &chunk, &discard.writer);
@@ -3949,7 +3961,7 @@ test "push_handler: records the handler's class, target, and current stack/frame
     const handler = vm.handlers.items[0];
     try testing.expectEqual(&class_obj, handler.class.?);
     try testing.expectEqual(@as(usize, 42), handler.handler_ip);
-    try testing.expectEqual(@as(usize, 4), handler.retry_ip); // right after the 4 operand bytes
+    try testing.expectEqual(@as(usize, 6), handler.retry_ip); // right after the 6 operand bytes
     try testing.expectEqual(@as(usize, 1), handler.stack_len);
     try testing.expectEqual(@as(usize, 1), handler.frame_len);
 }
@@ -3960,7 +3972,7 @@ test "push_handler: VM.CATCH_ALL_CLASS records a null (match-anything) class" {
     defer chunk.deinit(gpa);
 
     try emitU16(&chunk, gpa, VM.CATCH_ALL_CLASS);
-    try emitU16(&chunk, gpa, 0);
+    try emitU32(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = try VM.init(gpa, &chunk, &discard.writer);
@@ -4151,14 +4163,14 @@ test "acceptance: begin/raise/rescue by exception class, end to end through run(
     try emitOp(&chunk, gpa, .push_handler);
     try emitU16(&chunk, gpa, class_idx);
     const handler_ip_operand = chunk.code.items.len;
-    try emitU16(&chunk, gpa, 0); // placeholder, patched below
+    try emitU32(&chunk, gpa, 0); // placeholder, patched below
 
     // Protected region: unconditionally raises `obj`.
     try emitOp(&chunk, gpa, .push_const);
     try emitU16(&chunk, gpa, obj_idx);
     try emitOp(&chunk, gpa, .raise);
 
-    const handler_ip: u16 = @intCast(chunk.code.items.len);
+    const handler_ip: u32 = @intCast(chunk.code.items.len);
     patchU16At(&chunk, handler_ip_operand, handler_ip);
 
     // Handler body: discard the caught exception, produce 42.
@@ -4186,7 +4198,7 @@ test "acceptance: an ensure body (a catch-all push_handler + duplicated code) ru
 
     try emitOp(&chunk, gpa, .push_handler);
     try emitU16(&chunk, gpa, VM.CATCH_ALL_CLASS);
-    try emitU16(&chunk, gpa, 0); // never reached: nothing raises in this test
+    try emitU32(&chunk, gpa, 0); // never reached: nothing raises in this test
 
     // Protected region: just a value, no exception.
     try emitOp(&chunk, gpa, .push_const);
@@ -4226,21 +4238,21 @@ test "acceptance: an ensure body still runs when its exception propagates past i
     try emitOp(&chunk, gpa, .push_handler);
     try emitU16(&chunk, gpa, class_x_idx);
     const outer_handler_operand = chunk.code.items.len;
-    try emitU16(&chunk, gpa, 0);
+    try emitU32(&chunk, gpa, 0);
 
     // Inner "ensure" handler: catches everything, runs the ensure body,
     // then re-raises to let the outer handler above take over.
     try emitOp(&chunk, gpa, .push_handler);
     try emitU16(&chunk, gpa, VM.CATCH_ALL_CLASS);
     const ensure_handler_operand = chunk.code.items.len;
-    try emitU16(&chunk, gpa, 0);
+    try emitU32(&chunk, gpa, 0);
 
     // Protected region: unconditionally raises a ClassX instance.
     try emitOp(&chunk, gpa, .push_const);
     try emitU16(&chunk, gpa, obj_x_idx);
     try emitOp(&chunk, gpa, .raise);
 
-    const ensure_handler_ip: u16 = @intCast(chunk.code.items.len);
+    const ensure_handler_ip: u32 = @intCast(chunk.code.items.len);
     patchU16At(&chunk, ensure_handler_operand, ensure_handler_ip);
 
     // Ensure body: `puts "ensure ran"` — a side effect on the VM's writer,
@@ -4308,7 +4320,7 @@ test "acceptance: retry re-executes the protected region, and the second attempt
     try emitOp(&chunk, gpa, .push_handler);
     try emitU16(&chunk, gpa, VM.CATCH_ALL_CLASS);
     const handler_operand = chunk.code.items.len;
-    try emitU16(&chunk, gpa, 0);
+    try emitU32(&chunk, gpa, 0);
 
     // Protected region: call whatever action local 0 currently holds.
     // `retry` jumps back to exactly here, so the second pass reads
@@ -4321,9 +4333,9 @@ test "acceptance: retry re-executes the protected region, and the second attempt
     try emitOp(&chunk, gpa, .pop_handler);
     try emitOp(&chunk, gpa, .jump);
     const after_operand = chunk.code.items.len;
-    try emitU16(&chunk, gpa, 0);
+    try emitU32(&chunk, gpa, 0);
 
-    const handler_ip: u16 = @intCast(chunk.code.items.len);
+    const handler_ip: u32 = @intCast(chunk.code.items.len);
     patchU16At(&chunk, handler_operand, handler_ip);
 
     // Handler body: swap local 0 to `succeed`, then retry the call above.
@@ -4689,7 +4701,7 @@ test "acceptance: an exception raised inside a call_method-dispatched method unw
     try emitOp(&chunk, gpa, .push_handler);
     try emitU16(&chunk, gpa, error_class_idx);
     const handler_operand = chunk.code.items.len;
-    try emitU16(&chunk, gpa, 0);
+    try emitU32(&chunk, gpa, 0);
 
     // Protected region: dispatches through call_method (not a bare `call`)
     // into a user-defined method that raises — proving the handler stack
@@ -4700,7 +4712,7 @@ test "acceptance: an exception raised inside a call_method-dispatched method unw
     try emitU16(&chunk, gpa, explode_sym);
     try emitByte(&chunk, gpa, 0);
 
-    const handler_ip: u16 = @intCast(chunk.code.items.len);
+    const handler_ip: u32 = @intCast(chunk.code.items.len);
     patchU16At(&chunk, handler_operand, handler_ip);
 
     try emitOp(&chunk, gpa, .pop); // discard the caught exception

@@ -8,8 +8,10 @@
 //! future compiler/disassembler can encode/decode without a second,
 //! hand-maintained switch.
 //!
-//! Index operands (constant pool slots, local/global slots, ivar slots,
-//! jump offsets, method-name pool slots) are `u16`: a `u8` index would cap
+//! Jump and handler targets are absolute `u32` bytecode offsets, so a
+//! program (every def body and required file compiles into one chunk) can
+//! exceed 64 KB. Other index operands (constant pool slots, local/global
+//! slots, ivar slots, method-name pool slots) are `u16`: a `u8` index would cap
 //! constant pools and locals at 256 entries, too small even for a modest
 //! script. Call arity (`argc`) and the `has_block` flag stay `u8` since
 //! call arity realistically never exceeds 255.
@@ -101,11 +103,11 @@ pub const OpCode = enum(u8) {
 
     // -- Control Flow --
 
-    /// Unconditional jump (operand: u16 absolute bytecode offset).
+    /// Unconditional jump (operand: u32 absolute bytecode offset).
     jump,
-    /// Pop condition; jump if falsy (operand: u16 absolute bytecode offset).
+    /// Pop condition; jump if falsy (operand: u32 absolute bytecode offset).
     jump_if_false,
-    /// Pop condition; jump if truthy (operand: u16 absolute bytecode offset).
+    /// Pop condition; jump if truthy (operand: u32 absolute bytecode offset).
     jump_if_true,
     /// Pop the return value and return from the current call frame. No operand.
     return_op,
@@ -160,7 +162,7 @@ pub const OpCode = enum(u8) {
     raise,
     /// Register an exception handler for the protected region starting
     /// right after this instruction (operands: u16 class-pool index —
-    /// `VM.CATCH_ALL_CLASS` matches any exception — and u16 absolute
+    /// `VM.CATCH_ALL_CLASS` matches any exception — and u32 absolute
     /// bytecode offset of the handler body).
     push_handler,
     /// Discard the nearest-pushed handler still on the handler stack (used
@@ -264,7 +266,7 @@ pub const OpCode = enum(u8) {
     // `build_hash`.
 
     /// Jump if the current call supplied parameter `param` (operands: u8
-    /// index into the method's parameter list, u16 absolute bytecode
+    /// index into the method's parameter list, u32 absolute bytecode
     /// offset). Only parameters with a default can be missing.
     jump_if_arg_given,
     /// Pop `count` values and push a new Array of them, first-pushed first
@@ -432,7 +434,7 @@ pub const MAX_CALL_ARGS: usize = IMPLICIT_SELF - 1;
 pub const CATCH_ALL_CLASS: u16 = std.math.maxInt(u16);
 
 /// Width of a single operand value.
-pub const OperandKind = enum { u8, u16 };
+pub const OperandKind = enum { u8, u16, u32 };
 
 /// Operand layout for each opcode, in the order operands are encoded
 /// immediately after the opcode byte. Empty for opcodes with no operands.
@@ -445,22 +447,24 @@ pub fn operands(op: OpCode) []const OperandKind {
         .set_global,
         .get_ivar,
         .set_ivar,
+        => &.{.u16},
+
         .jump,
         .jump_if_false,
         .jump_if_true,
-        => &.{.u16},
+        => &.{.u32}, // absolute target
 
         .yield_op, .build_exception => &.{.u8},
         .build_array, .build_hash => &.{.u16},
         .build_range => &.{.u8}, // exclusive
-        .jump_if_arg_given => &.{ .u8, .u16 }, // param, target
+        .jump_if_arg_given => &.{ .u8, .u32 }, // param, target
 
         .call => &.{ .u8, .u8 }, // argc, has_block
         .invoke_super => &.{ .u8, .u8 }, // argc, flags
         .call_method, .call_method_block => &.{ .u16, .u8 }, // name_idx, argc
         .push_upvalue, .set_upvalue => &.{ .u8, .u16 }, // depth, slot
 
-        .push_handler => &.{ .u16, .u16 }, // class_idx, handler_ip
+        .push_handler => &.{ .u16, .u32 }, // class_idx, handler_ip
 
         .define_module,
         .exec_class_body,
@@ -638,8 +642,8 @@ test "operands: build_range takes a u8 exclusive flag; append_splat takes none" 
     try std.testing.expectEqual(@as(usize, 0), operands(.append_splat).len);
 }
 
-test "operands: jump_if_arg_given takes a u8 param index and u16 target" {
-    try std.testing.expectEqualSlices(OperandKind, &.{ .u8, .u16 }, operands(.jump_if_arg_given));
+test "operands: jump_if_arg_given takes a u8 param index and u32 target" {
+    try std.testing.expectEqualSlices(OperandKind, &.{ .u8, .u32 }, operands(.jump_if_arg_given));
     try std.testing.expectEqualSlices(OperandKind, &.{.u16}, operands(.build_array));
     try std.testing.expectEqualSlices(OperandKind, &.{.u16}, operands(.build_hash));
 }
@@ -656,9 +660,9 @@ test "operands: define_class and define_method take a u16 index and a u8 flag" {
     try std.testing.expectEqualSlices(OperandKind, &.{.u16}, operands(.exec_class_body));
 }
 
-test "operands: push_handler takes a u16 class index and u16 handler offset" {
+test "operands: push_handler takes a u16 class index and u32 handler offset" {
     const kinds = operands(.push_handler);
-    try std.testing.expectEqualSlices(OperandKind, &.{ .u16, .u16 }, kinds);
+    try std.testing.expectEqualSlices(OperandKind, &.{ .u16, .u32 }, kinds);
 }
 
 test "operands: raise/pop_handler/retry_op take no operands" {

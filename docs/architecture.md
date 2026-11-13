@@ -326,7 +326,7 @@ fola/
 
 ### Bytecode instruction set (78 opcodes)
 
-Defined in `src/vm/instructions.zig` (`OpCode` enum, 1-byte opcode + `u8`/`u16`
+Defined in `src/vm/instructions.zig` (`OpCode` enum, 1-byte opcode + `u8`/`u16`/`u32`
 operands per instruction; see `operands()` for the per-opcode layout and
 `mnemonic()` for debug string names):
 

@@ -3967,3 +3967,49 @@ test "e2e VM: runtime strings the program drops leave the intern table (issue #2
     try testing.expectEqual(@as(i64, 5000), run.result.integer);
     try testing.expect(run.strings < 1000);
 }
+
+test "e2e VM: a program larger than 64 KB of bytecode compiles and runs (issue #224)" {
+    const gpa = testing.allocator;
+    var src: std.Io.Writer.Allocating = .init(gpa);
+    defer src.deinit();
+    // Jumps and handler targets past offset 65535 used to be rejected
+    // (`JumpTooFar`); this program puts a def, a loop, an if/else and a
+    // rescue handler all beyond that point.
+    try src.writer.writeAll("x = 0\n");
+    for (0..7000) |_| try src.writer.writeAll("x += 1\n");
+    try src.writer.writeAll(
+        \\def late(n)
+        \\  n > 3 ? n * 2 : 0
+        \\end
+        \\i = 0
+        \\while i < 5
+        \\  i += 1
+        \\end
+        \\r = begin
+        \\  raise "boom"
+        \\rescue
+        \\  late(i)
+        \\end
+        \\x + r
+        \\
+    );
+    const source = try gpa.dupeZ(u8, src.written());
+    defer gpa.free(source);
+
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(node);
+    try testing.expect(c.chunk.code.items.len > std.math.maxInt(u16));
+
+    const run = try runVm(gpa, source);
+    defer gpa.free(run.output);
+    try testing.expectEqual(@as(i64, 7010), run.value.integer);
+}

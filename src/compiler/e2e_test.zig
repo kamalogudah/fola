@@ -95,17 +95,17 @@ test "e2e: each instruction shows its source line; a def body its own lines" {
     // `x + 1` is one expression on line 2, though `1` is on line 3: its
     // `add` is the binary node's, back on line 2.
     try testing.expectEqualStrings(
-        \\0000    1 jump 11
-        \\0003    2 push_local 0
-        \\0006    3 push_const 1 ; 1
-        \\0009    2 add
-        \\0010    1 return_op
-        \\0011    | define_method 0 ; <def f> 0
-        \\0015    | push_const 2 ; :f
-        \\0018    | pop
-        \\0019    5 push_const 0 ; <def f>
-        \\0022    | push_const 3 ; 2
-        \\0025    | call 1 0
+        \\0000    1 jump 13
+        \\0005    2 push_local 0
+        \\0008    3 push_const 1 ; 1
+        \\0011    2 add
+        \\0012    1 return_op
+        \\0013    | define_method 0 ; <def f> 0
+        \\0017    | push_const 2 ; :f
+        \\0020    | pop
+        \\0021    5 push_const 0 ; <def f>
+        \\0024    | push_const 3 ; 2
+        \\0027    | call 1 0
         \\
     , text);
 }

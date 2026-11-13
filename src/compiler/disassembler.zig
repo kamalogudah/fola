@@ -3,7 +3,8 @@
 //! Walks `chunk.code` using `instructions.operands()` to know each
 //! instruction's operand layout (so this never duplicates that hand
 //! -maintained switch) and `instructions.mnemonic()` for opcode names.
-//! `u16` operands are decoded big-endian, matching `compiler.zig`'s
+//! `u16`/`u32` operands (`u32`: jump and handler targets) are decoded
+//! big-endian, matching `compiler.zig`'s
 //! `emitU16`. Constant-pool index operands (`push_const`, and
 //! `call_method`'s name index) also print a short preview of the
 //! referenced constant, e.g.:
@@ -77,6 +78,11 @@ pub fn disassembleInstruction(chunk: *const Chunk, offset: usize, previous: ?usi
                     try writer.print(" {d} self", .{code[cur] & ~instructions.IMPLICIT_SELF});
                 } else try writer.print(" {d}", .{code[cur]});
                 cur += 1;
+            },
+            .u32 => {
+                // A jump or handler target: an absolute bytecode offset.
+                try writer.print(" {d}", .{std.mem.readInt(u32, code[cur..][0..4], .big)});
+                cur += 4;
             },
             .u16 => {
                 const idx = readU16(code, cur);

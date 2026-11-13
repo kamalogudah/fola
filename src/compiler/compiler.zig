@@ -80,7 +80,7 @@ pub const CompileError = error{
     TooManyConstants,
     /// The locals table exceeded `u16` addressable slots.
     TooManyLocals,
-    /// A jump's forward/backward distance did not fit in a `u16` offset.
+    /// A jump target did not fit in a `u32` offset (a 4 GB program).
     JumpTooFar,
     /// A local variable was read before ever being declared in this scope.
     UndefinedVariable,
@@ -268,6 +268,17 @@ pub const Compiler = struct {
         try self.emitByte(@intCast(v & 0xff));
     }
 
+    fn emitU32(self: *Compiler, v: u32) CompileError!void {
+        try self.emitU16(@intCast(v >> 16));
+        try self.emitU16(@intCast(v & 0xffff));
+    }
+
+    /// Emits an absolute jump/handler target operand (a `u32`).
+    fn emitTarget(self: *Compiler, target: usize) CompileError!void {
+        if (target > std.math.maxInt(u32)) return error.JumpTooFar;
+        try self.emitU32(@intCast(target));
+    }
+
     /// Adds `v` to the constant pool, returning its index. Strings and
     /// symbols (which cover method names) are interned by `ConstantPool`.
     fn addConstant(self: *Compiler, v: Value) CompileError!u16 {
@@ -287,23 +298,21 @@ pub const Compiler = struct {
         try self.emitU16(idx);
     }
 
-    /// Emits `op` followed by a two-byte placeholder operand, returning the
+    /// Emits `op` followed by a four-byte placeholder operand, returning the
     /// placeholder's byte offset so it can be backpatched via `patchJump`.
     fn emitJump(self: *Compiler, op: OpCode) CompileError!usize {
         try self.emitOp(op);
         const offset = self.chunk.code.items.len;
-        try self.emitU16(0); // placeholder, backpatched by patchJump
+        try self.emitU32(0); // placeholder, backpatched by patchJump
         return offset;
     }
 
-    /// Backpatches the two-byte placeholder at `offset` (as written by
+    /// Backpatches the four-byte placeholder at `offset` (as written by
     /// `emitJump`) to the current end of the code buffer.
     fn patchJump(self: *Compiler, offset: usize) CompileError!void {
         const target = self.chunk.code.items.len;
-        if (target > std.math.maxInt(u16)) return error.JumpTooFar;
-        const target16: u16 = @intCast(target);
-        self.chunk.code.items[offset] = @intCast((target16 >> 8) & 0xff);
-        self.chunk.code.items[offset + 1] = @intCast(target16 & 0xff);
+        if (target > std.math.maxInt(u32)) return error.JumpTooFar;
+        std.mem.writeInt(u32, self.chunk.code.items[offset..][0..4], @intCast(target), .big);
     }
 
     //--------------------------------------------------------------------
@@ -731,9 +740,8 @@ pub const Compiler = struct {
             .return_node => |n| try self.compileReturn(n),
             .retry => {
                 const target = self.retry_target orelse return error.UnsupportedNode;
-                if (target > std.math.maxInt(u16)) return error.JumpTooFar;
                 try self.emitOp(.jump);
-                try self.emitU16(@intCast(target));
+                try self.emitTarget(target);
             },
 
             else => return error.UnsupportedNode,
@@ -828,7 +836,7 @@ pub const Compiler = struct {
             try self.emitOp(.jump_if_arg_given);
             try self.emitByte(@intCast(i)); // `compileDef` checked it fits
             const skip = self.chunk.code.items.len;
-            try self.emitU16(0);
+            try self.emitU32(0);
             try self.compileNode(default);
             try self.emitOp(.set_local);
             try self.emitU16(@intCast(i));
@@ -1102,7 +1110,7 @@ pub const Compiler = struct {
         try self.emitOp(.push_handler);
         try self.emitU16(instructions.CATCH_ALL_CLASS);
         const offset = self.chunk.code.items.len;
-        try self.emitU16(0);
+        try self.emitU32(0);
         return offset;
     }
 
@@ -1512,9 +1520,8 @@ pub const Compiler = struct {
 
     /// Emits a `jump` back to `target`, which is already compiled.
     fn emitJumpTo(self: *Compiler, target: usize) CompileError!void {
-        if (target > std.math.maxInt(u16)) return error.JumpTooFar;
         try self.emitOp(.jump);
-        try self.emitU16(@intCast(target));
+        try self.emitTarget(target);
     }
 
     /// The innermost loop a `break`/`next`/`redo` here acts on, or `null`
@@ -2192,6 +2199,10 @@ test "a call whose block is not a block literal (e.g. `&blk`) is unsupported" {
     );
 }
 
+fn readTarget(code: []const u8, at: usize) u32 {
+    return std.mem.readInt(u32, code[at..][0..4], .big);
+}
+
 test "if/else: false branch jumps over the then-branch to the else-branch" {
     const gpa = testing.allocator;
     var fola_ast = ast.Ast.init(gpa);
@@ -2214,12 +2225,12 @@ test "if/else: false branch jumps over the then-branch to the else-branch" {
     const code = c.chunk.code.items;
     try testing.expectEqual(@intFromEnum(OpCode.push_true), code[0]);
     try testing.expectEqual(@intFromEnum(OpCode.jump_if_false), code[1]);
-    const else_target = (@as(u16, code[2]) << 8) | code[3];
-    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[4]);
-    try testing.expectEqual(@intFromEnum(OpCode.jump), code[7]);
-    const end_target = (@as(u16, code[8]) << 8) | code[9];
-    try testing.expectEqual(@as(usize, else_target), 10);
-    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[10]);
+    const else_target = readTarget(code, 2);
+    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[6]);
+    try testing.expectEqual(@intFromEnum(OpCode.jump), code[9]);
+    const end_target = readTarget(code, 10);
+    try testing.expectEqual(@as(usize, else_target), 14);
+    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[14]);
     try testing.expectEqual(@as(usize, end_target), code.len);
     try testing.expectEqual(@as(i64, 1), c.chunk.constants.get(0).integer);
     try testing.expectEqual(@as(i64, 2), c.chunk.constants.get(1).integer);
@@ -2243,10 +2254,10 @@ test "while: condition re-checked each iteration, body value discarded, loop yie
     try testing.expectEqual(@intFromEnum(OpCode.push_false), code[4]);
     try testing.expectEqual(@intFromEnum(OpCode.jump_if_false), code[5]);
     // body: push_const 0; pop; jump loop_start
-    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[8]);
-    try testing.expectEqual(@intFromEnum(OpCode.pop), code[11]);
-    try testing.expectEqual(@intFromEnum(OpCode.jump), code[12]);
-    const back_target = (@as(u16, code[13]) << 8) | code[14];
+    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[10]);
+    try testing.expectEqual(@intFromEnum(OpCode.pop), code[13]);
+    try testing.expectEqual(@intFromEnum(OpCode.jump), code[14]);
+    const back_target = readTarget(code, 15);
     try testing.expectEqual(@as(usize, 4), back_target);
     try testing.expectEqual(@intFromEnum(OpCode.push_nil), code[code.len - 1]);
 }
@@ -2345,6 +2356,7 @@ fn containsOp(code: []const u8, op: OpCode) bool {
         for (instructions.operands(here)) |kind| i += switch (kind) {
             .u8 => 1,
             .u16 => 2,
+            .u32 => 4,
         };
     }
     return false;
@@ -2418,12 +2430,12 @@ test "class Foo < Bar: superclass, define_class, jumped-over body, exec_class_bo
     try testing.expectEqual(@intFromEnum(OpCode.define_class), code[3]);
     try testing.expectEqual(@as(u8, 1), code[6]); // has_superclass
     try testing.expectEqual(@intFromEnum(OpCode.jump), code[7]);
-    const after_body = (@as(u16, code[8]) << 8) | code[9];
+    const after_body = readTarget(code, 8);
 
     // The class body holds the method's own jumped-over body, then
     // installs it with define_method (not a top-level function).
-    try testing.expectEqual(@intFromEnum(OpCode.jump), code[10]);
-    try testing.expect(containsOp(code[10..after_body], .define_method));
+    try testing.expectEqual(@intFromEnum(OpCode.jump), code[12]);
+    try testing.expect(containsOp(code[12..after_body], .define_method));
     try testing.expectEqual(@intFromEnum(OpCode.return_op), code[after_body - 1]);
     try testing.expect(c.top_level_functions.get("answer") == null);
 
@@ -2431,7 +2443,7 @@ test "class Foo < Bar: superclass, define_class, jumped-over body, exec_class_bo
     try testing.expectEqual(after_body + 3, code.len);
     const body_idx = (@as(u16, code[after_body + 1]) << 8) | code[after_body + 2];
     try testing.expectEqualStrings("Foo", c.chunk.constants.get(body_idx).function.name);
-    try testing.expectEqual(@as(?usize, 10), c.chunk.constants.get(body_idx).function.bytecode_start);
+    try testing.expectEqual(@as(?usize, 12), c.chunk.constants.get(body_idx).function.bytecode_start);
 }
 
 test "a top-level def is installed with define_method and still callable directly" {
@@ -2447,9 +2459,9 @@ test "a top-level def is installed with define_method and still callable directl
     const func_idx = c.top_level_functions.get("f").?;
     const code = c.chunk.code.items;
     // jump; push_const 1; return_op; define_method func_idx, 0; push_const :f
-    try testing.expectEqual(@intFromEnum(OpCode.define_method), code[7]);
-    try testing.expectEqual(func_idx, (@as(u16, code[8]) << 8) | code[9]);
-    try testing.expectEqual(@as(u8, 0), code[10]);
+    try testing.expectEqual(@intFromEnum(OpCode.define_method), code[9]);
+    try testing.expectEqual(func_idx, (@as(u16, code[10]) << 8) | code[11]);
+    try testing.expectEqual(@as(u8, 0), code[12]);
 }
 
 test "def, class and module are rejected inside a def body" {
@@ -2516,6 +2528,7 @@ fn superOperands(gpa: std.mem.Allocator, code: []const u8) ![][2]u8 {
         for (instructions.operands(here)) |kind| i += switch (kind) {
             .u8 => 1,
             .u16 => 2,
+            .u32 => 4,
         };
     }
     return found.toOwnedSlice(gpa);
@@ -2611,7 +2624,7 @@ test "begin/rescue/ensure lowers to catch-all handlers and match_exception" {
     try testing.expectEqual(@intFromEnum(OpCode.push_handler), code[1]);
     try testing.expectEqual(instructions.CATCH_ALL_CLASS, (@as(u16, code[2]) << 8) | code[3]);
     // The rescue handler follows; `retry` jumps back to it.
-    try testing.expectEqual(@intFromEnum(OpCode.push_handler), code[6]);
+    try testing.expectEqual(@intFromEnum(OpCode.push_handler), code[8]);
     try testing.expect(containsOp(code, .build_exception));
     try testing.expect(containsOp(code, .match_exception));
     try testing.expect(containsOp(code, .pop_handler));
@@ -2619,11 +2632,12 @@ test "begin/rescue/ensure lowers to catch-all handlers and match_exception" {
     var retry_jump_found = false;
     while (i < code.len) {
         const op: OpCode = @enumFromInt(code[i]);
-        if (op == .jump and ((@as(u16, code[i + 1]) << 8) | code[i + 2]) == 6) retry_jump_found = true;
+        if (op == .jump and readTarget(code, i + 1) == 8) retry_jump_found = true;
         i += 1;
         for (instructions.operands(op)) |kind| i += switch (kind) {
             .u8 => 1,
             .u16 => 2,
+            .u32 => 4,
         };
     }
     try testing.expect(retry_jump_found);
@@ -2649,14 +2663,14 @@ test "a def with a default opens with jump_if_arg_given over the default's code"
     // jump over the body; then the prologue for `b` (param 1):
     // jump_if_arg_given 1, after; push_const 7; set_local 1; after: ...
     const code = c.chunk.code.items;
-    try testing.expectEqual(@intFromEnum(OpCode.jump_if_arg_given), code[3]);
-    try testing.expectEqual(@as(u8, 1), code[4]);
-    const after = (@as(u16, code[5]) << 8) | code[6];
-    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[7]);
-    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.set_local), 0, 1 }, code[10..13]);
-    try testing.expectEqual(@as(u16, 13), after);
+    try testing.expectEqual(@intFromEnum(OpCode.jump_if_arg_given), code[5]);
+    try testing.expectEqual(@as(u8, 1), code[6]);
+    const after = readTarget(code, 7);
+    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[11]);
+    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.set_local), 0, 1 }, code[14..17]);
+    try testing.expectEqual(@as(u32, 17), after);
     // The body reads `b` from slot 1; params fill slots 0..5.
-    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.push_local), 0, 1, @intFromEnum(OpCode.return_op) }, code[13..17]);
+    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.push_local), 0, 1, @intFromEnum(OpCode.return_op) }, code[17..21]);
     try testing.expectEqual(@as(usize, 1), countOp(code, .jump_if_arg_given));
 }
 
@@ -2790,6 +2804,7 @@ fn countOp(code: []const u8, op: OpCode) usize {
         for (instructions.operands(here)) |kind| i += switch (kind) {
             .u8 => 1,
             .u16 => 2,
+            .u32 => 4,
         };
     }
     return n;
@@ -2826,7 +2841,7 @@ test "&& and || compile to dup and a conditional jump over the right side; ~ to 
     const P = @intFromEnum(OpCode.pop);
     const C = @intFromEnum(OpCode.push_const);
     // push_const 1; dup; jump_if_false end; pop; push_const 2; end:
-    try testing.expectEqualSlices(u8, &.{ C, 0, 0, D, @intFromEnum(OpCode.jump_if_false), 0, 11, P, C, 0, 1 }, c.chunk.code.items);
+    try testing.expectEqualSlices(u8, &.{ C, 0, 0, D, @intFromEnum(OpCode.jump_if_false), 0, 0, 0, 13, P, C, 0, 1 }, c.chunk.code.items);
 
     var o = Compiler.init(gpa);
     defer o.deinit();

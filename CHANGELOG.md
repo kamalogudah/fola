@@ -171,6 +171,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   most 127 arguments.
 
 ### Changed
+- Bytecode jump and exception-handler targets are now 32-bit absolute
+  offsets (#224), so a program no longer fails with `JumpTooFar` once it
+  compiles to more than 64 KB of bytecode. `jump`, `jump_if_false`,
+  `jump_if_true`, `jump_if_arg_given` and `push_handler` each take 2 more
+  operand bytes; the disassembler prints them as before. Constant-pool
+  indices stay 16-bit (65,536 constants per program).
 - An uncaught exception's report names its class, as in Ruby:
   `script.rb: bad input (ArgumentError)`. A runtime failure nobody rescued
   (such as `1 / 0`) is reported the same way and exits with status 1,
