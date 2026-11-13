@@ -100,6 +100,18 @@ pub const Chunk = struct {
     /// The source file the chunk was compiled from, as errors and
     /// backtraces name it. Borrowed: it must outlive the chunk.
     file: []const u8 = "(eval)",
+    /// Code appended after the main program from other files (`require`d
+    /// ones), in code order: each entry names the file the code from its
+    /// `offset` on, up to the next entry's, was compiled from. Code before
+    /// the first entry is `file`'s.
+    files: std.ArrayListUnmanaged(FileStart) = .empty,
+
+    /// Where the code of another file starts (see `Chunk.files`).
+    pub const FileStart = struct {
+        offset: u32,
+        /// Borrowed: it must outlive the chunk.
+        name: []const u8,
+    };
 
     /// Where a run of same-line code starts (see `Chunk.lines`).
     pub const LineStart = struct {
@@ -112,6 +124,19 @@ pub const Chunk = struct {
         self.code.deinit(allocator);
         self.constants.deinit(allocator);
         self.lines.deinit(allocator);
+        self.files.deinit(allocator);
+    }
+
+    /// The source file the code at offset `offset` was compiled from.
+    pub fn fileAt(self: *const Chunk, offset: usize) []const u8 {
+        const items = self.files.items;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].offset <= offset) lo = mid + 1 else hi = mid;
+        }
+        return if (lo == 0) self.file else items[lo - 1].name;
     }
 
     /// Record that the code from `offset` on comes from `line`, unless the
@@ -155,21 +180,11 @@ pub const Compiler = struct {
     allocator: std.mem.Allocator,
     chunk: Chunk = .{},
     locals: std.ArrayListUnmanaged([]const u8) = .empty,
-    /// Top-level `def`s compiled so far, mapping name -> the constant-pool
-    /// index of its `.function` constant. Lets a later call to that name
-    /// resolve directly to a `push_const` + `call` (bypassing the
-    /// name-dispatch `call_method` path) instead of unresolved method
-    /// dispatch, which this compiler doesn't implement yet.
-    top_level_functions: std.StringHashMapUnmanaged(u16) = .empty,
     /// True while compiling a `def` body. A `def`, `class` or `module`
     /// nested inside one is rejected.
     in_def: bool = false,
     /// True while compiling anything lexically inside a `class`/`module`
-    /// body, including its methods. There a bare `foo(...)` is a call on
-    /// `self`, which may be an inherited or later-defined method, so it
-    /// always goes through `call_method` rather than the top-level
-    /// function shortcut. (The VM still finds a top-level `def` that way:
-    /// see `VM.main_methods`.)
+    /// body, including its methods.
     in_class_body: bool = false,
     /// Locals tables of the scopes lexically enclosing the block being
     /// compiled, outermost first (empty outside a block). A name missing
@@ -246,7 +261,6 @@ pub const Compiler = struct {
         self.locals.deinit(self.allocator);
         for (self.outer_scopes.items) |*scope| scope.deinit(self.allocator);
         self.outer_scopes.deinit(self.allocator);
-        self.top_level_functions.deinit(self.allocator);
         self.handler_scopes.deinit(self.allocator);
     }
 
@@ -603,6 +617,54 @@ pub const Compiler = struct {
     // Compilation entry points
     //--------------------------------------------------------------------
 
+    fn compileLoaded(self: *Compiler, node: ast.Node, file: []const u8, start: usize) CompileError!void {
+        try self.chunk.files.append(self.allocator, .{ .offset = @intCast(start), .name = file });
+        try self.compileProgram(node);
+        try self.emitOp(.return_op);
+    }
+
+    /// Compile `node`, a file loaded by `require`/`load`, onto the end of
+    /// `chunk` (whose buffers must come from `allocator`) and close it off
+    /// with a `return_op`, so running it from the returned offset ends
+    /// there with its value. The file has top-level locals of its own,
+    /// and its code is recorded as `file`'s (see `Chunk.files`).
+    ///
+    /// Everything already in `chunk`, constants and code offsets included,
+    /// stays as it is, so what the VM cached about it remains valid. A
+    /// compile error leaves `chunk`'s code as it was. The arena holding the
+    /// names the code refers to is appended to `names`, to be freed once
+    /// `chunk` is no longer used.
+    pub fn compileOnto(
+        allocator: std.mem.Allocator,
+        chunk: *Chunk,
+        node: ast.Node,
+        file: []const u8,
+        names: *std.ArrayListUnmanaged(std.heap.ArenaAllocator),
+    ) CompileError!usize {
+        var c = Compiler.init(allocator);
+        // `chunk` belongs to the caller, not to this compiler.
+        defer {
+            c.chunk = .{};
+            c.deinit();
+        }
+        c.chunk = chunk.*;
+        const start = c.chunk.code.items.len;
+        const lines_len = c.chunk.lines.items.len;
+        const files_len = c.chunk.files.items.len;
+        const compiled = c.compileLoaded(node, file, start);
+        if (compiled) {
+            names.append(allocator, c.names) catch return error.OutOfMemory;
+            c.names = std.heap.ArenaAllocator.init(allocator);
+        } else |_| {
+            c.chunk.code.shrinkRetainingCapacity(start);
+            c.chunk.lines.shrinkRetainingCapacity(lines_len);
+            c.chunk.files.shrinkRetainingCapacity(files_len);
+        }
+        chunk.* = c.chunk;
+        try compiled;
+        return start;
+    }
+
     /// Compiles a whole program (or any statement-list node) into `self.chunk`.
     pub fn compileProgram(self: *Compiler, node: ast.Node) CompileError!void {
         self.line = nodeLine(node);
@@ -773,21 +835,16 @@ pub const Compiler = struct {
         params: []const ast.ParameterNode,
         body: ast.Node,
         is_def: bool,
-        top_level_name: ?[]const u8,
     ) CompileError!u16 {
         const skip_jump = try self.emitJump(.jump);
         const start_ip = self.chunk.code.items.len;
 
-        // Registered before the body compiles so a top-level function that
-        // calls itself (e.g. `factorial` calling `factorial`) resolves
-        // through the fast `push_const`/`call` path in `compileCall`.
         const func_idx = try self.chunk.constants.addFunction(self.allocator, .{
             .name = name,
             .params = params,
             .body = undefined, // interpreted only by the tree-walker; the VM jumps to bytecode_start
             .bytecode_start = start_ip,
         });
-        if (top_level_name) |n| try self.top_level_functions.put(self.allocator, n, func_idx);
 
         // A `def` or class body can't see the locals around it, so it
         // starts a fresh scope chain rather than nesting in `outer_scopes`.
@@ -891,7 +948,7 @@ pub const Compiler = struct {
         const saved_in_class = self.in_class_body;
         self.in_class_body = true;
         defer self.in_class_body = saved_in_class;
-        const body_idx = try self.compileFunctionBody(name, &.{}, body, false, null);
+        const body_idx = try self.compileFunctionBody(name, &.{}, body, false);
 
         try self.emitOp(.exec_class_body);
         try self.emitU16(body_idx);
@@ -994,22 +1051,6 @@ pub const Compiler = struct {
             .block => |blk| blk,
             else => return error.UnsupportedNode, // e.g. `&blk`
         } else null;
-
-        // A bare call to an already-compiled top-level `def` resolves
-        // directly to its function constant (`call`), rather than going
-        // through name-based `call_method` dispatch.
-        if (n.receiver == null and !self.in_class_body) {
-            if (self.top_level_functions.get(n.method)) |func_idx| {
-                try self.emitOp(.push_const);
-                try self.emitU16(func_idx);
-                for (n.args) |arg| try self.compileNode(arg);
-                if (block) |blk| try self.compileBlock(blk);
-                try self.emitOp(.call);
-                try self.emitByte(@intCast(n.args.len));
-                try self.emitByte(@intFromBool(block != null));
-                return;
-            }
-        }
 
         if (n.args.len > instructions.MAX_CALL_ARGS) return error.UnsupportedNode;
         if (n.receiver) |receiver| {
@@ -1250,10 +1291,10 @@ pub const Compiler = struct {
     /// collide with the enclosing scope's.
     ///
     /// Every `def` emits `define_method`, which installs the method on the
-    /// current `self` at runtime: the class inside a class body, or the
-    /// top-level method table at the top level. A top-level `def` is also
-    /// remembered at compile time, so later bare calls to it from top-level
-    /// code compile straight to `push_const` + `call`.
+    /// current `self` at runtime: the class inside a class body, or, at the
+    /// top level, `Object` (as a private method). Calls to it go through
+    /// `call_method` like any other, so a later `def` of the same name, in
+    /// this file or one it requires, takes over.
     ///
     /// Every parameter kind is supported: required and optional
     /// positionals, `*rest`, required ones after it, required and optional
@@ -1269,8 +1310,7 @@ pub const Compiler = struct {
             if (p.default_value != null and i >= 64) return error.UnsupportedNode;
         }
 
-        const top_level_name: ?[]const u8 = if (self.in_class_body) null else n.name;
-        const func_idx = try self.compileFunctionBody(n.name, n.params, n.body, true, top_level_name);
+        const func_idx = try self.compileFunctionBody(n.name, n.params, n.body, true);
 
         try self.emitOp(.define_method);
         try self.emitU16(func_idx);
@@ -2437,7 +2477,6 @@ test "class Foo < Bar: superclass, define_class, jumped-over body, exec_class_bo
     try testing.expectEqual(@intFromEnum(OpCode.jump), code[12]);
     try testing.expect(containsOp(code[12..after_body], .define_method));
     try testing.expectEqual(@intFromEnum(OpCode.return_op), code[after_body - 1]);
-    try testing.expect(c.top_level_functions.get("answer") == null);
 
     try testing.expectEqual(@intFromEnum(OpCode.exec_class_body), code[after_body]);
     try testing.expectEqual(after_body + 3, code.len);
@@ -2456,11 +2495,11 @@ test "a top-level def is installed with define_method and still callable directl
     defer c.deinit();
 
     try c.compileProgram(ast.makeDef(arena, "f", &.{}, ast.makeInteger(arena, 1)));
-    const func_idx = c.top_level_functions.get("f").?;
     const code = c.chunk.code.items;
     // jump; push_const 1; return_op; define_method func_idx, 0; push_const :f
     try testing.expectEqual(@intFromEnum(OpCode.define_method), code[9]);
-    try testing.expectEqual(func_idx, (@as(u16, code[10]) << 8) | code[11]);
+    const func_idx = (@as(u16, code[10]) << 8) | code[11];
+    try testing.expectEqualStrings("f", c.chunk.constants.get(func_idx).function.name);
     try testing.expectEqual(@as(u8, 0), code[12]);
 }
 
@@ -2587,7 +2626,7 @@ test "a block compiles to a closure constant passed with call_method_block, reac
     try testing.expectEqual(@as(usize, 1), closures);
 }
 
-test "a bare call to a top-level def passes its block through call's has_block" {
+test "a bare call to a top-level def with a block is an implicit-self call_method_block" {
     const gpa = testing.allocator;
     var fola_ast = ast.Ast.init(gpa);
     defer fola_ast.deinit();
@@ -2597,8 +2636,11 @@ test "a bare call to a top-level def passes its block through call's has_block" 
 
     const code = c.chunk.code.items;
     try testing.expect(containsOp(code, .yield_op));
-    // The program ends with `call 0 1` (argc 0, has_block 1).
-    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.call), 0, 1 }, code[code.len - 3 ..]);
+    try testing.expect(containsOp(code, .call_method_block));
+    try testing.expect(!containsOp(code, .call));
+    // The program ends with `call_method_block name 0|implicit`.
+    try testing.expectEqual(@intFromEnum(OpCode.call_method_block), code[code.len - 4]);
+    try testing.expectEqual(instructions.IMPLICIT_SELF, code[code.len - 1]);
 }
 
 test "begin/rescue/ensure lowers to catch-all handlers and match_exception" {
@@ -2717,7 +2759,6 @@ test "def self. compiles at the top level, and every parameter kind is accepted"
     var c = Compiler.init(gpa);
     defer c.deinit();
     try compileSource(gpa, &fola_ast, &c, "def self.f(a, o = 1, *r, z, k:, j: 2, **opts, &b)\n  a\nend\nf(1, 2, k: 3)\n");
-    try testing.expect(c.top_level_functions.get("f") != null);
     try testing.expect(containsOp(c.chunk.code.items, .build_hash));
 }
 

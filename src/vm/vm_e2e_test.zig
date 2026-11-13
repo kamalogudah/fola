@@ -4013,3 +4013,425 @@ test "e2e VM: a program larger than 64 KB of bytecode compiles and runs (issue #
     defer gpa.free(run.output);
     try testing.expectEqual(@as(i64, 7010), run.value.integer);
 }
+
+//------------------------------------------------------------------------------
+// The top-level main object, and programs split across files (issue #225)
+//------------------------------------------------------------------------------
+
+const vm_file = @import("file.zig");
+const vm_dir = @import("dir.zig");
+
+/// A scratch directory under `.zig-cache/tmp` for a multi-file program.
+const Project = struct {
+    tmp: std.testing.TmpDir,
+    dir: []const u8,
+    gpa: std.mem.Allocator,
+
+    fn init(gpa: std.mem.Allocator) !Project {
+        const tmp = std.testing.tmpDir(.{});
+        const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        return .{ .tmp = tmp, .dir = dir, .gpa = gpa };
+    }
+
+    fn deinit(self: *Project) void {
+        self.gpa.free(self.dir);
+        self.tmp.cleanup();
+    }
+
+    /// The path of `name` in the project (caller frees).
+    fn path(self: Project, name: []const u8) ![]u8 {
+        return std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ self.dir, name });
+    }
+
+    /// Write `name` (and the directories above it) with `text`.
+    fn write(self: Project, name: []const u8, text: []const u8) !void {
+        const full = try self.path(name);
+        defer self.gpa.free(full);
+        try vm_dir.makePath(vm_file.defaultIo(), vm_file.dirname(full));
+        _ = try vm_file.writeFile(vm_file.defaultIo(), full, text, false);
+    }
+
+    const Run = struct { output: []u8, uncaught: ?[]const u8 = null };
+
+    /// Run the file `main` of the project on the VM, with `lib` (relative
+    /// to the project) on `$LOAD_PATH`. Free the result's `output`.
+    fn run(self: Project, main: []const u8, lib: []const []const u8) !Run {
+        const gpa = self.gpa;
+        const main_path = try self.path(main);
+        defer gpa.free(main_path);
+        const source = try vm_file.readFile(vm_file.defaultIo(), gpa, main_path);
+        defer gpa.free(source);
+        const source_z = try gpa.dupeZ(u8, source);
+        defer gpa.free(source_z);
+
+        var libs = try gpa.alloc([]const u8, lib.len);
+        defer {
+            for (libs) |l| gpa.free(l);
+            gpa.free(libs);
+        }
+        for (lib, 0..) |l, i| libs[i] = try self.path(l);
+
+        var fola_ast = ast.Ast.init(gpa);
+        defer fola_ast.deinit();
+        const prism_arena = prism.pm_arena_new();
+        defer prism.pm_arena_free(prism_arena);
+        var trans = translator.Translator.init(gpa, &fola_ast, source_z);
+        defer trans.deinit();
+        const node = translator.translate(&trans, prism.parse(prism_arena, source_z));
+        try testing.expect(!trans.hasErrors());
+        var c = compiler.Compiler.init(gpa);
+        defer c.deinit();
+        c.chunk.file = main_path;
+        try c.compileProgram(node);
+
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var machine = try VM.init(gpa, &c.chunk, &out.writer);
+        defer machine.deinit();
+        machine.parser = loader.parseSource;
+        machine.lib_paths = libs;
+        machine.program_name = main_path;
+        var uncaught: ?[]const u8 = null;
+        _ = machine.run() catch |err| switch (err) {
+            error.UncaughtException => {
+                var report: std.Io.Writer.Allocating = .init(gpa);
+                defer report.deinit();
+                try machine.writeUncaught(&report.writer, main_path);
+                uncaught = try gpa.dupe(u8, report.written());
+            },
+            else => return err,
+        };
+        return .{ .output = try gpa.dupe(u8, out.written()), .uncaught = uncaught };
+    }
+};
+
+fn expectProject(project: Project, main: []const u8, lib: []const []const u8, expected: []const u8) !void {
+    const result = try project.run(main, lib);
+    defer project.gpa.free(result.output);
+    defer if (result.uncaught) |u| project.gpa.free(u);
+    if (result.uncaught) |u| std.debug.print("uncaught:\n{s}\n", .{u});
+    try testing.expect(result.uncaught == null);
+    try testing.expectEqualStrings(expected, result.output);
+}
+
+test "e2e VM: the top-level self is main" {
+    const gpa = testing.allocator;
+    const result = try runVm(gpa,
+        \\puts self
+        \\p self
+        \\def whoami
+        \\  self
+        \\end
+        \\puts whoami
+        \\
+    );
+    defer gpa.free(result.output);
+    try testing.expectEqualStrings("main\nmain\nmain\n", result.output);
+}
+
+test "e2e VM: top-level defs are private methods of Object" {
+    const gpa = testing.allocator;
+    const result = try runVm(gpa,
+        \\def helper(n)
+        \\  n * 2
+        \\end
+        \\class Widget
+        \\  def run
+        \\    helper(4)
+        \\  end
+        \\  def run_with_self
+        \\    self.helper(5)
+        \\  end
+        \\  def self.build
+        \\    helper(6)
+        \\  end
+        \\end
+        \\puts Widget.new.run
+        \\puts Widget.new.run_with_self
+        \\puts Widget.build
+        \\def twice
+        \\  yield 1
+        \\  yield 2
+        \\end
+        \\twice { |x| puts helper(x) }
+        \\puts self.helper(7)
+        \\begin
+        \\  Widget.new.helper(1)
+        \\rescue NoMethodError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  5.helper(1)
+        \\rescue NoMethodError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  nil.helper(1)
+        \\rescue NoMethodError => e
+        \\  puts e.message
+        \\end
+        \\
+    );
+    defer gpa.free(result.output);
+    try testing.expectEqualStrings(
+        "8\n10\n12\n2\n4\n14\n" ++
+            "private method 'helper' called for an instance of Widget\n" ++
+            "private method 'helper' called for an instance of Integer\n" ++
+            "private method 'helper' called for nil\n",
+        result.output,
+    );
+}
+
+test "e2e VM: a later def of a top-level method replaces the earlier one at every call" {
+    const gpa = testing.allocator;
+    const result = try runVm(gpa,
+        \\def pick
+        \\  1
+        \\end
+        \\def use_it
+        \\  pick
+        \\end
+        \\puts use_it
+        \\def pick
+        \\  2
+        \\end
+        \\puts use_it
+        \\puts pick
+        \\
+    );
+    defer gpa.free(result.output);
+    try testing.expectEqualStrings("1\n2\n2\n", result.output);
+}
+
+test "e2e VM: require_relative loads a file once and shares its methods, classes and constants" {
+    const gpa = testing.allocator;
+    var project = try Project.init(gpa);
+    defer project.deinit();
+    try project.write("main.fola",
+        \\secret = 1
+        \\puts require_relative("helper")
+        \\puts require_relative("helper.fola")
+        \\puts require_relative("./sub/../helper")
+        \\puts greet("world")
+        \\puts Greeter.new("Ada").hello
+        \\puts LIMIT
+        \\puts secret
+        \\
+    );
+    try project.write("helper.fola",
+        \\puts self
+        \\secret = 42
+        \\LIMIT = 3
+        \\def greet(name)
+        \\  "hello, " + name
+        \\end
+        \\class Greeter
+        \\  def initialize(name)
+        \\    @name = name
+        \\  end
+        \\  def hello
+        \\    greet(@name)
+        \\  end
+        \\end
+        \\
+    );
+    try expectProject(project, "main.fola", &.{},
+        "main\ntrue\nfalse\nfalse\nhello, world\nhello, Ada\n3\n1\n");
+}
+
+test "e2e VM: require finds files on $LOAD_PATH, tries .fola then .rb, and records $LOADED_FEATURES" {
+    const gpa = testing.allocator;
+    var project = try Project.init(gpa);
+    defer project.deinit();
+    try project.write("main.fola",
+        \\puts $LOAD_PATH.length
+        \\puts require("both")
+        \\puts require("both.rb")
+        \\puts require("plain")
+        \\puts require("plain.rb")
+        \\puts require("util/deep")
+        \\puts require("json")
+        \\puts require("json")
+        \\puts $LOADED_FEATURES.length
+        \\puts $LOADED_FEATURES[4]
+        \\
+    );
+    try project.write("lib/both.fola", "puts \"both.fola\"\n");
+    try project.write("lib/both.rb", "puts \"both.rb\"\n");
+    try project.write("lib/plain.rb", "puts \"plain.rb\"\n");
+    try project.write("lib/util/deep.fola", "puts \"deep\"\n");
+    try expectProject(project, "main.fola", &.{"lib"},
+        "1\nboth.fola\ntrue\nboth.rb\ntrue\nplain.rb\ntrue\nfalse\ndeep\ntrue\ntrue\nfalse\n5\njson.rb\n");
+}
+
+test "e2e VM: required files can require others, relative to themselves and through the load path, and cycles end" {
+    const gpa = testing.allocator;
+    var project = try Project.init(gpa);
+    defer project.deinit();
+    try project.write("main.fola",
+        \\require "app/models"
+        \\puts Model.describe
+        \\
+    );
+    try project.write("lib/app/models.fola",
+        \\puts "models"
+        \\require_relative "base"
+        \\require "app/helpers"
+        \\class Model < Base
+        \\  def self.describe
+        \\    name + ": " + shout("model")
+        \\  end
+        \\end
+        \\
+    );
+    try project.write("lib/app/base.fola",
+        \\puts "base"
+        \\require "app/models"
+        \\class Base
+        \\  def self.name
+        \\    "base"
+        \\  end
+        \\end
+        \\
+    );
+    try project.write("lib/app/helpers.fola",
+        \\puts "helpers"
+        \\def shout(text)
+        \\  text + "!"
+        \\end
+        \\
+    );
+    try expectProject(project, "main.fola", &.{"lib"}, "models\nbase\nhelpers\nbase: model!\n");
+}
+
+test "e2e VM: load runs a file every time and without recording it" {
+    const gpa = testing.allocator;
+    var project = try Project.init(gpa);
+    defer project.deinit();
+    try project.write("main.fola",
+        \\$count = 0
+        \\puts load("tick.fola")
+        \\load "tick.fola"
+        \\puts $count
+        \\puts $LOADED_FEATURES.length
+        \\
+    );
+    try project.write("lib/tick.fola", "$count += 1\n");
+    // `load` looks in the load path, then the current directory.
+    try expectProject(project, "main.fola", &.{"lib"}, "true\n2\n0\n");
+}
+
+test "e2e VM: a missing file raises LoadError, and a file that raises can be required again" {
+    const gpa = testing.allocator;
+    var project = try Project.init(gpa);
+    defer project.deinit();
+    try project.write("main.fola",
+        \\begin
+        \\  require "nokogiri"
+        \\rescue LoadError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  require_relative "nope"
+        \\rescue LoadError => e
+        \\  puts "LoadError"
+        \\end
+        \\begin
+        \\  require_relative "flaky"
+        \\rescue RuntimeError => e
+        \\  puts "failed: " + e.message
+        \\end
+        \\puts $LOADED_FEATURES.length
+        \\begin
+        \\  require_relative "flaky"
+        \\rescue RuntimeError => e
+        \\  puts "failed again: " + e.message
+        \\end
+        \\
+    );
+    try project.write("flaky.fola", "puts \"flaky runs\"\nraise \"boom\"\n");
+    try expectProject(project, "main.fola", &.{},
+        "cannot load such file -- nokogiri\nLoadError\nflaky runs\nfailed: boom\n0\nflaky runs\nfailed again: boom\n");
+}
+
+test "e2e VM: a syntax error in a required file is a SyntaxError naming the file" {
+    const gpa = testing.allocator;
+    var project = try Project.init(gpa);
+    defer project.deinit();
+    try project.write("main.fola",
+        \\begin
+        \\  require_relative "broken"
+        \\rescue SyntaxError => e
+        \\  puts e.message
+        \\end
+        \\
+    );
+    try project.write("broken.fola", "x = 1\ndef (\n");
+    const result = try project.run("main.fola", &.{});
+    defer gpa.free(result.output);
+    try testing.expect(result.uncaught == null);
+    try testing.expect(std.mem.indexOf(u8, result.output, "/broken.fola:2: ") != null);
+}
+
+test "e2e VM: a backtrace names the file each frame is in" {
+    const gpa = testing.allocator;
+    var project = try Project.init(gpa);
+    defer project.deinit();
+    try project.write("main.fola",
+        \\require_relative "boom"
+        \\begin
+        \\  explode
+        \\rescue => e
+        \\  puts e.backtrace[0]
+        \\  puts e.backtrace[1]
+        \\end
+        \\
+    );
+    try project.write("boom.fola",
+        \\
+        \\def explode
+        \\  raise "bang"
+        \\end
+        \\
+    );
+    const result = try project.run("main.fola", &.{});
+    defer gpa.free(result.output);
+    try testing.expect(result.uncaught == null);
+    var lines = std.mem.splitScalar(u8, result.output, '\n');
+    const raised = lines.next().?;
+    const called = lines.next().?;
+    // Required files are named by their absolute path, the main script as it was given.
+    try testing.expect(std.fs.path.isAbsolute(raised));
+    try testing.expect(std.mem.endsWith(u8, raised, "/boom.fola:3:in `raise'"));
+    try testing.expect(std.mem.endsWith(u8, called, "/main.fola:3:in `explode'"));
+}
+
+test "e2e VM: a required file runs under a collector that collects constantly" {
+    const gpa = testing.allocator;
+    var project = try Project.init(gpa);
+    defer project.deinit();
+    try project.write("main.fola",
+        \\require_relative "lib"
+        \\total = 0
+        \\i = 0
+        \\while i < 300
+        \\  total += 10 if build(i) == "item-x-item"
+        \\  i += 1
+        \\end
+        \\puts total
+        \\
+    );
+    try project.write("lib.fola",
+        \\def build(i)
+        \\  "item-" + "x" + "-item"
+        \\end
+        \\
+    );
+    // Whatever the loaded file's code refers to survives collections.
+    const result = try project.run("main.fola", &.{});
+    defer gpa.free(result.output);
+    defer if (result.uncaught) |u| gpa.free(u);
+    if (result.uncaught) |u| std.debug.print("uncaught:\n{s}\n", .{u});
+    try testing.expect(result.uncaught == null);
+    try testing.expectEqualStrings("3000\n", result.output);
+}

@@ -289,6 +289,9 @@ pub const UserFunction = struct {
     /// `Chunk`'s code buffer where `call` should jump. `null` for
     /// tree-walker functions, whose `body` is interpreted directly instead.
     bytecode_start: ?usize = null,
+    /// A private method (a top-level `def`, on the VM): only a call without
+    /// an explicit receiver, or on `self`, reaches it.
+    private: bool = false,
 };
 
 /// A block/closure passed to a method call (e.g. `foo { |x| x * 2 }`).

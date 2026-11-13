@@ -78,6 +78,9 @@ const hash_mod = @import("hash.zig");
 const string = @import("string.zig");
 const builtins = @import("builtins.zig");
 const exceptions = @import("exceptions.zig");
+const source_env = @import("env.zig");
+const vm_file = @import("file.zig");
+const loading = @import("loading.zig");
 
 const Value = value.Value;
 const OpCode = instructions.OpCode;
@@ -172,11 +175,17 @@ pub const Handler = struct {
     frame_len: usize,
 };
 
+/// What marks `main` (see `VM.main_object`): its `Object.native_ffi` points
+/// here. Nothing reads through it.
+var main_marker: u8 = 0;
+
 /// The bytecode interpreter: executes a compiled `Chunk` on an operand stack
 /// and a stack of call frames.
 pub const VM = struct {
     allocator: std.mem.Allocator,
-    chunk: *const Chunk,
+    /// The code being run. `require`/`load` append the files they load to
+    /// it (see `loadSource`), so it must be allocated from `backing`.
+    chunk: *Chunk,
     ip: usize = 0,
     stack: Stack = .{},
     frames: std.ArrayListUnmanaged(CallFrame) = .empty,
@@ -261,11 +270,42 @@ pub const VM = struct {
     /// the core classes once created (see `builtin_classes`). Constants
     /// defined in a class or module body live in its `Class.constants`.
     named_constants: std.StringHashMapUnmanaged(Value) = .empty,
-    /// Methods defined by a `def` at the top level (`define_method` with a
-    /// `nil` self). In Ruby these are private methods on `Object`, so
-    /// `call_method` falls back to them when the receiver's own lookup
-    /// misses, before trying `method_missing`.
-    main_methods: std.StringHashMapUnmanaged(*value.UserFunction) = .empty,
+    /// The top-level `self`: `main`, an `Object` that prints as "main"
+    /// (see `main_marker`). A `def` at the top level defines a private
+    /// method on `Object`, so every object, class and value reaches it by
+    /// an ordinary lookup. `nil` until `run` creates it.
+    main_object: Value = .{ .nil = {} },
+    /// Where the main program's code ends, once files loaded by `require`
+    /// are compiled after it: running off its end stops there instead of
+    /// running into them (each of those ends with its own `return_op`).
+    /// `maxInt` while nothing is loaded.
+    main_end: usize = std.math.maxInt(usize),
+    /// How `require`/`require_relative`/`load` turn a file into a syntax
+    /// tree (e.g. `compiler/loader.zig`'s `parseSource`). Without one they
+    /// raise `LoadError`, as the tree-walker does.
+    parser: ?source_env.SourceParser = null,
+    /// What `require` reads files with. `null` reads the real file system.
+    io: ?std.Io = null,
+    /// The directories `$LOAD_PATH` starts with (`-I` directories,
+    /// `$FOLALIB`, the paths of installed folagem packages), as for
+    /// `Environment.lib_paths`.
+    lib_paths: []const []const u8 = &.{},
+    /// What a `~/` path expands to.
+    home_dir: ?[]const u8 = null,
+    /// `$LOAD_PATH`, made from `lib_paths` when first needed.
+    load_path: ?*value.Array = null,
+    /// `$LOADED_FEATURES`: what each `require` has loaded, so that no file
+    /// loads twice. Made when first needed.
+    loaded_features: ?*value.Array = null,
+    /// The files `require`/`load` parsed: what their functions and
+    /// parameters refer to, released by `deinit`.
+    parsed_sources: std.ArrayListUnmanaged(source_env.ParsedSource) = .empty,
+    /// The file names the chunk's code records (`Chunk.files`), freed by
+    /// `deinit`.
+    owned_paths: std.ArrayListUnmanaged([]u8) = .empty,
+    /// The names the loaded files' code refers to (see
+    /// `Compiler.compileOnto`), freed by `deinit`.
+    loaded_names: std.ArrayListUnmanaged(std.heap.ArenaAllocator) = .empty,
     /// Output sink for builtins (`puts`/`print`).
     writer: *std.Io.Writer,
 
@@ -284,7 +324,7 @@ pub const VM = struct {
     ///
     /// `FOLA_GC_STRESS=N` collects every N allocations, as it does for the
     /// tree-walker (`zig build test-vm-gc-stress` runs every VM test so).
-    pub fn init(backing: std.mem.Allocator, chunk: *const Chunk, writer: *std.Io.Writer) Error!VM {
+    pub fn init(backing: std.mem.Allocator, chunk: *Chunk, writer: *std.Io.Writer) Error!VM {
         const heap = gc_heap.Heap.create(backing, @frameAddress()) catch return error.OutOfMemory;
         errdefer heap.destroy();
         const strings = backing.create(intern_mod.Interner) catch return error.OutOfMemory;
@@ -309,6 +349,12 @@ pub const VM = struct {
     /// Free everything the VM allocated: its whole heap, and the string
     /// table. Values it returned become invalid.
     pub fn deinit(self: *VM) void {
+        for (self.parsed_sources.items) |parsed| parsed.release(parsed.context);
+        self.parsed_sources.deinit(self.backing);
+        for (self.owned_paths.items) |path| self.backing.free(path);
+        self.owned_paths.deinit(self.backing);
+        for (self.loaded_names.items) |*names| names.deinit();
+        self.loaded_names.deinit(self.backing);
         self.strings.deinitTable(self.backing);
         self.backing.destroy(self.strings);
         self.heap.destroy();
@@ -652,6 +698,9 @@ pub const VM = struct {
             return;
         }
 
+        // `require`, `require_relative` and `load` (`Kernel` methods).
+        if (implicit) if (self.loadKind(method_name)) |kind| return self.execLoad(kind, receiver_idx, argc);
+
         // `caller`/`caller_locations`, from anywhere (`Kernel` methods).
         const is_caller = std.mem.eql(u8, method_name, "caller");
         if (implicit and (is_caller or std.mem.eql(u8, method_name, "caller_locations"))) {
@@ -761,9 +810,10 @@ pub const VM = struct {
             .object => |obj| obj.class,
             .class => |cls| cls,
             else => {
-                // Top-level `def`s are reachable from any `self`, including
-                // the top-level frame's `nil`.
-                const func = self.main_methods.get(method_name) orelse return self.noMethod(method_name, receiver, implicit);
+                // Every value is an `Object`, so it reaches the top-level
+                // `def`s.
+                const func = self.objectMethod(method_name) orelse return self.noMethod(method_name, receiver, implicit);
+                try self.checkVisible(func, receiver, implicit);
                 try self.invokeBytecodeMethod(func, argc, receiver_idx, receiver, block);
                 return;
             },
@@ -775,11 +825,12 @@ pub const VM = struct {
 
         const found: ?*value.UserFunction = cache.lookup(class_obj) orelse (switch (receiver) {
             .object => findInstanceMethod(class_obj, method_name),
-            .class => findSingletonMethod(class_obj, method_name),
+            .class => findSingletonMethod(class_obj, method_name) orelse self.objectMethod(method_name),
             else => unreachable,
-        } orelse self.main_methods.get(method_name));
+        });
 
         if (found) |func| {
+            try self.checkVisible(func, receiver, implicit);
             cache.insert(class_obj, func);
             try self.invokeBytecodeMethod(func, argc, receiver_idx, receiver, block);
             return;
@@ -861,7 +912,7 @@ pub const VM = struct {
         const func = method_frame.function orelse return self.raiseNamed("RuntimeError", "super called outside of method");
         const self_value = method_frame.self;
         // A top-level method's `self` is the top-level object.
-        const named: exceptions.Receiver = if (self_value == .nil) .main else .{ .value = self_value };
+        const named: exceptions.Receiver = if (self_value == .nil or self.isMainValue(self_value)) .main else .{ .value = self_value };
         const owner = func.owner orelse return self.failFmt(error.UnknownMethod, "super: no superclass method '{s}' for {f}", .{ func.name, named });
         // Without a block of its own, `super` passes on the method's.
         if (block == null) block = method_frame.block;
@@ -986,6 +1037,8 @@ pub const VM = struct {
             return;
         }
 
+        // A class without a superclass inherits from `Object`.
+        if (!is_module and superclass == null) superclass = try self.builtinClass("Object");
         self.classes.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
         const table = if (cref) |c| &c.constants else &self.named_constants;
         table.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
@@ -1027,16 +1080,27 @@ pub const VM = struct {
         const singleton = self.readByte() != 0;
         // Which table `super` continues the lookup in (see `execInvokeSuper`).
         func.kind = if (singleton) .singleton else .instance;
-        const table = switch (self.currentFrame().?.self) {
+        const self_value = self.currentFrame().?.self;
+        const table = switch (self_value) {
             .class => |c| blk: {
                 // The method's lexical class, for the constants and class
                 // variables its body reads (see `lexicalClass`).
                 func.owner = c;
                 break :blk if (singleton) &c.singleton_methods else &c.methods;
             },
-            // `def self.foo` at the top level defines `foo` on the main
-            // object, which is where every top-level method lives here.
-            .nil => &self.main_methods,
+            // A `def` at the top level defines a private method on
+            // `Object`, where every object finds it. (`def self.foo`
+            // defines it public, which is as near as this gets to a
+            // singleton method of `main`.)
+            .nil => blk: {
+                func.private = !singleton;
+                break :blk &(try self.builtinClass("Object")).methods;
+            },
+            .object => |o| blk: {
+                if (!isMainObject(o)) return error.TypeMismatch;
+                func.private = !singleton;
+                break :blk &(try self.builtinClass("Object")).methods;
+            },
             else => return error.TypeMismatch,
         };
         table.put(self.allocator, func.name, func) catch return error.OutOfMemory;
@@ -1050,6 +1114,10 @@ pub const VM = struct {
         const name = self.chunk.constants.get(self.readU16()).symbol;
         const v: Value = if (isProgramNameGlobal(name))
             if (self.program_name) |p| .{ .string = p } else .{ .nil = {} }
+        else if (std.mem.eql(u8, name, "$LOAD_PATH") or std.mem.eql(u8, name, "$:") or std.mem.eql(u8, name, "$-I"))
+            .{ .array = try self.loadPathArray() }
+        else if (std.mem.eql(u8, name, "$LOADED_FEATURES") or std.mem.eql(u8, name, "$\""))
+            .{ .array = try self.loadedFeaturesArray() }
         else
             self.globals.get(name) orelse .{ .nil = {} };
         try self.stack.push(self.allocator, v);
@@ -2111,13 +2179,332 @@ pub const VM = struct {
         try self.stack.push(self.allocator, result);
     }
 
+    //--------------------------------------------------------------------
+    // The top-level object, and loading other files
+    //--------------------------------------------------------------------
+
+    /// Whether `o` is `main`.
+    fn isMainObject(o: *const value.Object) bool {
+        return o.native_ffi == @as(?*anyopaque, &main_marker);
+    }
+
+    /// Whether `v` is `main`.
+    fn isMainValue(_: *const VM, v: Value) bool {
+        return v == .object and isMainObject(v.object);
+    }
+
+    /// The method `name` of `Object`: where the top-level `def`s are, and
+    /// so what every receiver, a class or an Integer included, has left
+    /// to try once its own lookup misses.
+    fn objectMethod(self: *VM, name: []const u8) ?*value.UserFunction {
+        const object = self.named_constants.get("Object") orelse return null;
+        return findInstanceMethod(object.class, name);
+    }
+
+    /// Raise `NoMethodError` if `func` is private and the call names a
+    /// receiver other than `self`.
+    fn checkVisible(self: *VM, func: *value.UserFunction, receiver: Value, implicit: bool) Error!void {
+        if (!func.private or implicit) return;
+        if (receiver == .object) {
+            const frame = try self.methodFrame();
+            if (frame.self == .object and frame.self.object == receiver.object) return;
+        }
+        return self.failFmt(error.UnknownMethod, "private method '{s}' called for {f}", .{ func.name, @as(exceptions.Receiver, .{ .value = receiver }) });
+    }
+
+    /// `$LOAD_PATH`: the `lib_paths`, plus whatever the program adds.
+    fn loadPathArray(self: *VM) Error!*value.Array {
+        if (self.load_path) |list| return list;
+        const list = array_mod.create(self.allocator) catch return error.OutOfMemory;
+        for (self.lib_paths) |dir| list.append(self.allocator, .{ .string = dir }) catch return error.OutOfMemory;
+        self.load_path = list;
+        return list;
+    }
+
+    /// `$LOADED_FEATURES`.
+    fn loadedFeaturesArray(self: *VM) Error!*value.Array {
+        if (self.loaded_features) |list| return list;
+        const list = array_mod.create(self.allocator) catch return error.OutOfMemory;
+        self.loaded_features = list;
+        return list;
+    }
+
+    const LoadKind = enum { require, require_relative, load };
+
+    /// Which of `require`, `require_relative` and `load` a receiver-less
+    /// call to `name` is, if any. A method named `load` is common, so a
+    /// user-defined one wins.
+    fn loadKind(self: *VM, name: []const u8) ?LoadKind {
+        if (std.mem.eql(u8, name, "require")) return .require;
+        if (std.mem.eql(u8, name, "require_relative")) return .require_relative;
+        if (std.mem.eql(u8, name, "load") and self.objectMethod("load") == null) return .load;
+        return null;
+    }
+
+    fn fileIo(self: *const VM) std.Io {
+        return self.io orelse vm_file.defaultIo();
+    }
+
+    /// Execute a call to `require`, `require_relative` or `load` with
+    /// `argc` arguments above the receiver at `receiver_idx`: `true` if it
+    /// loaded the file, `false` if `$LOADED_FEATURES` had it already, and a
+    /// `LoadError` if there's no such file.
+    ///
+    /// The rules are the tree-walker's (`eval.zig`'s `evalRequire`):
+    /// `require` looks in each `$LOAD_PATH` directory, or, for an
+    /// absolute, `./`, `../` or `~` path, directly, trying the feature as
+    /// given if it has a source extension and otherwise with `.fola` and
+    /// `.rb`; a builtin library (`json`, `time`, ...) with no file for it
+    /// is recorded and not read. A file loads once, by its real path, and
+    /// is on `$LOADED_FEATURES` before it runs, so a circular `require` of
+    /// it does nothing; if it raises, it comes off again, so it can be
+    /// retried. `load` runs the file every time, without recording it.
+    /// `require_relative` takes the path from the directory of the file
+    /// the call is in.
+    ///
+    /// The file's code is compiled onto the end of the chunk and runs at
+    /// the top level (`self` is `main`), with locals of its own; the
+    /// methods, classes and constants it defines are the program's.
+    fn execLoad(self: *VM, kind: LoadKind, receiver_idx: usize, argc: usize) Error!void {
+        const most: usize = if (kind == .load) 2 else 1;
+        if (argc < 1 or argc > most) {
+            return self.failFmt(error.ArityMismatch, "wrong number of arguments (given {d}, expected {s})", .{ argc, if (kind == .load) "1..2" else "1" });
+        }
+        const feature = switch (self.stack.items.items[receiver_idx + 1]) {
+            .string => |text| text,
+            else => return self.fail(error.TypeMismatch, "no implicit conversion into String"),
+        };
+        const wrap = argc == 2 and self.stack.items.items[receiver_idx + 2].isTruthy();
+        // The file's frame starts where the call's did.
+        self.stack.items.shrinkRetainingCapacity(receiver_idx);
+        if (wrap) return self.raiseNamed("NotImplementedError", "load with wrap is not supported");
+        const loaded = (try self.loadFeature(kind, feature)) orelse return;
+        try self.stack.push(self.allocator, .{ .boolean = loaded });
+    }
+
+    /// `execLoad` after its arguments: whether the file loaded, or `null`
+    /// after raising an exception.
+    fn loadFeature(self: *VM, kind: LoadKind, feature: []const u8) Error!?bool {
+        const features = try self.loadedFeaturesArray();
+        const path: []const u8 = switch (kind) {
+            .require => (try self.findFeature(feature)) orelse {
+                if (loading.builtinName(feature)) |bare| {
+                    const recorded = std.fmt.allocPrint(self.allocator, "{s}.rb", .{bare}) catch return error.OutOfMemory;
+                    if (featureLoaded(features, recorded)) return false;
+                    features.append(self.allocator, .{ .string = recorded }) catch return error.OutOfMemory;
+                    return true;
+                }
+                try self.raiseLoadError(feature);
+                return null;
+            },
+            .require_relative => (try self.findRelative(feature)) orelse {
+                try self.raiseLoadError(feature);
+                return null;
+            },
+            .load => (try self.findForLoad(feature)) orelse {
+                try self.raiseLoadError(feature);
+                return null;
+            },
+        };
+        if (kind == .load) {
+            return if (try self.runSourceFile(path)) true else null;
+        }
+
+        const real = vm_file.realPath(self.fileIo(), self.allocator, path) catch {
+            try self.raiseLoadError(feature);
+            return null;
+        };
+        if (featureLoaded(features, real)) return false;
+        // Recorded before the file runs, so a circular `require` of it is a
+        // no-op; dropped again if loading fails, so it can be retried.
+        features.append(self.allocator, .{ .string = real }) catch return error.OutOfMemory;
+        const ran = self.runSourceFile(path) catch |err| {
+            forgetFeature(features, real);
+            return err;
+        };
+        if (!ran) {
+            forgetFeature(features, real);
+            return null;
+        }
+        return true;
+    }
+
+    fn raiseLoadError(self: *VM, name: []const u8) Error!void {
+        const message = std.fmt.allocPrint(self.allocator, "cannot load such file -- {s}", .{name}) catch return error.OutOfMemory;
+        return self.raiseNamed("LoadError", message);
+    }
+
+    fn featureLoaded(features: *value.Array, feature: []const u8) bool {
+        for (features.items) |item| {
+            if (item == .string and std.mem.eql(u8, item.string, feature)) return true;
+        }
+        return false;
+    }
+
+    fn forgetFeature(features: *value.Array, feature: []const u8) void {
+        for (features.items, 0..) |item, i| {
+            if (item == .string and std.mem.eql(u8, item.string, feature)) {
+                _ = features.orderedRemove(i);
+                return;
+            }
+        }
+    }
+
+    fn isSourceFile(self: *const VM, path: []const u8) bool {
+        return vm_file.kindOf(self.fileIo(), path, true) == .file;
+    }
+
+    /// `name` as the path `require`/`load` use as-is instead of searching
+    /// `$LOAD_PATH`: absolute, `./`/`../`-relative, or `~`-prefixed.
+    fn explicitPath(self: *VM, name: []const u8) Error!?[]const u8 {
+        if (vm_file.isAbsolute(name) or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
+            std.mem.startsWith(u8, name, "./") or std.mem.startsWith(u8, name, "../"))
+        {
+            return name;
+        }
+        if (name.len > 0 and name[0] == '~') {
+            const cwd = vm_file.currentPath(self.fileIo(), self.allocator) catch return null;
+            return vm_file.expandPath(self.allocator, name, null, cwd, self.home_dir) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => null,
+            };
+        }
+        return null;
+    }
+
+    /// The first `$LOAD_PATH` directory holding a file `name`, joined to it.
+    fn searchLoadPath(self: *VM, name: []const u8) Error!?[]const u8 {
+        const dirs = try self.loadPathArray();
+        for (dirs.items) |entry| {
+            if (entry != .string) continue;
+            const path = vm_file.join(self.allocator, &.{ entry.string, name }) catch return error.OutOfMemory;
+            if (self.isSourceFile(path)) return path;
+        }
+        return null;
+    }
+
+    /// The file `require` loads for `feature`, or `null`.
+    fn findFeature(self: *VM, feature: []const u8) Error!?[]const u8 {
+        const ext = vm_file.extname(feature);
+        const has_extension = for (loading.source_extensions) |e| {
+            if (std.mem.eql(u8, ext, e)) break true;
+        } else false;
+        const direct = try self.explicitPath(feature);
+        for (loading.source_extensions) |e| {
+            if (direct) |base| {
+                const path = if (has_extension) base else std.fmt.allocPrint(self.allocator, "{s}{s}", .{ base, e }) catch return error.OutOfMemory;
+                if (self.isSourceFile(path)) return path;
+            } else {
+                const candidate = if (has_extension) feature else std.fmt.allocPrint(self.allocator, "{s}{s}", .{ feature, e }) catch return error.OutOfMemory;
+                if (try self.searchLoadPath(candidate)) |path| return path;
+            }
+            if (has_extension) break;
+        }
+        return null;
+    }
+
+    /// The file `require_relative` loads for `feature`: found from the
+    /// directory of the file the call is in, as an absolute path.
+    fn findRelative(self: *VM, feature: []const u8) Error!?[]const u8 {
+        const dir = vm_file.dirname(self.chunk.fileAt(self.inst_ip));
+        const cwd = vm_file.currentPath(self.fileIo(), self.allocator) catch return null;
+        const full = vm_file.expandPath(self.allocator, feature, dir, cwd, self.home_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        return self.findFeature(full);
+    }
+
+    /// The file `load` runs for `name`: as given, with no extension added;
+    /// a relative one is looked up in `$LOAD_PATH`, then the current
+    /// directory.
+    fn findForLoad(self: *VM, name: []const u8) Error!?[]const u8 {
+        if (try self.explicitPath(name)) |path| return if (self.isSourceFile(path)) path else null;
+        if (try self.searchLoadPath(name)) |path| return path;
+        return if (self.isSourceFile(name)) name else null;
+    }
+
+    /// Read, parse, compile and run the file at `path` at the top level,
+    /// in a frame of its own whose `self` is `main`. `false` if that
+    /// raised a `LoadError` or `SyntaxError` instead (a file whose own code
+    /// raises comes out as the error `execute` unwinds with).
+    ///
+    /// The parsed file is kept until `deinit`, since what it defines
+    /// points into it.
+    fn runSourceFile(self: *VM, path: []const u8) Error!bool {
+        const source = vm_file.readFile(self.fileIo(), self.backing, path) catch {
+            try self.raiseLoadError(path);
+            return false;
+        };
+        defer self.backing.free(source);
+        const parse = self.parser orelse {
+            try self.raiseLoadError(path);
+            return false;
+        };
+        const parsed = switch (try parse(self.backing, path, source)) {
+            .parsed => |p| p,
+            .syntax_error => |message| {
+                defer self.backing.free(message);
+                try self.raiseNamed("SyntaxError", try self.internString(message));
+                return false;
+            },
+        };
+        self.parsed_sources.append(self.backing, parsed) catch {
+            parsed.release(parsed.context);
+            return error.OutOfMemory;
+        };
+        const name = self.backing.dupe(u8, path) catch return error.OutOfMemory;
+        self.owned_paths.append(self.backing, name) catch {
+            self.backing.free(name);
+            return error.OutOfMemory;
+        };
+        // The first file goes after the main program, with a byte between
+        // that nothing runs, so that the program's end isn't a file's start.
+        if (self.main_end == std.math.maxInt(usize)) {
+            self.main_end = self.chunk.code.items.len;
+            self.chunk.code.append(self.backing, 0) catch return error.OutOfMemory;
+        }
+        const start = compiler.Compiler.compileOnto(self.backing, self.chunk, parsed.root, name, &self.loaded_names) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                const message = std.fmt.allocPrint(self.allocator, "{s}: cannot compile ({s})", .{ path, @errorName(err) }) catch return error.OutOfMemory;
+                try self.raiseNamed("SyntaxError", message);
+                return false;
+            },
+        };
+
+        // Like a block a built-in runs (`callBlock`): a nested dispatch
+        // loop, out of reach of the handlers around the call, that ends
+        // when the file's frame returns.
+        if (exceptions.stackExhausted()) return error.SystemStackError;
+        const depth = self.frames.items.len;
+        const saved_floor = self.floor;
+        const saved_ip = self.ip;
+        const saved_inst_ip = self.inst_ip;
+        defer self.inst_ip = saved_inst_ip;
+        self.floor = depth;
+        defer self.floor = saved_floor;
+        const call_ip = self.callSite();
+        try self.pushFrame(self.allocator, null, null, self.main_object);
+        self.frames.items[depth].call_ip = call_ip;
+        self.ip = start;
+        _ = try self.execute(depth);
+        self.ip = saved_ip;
+        return true;
+    }
+
     /// Runs the chunk to completion, returning the value left on top of the
     /// stack (or `nil` if the stack ended up empty), matching how a
     /// top-level program's compiled statement list always leaves exactly
     /// one value on the stack (see `compiler.zig`'s `compileStatements`).
     pub fn run(self: *VM) Error!Value {
         try self.rootSelf();
-        try self.pushFrame(self.allocator, null, null, .{ .nil = {} });
+        if (self.main_object == .nil) {
+            const main = try self.allocateObject(try self.builtinClass("Object"));
+            main.native_ffi = &main_marker;
+            self.main_object = .{ .object = main };
+        }
+        try self.pushFrame(self.allocator, null, null, self.main_object);
         defer _ = self.popFrame() catch {};
         return self.execute(0);
     }
@@ -2184,7 +2571,7 @@ pub const VM = struct {
     /// (`implicit`: a receiver-less call, whose `nil` self is the
     /// top-level object), worded as the tree-walker words it.
     fn noMethod(self: *VM, method_name: []const u8, receiver: Value, implicit: bool) Error {
-        const named: exceptions.Receiver = if (implicit and receiver == .nil) .main else .{ .value = receiver };
+        const named: exceptions.Receiver = if (implicit and (receiver == .nil or self.isMainValue(receiver))) .main else .{ .value = receiver };
         return self.failFmt(error.UnknownMethod, "undefined method '{s}' for {f}", .{ method_name, named });
     }
 
@@ -2194,7 +2581,7 @@ pub const VM = struct {
 
     /// One backtrace entry: a call, at the line it's made on, named after
     /// the method it calls.
-    const Site = struct { line: u32, label: []const u8 };
+    const Site = struct { file: []const u8, line: u32, label: []const u8 };
 
     /// The `call_ip` of a frame entered by a call (see `CallFrame.call_ip`),
     /// if the instruction being executed is one.
@@ -2278,21 +2665,21 @@ pub const VM = struct {
         var sites: std.ArrayListUnmanaged(Site) = .empty;
         errdefer sites.deinit(allocator);
         if (with_current) {
-            sites.append(allocator, .{ .line = self.chunk.lineAt(self.inst_ip), .label = self.currentLabel() }) catch return error.OutOfMemory;
+            sites.append(allocator, .{ .file = self.chunk.fileAt(self.inst_ip), .line = self.chunk.lineAt(self.inst_ip), .label = self.currentLabel() }) catch return error.OutOfMemory;
         }
         var i = self.frames.items.len;
         while (i > 0) {
             i -= 1;
             const frame = &self.frames.items[i];
             const call_ip = frame.call_ip orelse continue;
-            sites.append(allocator, .{ .line = self.chunk.lineAt(call_ip), .label = self.frameLabel(frame, call_ip) }) catch return error.OutOfMemory;
+            sites.append(allocator, .{ .file = self.chunk.fileAt(call_ip), .line = self.chunk.lineAt(call_ip), .label = self.frameLabel(frame, call_ip) }) catch return error.OutOfMemory;
         }
         return sites.toOwnedSlice(allocator) catch error.OutOfMemory;
     }
 
     /// `path:line:in `label'`, as the tree-walker writes a backtrace entry.
     fn formatSite(self: *VM, site: Site) Error![]const u8 {
-        const buf = std.fmt.allocPrint(self.allocator, "{s}:{d}:in `{s}'", .{ self.chunk.file, site.line, site.label }) catch return error.OutOfMemory;
+        const buf = std.fmt.allocPrint(self.allocator, "{s}:{d}:in `{s}'", .{ site.file, site.line, site.label }) catch return error.OutOfMemory;
         defer self.allocator.free(buf);
         return self.internString(buf);
     }
@@ -2320,7 +2707,7 @@ pub const VM = struct {
             const obj = try self.allocateObject(location_class);
             list.appendAssumeCapacity(.{ .object = obj });
             const ivars = [_]struct { []const u8, Value }{
-                .{ "@path", .{ .string = self.chunk.file } },
+                .{ "@path", .{ .string = site.file } },
                 .{ "@lineno", .{ .integer = site.line } },
                 .{ "@label", .{ .string = site.label } },
                 .{ "@to_s", text },
@@ -2373,7 +2760,7 @@ pub const VM = struct {
 
     /// `execute`'s loop, without its handling of `error.Unwind`.
     fn dispatch(self: *VM, stop_depth: usize) Error!Value {
-        while (self.ip < self.chunk.code.items.len) {
+        while (self.ip < self.chunk.code.items.len and self.ip != self.main_end) {
             self.inst_ip = self.ip;
             const byte = self.readByte();
             if (byte >= std.meta.fields(OpCode).len) return error.InvalidOpcode;
@@ -2568,9 +2955,14 @@ pub const VM = struct {
 pub const VMContext = struct {
     /// Built-ins fail with the VM's errors.
     pub const Error = vm_error;
-    /// The VM has no objects with special `to_s`/`inspect` text beyond
-    /// those `format.zig` writes itself.
-    pub const format_hooks = builtins.format.no_hooks;
+    /// The one object with special `to_s`/`inspect` text: `main`.
+    pub const format_hooks = struct {
+        pub fn writeObject(_: @This(), w: *std.Io.Writer, _: std.mem.Allocator, o: *value.Object, _: builtins.format.Mode) builtins.format.WriteError!bool {
+            if (!VM.isMainObject(o)) return false;
+            try w.writeAll("main");
+            return true;
+        }
+    }{};
 
     allocator: std.mem.Allocator,
     writer: *std.Io.Writer,

@@ -46,6 +46,7 @@ const dates = @import("date.zig");
 const collections = value.collections;
 const processes = @import("process.zig");
 const env_mod = @import("env.zig");
+const loading = @import("loading.zig");
 const threads = @import("thread.zig");
 const wasi = @import("wasi.zig");
 const js = @import("js.zig");
@@ -8493,10 +8494,10 @@ fn evalEnvCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Closure, 
 /// The standard libraries whose classes are builtin here, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "fola/web", "fola/db", "fola/cli", "fola/jobs", "fola/logger", "fola/telemetry", "fola/metrics", "fola/health", "fola/sandbox", "fola/crypto", "securerandom", "fola/i18n", "i18n" };
+const builtin_features = loading.builtin_features;
 
 /// The extensions `require` tries, in order, on a feature named without one.
-const source_extensions = [_][]const u8{ ".fola", ".rb", extension.suffix };
+const source_extensions = loading.source_extensions ++ [_][]const u8{extension.suffix};
 
 /// `Kernel#require(feature)`: load `feature` once. It's looked up in each
 /// `$LOAD_PATH` directory (or, for an absolute, `./`, `../`, or `~` path,

@@ -169,8 +169,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `fola run` reports one for the tree-walker. `call_method`'s argc operand
   carries an `IMPLICIT_SELF` flag for receiver-less calls, so a call has at
   most 127 arguments.
+- The bytecode VM has a top-level `main` object and loads other files
+  (#225). The top-level `self` is `main` (`puts self` prints `main`), and a
+  top-level `def` is a private method of `Object`: classes and their
+  instances, class bodies and values such as `5` all reach it by an
+  ordinary lookup, while `5.helper` or `widget.helper` raises
+  `NoMethodError` ("private method 'helper' called for ...") and
+  `self.helper` works. A `def` redefined later (or by a required file)
+  takes over at every call. A class without a superclass now inherits from
+  `Object`.
+- `require`, `require_relative` and `load` run on the VM (set
+  `VM.parser`, e.g. to `loader.parseSource`, and `VM.lib_paths` for `-I`,
+  `$FOLALIB` and folagem package directories). They follow the
+  tree-walker's rules, now shared in `vm/loading.zig`: `require` searches
+  `$LOAD_PATH` (or takes an absolute, `./`, `../` or `~` path), trying
+  `.fola` then `.rb`; builtin libraries such as `json` are only recorded;
+  each file loads once, by its real path, recorded in `$LOADED_FEATURES`
+  before it runs (so cycles end) and dropped again if it raises; `load`
+  runs the file each time. `require_relative` looks next to the file the
+  call is in. A missing file raises `LoadError`, a file that doesn't parse
+  `SyntaxError`. A loaded file runs at the top level with locals of its
+  own, and is compiled onto the end of the VM's chunk (`Compiler.compileOnto`)
+  so inline caches and offsets stay valid. Backtraces name each frame's own
+  file (`Chunk.files`/`Chunk.fileAt`). `VM.init` now takes a mutable
+  `*Chunk`, which must be allocated from the VM's allocator.
 
 ### Changed
+- The bytecode compiler no longer resolves a bare call to an earlier
+  top-level `def` at compile time (`push_const` + `call`); every such call
+  is a `call_method` with an inline cache, so a method redefined by a later
+  `def` or a required file is the one that runs.
 - Bytecode jump and exception-handler targets are now 32-bit absolute
   offsets (#224), so a program no longer fails with `JumpTooFar` once it
   compiles to more than 64 KB of bytecode. `jump`, `jump_if_false`,
