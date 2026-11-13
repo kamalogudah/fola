@@ -4846,3 +4846,175 @@ test "e2e: Thread on the VM: Ractors run isolated and exchange copies" {
     try expectVmUncaught(gpa, "$g = 1\nRactor.new { $g }.take\n", "Ractor::IsolationError", "global variables are not available inside a Ractor");
     try expectVmUncaught(gpa, "Ractor.new { 1 }.send(Object.new)\n", "Ractor::IsolationError", "message contains an unshareable object");
 }
+
+/// A VM session (a REPL) over an empty chunk, fed one input at a time.
+const Session = struct {
+    gpa: std.mem.Allocator,
+    chunk: compiler.Chunk = .{},
+    out: std.Io.Writer.Allocating,
+    machine: VM = undefined,
+
+    fn start(self: *Session, gpa: std.mem.Allocator) !void {
+        self.* = .{ .gpa = gpa, .out = .init(gpa) };
+        self.machine = try VM.init(gpa, &self.chunk, &self.out.writer);
+        self.machine.parser = loader.parseSource;
+        self.machine.locals_parser = loader.parseWithLocals;
+        try self.machine.startSession();
+    }
+
+    fn deinit(self: *Session) void {
+        self.machine.deinit();
+        self.chunk.deinit(self.gpa);
+        self.out.deinit();
+    }
+
+    fn input(self: *Session, source: []const u8) !VM.InputResult {
+        return self.machine.runInput("(repl)", source);
+    }
+};
+
+test "VM session: locals, methods, classes and constants persist between inputs" {
+    var session: Session = undefined;
+    try session.start(testing.allocator);
+    defer session.deinit();
+
+    try testing.expectEqual(@as(i64, 3), (try session.input("x = 3")).value.integer);
+    try testing.expectEqual(@as(i64, 7), (try session.input("y = x + 4")).value.integer);
+    try testing.expectEqual(@as(i64, 10), (try session.input("x + y")).value.integer);
+    _ = try session.input("def double(n) = n * 2");
+    try testing.expectEqual(@as(i64, 14), (try session.input("double(y)")).value.integer);
+    _ = try session.input("class Counter\n  def initialize; @n = 0; end\n  def bump; @n += 1; end\nend");
+    _ = try session.input("c = Counter.new");
+    _ = try session.input("c.bump");
+    try testing.expectEqual(@as(i64, 2), (try session.input("c.bump")).value.integer);
+    _ = try session.input("LIMIT = 5");
+    try testing.expectEqual(@as(i64, 5), (try session.input("LIMIT")).value.integer);
+    _ = try session.input("puts x");
+    try testing.expectEqualStrings("3\n", session.out.written());
+}
+
+test "VM session: an uncaught exception or a syntax error ends only its input" {
+    var session: Session = undefined;
+    try session.start(testing.allocator);
+    defer session.deinit();
+
+    _ = try session.input("a = 1");
+    const raised = try session.input("b = 2\nraise ArgumentError, 'boom'");
+    try testing.expectEqualStrings("ArgumentError", raised.exception.object.class.name);
+    // The variable the failed input introduced is still there, and so is `a`.
+    try testing.expectEqual(@as(i64, 3), (try session.input("a + b")).value.integer);
+    const broken = try session.input("def (");
+    try testing.expect(broken == .syntax_error);
+    try testing.expectEqual(@as(i64, 1), (try session.input("a")).value.integer);
+    // A rescue inside an input works, and a later raise is still catchable.
+    try testing.expectEqualStrings("caught", (try session.input("begin; 1 / 0; rescue; 'caught'; end")).value.string);
+    try testing.expectEqual(@as(i64, 2), (try session.input("c = 2")).value.integer);
+}
+
+test "VM session: blocks and require work across inputs" {
+    var session: Session = undefined;
+    try session.start(testing.allocator);
+    defer session.deinit();
+
+    _ = try session.input("total = 0");
+    _ = try session.input("3.times { |i| total += i + 1 }");
+    try testing.expectEqual(@as(i64, 6), (try session.input("total")).value.integer);
+    const missing = try session.input("require 'nope_not_there'");
+    try testing.expectEqualStrings("LoadError", missing.exception.object.class.name);
+    try testing.expectEqual(@as(i64, 6), (try session.input("total")).value.integer);
+}
+
+/// Runs `source` on the VM with a parser installed, so `eval` can compile
+/// code at run time.
+fn runVmWithParser(gpa: std.mem.Allocator, source: [:0]const u8) !struct { value: Value, output: []u8 } {
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(node);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var machine = try VM.init(gpa, &c.chunk, &out.writer);
+    defer machine.deinit();
+    machine.parser = loader.parseSource;
+    machine.locals_parser = loader.parseWithLocals;
+    const result = machine.run() catch |err| {
+        if (err == error.UncaughtException and machine.uncaught_exception == .object) {
+            const exc = machine.uncaught_exception.object;
+            std.debug.print("uncaught {s}: {s}\n", .{ exc.class.name, if (exc.ivars.get("@message")) |m| m.string else "" });
+        }
+        return err;
+    };
+    return .{ .value = result, .output = try gpa.dupe(u8, out.written()) };
+}
+
+test "VM eval: runs a string in the caller's scope" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runVmWithParser(arena.allocator(),
+        \\x = 1
+        \\a = eval("x + 1")
+        \\eval("x = 10")
+        \\def twice(n)
+        \\  eval("n * 2")
+        \\end
+        \\sum = 0
+        \\3.times { |i| sum += eval("i + x") }
+        \\puts a
+        \\puts x
+        \\puts twice(21)
+        \\puts sum
+        \\puts eval("[x, x].length")
+    );
+    try testing.expectEqualStrings("2\n10\n42\n33\n2\n", result.output);
+}
+
+test "VM eval: syntax errors and exceptions are catchable, and a user eval method wins" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runVmWithParser(arena.allocator(),
+        \\class Calc
+        \\  def eval(expr) = "calc:" + expr
+        \\  def run = eval("1 + 1")
+        \\end
+        \\r = begin
+        \\  eval("1 +")
+        \\rescue SyntaxError
+        \\  "syntax"
+        \\end
+        \\q = begin
+        \\  eval("1 / 0")
+        \\rescue ZeroDivisionError
+        \\  "zero"
+        \\end
+        \\n = 5
+        \\puts r
+        \\puts q
+        \\puts Calc.new.run
+        \\puts local_variables.length
+        \\puts eval("def evald = 7; evald")
+    );
+    try testing.expectEqualStrings("syntax\nzero\ncalc:1 + 1\n3\n7\n", result.output);
+}
+
+test "VM eval: instance_eval and class_eval of a string" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runVmWithParser(arena.allocator(),
+        \\class Box
+        \\  def initialize; @v = 9; end
+        \\end
+        \\b = Box.new
+        \\k = 3
+        \\Box.class_eval("def doubled = @v * 2")
+        \\puts b.instance_eval("@v + k")
+        \\puts b.doubled
+    );
+    try testing.expectEqualStrings("12\n18\n", result.output);
+}

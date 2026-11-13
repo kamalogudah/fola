@@ -665,6 +665,56 @@ pub const Compiler = struct {
         return start;
     }
 
+    /// Compile `node`, one input of a session (a REPL line), onto the end
+    /// of `chunk`, as `compileOnto` does a loaded file, with two
+    /// differences: the code isn't closed off with a `return_op`, so the
+    /// top-level frame the session keeps survives it (running it to the
+    /// end of the chunk leaves its value on the stack), and `locals` holds
+    /// the names of that frame's variables, which the code reads and
+    /// writes, adding the ones it introduces. A compile error leaves both
+    /// `chunk` and `locals` as they were.
+    pub fn compileInput(
+        allocator: std.mem.Allocator,
+        chunk: *Chunk,
+        node: ast.Node,
+        file: []const u8,
+        names: *std.ArrayListUnmanaged(std.heap.ArenaAllocator),
+        locals: *std.ArrayListUnmanaged([]const u8),
+    ) CompileError!usize {
+        var c = Compiler.init(allocator);
+        // `chunk` and `locals` belong to the caller, not to this compiler.
+        defer {
+            c.chunk = .{};
+            c.locals = .empty;
+            c.deinit();
+        }
+        c.chunk = chunk.*;
+        c.locals = locals.*;
+        const start = c.chunk.code.items.len;
+        const lines_len = c.chunk.lines.items.len;
+        const files_len = c.chunk.files.items.len;
+        const locals_len = c.locals.items.len;
+        const compiled = c.compileSessionInput(node, file, start);
+        if (compiled) {
+            names.append(allocator, c.names) catch return error.OutOfMemory;
+            c.names = std.heap.ArenaAllocator.init(allocator);
+        } else |_| {
+            c.chunk.code.shrinkRetainingCapacity(start);
+            c.chunk.lines.shrinkRetainingCapacity(lines_len);
+            c.chunk.files.shrinkRetainingCapacity(files_len);
+            c.locals.shrinkRetainingCapacity(locals_len);
+        }
+        chunk.* = c.chunk;
+        locals.* = c.locals;
+        try compiled;
+        return start;
+    }
+
+    fn compileSessionInput(self: *Compiler, node: ast.Node, file: []const u8, start: usize) CompileError!void {
+        try self.chunk.files.append(self.allocator, .{ .offset = @intCast(start), .name = file });
+        try self.compileProgram(node);
+    }
+
     /// Compiles a whole program (or any statement-list node) into `self.chunk`.
     pub fn compileProgram(self: *Compiler, node: ast.Node) CompileError!void {
         self.line = nodeLine(node);
@@ -1062,11 +1112,99 @@ pub const Compiler = struct {
         for (n.args) |arg| try self.compileNode(arg);
         if (block) |blk| try self.compileBlock(blk);
 
+        if (block == null and scopedCall(n.method)) try self.emitScopeHint();
         const name_idx = try self.addConstant(.{ .symbol = n.method });
         try self.emitOp(if (block != null) .call_method_block else .call_method);
         try self.emitU16(name_idx);
         const implicit: u8 = if (n.receiver == null) instructions.IMPLICIT_SELF else 0;
         try self.emitByte(@as(u8, @intCast(n.args.len)) | implicit);
+    }
+
+    /// Whether a call of `name` evaluates code at run time, and so needs
+    /// to know the variables in scope (see `scope_hint`).
+    fn scopedCall(name: []const u8) bool {
+        for ([_][]const u8{ "eval", "binding", "local_variables", "instance_eval", "class_eval", "module_eval" }) |scoped| {
+            if (std.mem.eql(u8, name, scoped)) return true;
+        }
+        return false;
+    }
+
+    /// Emits a `scope_hint` for the scopes visible here: the current one's
+    /// variables, then each enclosing block's.
+    fn emitScopeHint(self: *Compiler) CompileError!void {
+        var text: std.ArrayListUnmanaged(u8) = .empty;
+        defer text.deinit(self.allocator);
+        try self.appendScope(&text, self.locals.items);
+        var i = self.outer_scopes.items.len;
+        while (i > 0) {
+            i -= 1;
+            text.append(self.allocator, instructions.scope_separator) catch return error.OutOfMemory;
+            try self.appendScope(&text, self.outer_scopes.items[i].items);
+        }
+        // The constant pool keeps the slice it's given, so it needs a copy
+        // that lasts as long as the code (`names`).
+        const kept = self.names.allocator().dupe(u8, text.items) catch return error.OutOfMemory;
+        const idx = try self.addConstant(.{ .string = kept });
+        try self.emitOp(.scope_hint);
+        try self.emitU16(idx);
+    }
+
+    fn appendScope(self: *Compiler, text: *std.ArrayListUnmanaged(u8), names: []const []const u8) CompileError!void {
+        for (names, 0..) |name, i| {
+            if (i > 0) text.append(self.allocator, instructions.name_separator) catch return error.OutOfMemory;
+            text.appendSlice(self.allocator, name) catch return error.OutOfMemory;
+        }
+    }
+
+    /// Compile `node`, code `eval` runs, onto the end of `chunk` (see
+    /// `compileOnto`) as the body of a block written where `scopes` are in
+    /// scope (innermost first, each its variables' names in slot order),
+    /// so that it reads and writes those variables as a block's upvalues.
+    /// Ends in `return_block`. The variables it introduces are its own.
+    pub fn compileEval(
+        allocator: std.mem.Allocator,
+        chunk: *Chunk,
+        node: ast.Node,
+        file: []const u8,
+        names: *std.ArrayListUnmanaged(std.heap.ArenaAllocator),
+        scopes: []const []const []const u8,
+    ) CompileError!usize {
+        var c = Compiler.init(allocator);
+        defer {
+            c.chunk = .{};
+            c.deinit();
+        }
+        c.chunk = chunk.*;
+        const start = c.chunk.code.items.len;
+        const lines_len = c.chunk.lines.items.len;
+        const files_len = c.chunk.files.items.len;
+        const compiled = c.compileEvalBody(node, file, start, scopes);
+        if (compiled) {
+            names.append(allocator, c.names) catch return error.OutOfMemory;
+            c.names = std.heap.ArenaAllocator.init(allocator);
+        } else |_| {
+            c.chunk.code.shrinkRetainingCapacity(start);
+            c.chunk.lines.shrinkRetainingCapacity(lines_len);
+            c.chunk.files.shrinkRetainingCapacity(files_len);
+        }
+        chunk.* = c.chunk;
+        try compiled;
+        return start;
+    }
+
+    fn compileEvalBody(self: *Compiler, node: ast.Node, file: []const u8, start: usize, scopes: []const []const []const u8) CompileError!void {
+        try self.chunk.files.append(self.allocator, .{ .offset = @intCast(start), .name = file });
+        var i = scopes.len;
+        while (i > 0) {
+            i -= 1;
+            var scope: std.ArrayListUnmanaged([]const u8) = .empty;
+            errdefer scope.deinit(self.allocator);
+            scope.appendSlice(self.allocator, scopes[i]) catch return error.OutOfMemory;
+            try self.outer_scopes.append(self.allocator, scope);
+        }
+        self.block_handler_base = 0;
+        try self.compileProgram(node);
+        try self.emitOp(.return_block);
     }
 
     /// Compiles `super`, `super(args)` and `super(args) { block }`:

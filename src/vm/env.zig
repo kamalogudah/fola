@@ -34,6 +34,9 @@ pub const ParseResult = union(enum) {
 /// embedder, since the evaluator sits below the parser in the build graph.
 pub const SourceParser = *const fn (allocator: std.mem.Allocator, path: []const u8, source: []const u8) error{OutOfMemory}!ParseResult;
 
+/// `SourceParser` for code run in a scope that already has `locals`.
+pub const LocalsParser = *const fn (allocator: std.mem.Allocator, path: []const u8, source: []const u8, locals: []const []const u8) error{OutOfMemory}!ParseResult;
+
 /// A live source call. The evaluator links these on the host stack and removes
 /// them as calls return; only copied location data may escape into Ruby values.
 pub const CallFrame = struct {

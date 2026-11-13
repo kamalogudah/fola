@@ -218,6 +218,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tree-walker, keeps collecting once a program has started a thread.
   `zig build test-thread` now runs the concurrency tests on the VM as well,
   and the VM's GC stress run covers them.
+- The bytecode VM runs sessions and evaluates code at run time (part of
+  #227). `VM.startSession`/`VM.runInput` run one input after another in a
+  single top-level frame, so the locals, methods, classes and constants an
+  input defines are there for the next (the basis of a VM REPL); an
+  uncaught exception or a syntax error ends only its input. `eval(string)`,
+  `local_variables` and `instance_eval`/`class_eval`/`module_eval` of a
+  string compile the code at run time as a block written where the call is,
+  so it reads and writes the caller's locals (a new `scope_hint` opcode
+  tells each such call which variables are in scope); a method of the same
+  name defined by the program wins. Parsing takes the scope's locals
+  (`loader.parseWithLocals`), so a bare `x` is a variable read. Still
+  missing: `binding`/`Binding#eval`, the REPL front end, and the profiler,
+  sandbox, native/WASM and FFI-callback work the issue lists.
 
 ### Changed
 - The bytecode compiler no longer resolves a bare call to an earlier

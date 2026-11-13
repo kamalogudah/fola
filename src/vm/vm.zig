@@ -100,6 +100,8 @@ pub const Env = frame_mod.Env;
 
 /// Why bytecode execution failed.
 pub const Error = stack_mod.Error || error{
+    /// `runInput` was called on a VM with no `locals_parser`.
+    NoParser,
     InvalidOpcode,
     TypeMismatch,
     /// `div`/`mod` by zero.
@@ -328,10 +330,23 @@ pub const VM = struct {
     /// running into them (each of those ends with its own `return_op`).
     /// `maxInt` while nothing is loaded.
     main_end: usize = std.math.maxInt(usize),
+    /// The names of the variables of the top-level frame a session keeps
+    /// between inputs (see `startSession`), by slot.
+    session_locals: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// The variables in scope at the `call_method` the last `scope_hint`
+    /// preceded (the one starting at `scope_hint_ip`), for `eval`.
+    scope_hint: []const u8 = "",
+    scope_hint_ip: usize = std.math.maxInt(usize),
+    /// The `self` the next block started should take instead of its
+    /// enclosing frame's: for code `instance_eval` and `class_eval` run.
+    eval_self: ?Value = null,
     /// How `require`/`require_relative`/`load` turn a file into a syntax
     /// tree (e.g. `compiler/loader.zig`'s `parseSource`). Without one they
     /// raise `LoadError`, as the tree-walker does.
     parser: ?source_env.SourceParser = null,
+    /// What `runInput` and `eval` parse code with, since that code sees
+    /// variables the parser must know (e.g. `loader.parseWithLocals`).
+    locals_parser: ?source_env.LocalsParser = null,
     /// What `require` reads files with. `null` reads the real file system.
     io: ?std.Io = null,
     /// The directories `$LOAD_PATH` starts with (`-I` directories,
@@ -441,6 +456,7 @@ pub const VM = struct {
         self.owned_paths.deinit(self.backing);
         for (self.loaded_names.items) |*names| names.deinit();
         self.loaded_names.deinit(self.backing);
+        self.session_locals.deinit(self.backing);
         self.strings.deinitTable(self.backing);
         self.backing.destroy(self.strings);
         self.heap.destroy();
@@ -892,6 +908,13 @@ pub const VM = struct {
             self.removeSlot(receiver_idx);
             try self.invokeBlock(receiver.closure, self.blockEnvOf(receiver.closure), receiver_idx);
             return;
+        }
+
+        // `eval`, `local_variables`, `instance_eval` and `class_eval` of a
+        // string, which the compiler told the variables in scope, unless
+        // the program defines a method of that name.
+        if (self.scope_hint_ip == self.inst_ip and !has_block and !self.hasUserMethod(receiver, method_name)) {
+            if (try self.execScoped(receiver, method_name, receiver_idx, argc, implicit)) return;
         }
 
         if (try self.callSharedBuiltin(call_site, receiver, method_name, receiver_idx, block)) return;
@@ -1434,6 +1457,10 @@ pub const VM = struct {
             new_frame.block = outer.block;
             new_frame.block_env = outer.block_env;
             new_frame.env_frame = env_idx;
+        }
+        if (self.eval_self) |eval_self| {
+            new_frame.self = eval_self;
+            self.eval_self = null;
         }
 
         const params = block.params.len;
@@ -2691,6 +2718,241 @@ pub const VM = struct {
         return true;
     }
 
+    /// Whether the program defines a method `name` that a call on
+    /// `receiver` would reach.
+    fn hasUserMethod(self: *VM, receiver: Value, name: []const u8) bool {
+        const found = switch (receiver) {
+            .object => |o| findInstanceMethod(o.class, name),
+            .class => |c| findSingletonMethod(c, name),
+            else => null,
+        };
+        return found != null or self.objectMethod(name) != null;
+    }
+
+    /// The calls that run code at run time, with the scope `scope_hint`
+    /// described (see `evalString`): `eval(source)`, `local_variables`,
+    /// and, on any receiver, `instance_eval(source)` (`self` is the
+    /// receiver) and `class_eval`/`module_eval(source)` (on a class). `false`,
+    /// leaving the stack alone, if it's none of them.
+    fn execScoped(self: *VM, receiver: Value, method_name: []const u8, receiver_idx: usize, argc: usize, implicit: bool) Error!bool {
+        const args = self.stack.items.items[receiver_idx + 1 ..];
+        const is_eval = std.mem.eql(u8, method_name, "eval");
+        const is_instance = std.mem.eql(u8, method_name, "instance_eval");
+        const is_class = std.mem.eql(u8, method_name, "class_eval") or std.mem.eql(u8, method_name, "module_eval");
+        if (std.mem.eql(u8, method_name, "local_variables")) {
+            if (argc != 0 or !implicit) return false;
+            const names = array_mod.create(self.allocator) catch return error.OutOfMemory;
+            var scopes = std.mem.splitScalar(u8, self.scope_hint, instructions.scope_separator);
+            while (scopes.next()) |scope| {
+                var it = std.mem.splitScalar(u8, scope, instructions.name_separator);
+                while (it.next()) |name| {
+                    if (!isVariableName(name)) continue;
+                    const symbol: Value = .{ .symbol = try self.internString(name) };
+                    const seen = for (names.items) |item| {
+                        if (item.equals(symbol)) break true;
+                    } else false;
+                    if (!seen) names.append(self.allocator, symbol) catch return error.OutOfMemory;
+                }
+            }
+            self.stack.items.shrinkRetainingCapacity(receiver_idx);
+            try self.stack.push(self.allocator, .{ .array = names });
+            return true;
+        }
+        if (!(is_eval or is_instance or is_class)) return false;
+        if (is_class and receiver != .class) return false;
+        if ((is_eval or std.mem.eql(u8, method_name, "local_variables")) and !implicit) return false;
+        if (argc < 1 or args[0] != .string) return false;
+        const eval_self: ?Value = if (is_eval) null else receiver;
+        if (argc > 1 and is_eval and args[1] != .nil) {
+            self.stack.items.shrinkRetainingCapacity(receiver_idx);
+            try self.raiseNamed("NotImplementedError", "eval with a binding is not supported");
+            return true;
+        }
+        const source = args[0].string;
+        const result = (try self.evalString(source, eval_self)) orelse return true;
+        self.stack.items.shrinkRetainingCapacity(receiver_idx);
+        try self.stack.push(self.allocator, result);
+        return true;
+    }
+
+    /// Whether `name` names a variable a program can read, rather than a
+    /// hidden one the compiler made.
+    fn isVariableName(name: []const u8) bool {
+        if (name.len == 0) return false;
+        const first = name[0];
+        return std.ascii.isAlphabetic(first) or first == '_' or first >= 0x80;
+    }
+
+    /// Parse, compile and run `source` as a block written where the last
+    /// `scope_hint` says (so that it reads and writes the variables there),
+    /// with `self` of the calling frame, or `eval_self`. Its value, or
+    /// `null` after raising `SyntaxError` for code that doesn't parse or
+    /// compile. A failure inside the code is the exception `execute`
+    /// unwinds with.
+    ///
+    /// Like a loaded file, the parsed code is kept until `deinit`, since
+    /// what it defines points into it.
+    fn evalString(self: *VM, source: []const u8, eval_self: ?Value) Error!?Value {
+        const parse = self.locals_parser orelse {
+            try self.raiseNamed("NotImplementedError", "eval is not available: no parser was supplied");
+            return null;
+        };
+        // The scopes, innermost first, and every variable name in them.
+        var scopes: std.ArrayListUnmanaged([]const []const u8) = .empty;
+        defer {
+            for (scopes.items) |names| self.backing.free(names);
+            scopes.deinit(self.backing);
+        }
+        var visible: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer visible.deinit(self.backing);
+        var parts = std.mem.splitScalar(u8, self.scope_hint, instructions.scope_separator);
+        while (parts.next()) |part| {
+            var names: std.ArrayListUnmanaged([]const u8) = .empty;
+            errdefer names.deinit(self.backing);
+            if (part.len > 0) {
+                var it = std.mem.splitScalar(u8, part, instructions.name_separator);
+                while (it.next()) |name| {
+                    names.append(self.backing, name) catch return error.OutOfMemory;
+                    if (!isVariableName(name)) continue;
+                    const seen = for (visible.items) |v| {
+                        if (std.mem.eql(u8, v, name)) break true;
+                    } else false;
+                    if (!seen) visible.append(self.backing, name) catch return error.OutOfMemory;
+                }
+            }
+            const owned = names.toOwnedSlice(self.backing) catch return error.OutOfMemory;
+            scopes.append(self.backing, owned) catch {
+                self.backing.free(owned);
+                return error.OutOfMemory;
+            };
+        }
+
+        const path = "(eval)";
+        const parsed = switch (try parse(self.backing, path, source, visible.items)) {
+            .parsed => |p| p,
+            .syntax_error => |message| {
+                defer self.backing.free(message);
+                try self.raiseNamed("SyntaxError", try self.internString(message));
+                return null;
+            },
+        };
+        self.parsed_sources.append(self.backing, parsed) catch {
+            parsed.release(parsed.context);
+            return error.OutOfMemory;
+        };
+        if (self.main_end == std.math.maxInt(usize)) {
+            self.main_end = self.chunk.code.items.len;
+            self.chunk.code.append(self.backing, 0) catch return error.OutOfMemory;
+        }
+        const start = compiler.Compiler.compileEval(self.backing, self.chunk, parsed.root, path, &self.loaded_names, scopes.items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                const message = std.fmt.allocPrint(self.allocator, "(eval): cannot compile ({s})", .{@errorName(err)}) catch return error.OutOfMemory;
+                try self.raiseNamed("SyntaxError", message);
+                return null;
+            },
+        };
+        const block = self.allocator.create(value.Closure) catch return error.OutOfMemory;
+        block.* = .{ .params = &.{}, .body = undefined, .env = undefined, .bytecode_start = start };
+        self.eval_self = eval_self;
+        defer self.eval_self = null;
+        return try self.callBlock(block, self.frames.items.len - 1, &.{});
+    }
+
+    /// What running one input of a session came to (see `runInput`).
+    pub const InputResult = union(enum) {
+        /// The input's value.
+        value: Value,
+        /// The exception it ended with, uncaught.
+        exception: Value,
+        /// Why it didn't parse or compile.
+        syntax_error: []const u8,
+    };
+
+    /// Start a session: a VM that runs one input after another (a REPL),
+    /// in one top-level frame, so that the variables, methods, classes and
+    /// constants an input defines are there for the next. `chunk` may be
+    /// empty. Needs `locals_parser` set, and ends with `deinit`.
+    pub fn startSession(self: *VM) Error!void {
+        try self.rootSelf();
+        if (self.main_object == .nil) {
+            const main = try self.allocateObject(try self.builtinClass("Object"));
+            main.native_ffi = &main_marker;
+            self.main_object = .{ .object = main };
+        }
+        self.frames.clearRetainingCapacity();
+        try self.pushFrame(self.allocator, null, null, self.main_object);
+    }
+
+    /// Parse, compile and run `source` (named `path` in backtraces) in the
+    /// session's top-level frame (see `startSession`). The variables the
+    /// session already has are in scope, and the ones `source` assigns
+    /// stay for the inputs after. An exception `source` doesn't rescue
+    /// ends only that input.
+    pub fn runInput(self: *VM, path: []const u8, source: []const u8) Error!InputResult {
+        const parse = self.locals_parser orelse return error.NoParser;
+        const parsed = switch (try parse(self.backing, path, source, self.session_locals.items)) {
+            .parsed => |p| p,
+            .syntax_error => |message| {
+                defer self.backing.free(message);
+                return .{ .syntax_error = try self.internString(message) };
+            },
+        };
+        self.parsed_sources.append(self.backing, parsed) catch {
+            parsed.release(parsed.context);
+            return error.OutOfMemory;
+        };
+        const name = self.backing.dupe(u8, path) catch return error.OutOfMemory;
+        self.owned_paths.append(self.backing, name) catch {
+            self.backing.free(name);
+            return error.OutOfMemory;
+        };
+        const start = compiler.Compiler.compileInput(self.backing, self.chunk, parsed.root, name, &self.loaded_names, &self.session_locals) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                const message = std.fmt.allocPrint(self.allocator, "{s}: cannot compile ({s})", .{ path, @errorName(err) }) catch return error.OutOfMemory;
+                return .{ .syntax_error = try self.internString(message) };
+            },
+        };
+        // The input ends here; a file it requires is compiled after a byte
+        // that nothing runs, so that it isn't mistaken for the end.
+        self.main_end = self.chunk.code.items.len;
+        self.chunk.code.append(self.backing, 0) catch return error.OutOfMemory;
+
+        // Whatever an earlier input left half done is gone.
+        self.frames.shrinkRetainingCapacity(1);
+        self.handlers.clearRetainingCapacity();
+        self.active_handler = null;
+        self.floor = 0;
+        self.unwinding = .{ .nil = {} };
+        self.uncaught_exception = .{ .nil = {} };
+        self.current_exception = .{ .nil = {} };
+        // The locals window holds the variables the input found and, once
+        // its first instructions ran, the ones it added.
+        const keep = self.session_locals.items.len;
+        self.ip = start;
+        const result = self.execute(0) catch |err| switch (err) {
+            error.UncaughtException => {
+                self.fitSessionStack(keep);
+                return .{ .exception = self.uncaught_exception };
+            },
+            else => {
+                self.fitSessionStack(keep);
+                return err;
+            },
+        };
+        self.fitSessionStack(keep);
+        return .{ .value = result };
+    }
+
+    /// Trim (or pad, if the input stopped before it added its variables)
+    /// the session's operand stack to its `keep` variables.
+    fn fitSessionStack(self: *VM, keep: usize) void {
+        const items = &self.stack.items;
+        if (items.items.len > keep) items.shrinkRetainingCapacity(keep);
+        while (items.items.len < keep) items.append(self.allocator, .{ .nil = {} }) catch return;
+    }
+
     /// Runs the chunk to completion, returning the value left on top of the
     /// stack (or `nil` if the stack ended up empty), matching how a
     /// top-level program's compiled statement list always leaves exactly
@@ -3146,6 +3408,11 @@ pub const VM = struct {
                 // `compiler.zig`'s `compileDef`) are stepped over rather
                 // than fallen into during ordinary top-level execution.
                 .jump => self.ip = self.readU32(),
+                .scope_hint => {
+                    const idx = self.readU16();
+                    self.scope_hint = self.chunk.constants.get(idx).string;
+                    self.scope_hint_ip = self.ip;
+                },
             }
         }
         return self.stack.pop() catch .{ .nil = {} };

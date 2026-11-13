@@ -34,6 +34,7 @@ pub const pm_parser_t = opaque {};
 
 /// Parsing options (encoding, command-line flags, etc.).
 pub const pm_options_t = opaque {};
+pub const pm_options_scope_t = opaque {};
 
 /// A diagnostic (error or warning) generated during parsing.
 pub const pm_diagnostic_t = opaque {};
@@ -1017,6 +1018,15 @@ pub extern fn pm_options_new() *pm_options_t;
 /// Free an options struct.
 pub extern fn pm_options_free(options: *pm_options_t) void;
 
+/// Allocate `scopes_count` scopes of already-defined local variables on
+/// `options` (the outermost first).
+pub extern fn pm_options_scopes_init(options: *pm_options_t, scopes_count: usize) bool;
+pub extern fn pm_options_scope_mut(options: *pm_options_t, index: usize) *pm_options_scope_t;
+pub extern fn pm_options_scope_init(scope: *pm_options_scope_t, locals_count: usize) void;
+pub extern fn pm_options_scope_local_mut(scope: *pm_options_scope_t, index: usize) *pm_string_t;
+/// Point `string` at `length` bytes of `source`, which it doesn't own.
+pub extern fn pm_string_constant_init(string: *pm_string_t, source: [*]const u8, length: usize) void;
+
 //------------------------------------------------------------------------------
 // Parser
 //------------------------------------------------------------------------------
@@ -1233,7 +1243,29 @@ pub fn parseChecked(
     source: []const u8,
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!ParseReport {
-    const parser = pm_parser_new(arena, source.ptr, source.len, null);
+    return parseCheckedWithLocals(arena, source, allocator, &.{});
+}
+
+/// `parseChecked` with `locals` already defined variables in scope, so a
+/// bare `name` that is one of them parses as a variable read rather than a
+/// method call (a REPL input, `eval`). The names must outlive the arena.
+pub fn parseCheckedWithLocals(
+    arena: *pm_arena_t,
+    source: []const u8,
+    allocator: std.mem.Allocator,
+    locals: []const []const u8,
+) std.mem.Allocator.Error!ParseReport {
+    var options: ?*pm_options_t = null;
+    defer if (options) |o| pm_options_free(o);
+    if (locals.len > 0) {
+        const o = pm_options_new();
+        options = o;
+        if (!pm_options_scopes_init(o, 1)) return error.OutOfMemory;
+        const scope = pm_options_scope_mut(o, 0);
+        pm_options_scope_init(scope, locals.len);
+        for (locals, 0..) |name, i| pm_string_constant_init(pm_options_scope_local_mut(scope, i), name.ptr, name.len);
+    }
+    const parser = pm_parser_new(arena, source.ptr, source.len, options);
     defer pm_parser_free(parser);
 
     const root = pm_parse(parser);

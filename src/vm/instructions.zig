@@ -413,6 +413,17 @@ pub const OpCode = enum(u8) {
     /// values of the method's parameters. Run inside a block, it acts for
     /// the method the block was written in.
     invoke_super,
+
+    // -- Run-time evaluation (issue #227) --
+
+    /// Tell the `call_method` right after it (operand: u16 constant-pool
+    /// index of a string) which local variables are in scope there, for
+    /// the calls that evaluate code at run time (`eval`, `binding`,
+    /// `instance_eval`, `class_eval`, `local_variables`). The string lists
+    /// the scopes innermost first, separated by `scope_separator`, each
+    /// its variables' names in slot order, separated by `name_separator`.
+    /// No stack effect, and ignored by every other call.
+    scope_hint,
 };
 
 /// `invoke_super` flag: a block literal is on top of the stack.
@@ -476,6 +487,7 @@ pub fn operands(op: OpCode) []const OperandKind {
         => &.{.u16},
 
         .mark_stack, .reset_stack => &.{.u16}, // slot
+        .scope_hint => &.{.u16}, // constant index
         .match_length => &.{ .u16, .u8 }, // count, flags
         .destructure => &.{ .u8, .u8, .u8 }, // lefts, has_rest, rights
 
@@ -528,6 +540,11 @@ pub fn operands(op: OpCode) []const OperandKind {
     };
 }
 
+/// Separates the scopes of a `scope_hint` string, innermost first.
+pub const scope_separator: u8 = 0x1e;
+/// Separates the variable names of one scope in a `scope_hint` string.
+pub const name_separator: u8 = 0x1f;
+
 /// Debug mnemonic for an opcode (its Zig enum tag name, e.g. "push_const").
 pub fn mnemonic(op: OpCode) []const u8 {
     return @tagName(op);
@@ -574,43 +591,47 @@ test "opcode fits in one byte and every variant has an operand layout" {
 }
 
 test "instruction count: 43 opcodes transcribed from fola_plan.md's Week 9 spec" {
-    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 35);
+    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 36);
 }
 
 test "instruction count: 4 exception-handling opcodes added for Week 11" {
-    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 31);
+    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 32);
 }
 
 test "instruction count: 5 class/module opcodes added for issue #209" {
-    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 26);
+    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 27);
 }
 
 test "instruction count: 6 block/exception opcodes added for issue #211" {
-    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 20);
+    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 21);
 }
 
 test "instruction count: 3 parameter opcodes added for issue #212" {
-    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 17);
+    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 18);
 }
 
 test "instruction count: 2 collection opcodes added for issue #215" {
-    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len - 15);
+    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len - 16);
 }
 
 test "instruction count: 4 constant/class-variable opcodes added for issue #217" {
-    try std.testing.expectEqual(@as(usize, 67), std.meta.fields(OpCode).len - 11);
+    try std.testing.expectEqual(@as(usize, 67), std.meta.fields(OpCode).len - 12);
 }
 
 test "instruction count: 4 loop/assignment opcodes added for issue #218" {
-    try std.testing.expectEqual(@as(usize, 71), std.meta.fields(OpCode).len - 7);
+    try std.testing.expectEqual(@as(usize, 71), std.meta.fields(OpCode).len - 8);
 }
 
 test "instruction count: 6 pattern-matching opcodes added for issue #219" {
-    try std.testing.expectEqual(@as(usize, 77), std.meta.fields(OpCode).len - 1);
+    try std.testing.expectEqual(@as(usize, 77), std.meta.fields(OpCode).len - 2);
 }
 
 test "instruction count: 1 super opcode added for issue #220" {
-    try std.testing.expectEqual(@as(usize, 78), std.meta.fields(OpCode).len);
+    try std.testing.expectEqual(@as(usize, 78), std.meta.fields(OpCode).len - 1);
+}
+
+test "instruction count: 1 scope_hint opcode added for issue #227" {
+    try std.testing.expectEqual(@as(usize, 79), std.meta.fields(OpCode).len);
 }
 
 test "operands: invoke_super takes a u8 argc and u8 flags" {
