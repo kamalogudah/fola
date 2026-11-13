@@ -760,6 +760,12 @@ pub fn build(b: *std.Build) void {
     const run_vm_tests = b.addRunArtifact(vm_tests);
     const vm_step = b.step("test-vm", "Run the bytecode VM's unit and end-to-end tests, and the built-ins it shares with the tree-walker");
     vm_step.dependOn(&run_vm_tests.step);
+    // The same tests with the VM's heap collecting on every allocation, so
+    // a value the collector can't see gets freed while still in use.
+    const run_vm_stress_tests = b.addRunArtifact(vm_tests);
+    run_vm_stress_tests.setEnvironmentVariable("FOLA_GC_STRESS", "1");
+    const vm_stress_step = b.step("test-vm-gc-stress", "Run the VM tests with a garbage collection on every allocation");
+    vm_stress_step.dependOn(&run_vm_stress_tests.step);
     const ffi_tests = b.addTest(.{ .root_module = vm_test_mod, .filters = &.{"FFI"} });
     const ffi_step = b.step("test-ffi", "Run C FFI calls, structs, callbacks, and memory tests");
     ffi_step.dependOn(&b.addRunArtifact(ffi_tests).step);

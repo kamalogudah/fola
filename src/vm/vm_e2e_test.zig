@@ -18,6 +18,7 @@ const vm_mod = @import("vm.zig");
 const eval_mod = @import("eval.zig");
 const env_mod = @import("env.zig");
 const loader = @import("../compiler/loader.zig");
+const gc_heap = @import("gc_heap.zig");
 
 const Value = value.Value;
 const VM = vm_mod.VM;
@@ -550,7 +551,7 @@ fn runVm(gpa: std.mem.Allocator, source: [:0]const u8) !struct { value: Value, o
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var machine = VM.init(gpa, &c.chunk, &out.writer);
+    var machine = try VM.init(gpa, &c.chunk, &out.writer);
     defer machine.deinit();
 
     const result = try machine.run();
@@ -573,7 +574,7 @@ fn expectVmUncaught(gpa: std.mem.Allocator, source: [:0]const u8, class_name: []
     try c.compileProgram(fola_node);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var machine = VM.init(gpa, &c.chunk, &out.writer);
+    var machine = try VM.init(gpa, &c.chunk, &out.writer);
     defer machine.deinit();
     try testing.expectError(error.UncaughtException, machine.run());
     const exc = machine.uncaught_exception;
@@ -1409,7 +1410,7 @@ fn expectBothUncaught(source: [:0]const u8, expected_output: []const u8) !void {
     try c.compileProgram(node);
     var vm_out: std.Io.Writer.Allocating = .init(gpa);
     defer vm_out.deinit();
-    var machine = VM.init(gpa, &c.chunk, &vm_out.writer);
+    var machine = try VM.init(gpa, &c.chunk, &vm_out.writer);
     defer machine.deinit();
     try testing.expectError(error.UncaughtException, machine.run());
     try testing.expectEqualStrings(expected_output, vm_out.written());
@@ -1796,7 +1797,7 @@ fn expectSameValueWith(gpa: std.mem.Allocator, source: [:0]const u8) !void {
     try c.compileProgram(fola_node);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var machine = VM.init(gpa, &c.chunk, &out.writer);
+    var machine = try VM.init(gpa, &c.chunk, &out.writer);
     defer machine.deinit();
     const result = try machine.run();
 
@@ -2503,15 +2504,15 @@ test "e2e VM: a collection during a built-in's block keeps what the block made (
     try c.compileProgram(fola_node);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var machine = VM.init(gpa, &c.chunk, &out.writer);
+    var machine = try VM.init(gpa, &c.chunk, &out.writer);
     defer machine.deinit();
-    // Collect at the first allocation, and then whenever the threshold is
-    // reached again.
-    machine.gc.byte_threshold = 0;
+    // Collect on every allocation.
+    gc_heap.unblockCollectionForTesting();
+    machine.heap.stress_interval = 1;
     const result = try machine.run();
     try testing.expectEqual(@as(i64, 1225), result.integer);
-    try testing.expect(machine.gc.stats.collections >= 2);
-    try testing.expect(machine.gc.stats.objects_freed >= 1);
+    try testing.expect(machine.heap.stats.collections >= 2);
+    try testing.expect(machine.heap.stats.bytes_freed > 0);
 }
 
 //------------------------------------------------------------------------------
@@ -3532,7 +3533,29 @@ test "e2e VM: a rescued runtime failure retries, runs ensure, and unwinds out of
     , "divided by 0\n5\nensure\n2\nblock\n10\n");
 }
 
+/// Under `zig build test-vm-gc-stress` (`FOLA_GC_STRESS=1`), collect only
+/// every `interval` allocations until the returned guard's `restore`: a
+/// program 10,000 calls deep scans a stack that deep on every collection,
+/// so collecting on every allocation there takes minutes.
+fn sparserGcStress(comptime interval: [:0]const u8) struct {
+    old: ?[:0]const u8,
+    fn restore(self: @This()) void {
+        const old = self.old orelse return;
+        _ = setenv("FOLA_GC_STRESS", old, 1);
+        std.heap.c_allocator.free(old);
+    }
+} {
+    const old = std.c.getenv("FOLA_GC_STRESS") orelse return .{ .old = null };
+    const saved = std.heap.c_allocator.dupeZ(u8, std.mem.span(old)) catch return .{ .old = null };
+    _ = setenv("FOLA_GC_STRESS", interval ++ "", 1);
+    return .{ .old = saved };
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
 test "e2e VM: runaway recursion raises SystemStackError, and the program carries on (issue #221)" {
+    const stress = sparserGcStress("1000");
+    defer stress.restore();
     try expectBothPrint(
         \\def down(n)
         \\  down(n + 1)
@@ -3564,6 +3587,8 @@ test "e2e VM: runaway recursion raises SystemStackError, and the program carries
 }
 
 test "e2e VM: SystemStackError isn't a StandardError (issue #221)" {
+    const stress = sparserGcStress("1000");
+    defer stress.restore();
     try expectBothPrint(
         \\def down(n)
         \\  down(n + 1)
@@ -3687,7 +3712,7 @@ fn expectBothReport(source: [:0]const u8, expected: []const u8, walker_traced: b
     defer c.deinit();
     c.chunk.file = "t.rb";
     try c.compileProgram(node);
-    var machine = VM.init(gpa, &c.chunk, &discard.writer);
+    var machine = try VM.init(gpa, &c.chunk, &discard.writer);
     defer machine.deinit();
     try testing.expectError(error.UncaughtException, machine.run());
     var vm_report: std.Io.Writer.Allocating = .init(a);
@@ -3824,4 +3849,121 @@ test "e2e VM: caller at the top level is empty" {
     const result = try runVm(gpa, "p caller\n");
     defer gpa.free(result.output);
     try testing.expectEqualStrings("[]\n", result.output);
+}
+
+//------------------------------------------------------------------------------
+// Garbage collection of every heap value (issue #223)
+//------------------------------------------------------------------------------
+
+const Collected = struct { result: Value, stats: gc_heap.Stats, strings: usize };
+
+/// Runs `source` on the VM, collecting every `interval` allocations, and
+/// returns its result (an Integer, or another value that needs no heap),
+/// the heap's counters and how many runtime strings are still interned.
+fn runVmCollecting(source: [:0]const u8, interval: usize) !Collected {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const fola_node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(fola_node);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var machine = try VM.init(gpa, &c.chunk, &out.writer);
+    defer machine.deinit();
+    gc_heap.unblockCollectionForTesting();
+    machine.heap.stress_interval = interval;
+    const result = try machine.run();
+    return .{ .result = result, .stats = machine.heap.stats, .strings = machine.strings.count() };
+}
+
+test "e2e VM: values held only by containers, ivars, globals and constants survive collection (issue #223)" {
+    if (!gc_heap.supported) return error.SkipZigTest;
+    const run = try runVmCollecting(
+        \\class Node
+        \\  @registry = []
+        \\  def self.registry
+        \\    @registry
+        \\  end
+        \\  def initialize(name, child)
+        \\    @name = name
+        \\    @child = child
+        \\  end
+        \\  def name
+        \\    @name
+        \\  end
+        \\  def child
+        \\    @child
+        \\  end
+        \\end
+        \\TABLE = {}
+        \\$list = []
+        \\i = 0
+        \\while i < 30
+        \\  n = Node.new("node " + i.to_s, [i, {k: "v" + i.to_s}])
+        \\  Node.registry << n
+        \\  TABLE["n" + i.to_s] = n
+        \\  $list << [n, 2 ** 70 + i]
+        \\  i += 1
+        \\end
+        \\ok = 0
+        \\i = 0
+        \\while i < 30
+        \\  n = TABLE["n" + i.to_s]
+        \\  ok += 1 if n.name == "node " + i.to_s
+        \\  ok += 1 if n.child[1][:k] == "v" + i.to_s
+        \\  ok += 1 if Node.registry[i].name == n.name
+        \\  ok += 1 if $list[i][1] - 2 ** 70 == i
+        \\  i += 1
+        \\end
+        \\ok
+        \\
+    , 1);
+    try testing.expectEqual(@as(i64, 120), run.result.integer);
+    try testing.expect(run.stats.collections > 100);
+}
+
+test "e2e VM: a long loop that keeps nothing it makes stays within a bounded heap (issue #223)" {
+    if (!gc_heap.supported) return error.SkipZigTest;
+    const run = try runVmCollecting(
+        \\class Box
+        \\  def initialize(v)
+        \\    @v = [v, {v: v}]
+        \\  end
+        \\end
+        \\i = 0
+        \\while i < 20000
+        \\  b = Box.new(i)
+        \\  s = "item " + i.to_s
+        \\  i += 1
+        \\end
+        \\i
+        \\
+    , 256);
+    try testing.expectEqual(@as(i64, 20000), run.result.integer);
+    // Without collection every iteration's object, arrays, hash and
+    // string would still be on the heap.
+    try testing.expect(run.stats.bytes_freed > 10 * run.stats.peak_bytes);
+}
+
+test "e2e VM: runtime strings the program drops leave the intern table (issue #223)" {
+    if (!gc_heap.supported) return error.SkipZigTest;
+    const run = try runVmCollecting(
+        \\i = 0
+        \\keep = "kept " + 1.to_s
+        \\while i < 5000
+        \\  s = "s" + i.to_s
+        \\  i += 1
+        \\end
+        \\keep == "kept 1" ? i : -1
+        \\
+    , 64);
+    try testing.expectEqual(@as(i64, 5000), run.result.integer);
+    try testing.expect(run.strings < 1000);
 }

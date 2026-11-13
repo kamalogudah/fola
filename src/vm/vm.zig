@@ -68,7 +68,8 @@ const instructions = @import("instructions");
 const compiler = @import("../compiler/compiler.zig");
 const stack_mod = @import("stack.zig");
 const frame_mod = @import("frame.zig");
-const gc_mod = @import("gc.zig");
+const gc_heap = @import("gc_heap.zig");
+const builtin = @import("builtin");
 const intern_mod = @import("intern.zig");
 const inline_cache_mod = @import("inline_cache.zig");
 const args_mod = @import("args.zig");
@@ -205,9 +206,6 @@ pub const VM = struct {
     /// (`callBlock`) was called, or 0 outside one. A handler at or below it
     /// is out of reach of the current dispatch loop.
     floor: usize = 0,
-    /// Arrays and hashes the running built-ins have created, kept alive
-    /// for the collector until those built-ins return (see `VMContext`).
-    builtin_roots: std.ArrayListUnmanaged(Value) = .empty,
     /// Per call site: the built-in last called there, and for which kind of
     /// receiver (see `callSharedBuiltin`).
     builtin_caches: std.AutoHashMapUnmanaged(usize, BuiltinCache) = .empty,
@@ -223,23 +221,25 @@ pub const VM = struct {
     /// in a backtrace if it fails before its frame starts (see
     /// `currentLabel`).
     calling: ?*value.UserFunction = null,
-    /// Every heap `Object` the VM has allocated (via `allocateObject`,
-    /// e.g. dispatching the `new` builtin — see `execCallMethod`), in
-    /// allocation order. There's no real collector yet: this is the
-    /// bookkeeping hook a future mark-sweep pass would sweep against
-    /// (anything not reachable from `collectRoots` is garbage); for now
-    /// `deinit` just frees everything unconditionally, standing in for a
-    /// collection that never runs early.
-    allocated_objects: std.ArrayListUnmanaged(*value.Object) = .empty,
-    /// The mark-and-sweep collector (see `gc.zig`) that keeps
-    /// `allocated_objects` from growing unbounded. `allocateObject` checks
-    /// in with it before every allocation.
-    gc: gc_mod.GC = .{},
+    /// The collected heap every value the VM creates at run time lives on
+    /// (see `gc_heap.zig`, which the tree-walker uses too): `allocator`
+    /// allocates from it. It finds what's live by scanning the machine
+    /// stack, the VM struct (`run` registers it as a root) and every block
+    /// reachable from them, so strings, arrays, hashes, objects, classes,
+    /// big integers and the VM's own stacks and tables need no
+    /// per-type bookkeeping. `deinit` frees it whole.
+    heap: *gc_heap.Heap,
+    /// What `heap` and `strings`' table are allocated from.
+    backing: std.mem.Allocator,
     /// Runtime string interning table (see `intern.zig`): dedupes strings
     /// produced after compilation (concatenation, `upcase`, etc.), on top
     /// of `ConstantPool`'s compile-time literal interning. Use
-    /// `internString` rather than reaching in here directly.
-    strings: intern_mod.Interner = .{},
+    /// `internString` rather than reaching in here directly. A weak set:
+    /// the table lives in `backing`, outside the collected heap, so it
+    /// doesn't keep the strings alive, and it drops the collected ones
+    /// after every sweep (see `pruneStrings`). It's allocated, rather than
+    /// a field, so that hook can point at it while the VM moves.
+    strings: *intern_mod.Interner,
     /// Runtime symbol table (see `intern.zig`): assigns each distinct
     /// symbol name a stable `u32` id for fast (integer, not string)
     /// comparison. Use `internSymbol`/`symbolName` rather than reaching in
@@ -252,9 +252,10 @@ pub const VM = struct {
     /// to each call site.
     inline_caches: std.AutoHashMapUnmanaged(usize, inline_cache_mod.InlineCache) = .empty,
     /// Classes and modules created at runtime by `define_class` /
-    /// `define_module`, owned by the VM. Their method tables point at
-    /// constant-pool-owned `UserFunction`s, so `deinit` frees the tables
-    /// but not the functions (see `freeClass`).
+    /// `define_module`. Their method tables point at constant-pool-owned
+    /// `UserFunction`s, whose `owner` points back at them from memory the
+    /// collector doesn't scan, so this list keeps every class alive (as a
+    /// named constant would in Ruby).
     classes: std.ArrayListUnmanaged(*value.Class) = .empty,
     /// Top-level constants (`Foo`, `MAX = 10` outside any class body), and
     /// the core classes once created (see `builtin_classes`). Constants
@@ -265,12 +266,6 @@ pub const VM = struct {
     /// `call_method` falls back to them when the receiver's own lookup
     /// misses, before trying `method_missing`.
     main_methods: std.StringHashMapUnmanaged(*value.UserFunction) = .empty,
-    /// Every Array and Hash the VM has created (`build_array`/`build_hash`,
-    /// and `*rest`/`**kwrest` parameters). Like `classes`, they live until
-    /// `deinit`: the collector traces through them to the objects they
-    /// hold, but doesn't free them.
-    allocated_arrays: std.ArrayListUnmanaged(*value.Array) = .empty,
-    allocated_hashes: std.ArrayListUnmanaged(*value.Hash) = .empty,
     /// Output sink for builtins (`puts`/`print`).
     writer: *std.Io.Writer,
 
@@ -284,73 +279,57 @@ pub const VM = struct {
     /// raises `SystemStackError`, about where Ruby stops by default.
     pub const max_frames = 10_000;
 
-    /// A VM ready to run `chunk`, printing to `writer`.
-    pub fn init(allocator: std.mem.Allocator, chunk: *const Chunk, writer: *std.Io.Writer) VM {
-        return .{ .allocator = allocator, .chunk = chunk, .writer = writer };
+    /// A VM ready to run `chunk`, printing to `writer`, on a new collected
+    /// heap allocated from `backing`.
+    ///
+    /// `FOLA_GC_STRESS=N` collects every N allocations, as it does for the
+    /// tree-walker (`zig build test-vm-gc-stress` runs every VM test so).
+    pub fn init(backing: std.mem.Allocator, chunk: *const Chunk, writer: *std.Io.Writer) Error!VM {
+        const heap = gc_heap.Heap.create(backing, @frameAddress()) catch return error.OutOfMemory;
+        errdefer heap.destroy();
+        const strings = backing.create(intern_mod.Interner) catch return error.OutOfMemory;
+        strings.* = .{};
+        heap.after_sweep = .{ .context = strings, .func = pruneStrings };
+        if (builtin.link_libc) if (std.c.getenv("FOLA_GC_STRESS")) |setting| {
+            heap.stress_interval = std.fmt.parseInt(usize, std.mem.span(setting), 10) catch 0;
+            // Tests elsewhere in the binary (threads, FFI) may have turned
+            // collection off for the process; the VM runs none of those.
+            if (builtin.is_test) gc_heap.unblockCollectionForTesting();
+        };
+        return .{
+            .allocator = heap.allocator(),
+            .heap = heap,
+            .backing = backing,
+            .strings = strings,
+            .chunk = chunk,
+            .writer = writer,
+        };
     }
 
-    /// Free the stacks and globals.
+    /// Free everything the VM allocated: its whole heap, and the string
+    /// table. Values it returned become invalid.
     pub fn deinit(self: *VM) void {
-        self.stack.deinit(self.allocator);
-        self.frames.deinit(self.allocator);
-        self.globals.deinit(self.allocator);
-        self.handlers.deinit(self.allocator);
-        for (self.allocated_objects.items) |obj| {
-            obj.deinit(self.allocator);
-            self.allocator.destroy(obj);
-        }
-        self.allocated_objects.deinit(self.allocator);
-        self.gc.deinit(self.allocator);
-        self.strings.deinit(self.allocator);
-        self.symbols.deinit(self.allocator);
-        self.inline_caches.deinit(self.allocator);
-        for (self.classes.items) |cls| freeClass(self.allocator, cls);
-        self.classes.deinit(self.allocator);
-        self.named_constants.deinit(self.allocator);
-        self.main_methods.deinit(self.allocator);
-        for (self.allocated_arrays.items) |list| {
-            list.deinit(self.allocator);
-            self.allocator.destroy(list);
-        }
-        self.allocated_arrays.deinit(self.allocator);
-        for (self.allocated_hashes.items) |table| {
-            hash_mod.clear(table, self.allocator);
-            self.allocator.destroy(table);
-        }
-        self.allocated_hashes.deinit(self.allocator);
-        self.builtin_roots.deinit(self.allocator);
-        self.builtin_caches.deinit(self.allocator);
+        self.strings.deinitTable(self.backing);
+        self.backing.destroy(self.strings);
+        self.heap.destroy();
+        self.* = undefined;
     }
 
-    /// Registers a new Array with the VM, which frees it in `deinit`.
-    fn trackArray(self: *VM, list: *value.Array) Error!void {
-        self.allocated_arrays.append(self.allocator, list) catch {
-            list.deinit(self.allocator);
-            self.allocator.destroy(list);
-            return error.OutOfMemory;
-        };
+    /// `heap`'s after-sweep hook: drop the strings the sweep freed from
+    /// the weak `strings` table.
+    fn pruneStrings(context: *anyopaque, heap: *gc_heap.Heap) void {
+        const strings: *intern_mod.Interner = @ptrCast(@alignCast(context));
+        strings.prune(heap, struct {
+            fn isLive(h: *gc_heap.Heap, s: []const u8) bool {
+                // An empty copy was never allocated.
+                return s.len == 0 or h.isAllocated(s.ptr);
+            }
+        }.isLive);
     }
 
-    /// Registers a new Hash with the VM, which frees it in `deinit`.
-    fn trackHash(self: *VM, table: *value.Hash) Error!void {
-        self.allocated_hashes.append(self.allocator, table) catch {
-            hash_mod.clear(table, self.allocator);
-            self.allocator.destroy(table);
-            return error.OutOfMemory;
-        };
-    }
-
-    /// Free a VM-created class's tables, but not the `UserFunction`s they
-    /// point at: those belong to the chunk's constant pool. (That's why
-    /// this doesn't call `Class.deinit`, which destroys its methods.)
-    fn freeClass(allocator: std.mem.Allocator, cls: *value.Class) void {
-        cls.included_modules.deinit(allocator);
-        cls.methods.deinit(allocator);
-        cls.singleton_methods.deinit(allocator);
-        cls.ivars.deinit(allocator);
-        cls.constants.deinit(allocator);
-        cls.class_variables.deinit(allocator);
-        allocator.destroy(cls);
+    /// Run a full collection now (if the platform supports one).
+    pub fn collectGarbage(self: *VM) void {
+        self.heap.collect();
     }
 
     /// Deduplicate `s` against every runtime string seen so far, returning
@@ -359,7 +338,7 @@ pub const VM = struct {
     /// that want repeated identical results to share memory instead of
     /// each allocating their own copy.
     pub fn internString(self: *VM, s: []const u8) Error![]const u8 {
-        return self.strings.intern(self.allocator, s) catch return error.OutOfMemory;
+        return self.strings.internIn(self.backing, self.allocator, s) catch return error.OutOfMemory;
     }
 
     /// Resolve `s` to its stable symbol id, assigning one on first sight
@@ -375,51 +354,13 @@ pub const VM = struct {
         return self.symbols.nameFor(id);
     }
 
-    /// Allocate a new, empty (no ivars set) `Object` of `class`, registering
-    /// it in `allocated_objects` so a future collection (or `deinit`, for
-    /// whatever's still live when the VM shuts down) frees it. Checks in
-    /// with `gc` first, which may run a collection to make room. The single
-    /// allocation choke-point every VM-created object passes through — e.g.
-    /// the `new` builtin in `execCallMethod`.
+    /// Allocate a new, empty (no ivars set) `Object` of `class` on the
+    /// collected heap. The single allocation choke-point every VM-created
+    /// object passes through — e.g. the `new` builtin in `execCallMethod`.
     pub fn allocateObject(self: *VM, class: *value.Class) Error!*value.Object {
-        try self.gc.maybeCollect(self);
         const obj = self.allocator.create(value.Object) catch return error.OutOfMemory;
         obj.* = .{ .class = class };
-        self.allocated_objects.append(self.allocator, obj) catch return error.OutOfMemory;
-        self.gc.recordAlloc();
         return obj;
-    }
-
-    /// The GC root set: every `Value` directly reachable from live VM
-    /// state right now — the operand stack, each call frame's `self`, and
-    /// every global — which is what a tracing collector's mark phase would
-    /// start from to find live objects among `allocated_objects`. Frame
-    /// `function`/`block` pointers aren't included: they reference
-    /// constant-pool-owned `UserFunction`/`Closure` values (or borrowed
-    /// test locals), never `allocated_objects` entries, so they're outside
-    /// this hook's scope. Returns a slice owned by `allocator` — the
-    /// caller frees it.
-    pub fn collectRoots(self: *const VM, allocator: std.mem.Allocator) Error![]Value {
-        var roots: std.ArrayListUnmanaged(Value) = .empty;
-        errdefer roots.deinit(allocator);
-        roots.appendSlice(allocator, self.stack.items.items) catch return error.OutOfMemory;
-        for (self.frames.items) |frame| roots.append(allocator, frame.self) catch return error.OutOfMemory;
-        var it = self.globals.valueIterator();
-        while (it.next()) |v| roots.append(allocator, v.*) catch return error.OutOfMemory;
-        if (self.current_exception != .nil) roots.append(allocator, self.current_exception) catch return error.OutOfMemory;
-        if (self.unwinding != .nil) roots.append(allocator, self.unwinding) catch return error.OutOfMemory;
-        roots.appendSlice(allocator, self.builtin_roots.items) catch return error.OutOfMemory;
-        var const_it = self.named_constants.valueIterator();
-        while (const_it.next()) |v| roots.append(allocator, v.*) catch return error.OutOfMemory;
-        // Class-level ivars (`@x` set while `self` is a class), constants
-        // and class variables can hold the only reference to an object.
-        for (self.classes.items) |cls| {
-            for ([_]*const std.StringHashMapUnmanaged(Value){ &cls.ivars, &cls.constants, &cls.class_variables }) |table| {
-                var table_it = table.valueIterator();
-                while (table_it.next()) |v| roots.append(allocator, v.*) catch return error.OutOfMemory;
-            }
-        }
-        return roots.toOwnedSlice(allocator) catch return error.OutOfMemory;
     }
 
     /// Push a new call frame, opening a fresh local-variable window at the
@@ -648,20 +589,6 @@ pub const VM = struct {
             error.UnknownKeyword => error.UnknownKeyword,
             error.TooManyParameters => error.TooManyParameters,
         };
-        // Track every new container first, so all are freed even if
-        // tracking one fails.
-        var track_error: ?Error = null;
-        for (params, out) |p, v| switch (p.kind) {
-            .rest => self.trackArray(v.array) catch |err| {
-                track_error = err;
-            },
-            .keyword_rest => self.trackHash(v.hash) catch |err| {
-                track_error = err;
-            },
-            else => {},
-        };
-        if (track_error) |err| return err;
-
         self.stack.items.shrinkRetainingCapacity(args_idx);
         for (out) |v| try self.stack.push(self.allocator, v);
         return missing;
@@ -990,7 +917,6 @@ pub const VM = struct {
                 .keyword, .keyword_rest => {
                     const table = keywords orelse blk: {
                         const t = hash_mod.create(self.allocator) catch return error.OutOfMemory;
-                        try self.trackHash(t);
                         keywords = t;
                         break :blk t;
                     };
@@ -1335,7 +1261,6 @@ pub const VM = struct {
         if (self.stack.len() < count) return error.StackUnderflow;
         const start = self.stack.len() - count;
         const list = array_mod.copy(self.allocator, self.stack.items.items[start..]) catch return error.OutOfMemory;
-        try self.trackArray(list);
         self.stack.items.shrinkRetainingCapacity(start);
         try self.stack.push(self.allocator, .{ .array = list });
     }
@@ -1384,7 +1309,6 @@ pub const VM = struct {
         var rest: ?*value.Array = null;
         if (has_rest) {
             const list = array_mod.copy(self.allocator, items[split.rest_start..split.rest_end]) catch return error.OutOfMemory;
-            try self.trackArray(list);
             rest = list;
         }
         _ = try self.stack.pop();
@@ -1466,7 +1390,6 @@ pub const VM = struct {
             else => return error.TypeMismatch,
         };
         const rest = hash_mod.without(self.allocator, table, keys) catch |err| return mapHashError(err);
-        try self.trackHash(rest);
         try self.stack.push(self.allocator, .{ .hash = rest });
     }
 
@@ -1482,7 +1405,6 @@ pub const VM = struct {
         const from: usize = @intCast(std.math.clamp(start, 0, len));
         const to: usize = @intCast(std.math.clamp(len - drop_end, @as(i64, @intCast(from)), len));
         const list = array_mod.copy(self.allocator, items[from..to]) catch return error.OutOfMemory;
-        try self.trackArray(list);
         try self.stack.push(self.allocator, .{ .array = list });
     }
 
@@ -1492,7 +1414,6 @@ pub const VM = struct {
         if (self.stack.len() < @as(usize, count) * 2) return error.StackUnderflow;
         const start = self.stack.len() - @as(usize, count) * 2;
         const table = hash_mod.create(self.allocator) catch return error.OutOfMemory;
-        try self.trackHash(table);
         const pairs = self.stack.items.items[start..];
         var i: usize = 0;
         while (i < pairs.len) : (i += 2) {
@@ -1536,7 +1457,6 @@ pub const VM = struct {
                 list.ensureUnusedCapacity(self.allocator, table.entries.count()) catch return error.OutOfMemory;
                 for (table.entries.keys(), table.entries.values()) |encoded, item| {
                     const pair = array_mod.copy(self.allocator, &.{ hash_mod.decodeKey(encoded), item }) catch return error.OutOfMemory;
-                    try self.trackArray(pair);
                     list.appendAssumeCapacity(.{ .array = pair });
                 }
             },
@@ -1627,8 +1547,6 @@ pub const VM = struct {
             .vm = self,
             .block_env = if (block) |blk| self.blockEnvOf(blk) orelse self.frames.items.len - 1 else null,
         };
-        const roots_len = self.builtin_roots.items.len;
-        defer self.builtin_roots.shrinkRetainingCapacity(roots_len);
         const result = try method(&cx, receiver, args, block);
         self.stack.items.shrinkRetainingCapacity(receiver_idx);
         try self.stack.push(self.allocator, result);
@@ -1684,9 +1602,6 @@ pub const VM = struct {
                 .array => receiver,
                 .hash => |table| blk: {
                     const pairs = hash_mod.toArray(self.allocator, table) catch return error.OutOfMemory;
-                    try self.trackArray(pairs);
-                    // Each `[key, value]` pair is an Array of its own.
-                    for (pairs.items) |pair| if (pair == .array) try self.trackArray(pair.array);
                     break :blk Value{ .array = pairs };
                 },
                 else => unreachable,
@@ -1764,7 +1679,6 @@ pub const VM = struct {
         }
         if (no_args and (eql(u8, m, "to_a") or eql(u8, m, "entries"))) {
             const list = array_mod.create(self.allocator) catch return error.OutOfMemory;
-            try self.trackArray(list);
             try appendRangeItems(self.allocator, list, range);
             return .{ .array = list };
         }
@@ -2197,9 +2111,21 @@ pub const VM = struct {
     /// top-level program's compiled statement list always leaves exactly
     /// one value on the stack (see `compiler.zig`'s `compileStatements`).
     pub fn run(self: *VM) Error!Value {
+        try self.rootSelf();
         try self.pushFrame(self.allocator, null, null, .{ .nil = {} });
         defer _ = self.popFrame() catch {};
         return self.execute(0);
+    }
+
+    /// Register the VM struct as a heap root, wherever it now lives (it may
+    /// have moved since `init`, or since the last `run`): its fields hold
+    /// the stack, frames, globals and tables, and the struct needn't be on
+    /// the scanned machine stack.
+    fn rootSelf(self: *VM) Error!void {
+        const range = std.mem.asBytes(self);
+        if (self.heap.roots.items.len == 0) {
+            self.heap.addRoot(range) catch return error.OutOfMemory;
+        } else self.heap.roots.items[0] = range;
     }
 
     /// Run the dispatch loop until the code ends, or, for a block a
@@ -2377,11 +2303,6 @@ pub const VM = struct {
 
         const list = self.allocator.create(value.Array) catch return error.OutOfMemory;
         list.* = .empty;
-        try self.trackArray(list);
-        // Keeps the Locations alive while more are allocated.
-        const roots_len = self.builtin_roots.items.len;
-        self.builtin_roots.append(self.allocator, .{ .array = list }) catch return error.OutOfMemory;
-        defer self.builtin_roots.shrinkRetainingCapacity(roots_len);
         list.ensureTotalCapacity(self.allocator, end - start) catch return error.OutOfMemory;
 
         const location_class = if (locations) try self.builtinClass("Thread::Backtrace::Location") else undefined;
@@ -2663,19 +2584,14 @@ pub const VMContext = struct {
         return cx.vm.internString(buf);
     }
 
-    /// Track `list` for `deinit`, and keep it alive for the collector
-    /// until the built-in returns.
-    pub fn adoptArray(cx: *VMContext, list: *value.Array) vm_error!*value.Array {
-        try cx.vm.trackArray(list);
-        cx.vm.builtin_roots.append(cx.allocator, .{ .array = list }) catch return error.OutOfMemory;
+    /// `list` came from `cx.allocator`, the VM's collected heap, so it
+    /// needs no registering: the collector finds it wherever it's held.
+    pub fn adoptArray(_: *VMContext, list: *value.Array) vm_error!*value.Array {
         return list;
     }
 
-    /// Track `table` for `deinit`, and keep it alive for the collector
-    /// until the built-in returns.
-    pub fn adoptHash(cx: *VMContext, table: *value.Hash) vm_error!*value.Hash {
-        try cx.vm.trackHash(table);
-        cx.vm.builtin_roots.append(cx.allocator, .{ .hash = table }) catch return error.OutOfMemory;
+    /// As `adoptArray`, for a Hash.
+    pub fn adoptHash(_: *VMContext, table: *value.Hash) vm_error!*value.Hash {
         return table;
     }
 
@@ -2815,7 +2731,7 @@ test "acceptance: push_const 1, push_const 2, add, pop runs to nil with 3 popped
     try emitOp(&chunk, gpa, .pop);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -2837,7 +2753,7 @@ test "push_const, add: leaving the sum on the stack for an implicit return" {
     try emitOp(&chunk, gpa, .add);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -2857,7 +2773,7 @@ test "return_op: pops and returns immediately, ignoring trailing bytecode" {
     try emitOp(&chunk, gpa, .push_nil); // unreachable
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -2879,7 +2795,7 @@ test "set_local then push_local round-trips through the same slot" {
     try emitU16(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -2895,7 +2811,7 @@ test "push_local on an unset slot yields nil" {
     try emitU16(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -2915,7 +2831,7 @@ test "dup duplicates the top of stack" {
     try emitOp(&chunk, gpa, .add);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -2938,7 +2854,7 @@ test "swap exchanges the top two values" {
     try emitOp(&chunk, gpa, .pop); // after swap, top is 10; pop discards it
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -2953,7 +2869,7 @@ test "pop on an empty stack reports StackUnderflow" {
     try emitOp(&chunk, gpa, .pop);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try testing.expectError(error.StackUnderflow, vm.run());
@@ -2970,7 +2886,7 @@ test "add with fewer than two operands reports StackUnderflow" {
     try emitOp(&chunk, gpa, .add);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try testing.expectError(error.StackUnderflow, vm.run());
@@ -2984,7 +2900,7 @@ test "a raw byte with no matching OpCode tag reports InvalidOpcode" {
     try chunk.code.append(gpa, 0xff);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try testing.expectError(error.InvalidOpcode, vm.run());
@@ -3005,7 +2921,7 @@ test "set_global then push_global round-trips a value through a global" {
     try emitU16(&chunk, gpa, name);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try testing.expectEqual(@as(i64, 42), (try vm.run()).integer);
@@ -3022,7 +2938,7 @@ test "push_global of a never-assigned global pushes nil" {
     try emitU16(&chunk, gpa, name);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try testing.expect((try vm.run()) == .nil);
@@ -3053,7 +2969,7 @@ test "a global set inside a function is visible after it returns" {
     try emitU16(&chunk, gpa, name);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try testing.expectEqual(@as(i64, 7), (try vm.run()).integer);
@@ -3074,12 +2990,12 @@ test "$0 and $PROGRAM_NAME read program_name, or nil without one" {
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     {
-        var vm = VM.init(gpa, &chunk, &discard.writer);
+        var vm = try VM.init(gpa, &chunk, &discard.writer);
         defer vm.deinit();
         try testing.expect((try vm.run()) == .nil);
     }
     {
-        var vm = VM.init(gpa, &chunk, &discard.writer);
+        var vm = try VM.init(gpa, &chunk, &discard.writer);
         defer vm.deinit();
         vm.program_name = "script.fola";
         try testing.expectEqualStrings("script.fola", (try vm.run()).string);
@@ -3092,7 +3008,7 @@ test "running on an empty chunk returns nil" {
     defer chunk.deinit(gpa);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -3104,12 +3020,12 @@ test "pushFrame: captures the current stack depth as bp" {
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.stack.push(gpa, .{ .integer = 1 });
-    try vm.stack.push(gpa, .{ .integer = 2 });
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.stack.push(vm.allocator, .{ .integer = 1 });
+    try vm.stack.push(vm.allocator, .{ .integer = 2 });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
 
     try testing.expectEqual(@as(usize, 2), vm.currentFrame().?.bp);
 }
@@ -3119,13 +3035,13 @@ test "popFrame: returns the frame and restores stack depth to its bp" {
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.stack.push(gpa, .{ .integer = 1 });
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.stack.push(gpa, .{ .integer = 2 });
-    try vm.stack.push(gpa, .{ .integer = 3 });
+    try vm.stack.push(vm.allocator, .{ .integer = 1 });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.stack.push(vm.allocator, .{ .integer = 2 });
+    try vm.stack.push(vm.allocator, .{ .integer = 3 });
 
     const popped = try vm.popFrame();
     try testing.expectEqual(@as(usize, 1), popped.bp);
@@ -3138,7 +3054,7 @@ test "popFrame: underflow on an empty frame stack" {
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try testing.expectError(error.FrameUnderflow, vm.popFrame());
@@ -3149,10 +3065,10 @@ test "getLocal: an unwritten slot within the current frame reads as nil" {
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
     try testing.expect(vm.getLocal(0) == .nil);
 }
 
@@ -3161,11 +3077,11 @@ test "setLocal/getLocal: round-trips a value through the current frame" {
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.setLocal(gpa, 0, .{ .integer = 42 });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.setLocal(vm.allocator, 0, .{ .integer = 42 });
 
     try testing.expectEqual(@as(i64, 42), vm.getLocal(0).integer);
 }
@@ -3175,11 +3091,11 @@ test "setLocal: writing a slot past the stack depth pads intervening slots with 
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.setLocal(gpa, 2, .{ .integer = 9 });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.setLocal(vm.allocator, 2, .{ .integer = 9 });
 
     try testing.expectEqual(@as(usize, 3), vm.stack.len());
     try testing.expect(vm.getLocal(0) == .nil);
@@ -3192,19 +3108,19 @@ test "execGetLocal/execSetLocal: GET_LOCAL/SET_LOCAL opcode semantics" {
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
 
     // SET_LOCAL 0: push a value, then pop it into local slot 0.
-    try vm.stack.push(gpa, .{ .integer = 7 });
-    try vm.execSetLocal(gpa, 0);
+    try vm.stack.push(vm.allocator, .{ .integer = 7 });
+    try vm.execSetLocal(vm.allocator, 0);
     try testing.expectEqual(@as(usize, 1), vm.stack.len());
     try testing.expectEqual(@as(i64, 7), vm.getLocal(0).integer);
 
     // GET_LOCAL 0: push local slot 0 back onto the operand stack.
-    try vm.execGetLocal(gpa, 0);
+    try vm.execGetLocal(vm.allocator, 0);
     try testing.expectEqual(@as(usize, 2), vm.stack.len());
     try testing.expectEqual(@as(i64, 7), (try vm.stack.pop()).integer);
 }
@@ -3214,17 +3130,17 @@ test "nested calls: each frame's locals are isolated from its caller's" {
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     // Caller frame: local 0 = 100.
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.setLocal(gpa, 0, .{ .integer = 100 });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.setLocal(vm.allocator, 0, .{ .integer = 100 });
 
     // Callee frame (simulating a nested call): local 0 = 999 must not
     // clobber the caller's local 0.
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.setLocal(gpa, 0, .{ .integer = 999 });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.setLocal(vm.allocator, 0, .{ .integer = 999 });
     try testing.expectEqual(@as(i64, 999), vm.getLocal(0).integer);
 
     _ = try vm.popFrame();
@@ -3236,17 +3152,17 @@ test "nested calls: three levels deep push/pop correctly and isolate locals" {
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.setLocal(gpa, 0, .{ .integer = 1 });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.setLocal(vm.allocator, 0, .{ .integer = 1 });
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.setLocal(gpa, 0, .{ .integer = 2 });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.setLocal(vm.allocator, 0, .{ .integer = 2 });
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.setLocal(gpa, 0, .{ .integer = 3 });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.setLocal(vm.allocator, 0, .{ .integer = 3 });
     try testing.expectEqual(@as(usize, 3), vm.frames.items.len);
     try testing.expectEqual(@as(i64, 3), vm.getLocal(0).integer);
 
@@ -3266,14 +3182,14 @@ test "pushFrame: carries function, block, and self through to the frame" {
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     var func = value.UserFunction{ .name = "f", .params = &.{}, .body = undefined };
     var closure = value.Closure{ .params = &.{}, .body = undefined, .env = undefined };
     const self_val = Value{ .integer = 5 };
 
-    try vm.pushFrame(gpa, &func, &closure, self_val);
+    try vm.pushFrame(vm.allocator, &func, &closure, self_val);
 
     const frame = vm.currentFrame().?;
     try testing.expectEqual(&func, frame.function.?);
@@ -3286,11 +3202,11 @@ test "getLocal/setLocal: NoActiveFrame when no frame is pushed" {
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try testing.expect(vm.getLocal(0) == .nil);
-    try testing.expectError(error.NoActiveFrame, vm.setLocal(gpa, 0, .{ .integer = 1 }));
+    try testing.expectError(error.NoActiveFrame, vm.setLocal(vm.allocator, 0, .{ .integer = 1 }));
 }
 
 //------------------------------------------------------------------------------
@@ -3315,7 +3231,7 @@ test "call: zero-arity function returns its constant body value" {
     try emitByte(&chunk, gpa, 0); // has_block
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -3357,7 +3273,7 @@ test "acceptance: def add(a, b); a + b; end; add(3, 4) returns 7 and resumes the
     try emitOp(&chunk, gpa, .add);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -3400,7 +3316,7 @@ test "call: a call from inside a function body nests correctly (various arities)
     try emitByte(&chunk, gpa, 0); // has_block
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -3432,7 +3348,7 @@ test "call: argc mismatched against the callee's declared arity raises ArgumentE
     try emitByte(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try expectUncaught(&vm, "ArgumentError", "wrong number of arguments (given 1, expected 2)");
@@ -3451,7 +3367,7 @@ test "call: calling a non-function value raises TypeError" {
     try emitByte(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try expectUncaught(&vm, "TypeError", "type mismatch");
@@ -3475,11 +3391,11 @@ test "call: self is inherited from the caller's frame (receiver binding)" {
     try chunk.code.append(gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .integer = 99 });
-    try vm.stack.push(gpa, chunk.constants.get(func_idx));
+    try vm.pushFrame(vm.allocator, null, null, .{ .integer = 99 });
+    try vm.stack.push(vm.allocator, chunk.constants.get(func_idx));
     try vm.execCall();
 
     try testing.expectEqual(@as(i64, 99), vm.currentFrame().?.self.integer);
@@ -3505,12 +3421,12 @@ test "call: has_block=1 pops a trailing closure and threads it into the callee's
     var closure = value.Closure{ .params = &.{}, .body = undefined, .env = undefined };
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.stack.push(gpa, chunk.constants.get(func_idx));
-    try vm.stack.push(gpa, .{ .closure = &closure });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.stack.push(vm.allocator, chunk.constants.get(func_idx));
+    try vm.stack.push(vm.allocator, .{ .closure = &closure });
     try vm.execCall();
 
     try testing.expectEqual(&closure, vm.currentFrame().?.block.?);
@@ -3532,11 +3448,11 @@ test "call: has_block=0 leaves the callee's frame.block unset" {
     try chunk.code.append(gpa, 0); // has_block
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.stack.push(gpa, chunk.constants.get(func_idx));
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.stack.push(vm.allocator, chunk.constants.get(func_idx));
     try vm.execCall();
 
     try testing.expectEqual(@as(?*value.Closure, null), vm.currentFrame().?.block);
@@ -3566,7 +3482,7 @@ test "call_method: puts writes each arg on its own line and returns nil" {
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var vm = VM.init(gpa, &chunk, &out.writer);
+    var vm = try VM.init(gpa, &chunk, &out.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -3587,7 +3503,7 @@ test "call_method: an unimplemented method name raises NoMethodError, naming mai
     try emitByte(&chunk, gpa, instructions.IMPLICIT_SELF); // argc 0, receiver-less
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try expectUncaught(&vm, "NoMethodError", "undefined method 'frobnicate' for main");
@@ -3636,7 +3552,7 @@ test "call_method: dispatches to a method defined directly on the receiver's cla
     try emitByte(&chunk, gpa, 0); // argc
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -3675,7 +3591,7 @@ test "call_method: walks the superclass chain when the method isn't on the recei
     try emitByte(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -3714,7 +3630,7 @@ test "call_method: resolves methods contributed by an included module" {
     try emitByte(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -3748,7 +3664,7 @@ test "call_method: a .class receiver dispatches through singleton methods, walki
     try emitByte(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -3784,7 +3700,7 @@ test "call_method: falls back to method_missing, prepending the missing method's
     try emitByte(&chunk, gpa, 0); // argc: 0 real args; method_missing still gets the name
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -3811,7 +3727,7 @@ test "call_method: no method and no method_missing raises NoMethodError" {
     try emitByte(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try expectUncaught(&vm, "NoMethodError", "undefined method 'nope' for an instance of Empty");
@@ -3857,7 +3773,7 @@ test "yield: invokes the passed block with its args, resuming the caller after r
     try emitByte(&chunk, gpa, 1); // has_block
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -3879,13 +3795,13 @@ test "yield: a block frame inherits self from the yielding frame" {
     });
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     // The two operand bytes `execYield` reads (argc); its opcode byte is
     // assumed already consumed, same pattern as `execCall`'s direct-drive
     // tests above.
-    try vm.pushFrame(gpa, null, &closure, .{ .integer = 42 });
+    try vm.pushFrame(vm.allocator, null, &closure, .{ .integer = 42 });
     try vm.execYield();
 
     try testing.expectEqual(@as(i64, 42), vm.currentFrame().?.self.integer);
@@ -3909,7 +3825,7 @@ test "yield: with no block passed to the current call raises LocalJumpError" {
     try emitByte(&chunk, gpa, 0); // has_block
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try expectUncaught(&vm, "LocalJumpError", "no block given (yield)");
@@ -3968,7 +3884,7 @@ test "yield: like a Ruby block, missing args read as nil and extra args are drop
     try emitOp(&chunk, gpa, .and_op);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -3992,10 +3908,10 @@ test "yield: a nested yield inside a block body resolves to the same block (not 
     });
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, &closure, .{ .nil = {} });
+    try vm.pushFrame(vm.allocator, null, &closure, .{ .nil = {} });
     try vm.execYield();
 
     // The pushed block frame must carry the same block forward, so a
@@ -4022,11 +3938,11 @@ test "push_handler: records the handler's class, target, and current stack/frame
     try emitU16(&chunk, gpa, 42); // handler_ip
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.stack.push(gpa, .{ .integer = 1 });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.stack.push(vm.allocator, .{ .integer = 1 });
     try vm.execPushHandler();
 
     try testing.expectEqual(@as(usize, 1), vm.handlers.items.len);
@@ -4047,10 +3963,10 @@ test "push_handler: VM.CATCH_ALL_CLASS records a null (match-anything) class" {
     try emitU16(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
     try vm.execPushHandler();
 
     try testing.expectEqual(@as(?*value.Class, null), vm.handlers.items[0].class);
@@ -4062,10 +3978,10 @@ test "pop_handler: discards the innermost handler" {
     defer chunk.deinit(gpa);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.handlers.append(gpa, .{ .class = null, .handler_ip = 0, .retry_ip = 0, .stack_len = 0, .frame_len = 0 });
+    try vm.handlers.append(vm.allocator, .{ .class = null, .handler_ip = 0, .retry_ip = 0, .stack_len = 0, .frame_len = 0 });
     try vm.execPopHandler();
 
     try testing.expectEqual(@as(usize, 0), vm.handlers.items.len);
@@ -4077,7 +3993,7 @@ test "pop_handler: with no handler on the stack reports HandlerUnderflow" {
     defer chunk.deinit(gpa);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try testing.expectError(error.HandlerUnderflow, vm.execPopHandler());
@@ -4090,17 +4006,16 @@ test "raise: a matching handler unwinds the stack, pushes the exception, and jum
 
     var class_obj = value.Class{ .name = "MyError" };
     var obj = value.Object{ .class = &class_obj };
-    // The VM records where it was raised in its ivars.
-    defer obj.ivars.deinit(gpa);
+// The VM records where it was raised in its ivars, on its heap.
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.handlers.append(gpa, .{ .class = &class_obj, .handler_ip = 99, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
-    try vm.stack.push(gpa, .{ .integer = 111 }); // junk left on the protected region's stack
-    try vm.stack.push(gpa, .{ .object = &obj }); // the raised value
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.handlers.append(vm.allocator, .{ .class = &class_obj, .handler_ip = 99, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
+    try vm.stack.push(vm.allocator, .{ .integer = 111 }); // junk left on the protected region's stack
+    try vm.stack.push(vm.allocator, .{ .object = &obj }); // the raised value
 
     try vm.execRaise();
 
@@ -4118,16 +4033,15 @@ test "raise: a handler's class also matches the raised object's subclasses" {
     var base = value.Class{ .name = "StandardError" };
     var derived = value.Class{ .name = "MyError", .superclass = &base };
     var obj = value.Object{ .class = &derived };
-    // The VM records where it was raised in its ivars.
-    defer obj.ivars.deinit(gpa);
+// The VM records where it was raised in its ivars, on its heap.
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.handlers.append(gpa, .{ .class = &base, .handler_ip = 7, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
-    try vm.stack.push(gpa, .{ .object = &obj });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.handlers.append(vm.allocator, .{ .class = &base, .handler_ip = 7, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
+    try vm.stack.push(vm.allocator, .{ .object = &obj });
 
     try vm.execRaise();
 
@@ -4142,21 +4056,20 @@ test "raise: skips a non-matching handler, discarding it, and matches an outer o
     var class_a = value.Class{ .name = "ClassA" };
     var class_b = value.Class{ .name = "ClassB" };
     var obj = value.Object{ .class = &class_b };
-    // The VM records where it was raised in its ivars.
-    defer obj.ivars.deinit(gpa);
+// The VM records where it was raised in its ivars, on its heap.
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
     // Pushed in reverse source order: `rescue ClassB` (outer, written
     // second) first, then `rescue ClassA` (written first) on top, so
     // `ClassA`'s clause is tried first — matching `instructions.zig`'s
     // documented `push_handler` convention.
-    try vm.handlers.append(gpa, .{ .class = &class_b, .handler_ip = 20, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
-    try vm.handlers.append(gpa, .{ .class = &class_a, .handler_ip = 10, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
-    try vm.stack.push(gpa, .{ .object = &obj });
+    try vm.handlers.append(vm.allocator, .{ .class = &class_b, .handler_ip = 20, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
+    try vm.handlers.append(vm.allocator, .{ .class = &class_a, .handler_ip = 10, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
+    try vm.stack.push(vm.allocator, .{ .object = &obj });
 
     try vm.execRaise();
 
@@ -4172,16 +4085,15 @@ test "raise: with no matching handler reports UncaughtException and records the 
     var class_obj = value.Class{ .name = "MyError" };
     var other_class = value.Class{ .name = "OtherError" };
     var obj = value.Object{ .class = &other_class };
-    // The VM records where it was raised in its ivars.
-    defer obj.ivars.deinit(gpa);
+// The VM records where it was raised in its ivars, on its heap.
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.handlers.append(gpa, .{ .class = &class_obj, .handler_ip = 5, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
-    try vm.stack.push(gpa, .{ .object = &obj });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.handlers.append(vm.allocator, .{ .class = &class_obj, .handler_ip = 5, .retry_ip = 1, .stack_len = 0, .frame_len = 1 });
+    try vm.stack.push(vm.allocator, .{ .object = &obj });
 
     try testing.expectError(error.UncaughtException, vm.execRaise());
 
@@ -4195,12 +4107,12 @@ test "retry: restores the handler's snapshot depths, re-registers it, and jumps 
     defer chunk.deinit(gpa);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.stack.push(gpa, .{ .integer = 1 });
-    try vm.stack.push(gpa, .{ .integer = 2 }); // pushed after the handler snapshot below
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.stack.push(vm.allocator, .{ .integer = 1 });
+    try vm.stack.push(vm.allocator, .{ .integer = 2 }); // pushed after the handler snapshot below
 
     vm.active_handler = .{ .class = null, .handler_ip = 50, .retry_ip = 3, .stack_len = 1, .frame_len = 1 };
 
@@ -4218,7 +4130,7 @@ test "retry: outside a handler body reports InvalidRetry" {
     defer chunk.deinit(gpa);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try testing.expectError(error.InvalidRetry, vm.execRetry());
@@ -4232,8 +4144,7 @@ test "acceptance: begin/raise/rescue by exception class, end to end through run(
     var class_obj = value.Class{ .name = "MyError" };
     const class_idx = try addConstantValue(&chunk, gpa, .{ .class = &class_obj });
     var obj = value.Object{ .class = &class_obj };
-    // The VM records where it was raised in its ivars.
-    defer obj.ivars.deinit(gpa);
+// The VM records where it was raised in its ivars, on its heap.
     const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
     const answer = try chunk.constants.addInteger(gpa, 42);
 
@@ -4256,7 +4167,7 @@ test "acceptance: begin/raise/rescue by exception class, end to end through run(
     try emitU16(&chunk, gpa, answer);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -4290,7 +4201,7 @@ test "acceptance: an ensure body (a catch-all push_handler + duplicated code) ru
     try emitOp(&chunk, gpa, .add);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -4305,8 +4216,7 @@ test "acceptance: an ensure body still runs when its exception propagates past i
     var class_x = value.Class{ .name = "ClassX" };
     const class_x_idx = try addConstantValue(&chunk, gpa, .{ .class = &class_x });
     var obj_x = value.Object{ .class = &class_x };
-    // The VM records where it was raised in its ivars.
-    defer obj_x.ivars.deinit(gpa);
+// The VM records where it was raised in its ivars, on its heap.
     const obj_x_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj_x });
     const ran_marker = try chunk.constants.addString(gpa, "ensure ran");
     const puts_idx = try chunk.constants.addSymbol(gpa, "puts");
@@ -4358,7 +4268,7 @@ test "acceptance: an ensure body still runs when its exception propagates past i
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var vm = VM.init(gpa, &chunk, &out.writer);
+    var vm = try VM.init(gpa, &chunk, &out.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -4374,8 +4284,7 @@ test "acceptance: retry re-executes the protected region, and the second attempt
 
     var class_obj = value.Class{ .name = "MyError" };
     var obj = value.Object{ .class = &class_obj };
-    // The VM records where it was raised in its ivars.
-    defer obj.ivars.deinit(gpa);
+// The VM records where it was raised in its ivars, on its heap.
     const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
 
     // fail() = raise obj -- what local 0 (the "action") initially holds.
@@ -4429,132 +4338,12 @@ test "acceptance: retry re-executes the protected region, and the second attempt
     patchU16At(&chunk, after_operand, after_ip);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
     try testing.expectEqual(@as(i64, 99), result.integer);
     try testing.expectEqual(@as(usize, 0), vm.handlers.items.len);
-}
-
-//------------------------------------------------------------------------------
-// GC hooks: object allocation and root tracking (issue #11)
-//------------------------------------------------------------------------------
-
-test "allocateObject: registers the object in allocated_objects and returns it usable" {
-    const gpa = testing.allocator;
-    var chunk: Chunk = .{};
-    defer chunk.deinit(gpa);
-
-    var class_obj = value.Class{ .name = "Widget" };
-
-    var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
-    defer vm.deinit(); // frees the allocated object too — testing.allocator catches a leak otherwise
-
-    const obj = try vm.allocateObject(&class_obj);
-
-    try testing.expectEqual(&class_obj, obj.class);
-    try testing.expectEqual(@as(usize, 1), vm.allocated_objects.items.len);
-    try testing.expectEqual(obj, vm.allocated_objects.items[0]);
-}
-
-test "allocateObject: each call produces a distinct, independently mutable object" {
-    const gpa = testing.allocator;
-    var chunk: Chunk = .{};
-    defer chunk.deinit(gpa);
-
-    var class_obj = value.Class{ .name = "Widget" };
-
-    var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
-    defer vm.deinit();
-
-    const a = try vm.allocateObject(&class_obj);
-    const b = try vm.allocateObject(&class_obj);
-    try a.ivars.put(gpa, "@x", .{ .integer = 1 });
-
-    try testing.expect(a != b);
-    try testing.expectEqual(@as(usize, 2), vm.allocated_objects.items.len);
-    try testing.expectEqual(@as(?Value, null), b.ivars.get("@x"));
-}
-
-test "collectRoots: includes every operand-stack value" {
-    const gpa = testing.allocator;
-    var chunk: Chunk = .{};
-    defer chunk.deinit(gpa);
-
-    var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
-    defer vm.deinit();
-
-    try vm.stack.push(gpa, .{ .integer = 1 });
-    try vm.stack.push(gpa, .{ .integer = 2 });
-    try vm.stack.push(gpa, .{ .integer = 3 });
-
-    const roots = try vm.collectRoots(gpa);
-    defer gpa.free(roots);
-
-    try testing.expectEqual(@as(usize, 3), roots.len);
-    try testing.expectEqual(@as(i64, 1), roots[0].integer);
-    try testing.expectEqual(@as(i64, 2), roots[1].integer);
-    try testing.expectEqual(@as(i64, 3), roots[2].integer);
-}
-
-test "collectRoots: includes each call frame's self and every global" {
-    const gpa = testing.allocator;
-    var chunk: Chunk = .{};
-    defer chunk.deinit(gpa);
-
-    var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
-    defer vm.deinit();
-
-    try vm.pushFrame(gpa, null, null, .{ .integer = 10 });
-    try vm.pushFrame(gpa, null, null, .{ .integer = 20 });
-    try vm.globals.put(gpa, "$g", .{ .integer = 30 });
-
-    const roots = try vm.collectRoots(gpa);
-    defer gpa.free(roots);
-
-    // 2 frame-self roots + 1 global root; no stack values were pushed.
-    try testing.expectEqual(@as(usize, 3), roots.len);
-    var saw10 = false;
-    var saw20 = false;
-    var saw30 = false;
-    for (roots) |r| {
-        if (r == .integer and r.integer == 10) saw10 = true;
-        if (r == .integer and r.integer == 20) saw20 = true;
-        if (r == .integer and r.integer == 30) saw30 = true;
-    }
-    try testing.expect(saw10 and saw20 and saw30);
-}
-
-test "collectRoots: an allocated object stays reachable only while something roots it" {
-    const gpa = testing.allocator;
-    var chunk: Chunk = .{};
-    defer chunk.deinit(gpa);
-
-    var class_obj = value.Class{ .name = "Widget" };
-
-    var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
-    defer vm.deinit();
-
-    const obj = try vm.allocateObject(&class_obj);
-
-    // Not yet rooted: allocateObject only registers it for cleanup, it
-    // doesn't itself put the object anywhere a collector would trace from.
-    var roots = try vm.collectRoots(gpa);
-    try testing.expectEqual(@as(usize, 0), roots.len);
-    gpa.free(roots);
-
-    // Now root it via the operand stack, as `new`'s builtin does.
-    try vm.stack.push(gpa, .{ .object = obj });
-    roots = try vm.collectRoots(gpa);
-    defer gpa.free(roots);
-    try testing.expectEqual(@as(usize, 1), roots.len);
-    try testing.expectEqual(obj, roots[0].object);
 }
 
 //------------------------------------------------------------------------------
@@ -4573,10 +4362,10 @@ test "get_ivar: an unset ivar reads as nil" {
     var obj = value.Object{ .class = &class_obj };
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .object = &obj });
+    try vm.pushFrame(vm.allocator, null, null, .{ .object = &obj });
     try vm.execGetIvar();
 
     try testing.expect((try vm.stack.pop()) == .nil);
@@ -4592,15 +4381,15 @@ test "set_ivar then get_ivar: round-trips a value through the same object" {
 
     var class_obj = value.Class{ .name = "Widget" };
     var obj = value.Object{ .class = &class_obj };
-    defer obj.deinit(gpa);
+    // `set_ivar` grows its ivars on the VM's heap.
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .object = &obj });
+    try vm.pushFrame(vm.allocator, null, null, .{ .object = &obj });
 
-    try vm.stack.push(gpa, .{ .integer = 42 });
+    try vm.stack.push(vm.allocator, .{ .integer = 42 });
     try vm.execSetIvar();
 
     vm.ip = 0; // rewind: execSetIvar advanced past the same u16 operand
@@ -4618,11 +4407,11 @@ test "set_ivar: with a non-object/class self reports TypeMismatch" {
     try emitU16(&chunk, gpa, name_idx);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try vm.pushFrame(gpa, null, null, .{ .nil = {} });
-    try vm.stack.push(gpa, .{ .integer = 1 });
+    try vm.pushFrame(vm.allocator, null, null, .{ .nil = {} });
+    try vm.stack.push(vm.allocator, .{ .integer = 1 });
 
     try testing.expectError(error.TypeMismatch, vm.execSetIvar());
 }
@@ -4647,13 +4436,12 @@ test "call_method: \"new\" on a class allocates a tracked, empty instance of tha
     try emitByte(&chunk, gpa, 0); // argc
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
     try testing.expect(result == .object);
     try testing.expectEqual(&class_obj, result.object.class);
-    try testing.expectEqual(@as(usize, 1), vm.allocated_objects.items.len);
 }
 
 test "call_method: \"new\" with arguments on a class without initialize raises ArgumentError" {
@@ -4675,7 +4463,7 @@ test "call_method: \"new\" with arguments on a class without initialize raises A
     try emitByte(&chunk, gpa, 1); // argc
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try expectUncaught(&vm, "ArgumentError", "wrong number of arguments (given 1, expected 0)");
@@ -4715,7 +4503,7 @@ test "call_method: \"instance_variable_get\" reads an ivar by symbol, nil if uns
     try emitByte(&chunk, gpa, 1);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -4803,13 +4591,12 @@ test "acceptance: Counter class -- new/initialize, two increments, instance_vari
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var vm = VM.init(gpa, &chunk, &out.writer);
+    var vm = try VM.init(gpa, &chunk, &out.writer);
     defer vm.deinit();
 
     const result = try vm.run();
     try testing.expect(result == .nil); // puts's return value
     try testing.expectEqualStrings("2\n", out.written());
-    try testing.expectEqual(@as(usize, 1), vm.allocated_objects.items.len); // the one Counter, GC-tracked
 }
 
 test "acceptance: Counter class semantics match the tree-walker's ivar result" {
@@ -4878,8 +4665,7 @@ test "acceptance: an exception raised inside a call_method-dispatched method unw
     var error_class = value.Class{ .name = "BoomError" };
     const error_class_idx = try addConstantValue(&chunk, gpa, .{ .class = &error_class });
     var error_obj = value.Object{ .class = &error_class };
-    // The VM records where it was raised in its ivars.
-    defer error_obj.ivars.deinit(gpa);
+// The VM records where it was raised in its ivars, on its heap.
     const error_obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &error_obj });
     const answer = try chunk.constants.addInteger(gpa, 99);
 
@@ -4896,9 +4682,7 @@ test "acceptance: an exception raised inside a call_method-dispatched method unw
 
     var obj = value.Object{ .class = &class_obj };
 
-    // The VM records where it was raised in its ivars.
-
-    defer obj.ivars.deinit(gpa);
+// The VM records where it was raised in its ivars, on its heap.
     const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
     const explode_sym = try chunk.constants.addSymbol(gpa, "explode");
 
@@ -4924,7 +4708,7 @@ test "acceptance: an exception raised inside a call_method-dispatched method unw
     try emitU16(&chunk, gpa, answer);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     const result = try vm.run();
@@ -4955,7 +4739,7 @@ test "acceptance: \"def add(a, b)\\n a + b\\nend\\nputs add(3, 4)\" compiles and
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    var machine = VM.init(gpa, &c.chunk, &out.writer);
+    var machine = try VM.init(gpa, &c.chunk, &out.writer);
     defer machine.deinit();
 
     const result = try machine.run();
@@ -4991,13 +4775,13 @@ test "execCallMethod: a fresh call site's cache starts uninitialized" {
     try emitByte(&chunk, gpa, 0); // argc
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     try testing.expectEqual(@as(usize, 0), vm.inline_caches.count());
 
-    try vm.frames.append(gpa, .{ .bp = 0 });
-    try vm.stack.push(gpa, .{ .object = &obj });
+    try vm.frames.append(vm.allocator, .{ .bp = 0 });
+    try vm.stack.push(vm.allocator, .{ .object = &obj });
     vm.ip = call_site;
     try vm.execCallMethod(false);
 
@@ -5031,19 +4815,19 @@ test "execCallMethod: repeated calls at the same call site hit the inline cache 
     try emitByte(&chunk, gpa, 0); // argc
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
     // Mirrors the implicit top-level frame `run()` pushes before executing
     // any bytecode — needed since we're calling `execCallMethod` directly
     // rather than through `run()`'s dispatch loop, to hammer one call site
     // repeatedly without building a real bytecode loop.
-    try vm.frames.append(gpa, .{ .bp = 0 });
+    try vm.frames.append(vm.allocator, .{ .bp = 0 });
 
     const repeats = 5;
     var i: usize = 0;
     while (i < repeats) : (i += 1) {
-        try vm.stack.push(gpa, .{ .object = &obj });
+        try vm.stack.push(vm.allocator, .{ .object = &obj });
         vm.ip = call_site;
         try vm.execCallMethod(false);
     }
@@ -5084,12 +4868,12 @@ test "execCallMethod: distinct classes at the same call site make its cache poly
     try emitByte(&chunk, gpa, 0); // argc
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
-    try vm.frames.append(gpa, .{ .bp = 0 });
+    try vm.frames.append(vm.allocator, .{ .bp = 0 });
 
     for (&objs) |*o| {
-        try vm.stack.push(gpa, .{ .object = o });
+        try vm.stack.push(vm.allocator, .{ .object = o });
         vm.ip = call_site;
         try vm.execCallMethod(false);
     }
@@ -5193,7 +4977,7 @@ test "lshift past 64 bits promotes to a big integer; rshift saturates" {
     try emitOp(&chunk, gpa, .lshift);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    var vm = VM.init(gpa, &chunk, &discard.writer);
+    var vm = try VM.init(gpa, &chunk, &discard.writer);
     const result = try vm.run();
     try testing.expectEqualStrings("1180591620717411303424", try result.big_integer.managed.toString(gpa, 10, .lower));
 
@@ -5205,6 +4989,6 @@ test "lshift past 64 bits promotes to a big integer; rshift saturates" {
     try emitOp(&chunk2, gpa, .push_const);
     try emitU16(&chunk2, gpa, big_count);
     try emitOp(&chunk2, gpa, .rshift);
-    var vm2 = VM.init(gpa, &chunk2, &discard.writer);
+    var vm2 = try VM.init(gpa, &chunk2, &discard.writer);
     try testing.expectEqual(@as(i64, -1), (try vm2.run()).integer);
 }

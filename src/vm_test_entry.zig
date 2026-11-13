@@ -9,7 +9,6 @@
 test {
     _ = @import("vm/vm.zig");
     _ = @import("vm/vm_e2e_test.zig");
-    _ = @import("vm/gc.zig");
     _ = @import("vm/inline_cache.zig");
     _ = @import("vm/args.zig");
     _ = @import("vm/builtins.zig");

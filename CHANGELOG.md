@@ -184,6 +184,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it.
 
 ### Fixed
+- The bytecode VM garbage-collects every value it creates, not just
+  objects (#223). It now allocates from the conservative heap the
+  tree-walker uses (`gc_heap.zig`), which replaces the VM's own collector
+  (`gc.zig`). Strings, arrays, hashes, ranges, classes and big integers that
+  are no longer reachable are freed, so a long-running loop no longer
+  leaks. Values stored in object fields, globals and constants stay alive.
+  Runtime strings are still interned, but the table no longer keeps them
+  alive. `VM.init` now returns an error union.
+  `zig build test-vm-gc-stress` runs every VM test with a collection on
+  every allocation, and `zig build bench` gains a memory benchmark for an
+  allocating loop.
 - On the tree-walker, `p` and `puts` print an array or hash that contains
   itself as `[...]` or `{...}`, as the VM already did, instead of
   overflowing the stack. The VM's `puts` prints a big Integer's digits

@@ -65,7 +65,7 @@ how the pieces fit together.
 |    Executes a `Chunk`: switch dispatch,    |
 |    call frames, inline caches, class       |
 |    dispatch, blocks, exception handlers,   |
-|    GC hooks. Not yet used by `fola run`.   |
+|    GC. Not yet used by `fola run`.         |
 +--------------------------------------------+
 ```
 
@@ -114,7 +114,7 @@ evaluator (`src/vm/eval.zig`).
 | 3. Fola AST | `src/compiler/ast.zig` | **Implemented** — full node set, arena wrapper, pretty-printer |
 | 4. Type checker | `src/compiler/type_checker.zig` | **Partial** — checker exists; no source syntax for annotations yet |
 | 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Partial** — literals, binary/unary operators, `&&`/`\|\|`, array and hash literals, local variables, method calls, blocks with positional params (closing over enclosing locals), `yield`, `block_given?`, `if`/`unless`/`while`, `def` with every parameter kind (optionals, `*rest`, posts, keywords, `**kwrest`, `&block`; bound by `src/vm/args.zig`, shared with the tree-walker) and `return`, `class`/`module` (superclass, `include`, `def self.`), ivars, globals, `self`, constants (`MAX = 10`, `Foo::Bar`, nested in classes and modules), class variables, `Foo.new(...)` with `initialize`, `raise`, `begin`/`rescue`/`else`/`ensure`/`retry`, `case`/`when`, `case`/`in` pattern matching (and `x in pattern` / `x => pattern`), `super` (explicit, empty and implicit, in instance, class and module methods), `for`, `break`/`next`/`redo` in loops, `next` in blocks, multiple assignment, and `\|\|=`/`&&=`/`op=` on any target; `break`/`redo` and `return` in a block, and `when *list` compile to `error.UnsupportedNode` for now |
-| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc.zig`, `intern.zig`, `builtins.zig` + `builtins/` (standard library shared with the tree-walker) | **Partial** — runs all opcodes; Integer, Float, Symbol, `nil`/`true`/`false` methods and `puts`/`print`/`p` come from the shared standard library, while Strings, Arrays, Hashes and Ranges have few methods yet; failures it detects itself (division by zero, a missing method, ...) raise the same Ruby exceptions as on the tree-walker (`exceptions.zig`), deep recursion raises `SystemStackError`, and exceptions carry backtraces built from the source line table; not yet wired into `fola run` |
+| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc_heap.zig` (collector shared with the tree-walker), `intern.zig`, `builtins.zig` + `builtins/` (standard library shared with the tree-walker) | **Partial** — runs all opcodes; Integer, Float, Symbol, `nil`/`true`/`false` methods and `puts`/`print`/`p` come from the shared standard library, while Strings, Arrays, Hashes and Ranges have few methods yet; failures it detects itself (division by zero, a missing method, ...) raise the same Ruby exceptions as on the tree-walker (`exceptions.zig`), deep recursion raises `SystemStackError`, and exceptions carry backtraces built from the source line table; every value it creates is garbage collected (see [Garbage collection](#garbage-collection)); not yet wired into `fola run` |
 
 ---
 
@@ -161,6 +161,74 @@ Two arenas, two lifetimes — no individual node is ever freed:
 - The **source buffer** must outlive both arenas: Prism locations are byte
   offsets into it, and the translator slices names/literals directly out of
   it without copying.
+
+### Garbage collection
+
+Both engines allocate run-time values from the same collector,
+`src/vm/gc_heap.zig`: a conservative mark-and-sweep heap behind an ordinary
+`std.mem.Allocator`. It finds what is live by scanning the machine stack
+(and spilled registers), any registered root ranges, and every heap block
+reachable from those, for words that point into an allocated block; it then
+frees every block it didn't reach. Interior pointers count, so a string
+slice into the middle of another string keeps that string alive.
+
+**The VM (issue #223).** The VM used to have its own precise collector,
+`gc.zig`, which tracked only `Object`s: strings were interned forever, and
+arrays and hashes were kept in lists until `deinit`. Two designs fixed
+that:
+
+1. Extend the precise collector to track and trace every heap value type:
+   strings, arrays, hashes, ranges, closures, classes, method objects and
+   big integers, with an exact root set. Every built-in that holds a value
+   in a Zig local while it allocates would have to register it (the VM's
+   `builtin_roots` did so for arrays), and strings are slices, so finding
+   the allocation a substring belongs to needs an address map anyway.
+2. Allocate the VM's values from the tree-walker's conservative heap.
+
+We chose **option 2**. The built-ins are shared between the engines, and
+code that works under the conservative heap on the tree-walker works on the
+VM without per-type bookkeeping or root registration. It also removes a
+class of bugs (a value held only by a Zig local and freed under it) that
+the precise design invites.
+
+How the VM uses it:
+
+- `VM.init(backing, ...)` creates a `Heap` from `backing`, and `vm.allocator`
+  is that heap. Every run-time allocation goes through it: objects,
+  strings, arrays, hashes, ranges, classes and their method and ivar
+  tables, big integers, and the VM's own operand stack, frames, handler
+  stack, globals, constants and inline caches. `deinit` destroys the heap
+  whole, so the VM keeps no ownership lists.
+- **Roots** are the machine stack, which holds Zig locals and the
+  arguments of running built-ins, plus the `VM` struct itself, which `run`
+  registers as a root range. Its fields hold the operand stack, every
+  frame (`self`, closure, function), the exception handler stack, the
+  current and in-flight exceptions, constants, globals and inline caches.
+  Everything those reach is traced: array elements, hash entries, object
+  and class-level ivars, class method tables, method objects and so on.
+- **Classes** stay in `vm.classes` for the VM's lifetime, because methods
+  in the chunk's constant pool (memory the collector doesn't scan) point
+  back at them through `owner`.
+- **Runtime strings** are still deduplicated (`vm.internString`), but the
+  table is weak: it lives in `backing`, outside the heap, so it doesn't
+  keep strings alive, and the heap's after-sweep hook drops the strings
+  each collection freed.
+- The heap only collects where it can scan the stack (Linux and macOS with
+  libc, `gc_heap.supported`), and not after anything it can't scan may
+  hold heap pointers (threads, FFI, native extensions: `blockCollection`).
+  Anywhere else it is a plain allocator that frees everything at `deinit`.
+- A word that only looks like a pointer keeps garbage alive. That costs
+  memory but never correctness. Freed blocks are zeroed when reused, so
+  stale pointers in spare `ArrayList` capacity don't pile up.
+
+**Testing.** `FOLA_GC_STRESS=N` makes a VM collect every N allocations,
+as it does for `fola run`. `zig build test-vm-gc-stress` runs every VM test
+collecting on every allocation (CI runs it), so a value the collector can't
+see would be freed while still in use and the test would fail. The two
+tests that recurse 10,000 calls deep collect every 1,000 allocations
+instead, because each collection scans a stack that deep. `zig build bench`
+includes a memory benchmark: a loop that allocates on every iteration,
+whose peak heap must stay flat as the iteration count grows.
 
 ---
 

@@ -50,8 +50,8 @@ const UserFunction = value.UserFunction;
 pub const max_entries: usize = 4;
 
 /// How full/uniform a single call site's cache is — purely observational
-/// (see `VM.gc`-style `Stats` in `gc.zig` for the same profiling-hook
-/// pattern): `uninitialized` has recorded nothing yet, `monomorphic` has
+/// (see `gc_heap.Stats` for the same profiling-hook pattern):
+/// `uninitialized` has recorded nothing yet, `monomorphic` has
 /// seen exactly one receiver class, `polymorphic` has seen 2..max_entries,
 /// `megamorphic` overflowed past `max_entries` distinct classes.
 pub const State = enum { uninitialized, monomorphic, polymorphic, megamorphic };
@@ -71,7 +71,7 @@ pub const InlineCache = struct {
     /// from then on, but existing entries keep serving `lookup` hits.
     megamorphic: bool = false,
     /// Hit/miss counters — the allocation-profiling-style hook for this
-    /// cache (see `gc.zig`'s `Stats`), so callers can measure real hit
+    /// cache (see `gc_heap.Stats`), so callers can measure real hit
     /// rates instead of guessing.
     hits: usize = 0,
     misses: usize = 0,

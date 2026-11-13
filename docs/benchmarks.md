@@ -67,6 +67,14 @@ test suite unacceptably slow.
   `call_method` (class lookup plus the per-call-site inline cache), and each
   call reads an ivar (`@floor`). Compared with the function-call benchmark,
   this shows the cost of name-based method dispatch.
+- **Memory of an allocating loop** (x100,000 and x400,000, VM only; issue
+  #223) -- every iteration makes an object, two arrays, a hash and a string,
+  and keeps none of them. It prints time, collections, bytes allocated and
+  peak heap, and asserts that 4x the iterations frees about 4x the bytes
+  while the peak stays flat. On a Linux x86-64 laptop: 104 MiB allocated with
+  an 8 MiB peak in about 140 ms, then 432 MiB with an 8 MiB peak in about
+  560 ms. While writing this benchmark we found and fixed tombstones from
+  pruning the weak string table, which made the longer run take a minute.
 
 Until issue #209, the compiler couldn't compile `class` definitions, so
 method calls on objects only ran on the tree-walker and the

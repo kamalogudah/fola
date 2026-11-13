@@ -2,8 +2,7 @@
 //!
 //! `Value` is the tagged union every expression evaluates to. `Object`/`Class`
 //! are intentionally minimal placeholders until `object.zig` exists — they
-//! carry just enough (`class`, `ivars`, and, on `Object`, `marked` for
-//! `gc.zig`) for `typeName()` to work.
+//! carry just enough (`class`, `ivars`) for `typeName()` to work.
 
 const std = @import("std");
 const ast = @import("ast");
@@ -197,10 +196,6 @@ pub const Object = struct {
     native_sync_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
     /// Fiber storage is owned by the scheduler, like native_thread.
     native_fiber: ?*anyopaque = null,
-    /// Set by `gc.GC`'s mark phase while an object is reachable from a
-    /// root; cleared again by the sweep phase once it's used (see
-    /// `gc.zig`). Always `false` outside of a collection in progress.
-    marked: bool = false,
     /// Lazily created by `Object#singleton_class` (introspection only, see
     /// `Class.singleton_class`). Owned by the root scope's `classes` list;
     /// freed by `Environment.deinit()`, not by `Object.deinit`.

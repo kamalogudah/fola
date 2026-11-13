@@ -59,16 +59,51 @@ pub const Interner = struct {
     /// the same slice (same pointer), so callers can compare interned
     /// strings with `==` on the slice pointer instead of `std.mem.eql`.
     pub fn intern(self: *Interner, allocator: std.mem.Allocator, s: []const u8) Error![]const u8 {
+        return self.internIn(allocator, allocator, s);
+    }
+
+    /// `intern`, keeping the table in `table_allocator` and copying new
+    /// strings into `string_allocator`. The VM puts the copies on its
+    /// collected heap and the table outside it, so the table doesn't keep
+    /// them alive: it's a weak set, emptied of collected strings by
+    /// `prune`. (The table never frees its strings then; don't call
+    /// `deinit` on such an interner, call `deinitTable`.)
+    pub fn internIn(self: *Interner, table_allocator: std.mem.Allocator, string_allocator: std.mem.Allocator, s: []const u8) Error![]const u8 {
+        // Reserve the table slot first, so a collection the copy triggers
+        // happens before the new key is stored.
+        self.table.ensureUnusedCapacity(table_allocator, 1) catch return error.OutOfMemory;
         if (self.table.getKey(s)) |existing| {
             self.hits += 1;
             return existing;
         }
-        const owned = allocator.dupe(u8, s) catch return error.OutOfMemory;
-        errdefer allocator.free(owned);
-        self.table.put(allocator, owned, {}) catch return error.OutOfMemory;
+        const owned = string_allocator.dupe(u8, s) catch return error.OutOfMemory;
+        self.table.putAssumeCapacityNoClobber(owned, {});
         self.bytes += owned.len;
         self.misses += 1;
         return owned;
+    }
+
+    /// Drop every string `isLive` says is gone, without freeing it (its
+    /// allocator already has). For a weak interner (see `internIn`), after
+    /// each collection.
+    pub fn prune(self: *Interner, context: anytype, comptime isLive: fn (@TypeOf(context), []const u8) bool) void {
+        var removed = false;
+        var it = self.table.keyIterator();
+        while (it.next()) |key| {
+            if (isLive(context, key.*)) continue;
+            self.bytes -= key.len;
+            self.table.removeByPtr(key);
+            removed = true;
+        }
+        // Removing leaves tombstones that every later lookup has to probe
+        // past; with strings dropped on every collection they would fill
+        // the table. Rehashing in place clears them without allocating.
+        if (removed) self.table.rehash(std.hash_map.StringContext{});
+    }
+
+    /// Free the table but not the strings in it (see `internIn`).
+    pub fn deinitTable(self: *Interner, table_allocator: std.mem.Allocator) void {
+        self.table.deinit(table_allocator);
     }
 };
 
@@ -223,4 +258,24 @@ test "SymbolTable: sharing an Interner-backed name still dedupes memory" {
 
     try testing.expectEqual(@as(usize, 1), symbols.interner.count());
     try testing.expectEqual(@as(usize, 1), symbols.interner.hits);
+}
+
+test "internIn/prune: a weak table forgets the strings prune reports dead" {
+    var strings: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer strings.deinit();
+    var interner: Interner = .{};
+    defer interner.deinitTable(std.testing.allocator);
+
+    const keep = try interner.internIn(std.testing.allocator, strings.allocator(), "keep");
+    _ = try interner.internIn(std.testing.allocator, strings.allocator(), "drop");
+    try std.testing.expectEqual(@as(usize, 2), interner.count());
+
+    interner.prune(keep.ptr, struct {
+        fn isLive(live: [*]const u8, s: []const u8) bool {
+            return s.ptr == live;
+        }
+    }.isLive);
+    try std.testing.expectEqual(@as(usize, 1), interner.count());
+    try std.testing.expectEqual(keep.len, interner.bytes);
+    try std.testing.expectEqual(keep.ptr, (try interner.internIn(std.testing.allocator, strings.allocator(), "keep")).ptr);
 }
