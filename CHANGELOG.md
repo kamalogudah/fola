@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Faster bytecode VM (#228): `add`, `sub`, `mul`, `<`, `>`, `<=` and `>=`
+  on two Integers run in place without calling the general operators
+  (about 20% faster on the `loop`, `fib` and `objects` benchmarks). The
+  compiler folds Integer-literal arithmetic (`60 * 60`) and no longer
+  emits code after a `return`.
+
 ### Added
+- `zig build bench` gains method-call, block and string/array benchmarks.
 - The bytecode compiler compiles classes and objects (#209): `class Foo`
   and `class Foo < Bar`, `module` with `include`, instance methods and
   `def self.` class methods, ivar reads and writes, `self`, constant reads,

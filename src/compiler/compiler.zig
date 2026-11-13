@@ -736,6 +736,10 @@ pub const Compiler = struct {
         }
         for (statements, 0..) |stmt, i| {
             try self.compileNode(stmt);
+            // Whatever follows a `return` can never run: drop it. The
+            // `return` stands in for the list's value, as it would
+            // as the last statement.
+            if (stmt == .return_node) break;
             if (i != statements.len - 1) try self.emitOp(.pop);
         }
     }
@@ -1039,6 +1043,8 @@ pub const Compiler = struct {
     }
 
     fn compileBinary(self: *Compiler, n: *ast.BinaryNode) CompileError!void {
+        // Fold Integer-literal arithmetic (`60 * 60 + 1`) at compile time.
+        if (foldInt(.{ .binary = n })) |r| return self.emitConstant(.{ .integer = r });
         try self.compileNode(n.left);
         try self.compileNode(n.right);
         try self.emitOp(binOpCode(n.op));
@@ -2195,6 +2201,27 @@ pub const Compiler = struct {
     }
 };
 
+/// The value of an expression built only from Integer literals and
+/// `+`, `-`, `*`, if it fits an i64. Overflow (which promotes to a bignum)
+/// is left to the VM, and so is division, which can raise.
+fn foldInt(node: ast.Node) ?i64 {
+    switch (node) {
+        .integer_literal => |n| return n.value,
+        .binary => |n| {
+            const a = foldInt(n.left) orelse return null;
+            const b = foldInt(n.right) orelse return null;
+            const r, const o = switch (n.op) {
+                .add => @addWithOverflow(a, b),
+                .sub => @subWithOverflow(a, b),
+                .mul => @mulWithOverflow(a, b),
+                else => return null,
+            };
+            return if (o == 0) r else null;
+        },
+        else => return null,
+    }
+}
+
 fn binOpCode(op: ast.BinOp) OpCode {
     return switch (op) {
         .add => .add,
@@ -2243,7 +2270,7 @@ test "literal: integer compiles to a single push_const" {
     try testing.expectEqual(@as(i64, 42), c.chunk.constants.get(0).integer);
 }
 
-test "acceptance: \"1 + 2\" compiles to push_const, push_const, add" {
+test "acceptance: \"1 + 2\" compiles to the folded constant 3" {
     const gpa = testing.allocator;
     var fola_ast = ast.Ast.init(gpa);
     defer fola_ast.deinit();
@@ -2255,14 +2282,12 @@ test "acceptance: \"1 + 2\" compiles to push_const, push_const, add" {
     const expr = ast.makeBinary(arena, .add, ast.makeInteger(arena, 1), ast.makeInteger(arena, 2));
     try c.compileProgram(expr);
 
+    // Integer-literal arithmetic is folded: one constant, 3.
     try testing.expectEqualSlices(u8, &.{
         @intFromEnum(OpCode.push_const), 0x00, 0x00,
-        @intFromEnum(OpCode.push_const), 0x00, 0x01,
-        @intFromEnum(OpCode.add),
     }, c.chunk.code.items);
-    try testing.expectEqual(@as(usize, 2), c.chunk.constants.count());
-    try testing.expectEqual(@as(i64, 1), c.chunk.constants.get(0).integer);
-    try testing.expectEqual(@as(i64, 2), c.chunk.constants.get(1).integer);
+    try testing.expectEqual(@as(usize, 1), c.chunk.constants.count());
+    try testing.expectEqual(@as(i64, 3), c.chunk.constants.get(0).integer);
 }
 
 test "singleton literals emit their dedicated no-operand opcodes" {
@@ -2460,10 +2485,9 @@ test "e2e: \"1 + 2\" parsed through prism compiles to the same bytecode" {
     defer c.deinit();
     try c.compileProgram(fola_node);
 
+    // Integer-literal arithmetic is folded: one constant, 3.
     try testing.expectEqualSlices(u8, &.{
         @intFromEnum(OpCode.push_const), 0x00, 0x00,
-        @intFromEnum(OpCode.push_const), 0x00, 0x01,
-        @intFromEnum(OpCode.add),
     }, c.chunk.code.items);
 }
 
@@ -2481,7 +2505,7 @@ test "leak stress: a long statement list of arithmetic compiles without leaking"
     for (0..n) |i| {
         statements[i] = ast.makeBinary(
             arena,
-            .add,
+            .div, // not folded
             ast.makeInteger(arena, @intCast(i)),
             ast.makeInteger(arena, 1),
         );
@@ -2823,6 +2847,40 @@ test "begin/rescue/ensure lowers to catch-all handlers and match_exception" {
     try testing.expect(retry_jump_found);
 }
 
+test "Integer-literal arithmetic is folded at compile time" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "60 * 60 + 1\n");
+    const code = c.chunk.code.items;
+    try testing.expectEqual(@as(usize, 0), countOp(code, .mul));
+    try testing.expectEqual(@as(usize, 0), countOp(code, .add));
+    try testing.expectEqual(@as(usize, 1), countOp(code, .push_const));
+}
+
+test "Integer-literal arithmetic that overflows is not folded" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "3037000500 * 3037000500\n");
+    const code = c.chunk.code.items;
+    try testing.expectEqual(@as(usize, 1), countOp(code, .mul));
+}
+
+test "statements after a return are not compiled" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "def f(a)\n  return a\n  a + 1\nend\n");
+    try testing.expectEqual(@as(usize, 0), countOp(c.chunk.code.items, .add));
+}
+
 test "retry outside a rescue clause is unsupported" {
     const gpa = testing.allocator;
     var fola_ast = ast.Ast.init(gpa);
@@ -3119,7 +3177,7 @@ test "compiling records each node's line; a node without a location keeps its pa
     // location.
     const left = ast.makeInteger(arena, 1);
     left.integer_literal.loc.line = 4;
-    const expr = ast.makeBinary(arena, .add, left, ast.makeInteger(arena, 2));
+    const expr = ast.makeBinary(arena, .div, left, ast.makeInteger(arena, 2));
     expr.binary.loc.line = 3;
     try c.compileProgram(expr);
 

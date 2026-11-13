@@ -201,6 +201,71 @@ test "benchmark: recursive method call (counter.count_down(30) x50_000)" {
     try runBenchmark(testing.allocator, "recursive method call x50_000", source, 2.0);
 }
 
+test "benchmark: method calls on objects (Point#add x200_000)" {
+    // Receiver-qualified calls with arguments across two classes at one
+    // call site, so the inline cache sees more than one receiver class.
+    const source =
+        \\class Point
+        \\  def initialize(x, y)
+        \\    @x = x
+        \\    @y = y
+        \\  end
+        \\  def x
+        \\    @x
+        \\  end
+        \\  def y
+        \\    @y
+        \\  end
+        \\  def add(other)
+        \\    Point.new(@x + other.x, @y + other.y)
+        \\  end
+        \\end
+        \\p = Point.new(0, 0)
+        \\one = Point.new(1, 2)
+        \\i = 0
+        \\while i < 200000
+        \\  p = p.add(one)
+        \\  i = i + 1
+        \\end
+        \\p.x + p.y
+    ;
+    try runBenchmark(testing.allocator, "method calls on objects x200_000", source, 1.0);
+}
+
+test "benchmark: blocks (map/select/reduce over 1_000 x200)" {
+    const source =
+        \\data = []
+        \\i = 0
+        \\while i < 1000
+        \\  data << i
+        \\  i = i + 1
+        \\end
+        \\total = 0
+        \\n = 0
+        \\while n < 200
+        \\  total = total + data.map { |x| x * 2 }.select { |x| x % 3 == 0 }.reduce(0) { |a, b| a + b }
+        \\  n = n + 1
+        \\end
+        \\total
+    ;
+    try runBenchmark(testing.allocator, "blocks x200", source, 1.0);
+}
+
+test "benchmark: string and array building (x20_000)" {
+    const source =
+        \\words = []
+        \\i = 0
+        \\while i < 20000
+        \\  words << "w" + i.to_s
+        \\  i = i + 1
+        \\end
+        \\total = 0
+        \\words.each { |w| total = total + w.length }
+        \\total
+    ;
+    try runBenchmark(testing.allocator, "string and array building x20_000", source, 1.0);
+}
+
 /// Runs `source` on the VM, returning its heap's counters.
 fn vmHeapStats(gpa: std.mem.Allocator, source: [:0]const u8) !gc_heap.Stats {
     var fola_ast = ast.Ast.init(gpa);

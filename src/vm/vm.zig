@@ -2281,6 +2281,49 @@ pub const VM = struct {
         return null;
     }
 
+    /// Fast path for `add`/`sub`/`mul` when both operands are Integers and
+    /// the result doesn't overflow: overwrites the left operand in place and
+    /// drops the right. Returns false (stack untouched) otherwise, so the
+    /// caller falls back to the general path (floats, bignums, strings,
+    /// overflow promotion).
+    inline fn intArith(self: *VM, comptime op: enum { add, sub, mul }) bool {
+        const items = self.stack.items.items;
+        const n = items.len;
+        if (n < 2) return false;
+        const a = items[n - 2];
+        const b = items[n - 1];
+        if (a != .integer or b != .integer) return false;
+        const r, const overflow = switch (op) {
+            .add => @addWithOverflow(a.integer, b.integer),
+            .sub => @subWithOverflow(a.integer, b.integer),
+            .mul => @mulWithOverflow(a.integer, b.integer),
+        };
+        if (overflow != 0) return false;
+        items[n - 2] = .{ .integer = r };
+        self.stack.items.items.len = n - 1;
+        return true;
+    }
+
+    /// Fast path for `lt`/`gt`/`leq`/`geq` on two Integers (see `intArith`).
+    inline fn intCompare(self: *VM, op: OpCode) bool {
+        const items = self.stack.items.items;
+        const n = items.len;
+        if (n < 2) return false;
+        const a = items[n - 2];
+        const b = items[n - 1];
+        if (a != .integer or b != .integer) return false;
+        const r = switch (op) {
+            .lt => a.integer < b.integer,
+            .gt => a.integer > b.integer,
+            .leq => a.integer <= b.integer,
+            .geq => a.integer >= b.integer,
+            else => unreachable,
+        };
+        items[n - 2] = .{ .boolean = r };
+        self.stack.items.items.len = n - 1;
+        return true;
+    }
+
     fn readByte(self: *VM) u8 {
         const b = self.chunk.code.items[self.ip];
         self.ip += 1;
@@ -3246,9 +3289,9 @@ pub const VM = struct {
                 .dup => try self.stack.dup(self.allocator),
                 .swap => try self.stack.swap(),
 
-                .add => try self.execAdd(),
-                .sub => try self.execBinaryOpValue(Value.sub),
-                .mul => try self.execMul(),
+                .add => if (!self.intArith(.add)) try self.execAdd(),
+                .sub => if (!self.intArith(.sub)) try self.execBinaryOpValue(Value.sub),
+                .mul => if (!self.intArith(.mul)) try self.execMul(),
                 .div => try self.execBinaryOpValue(Value.div),
                 .mod => try self.execBinaryOpValue(Value.mod),
                 .pow => try self.execBinaryOpValue(Value.pow),
@@ -3269,6 +3312,7 @@ pub const VM = struct {
                     try self.stack.push(self.allocator, .{ .boolean = !a.equals(b) });
                 },
                 .lt, .gt, .leq, .geq => {
+                    if (self.intCompare(op)) continue;
                     const b = try self.stack.pop();
                     const a = try self.stack.pop();
                     const order = a.compare(b) catch return error.TypeMismatch;
