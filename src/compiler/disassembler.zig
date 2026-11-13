@@ -13,6 +13,16 @@
 //! 0003 push_const 1 ; 2
 //! 0006 add
 //! ```
+//!
+//! A chunk compiled from source (with a line table, see `Chunk.lines`)
+//! also shows each instruction's source line after its offset, or `|`
+//! for an instruction on the same line as the one before it:
+//!
+//! ```
+//! 0000    1 push_const 0 ; 42
+//! 0003    | push_const 1 ; 2
+//! 0006    2 add
+//! ```
 
 const std = @import("std");
 const instructions = @import("instructions");
@@ -42,11 +52,19 @@ fn writeConstantPreview(v: Value, writer: *std.Io.Writer) !void {
 /// Disassembles the single instruction starting at `offset`, writing its
 /// text form (without a trailing newline handled by the caller — this
 /// function writes its own) to `writer`. Returns the offset of the next
-/// instruction.
-pub fn disassembleInstruction(chunk: *const Chunk, offset: usize, writer: *std.Io.Writer) !usize {
+/// instruction. `previous` is the offset of the instruction before it, if
+/// any, whose line it shows `|` for sharing.
+pub fn disassembleInstruction(chunk: *const Chunk, offset: usize, previous: ?usize, writer: *std.Io.Writer) !usize {
     const code = chunk.code.items;
     const op: OpCode = @enumFromInt(code[offset]);
-    try writer.print("{d:0>4} {s}", .{ offset, instructions.mnemonic(op) });
+    try writer.print("{d:0>4} ", .{offset});
+    if (chunk.lines.items.len > 0) {
+        const line = chunk.lineAt(offset);
+        if (previous != null and chunk.lineAt(previous.?) == line) {
+            try writer.writeAll("   | ");
+        } else try writer.print("{d:>4} ", .{line});
+    }
+    try writer.writeAll(instructions.mnemonic(op));
 
     var cur = offset + 1;
     const kinds = instructions.operands(op);
@@ -85,8 +103,11 @@ pub fn disassembleInstruction(chunk: *const Chunk, offset: usize, writer: *std.I
 /// per line.
 pub fn disassemble(chunk: *const Chunk, writer: *std.Io.Writer) !void {
     var offset: usize = 0;
+    var previous: ?usize = null;
     while (offset < chunk.code.items.len) {
-        offset = try disassembleInstruction(chunk, offset, writer);
+        const next = try disassembleInstruction(chunk, offset, previous, writer);
+        previous = offset;
+        offset = next;
     }
 }
 

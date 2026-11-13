@@ -52,6 +52,14 @@ pub const CallFrame = struct {
     /// set for `function.params[i]` (see `args.bind`). Read by
     /// `jump_if_arg_given` in the method's prologue.
     missing_args: u64 = 0,
+    /// Code offset of the `call`/`call_method`/`call_method_block`
+    /// instruction that started this frame: a method call, or a block run
+    /// by `blk.call` or by a built-in such as `each`. A backtrace has one
+    /// entry for each such frame, at that call's line, named after the
+    /// method it called. `null` for frames no call started (the top
+    /// level, `yield`, `super`, a class body), which, as on the
+    /// tree-walker, have no entry of their own.
+    call_ip: ?usize = null,
 };
 
 //------------------------------------------------------------------------------

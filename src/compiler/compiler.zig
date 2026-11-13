@@ -87,14 +87,64 @@ pub const CompileError = error{
 };
 
 /// Compiled bytecode: a flat instruction stream plus the constant pool
-/// `push_const`/`call_method` index into.
+/// `push_const`/`call_method` index into, and the source line each
+/// instruction came from (see `lineAt`).
 pub const Chunk = struct {
     code: std.ArrayListUnmanaged(u8) = .empty,
     constants: ConstantPool = .{},
+    /// The source line table: one entry per run of consecutive code bytes
+    /// compiled from the same line, in code order. An entry covers the
+    /// bytes from its `offset` up to the next entry's. Empty for code
+    /// compiled from an AST without source locations.
+    lines: std.ArrayListUnmanaged(LineStart) = .empty,
+    /// The source file the chunk was compiled from, as errors and
+    /// backtraces name it. Borrowed: it must outlive the chunk.
+    file: []const u8 = "(eval)",
+
+    /// Where a run of same-line code starts (see `Chunk.lines`).
+    pub const LineStart = struct {
+        offset: u32,
+        /// 1-based.
+        line: u32,
+    };
 
     pub fn deinit(self: *Chunk, allocator: std.mem.Allocator) void {
         self.code.deinit(allocator);
         self.constants.deinit(allocator);
+        self.lines.deinit(allocator);
+    }
+
+    /// Record that the code from `offset` on comes from `line`, unless the
+    /// run before it already does. `offset` must not precede the last
+    /// entry's.
+    pub fn markLine(self: *Chunk, allocator: std.mem.Allocator, offset: usize, line: u32) error{OutOfMemory}!void {
+        const items = self.lines.items;
+        if (items.len > 0) {
+            const last = &items[items.len - 1];
+            if (last.line == line) return;
+            // Nothing was emitted for the previous line: replace its entry.
+            if (last.offset == offset) {
+                last.line = line;
+                // ... which may merge with the run before it.
+                if (items.len > 1 and items[items.len - 2].line == line) _ = self.lines.pop();
+                return;
+            }
+        }
+        try self.lines.append(allocator, .{ .offset = @intCast(offset), .line = line });
+    }
+
+    /// The source line of the instruction (or operand byte) at code
+    /// offset `offset`, or 0 if the chunk has no line for it.
+    pub fn lineAt(self: *const Chunk, offset: usize) u32 {
+        const items = self.lines.items;
+        // The last entry starting at or before `offset`.
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].offset <= offset) lo = mid + 1 else hi = mid;
+        }
+        return if (lo == 0) 0 else items[lo - 1].line;
     }
 };
 
@@ -149,6 +199,10 @@ pub const Compiler = struct {
     /// Names of the hidden locals (see `hiddenName`) and of the setters
     /// compound assignments call, alive as long as the compiler.
     names: std.heap.ArenaAllocator,
+    /// The source line of the node being compiled, which every byte
+    /// emitted is recorded under (see `Chunk.lines`). 0 until a node with
+    /// a location is reached.
+    line: u32 = 0,
 
     const HandlerScope = union(enum) {
         rescue,
@@ -201,6 +255,7 @@ pub const Compiler = struct {
     //--------------------------------------------------------------------
 
     fn emitByte(self: *Compiler, byte: u8) CompileError!void {
+        if (self.line != 0) try self.chunk.markLine(self.allocator, self.chunk.code.items.len, self.line);
         try self.chunk.code.append(self.allocator, byte);
     }
 
@@ -541,6 +596,7 @@ pub const Compiler = struct {
 
     /// Compiles a whole program (or any statement-list node) into `self.chunk`.
     pub fn compileProgram(self: *Compiler, node: ast.Node) CompileError!void {
+        self.line = nodeLine(node);
         try self.reserveLocals(node);
         switch (node) {
             .program => |n| try self.compileStatements(n.statements),
@@ -564,6 +620,13 @@ pub const Compiler = struct {
     }
 
     fn compileNode(self: *Compiler, node: ast.Node) CompileError!void {
+        // The node's code is recorded under its line; the parent's code
+        // after it, under the parent's again.
+        const saved_line = self.line;
+        defer self.line = saved_line;
+        const line = nodeLine(node);
+        if (line != 0) self.line = line;
+
         switch (node) {
             .program => |n| try self.compileStatements(n.statements),
             .statements => |n| try self.compileStatements(n.statements),
@@ -675,6 +738,14 @@ pub const Compiler = struct {
 
             else => return error.UnsupportedNode,
         }
+    }
+
+    /// The (1-based) source line `node` starts on, or 0 if it has no
+    /// location (an AST built without source, as in unit tests).
+    fn nodeLine(node: ast.Node) u32 {
+        return switch (node) {
+            inline else => |n| if (@hasField(@TypeOf(n.*), "loc")) n.loc.line else 0,
+        };
     }
 
     /// Emits `op` with a `.symbol` constant operand naming an ivar, global or constant.
@@ -2815,4 +2886,51 @@ test "break and redo in a block, and when *list, are unsupported" {
         defer c.deinit();
         try testing.expectError(error.UnsupportedNode, compileSource(gpa, &fola_ast, &c, source));
     }
+}
+
+test "Chunk line table: one entry per run of same-line code, looked up by offset" {
+    const gpa = testing.allocator;
+    var chunk: Chunk = .{};
+    defer chunk.deinit(gpa);
+
+    try testing.expectEqual(@as(u32, 0), chunk.lineAt(0)); // no line info
+    try chunk.markLine(gpa, 0, 1);
+    try chunk.markLine(gpa, 3, 1); // same line: no new entry
+    try chunk.markLine(gpa, 5, 4);
+    try chunk.markLine(gpa, 5, 2); // nothing emitted for line 4: replaced
+    try chunk.markLine(gpa, 9, 7);
+    try chunk.markLine(gpa, 9, 2); // ... and merged back into line 2's run
+    try chunk.markLine(gpa, 12, 3);
+
+    try testing.expectEqualSlices(Chunk.LineStart, &.{
+        .{ .offset = 0, .line = 1 },
+        .{ .offset = 5, .line = 2 },
+        .{ .offset = 12, .line = 3 },
+    }, chunk.lines.items);
+    for ([_][2]u32{ .{ 0, 1 }, .{ 4, 1 }, .{ 5, 2 }, .{ 11, 2 }, .{ 12, 3 }, .{ 99, 3 } }) |case| {
+        try testing.expectEqual(case[1], chunk.lineAt(case[0]));
+    }
+}
+
+test "compiling records each node's line; a node without a location keeps its parent's" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const arena = fola_ast.toArena();
+
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+
+    // `1 + 2` on line 3, its left operand on line 4, the right without a
+    // location.
+    const left = ast.makeInteger(arena, 1);
+    left.integer_literal.loc.line = 4;
+    const expr = ast.makeBinary(arena, .add, left, ast.makeInteger(arena, 2));
+    expr.binary.loc.line = 3;
+    try c.compileProgram(expr);
+
+    // push_const 1 (4), push_const 2 (3), add (3).
+    try testing.expectEqual(@as(u32, 4), c.chunk.lineAt(0));
+    try testing.expectEqual(@as(u32, 3), c.chunk.lineAt(3));
+    try testing.expectEqual(@as(u32, 3), c.chunk.lineAt(6));
 }

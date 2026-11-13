@@ -151,8 +151,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   both engines instead of crashing: the VM allows 10,000 nested calls, and
   both stop before the native stack runs out.
 - `Exception#full_message` returns the report `fola run` prints for an
-  uncaught exception, on both engines. On the VM, `Exception#backtrace`
-  answers `nil` until it records where exceptions are raised (#222).
+  uncaught exception, on both engines.
+- The bytecode compiler records which source line each instruction came
+  from (#222), in a compact line table on the `Chunk` (one entry per run of
+  instructions on the same line, looked up with `Chunk.lineAt`), along with
+  the chunk's file name (`Chunk.file`). The disassembler shows each
+  instruction's line.
+- On the VM, a raised exception has a backtrace, `caller` and
+  `caller_locations` (with `Thread::Backtrace::Location`'s `path`,
+  `lineno`, `label` and `to_s`) list the enclosing call sites, and an
+  uncaught exception's report lists them, all as on the tree-walker:
+  `script.rb:3:in `fetch'`. A runtime failure such as `1 / 0` also gets a
+  backtrace on the VM, starting at the failing operator (`in `/'`). An
+  exception's backtrace is set the first time it's raised, so re-raising
+  it keeps where it came from, and one that was never raised has none.
 - `VM.writeUncaught` reports an exception the VM didn't rescue the way
   `fola run` reports one for the tree-walker. `call_method`'s argc operand
   carries an `IMPLICIT_SELF` flag for receiver-less calls, so a call has at

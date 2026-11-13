@@ -3616,8 +3616,10 @@ test "e2e VM: raise forms and Exception#message/to_s, re-raising with a bare rai
     , "plain\nArgumentError\ntyped\nbuilt\ndivided by 0\n");
 }
 
-/// `text` without its backtrace lines (`\tfrom ...`): the VM doesn't
-/// record where exceptions are raised yet (#222).
+/// `text` without its backtrace lines (`\tfrom ...`), for an exception
+/// the tree-walker gives a backtrace where the VM doesn't: one created but
+/// never raised (the tree-walker records where it was created), or a
+/// runtime failure such as `1 / 0` (the tree-walker records none).
 fn withoutBacktrace(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -3649,10 +3651,11 @@ test "e2e VM: Exception#full_message is the uncaught-exception report (issue #22
     try testing.expectEqualStrings(expected, try withoutBacktrace(a, walked.output));
 }
 
-/// Runs `source` on both engines, expecting it to end with an uncaught
-/// exception that each reports (as `fola run` would for `t.rb`) as
-/// `expected`, apart from the backtrace.
-fn expectBothReport(source: [:0]const u8, expected: []const u8) !void {
+/// Runs `source` (as the script `t.rb`) on both engines, expecting it to
+/// end with an uncaught exception that each reports as `fola run` would,
+/// as `expected`: the VM exactly, the tree-walker apart from the backtrace
+/// unless `walker_traced` (see `withoutBacktrace`).
+fn expectBothReport(source: [:0]const u8, expected: []const u8, walker_traced: bool) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3669,14 +3672,20 @@ fn expectBothReport(source: [:0]const u8, expected: []const u8) !void {
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var env = env_mod.Environment.init(a, null);
     defer env.deinit();
+    env.script_path = "t.rb";
     const err = if (eval_mod.eval(node, &env, a, &discard.writer)) |_| return error.TestExpectedError else |e| e;
     var walker_report: std.Io.Writer.Allocating = .init(a);
     try eval_mod.reportError(&walker_report.writer, "t.rb", err, &env);
-    try testing.expectEqualStrings(expected, try withoutBacktrace(a, walker_report.written()));
+    const walked = walker_report.written();
+    try testing.expectEqualStrings(
+        if (walker_traced) expected else try withoutBacktrace(a, expected),
+        if (walker_traced) walked else try withoutBacktrace(a, walked),
+    );
 
     const gpa = testing.allocator;
     var c = compiler.Compiler.init(gpa);
     defer c.deinit();
+    c.chunk.file = "t.rb";
     try c.compileProgram(node);
     var machine = VM.init(gpa, &c.chunk, &discard.writer);
     defer machine.deinit();
@@ -3686,24 +3695,133 @@ fn expectBothReport(source: [:0]const u8, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, vm_report.written());
 }
 
-test "e2e VM: an uncaught exception is reported as the tree-walker reports it (issue #221)" {
-    try expectBothReport("1 / 0\n", "t.rb: divided by 0 (ZeroDivisionError)\n");
-    try expectBothReport("raise ArgumentError, \"bad\"\n", "t.rb: bad (ArgumentError)\n");
-    try expectBothReport("raise \"plain\"\n", "t.rb: plain (RuntimeError)\n");
-    try expectBothReport("def f\n  nil.zork\nend\nf\n", "t.rb: undefined method 'zork' for nil (NoMethodError)\n");
-    try expectBothReport("class Oops < StandardError\nend\nraise Oops\n", "t.rb: Oops (Oops)\n");
+test "e2e VM: an uncaught exception is reported as the tree-walker reports it (issues #221, #222)" {
+    try expectBothReport("raise ArgumentError, \"bad\"\n", "t.rb: bad (ArgumentError)\n\tfrom t.rb:1:in `raise'\n", true);
+    try expectBothReport("raise \"plain\"\n", "t.rb: plain (RuntimeError)\n\tfrom t.rb:1:in `raise'\n", true);
+    try expectBothReport("def f\n  nil.zork\nend\nf\n",
+        "t.rb: undefined method 'zork' for nil (NoMethodError)\n\tfrom t.rb:2:in `zork'\n\tfrom t.rb:4:in `f'\n", true);
+    try expectBothReport("class Oops < StandardError\nend\nraise Oops\n", "t.rb: Oops (Oops)\n\tfrom t.rb:3:in `raise'\n", true);
+    try expectBothReport("def f(a)\nend\n\nf\n",
+        "t.rb: wrong number of arguments (given 0, expected 1) (ArgumentError)\n\tfrom t.rb:4:in `f'\n", true);
+    // The tree-walker gives a runtime failure no backtrace; the VM names
+    // the operator, as Ruby does.
+    try expectBothReport("1 / 0\n", "t.rb: divided by 0 (ZeroDivisionError)\n\tfrom t.rb:1:in `/'\n", false);
+    try expectBothReport("def f\n  1.times do |x|\n    x / 0\n  end\nend\nf\n",
+        "t.rb: divided by 0 (ZeroDivisionError)\n\tfrom t.rb:3:in `/'\n\tfrom t.rb:2:in `times'\n\tfrom t.rb:6:in `f'\n", false);
 }
 
-test "e2e VM: Exception#backtrace is nil until the VM records raise sites (#222)" {
+test "e2e VM: Exception#backtrace lists the call sites, as on the tree-walker (#222)" {
+    // Through a method called with `call` and with `call_method`, a block
+    // run by a built-in (`times`), `yield`, `new` and `super`: `yield` and
+    // `super` add no entry of their own, on either engine.
+    try expectBothPrint(
+        \\def fetch(x)
+        \\  raise "boom" if x > 1
+        \\  fetch(x + 1)
+        \\end
+        \\def outer
+        \\  1.times do |i|
+        \\    fetch(i + 1)
+        \\  end
+        \\end
+        \\def through
+        \\  yield
+        \\end
+        \\class A
+        \\  def initialize
+        \\    raise "init"
+        \\  end
+        \\  def m
+        \\    raise "m"
+        \\  end
+        \\end
+        \\class B < A
+        \\  def initialize
+        \\  end
+        \\  def m
+        \\    through { super }
+        \\  end
+        \\end
+        \\begin
+        \\  outer
+        \\rescue => e
+        \\  p e.backtrace
+        \\end
+        \\begin
+        \\  A.new
+        \\rescue => e
+        \\  p e.backtrace
+        \\end
+        \\begin
+        \\  B.new.m
+        \\rescue => e
+        \\  p e.backtrace
+        \\end
+        \\nil
+        \\
+    ,
+        \\["(eval):2:in `raise'", "(eval):3:in `fetch'", "(eval):7:in `fetch'", "(eval):6:in `times'", "(eval):29:in `outer'"]
+        \\["(eval):15:in `raise'", "(eval):34:in `new'"]
+        \\["(eval):18:in `raise'", "(eval):25:in `through'", "(eval):39:in `m'"]
+        \\
+    );
+}
+
+test "e2e VM: a re-raised exception keeps the backtrace of where it was first raised" {
     const gpa = testing.allocator;
     const result = try runVm(gpa,
-        \\begin
+        \\def f
         \\  raise "x"
+        \\end
+        \\def g
+        \\  f
         \\rescue => e
-        \\  e.backtrace
+        \\  raise e
+        \\end
+        \\begin
+        \\  begin
+        \\    g
+        \\  ensure
+        \\    nil
+        \\  end
+        \\rescue => e
+        \\  p e.backtrace
         \\end
         \\
     );
     defer gpa.free(result.output);
+    try testing.expectEqualStrings("[\"(eval):2:in `raise'\", \"(eval):5:in `f'\", \"(eval):11:in `g'\"]\n", result.output);
+}
+
+test "e2e VM: an exception that was never raised has no backtrace" {
+    const gpa = testing.allocator;
+    const result = try runVm(gpa, "ArgumentError.new(\"x\").backtrace\n");
+    defer gpa.free(result.output);
     try testing.expect(result.value == .nil);
+}
+
+test "e2e VM: caller and caller_locations list the enclosing call sites, as on the tree-walker" {
+    try expectBothPrint(
+        \\def inner
+        \\  x = [caller, caller(1, 1), caller_locations(0, 1)[0].lineno, caller_locations(0, 1)[0].label,
+        \\       caller_locations[1].path, caller_locations[0].to_s, caller(5)]
+        \\  p x
+        \\end
+        \\def outer
+        \\  inner
+        \\end
+        \\outer
+        \\nil
+        \\
+    ,
+        \\[["(eval):7:in `inner'", "(eval):9:in `outer'"], ["(eval):9:in `outer'"], 7, "inner", "(eval)", "(eval):7:in `inner'", []]
+        \\
+    );
+}
+
+test "e2e VM: caller at the top level is empty" {
+    const gpa = testing.allocator;
+    const result = try runVm(gpa, "p caller\n");
+    defer gpa.free(result.output);
+    try testing.expectEqualStrings("[]\n", result.output);
 }

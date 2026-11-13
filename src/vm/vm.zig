@@ -23,7 +23,9 @@
 //! the instruction that failed, and `execute` raises the Ruby exception
 //! for each (see `exceptions.zig`, shared with the tree-walker), so
 //! `rescue` catches them. Calls nest at most `max_frames` deep before
-//! raising `SystemStackError`. Binary operators
+//! raising `SystemStackError`. An exception's backtrace is taken where it
+//! is first raised, from the chunk's source line table and the call each
+//! frame records (`CallFrame.call_ip`; see `backtrace`). Binary operators
 //! follow the tree-walker's `evalBinaryValues` (`eval.zig`) for every
 //! operand type the VM can produce, including `"ab" * 3` (repeat),
 //! `array << x` (append in place) and `"a" << "b"` (concatenate).
@@ -214,6 +216,13 @@ pub const VM = struct {
     current_exception: Value = .{ .nil = {} },
     /// The message for the failure on its way to `execute` (see `fail`).
     failure: ?Failure = null,
+    /// Code offset where the instruction being executed starts: what a
+    /// backtrace's innermost entry, and a frame's `call_ip`, point at.
+    inst_ip: usize = 0,
+    /// The function the latest `call` instruction called, naming that call
+    /// in a backtrace if it fails before its frame starts (see
+    /// `currentLabel`).
+    calling: ?*value.UserFunction = null,
     /// Every heap `Object` the VM has allocated (via `allocateObject`,
     /// e.g. dispatching the `new` builtin — see `execCallMethod`), in
     /// allocation order. There's no real collector yet: this is the
@@ -566,6 +575,7 @@ pub const VM = struct {
             else => return error.TypeMismatch,
         };
         const caller_self = self.currentFrame().?.self;
+        self.calling = func;
         try self.invokeBytecodeMethod(func, argc, callee_idx, caller_self, block);
     }
 
@@ -604,6 +614,7 @@ pub const VM = struct {
         try self.pushFrameAt(self.allocator, slot_idx, func, block, self_value);
         const frame = &self.frames.items[caller_idx + 1];
         frame.missing_args = missing_args;
+        frame.call_ip = self.callSite();
         // The block was written in the calling frame: `yield` runs it there.
         if (block != null) frame.block_env = caller_idx;
         self.ip = start;
@@ -709,6 +720,15 @@ pub const VM = struct {
             const args = self.stack.items.items[receiver_idx + 1 ..];
             var cx: VMContext = .{ .allocator = self.allocator, .writer = self.writer, .vm = self, .block_env = null };
             const result = if (is_p) try builtins.kernel.p(&cx, args) else try builtins.kernel.puts(&cx, args, is_puts);
+            self.stack.items.shrinkRetainingCapacity(receiver_idx);
+            try self.stack.push(self.allocator, result);
+            return;
+        }
+
+        // `caller`/`caller_locations`, from anywhere (`Kernel` methods).
+        const is_caller = std.mem.eql(u8, method_name, "caller");
+        if (implicit and (is_caller or std.mem.eql(u8, method_name, "caller_locations"))) {
+            const result = try self.execCaller(receiver_idx + 1, argc, !is_caller);
             self.stack.items.shrinkRetainingCapacity(receiver_idx);
             try self.stack.push(self.allocator, result);
             return;
@@ -848,6 +868,13 @@ pub const VM = struct {
                 return;
             }
         }
+        if (receiver == .object and class_obj.is_builtin and std.mem.eql(u8, class_obj.name, "Thread::Backtrace::Location")) {
+            if (locationMethod(receiver.object, method_name, argc)) |result| {
+                self.stack.items.shrinkRetainingCapacity(receiver_idx);
+                try self.stack.push(self.allocator, result);
+                return;
+            }
+        }
 
         const missing: *value.UserFunction = (switch (receiver) {
             .object => findInstanceMethod(class_obj, "method_missing"),
@@ -866,8 +893,8 @@ pub const VM = struct {
     ///   class name.
     /// - `full_message` (its `highlight:`/`order:` options change nothing):
     ///   the report `fola run` prints for it uncaught.
-    /// - `backtrace`: `nil` until the VM records where exceptions are
-    ///   raised (#222).
+    /// - `backtrace`: where it was raised (see `backtrace`), or `nil` if it
+    ///   hasn't been.
     fn exceptionMethod(self: *VM, exception: Value, method_name: []const u8, argc: usize) Error!?Value {
         const obj = exception.object;
         if (argc == 0 and (std.mem.eql(u8, method_name, "message") or std.mem.eql(u8, method_name, "to_s"))) {
@@ -877,7 +904,7 @@ pub const VM = struct {
             return obj.ivars.get("@backtrace") orelse Value{ .nil = {} };
         }
         if (argc <= 1 and std.mem.eql(u8, method_name, "full_message")) {
-            const buf = exceptions.fullMessage(self.allocator, self.program_name orelse "(eval)", exception) catch return error.OutOfMemory;
+            const buf = exceptions.fullMessage(self.allocator, self.program_name orelse self.chunk.file, exception) catch return error.OutOfMemory;
             defer self.allocator.free(buf);
             return .{ .string = try self.internString(buf) };
         }
@@ -1251,7 +1278,7 @@ pub const VM = struct {
         const frame = self.currentFrame().?;
         const start = block.bytecode_start orelse return error.TypeMismatch;
 
-        var new_frame: CallFrame = .{ .closure = block, .bp = args_idx, .block = block, .self = frame.self };
+        var new_frame: CallFrame = .{ .closure = block, .bp = args_idx, .block = block, .self = frame.self, .call_ip = self.callSite() };
         if (block_env) |env_idx| {
             const env = self.frames.items[env_idx];
             new_frame.self = env.self;
@@ -1619,6 +1646,10 @@ pub const VM = struct {
         const depth = self.frames.items.len;
         const saved_floor = self.floor;
         const saved_ip = self.ip;
+        // The built-in's own call, which the block's frame records as its
+        // call site, and which a failure after the block returns is in.
+        const saved_inst_ip = self.inst_ip;
+        defer self.inst_ip = saved_inst_ip;
         self.floor = depth;
         defer self.floor = saved_floor;
         const args_idx = self.stack.len();
@@ -1886,6 +1917,9 @@ pub const VM = struct {
         .{ .name = "UncaughtThrowError", .superclass = "ArgumentError" },
         .{ .name = "NoMatchingPatternError", .superclass = "StandardError" },
         .{ .name = "NoMatchingPatternKeyError", .superclass = "NoMatchingPatternError" },
+        // What `caller_locations` returns. Not reachable as a constant:
+        // there's no `Thread` here to look it up in.
+        .{ .name = "Thread::Backtrace::Location" },
     };
 
     /// The top-level constant `name`, creating it first if it's one of
@@ -1958,6 +1992,12 @@ pub const VM = struct {
     /// `raise` doc comment for the full search/unwind/dispatch behavior).
     fn execRaise(self: *VM) Error!void {
         const exc = try self.stack.pop();
+        // Where it was first raised: re-raising (a bare `raise`, `ensure`
+        // passing it on, `raise e` again) keeps that, as in Ruby.
+        if (exc == .object and exc.object.ivars.get("@backtrace") == null) {
+            const trace = try self.backtrace(true, 0, null, false);
+            exc.object.ivars.put(self.allocator, "@backtrace", trace) catch return error.OutOfMemory;
+        }
         while (self.handlers.pop()) |handler| {
             if (!exceptionMatches(exc, handler.class)) continue;
             // The handler belongs to code outside the block a built-in is
@@ -2217,6 +2257,187 @@ pub const VM = struct {
         return self.failFmt(error.UnknownMethod, "undefined method '{s}' for {f}", .{ method_name, named });
     }
 
+    //--------------------------------------------------------------------
+    // Backtraces
+    //--------------------------------------------------------------------
+
+    /// One backtrace entry: a call, at the line it's made on, named after
+    /// the method it calls.
+    const Site = struct { line: u32, label: []const u8 };
+
+    /// The `call_ip` of a frame entered by a call (see `CallFrame.call_ip`),
+    /// if the instruction being executed is one.
+    fn callSite(self: *const VM) ?usize {
+        const code = self.chunk.code.items;
+        if (self.inst_ip >= code.len or code[self.inst_ip] >= std.meta.fields(OpCode).len) return null;
+        return switch (@as(OpCode, @enumFromInt(code[self.inst_ip]))) {
+            .call, .call_method, .call_method_block => self.inst_ip,
+            else => null,
+        };
+    }
+
+    /// The method name operand of the `call_method`/`call_method_block`
+    /// instruction at `offset`.
+    fn calledName(self: *const VM, offset: usize) []const u8 {
+        const code = self.chunk.code.items;
+        const idx = (@as(u16, code[offset + 1]) << 8) | code[offset + 2];
+        return self.chunk.constants.get(idx).symbol;
+    }
+
+    /// The method a frame's call called (see `CallFrame.call_ip`).
+    fn frameLabel(self: *const VM, frame: *const CallFrame, call_ip: usize) []const u8 {
+        return switch (@as(OpCode, @enumFromInt(self.chunk.code.items[call_ip]))) {
+            .call => if (frame.function) |f| f.name else self.methodLabel(),
+            else => self.calledName(call_ip),
+        };
+    }
+
+    /// The name of the method the current frame is running in (for a
+    /// block, the method it was written in), or `<main>` at the top level.
+    fn methodLabel(self: *const VM) []const u8 {
+        var i = self.frames.items.len;
+        while (i > 0) {
+            const frame = self.frames.items[i - 1];
+            if (frame.function) |f| return f.name;
+            if (frame.closure == null) break;
+            i = (frame.env_frame orelse break) + 1;
+        }
+        return "<main>";
+    }
+
+    /// What the instruction being executed calls, for the innermost entry
+    /// of a backtrace taken there: the method a call names, `raise` for a
+    /// `raise`, an operator's method (`/` for `1 / 0`), and otherwise the
+    /// method it's in.
+    fn currentLabel(self: *const VM) []const u8 {
+        const code = self.chunk.code.items;
+        if (self.inst_ip >= code.len or code[self.inst_ip] >= std.meta.fields(OpCode).len) return self.methodLabel();
+        return switch (@as(OpCode, @enumFromInt(code[self.inst_ip]))) {
+            .call_method, .call_method_block => self.calledName(self.inst_ip),
+            .call => if (self.calling) |f| f.name else self.methodLabel(),
+            .raise, .build_exception => "raise",
+            .invoke_super => "super",
+            .yield_op => "yield",
+            .add => "+",
+            .sub => "-",
+            .mul => "*",
+            .div => "/",
+            .mod => "%",
+            .pow => "**",
+            .negate => "-@",
+            .eq => "==",
+            .neq => "!=",
+            .lt => "<",
+            .gt => ">",
+            .leq => "<=",
+            .geq => ">=",
+            .bit_and => "&",
+            .bit_or => "|",
+            .bit_xor => "^",
+            .lshift => "<<",
+            .rshift => ">>",
+            else => self.methodLabel(),
+        };
+    }
+
+    /// The live call sites, innermost first, as the tree-walker records
+    /// them: with `with_current`, the instruction being executed (see
+    /// `currentLabel`), then one per frame a call started, at that call.
+    fn collectSites(self: *const VM, allocator: std.mem.Allocator, with_current: bool) Error![]Site {
+        var sites: std.ArrayListUnmanaged(Site) = .empty;
+        errdefer sites.deinit(allocator);
+        if (with_current) {
+            sites.append(allocator, .{ .line = self.chunk.lineAt(self.inst_ip), .label = self.currentLabel() }) catch return error.OutOfMemory;
+        }
+        var i = self.frames.items.len;
+        while (i > 0) {
+            i -= 1;
+            const frame = &self.frames.items[i];
+            const call_ip = frame.call_ip orelse continue;
+            sites.append(allocator, .{ .line = self.chunk.lineAt(call_ip), .label = self.frameLabel(frame, call_ip) }) catch return error.OutOfMemory;
+        }
+        return sites.toOwnedSlice(allocator) catch error.OutOfMemory;
+    }
+
+    /// `path:line:in `label'`, as the tree-walker writes a backtrace entry.
+    fn formatSite(self: *VM, site: Site) Error![]const u8 {
+        const buf = std.fmt.allocPrint(self.allocator, "{s}:{d}:in `{s}'", .{ self.chunk.file, site.line, site.label }) catch return error.OutOfMemory;
+        defer self.allocator.free(buf);
+        return self.internString(buf);
+    }
+
+    /// A backtrace from here (see `collectSites`) as an Array, dropping
+    /// the first `skip` entries and keeping at most `limit`: of strings, or
+    /// of `Thread::Backtrace::Location`s (`locations`).
+    fn backtrace(self: *VM, with_current: bool, skip: usize, limit: ?usize, locations: bool) Error!Value {
+        const sites = try self.collectSites(self.allocator, with_current);
+        defer self.allocator.free(sites);
+        const start = @min(skip, sites.len);
+        const end = if (limit) |l| @min(sites.len, start +| l) else sites.len;
+
+        const list = self.allocator.create(value.Array) catch return error.OutOfMemory;
+        list.* = .empty;
+        try self.trackArray(list);
+        // Keeps the Locations alive while more are allocated.
+        const roots_len = self.builtin_roots.items.len;
+        self.builtin_roots.append(self.allocator, .{ .array = list }) catch return error.OutOfMemory;
+        defer self.builtin_roots.shrinkRetainingCapacity(roots_len);
+        list.ensureTotalCapacity(self.allocator, end - start) catch return error.OutOfMemory;
+
+        const location_class = if (locations) try self.builtinClass("Thread::Backtrace::Location") else undefined;
+        for (sites[start..end]) |site| {
+            const text: Value = .{ .string = try self.formatSite(site) };
+            if (!locations) {
+                list.appendAssumeCapacity(text);
+                continue;
+            }
+            const obj = try self.allocateObject(location_class);
+            list.appendAssumeCapacity(.{ .object = obj });
+            const ivars = [_]struct { []const u8, Value }{
+                .{ "@path", .{ .string = self.chunk.file } },
+                .{ "@lineno", .{ .integer = site.line } },
+                .{ "@label", .{ .string = site.label } },
+                .{ "@to_s", text },
+            };
+            for (ivars) |iv| obj.ivars.put(self.allocator, iv[0], iv[1]) catch return error.OutOfMemory;
+        }
+        return .{ .array = list };
+    }
+
+    /// `caller`/`caller_locations(start = 0, length = nil)`, with
+    /// `args_idx..` holding the call's `argc` arguments: the call sites
+    /// enclosing this one, from `start` on, as the tree-walker lists them
+    /// (`evalCaller`).
+    fn execCaller(self: *VM, args_idx: usize, argc: usize, locations: bool) Error!Value {
+        if (argc > 2) return self.failFmt(error.ArityMismatch, "wrong number of arguments (given {d}, expected 0..2)", .{argc});
+        var counts: [2]?usize = .{ 0, null };
+        for (self.stack.items.items[args_idx .. args_idx + argc], 0..) |arg, i| {
+            if (arg == .nil and i == 1) continue;
+            const n = try intArg(arg);
+            if (n < 0) return self.failFmt(error.ArgumentError, "negative {s} ({d})", .{ if (i == 0) "level" else "size", n });
+            counts[i] = @intCast(n);
+        }
+        return self.backtrace(false, counts[0].?, counts[1], locations);
+    }
+
+    /// `location.method_name` for the built-in `Thread::Backtrace::Location`
+    /// methods (`caller_locations`' entries), or `null` if it isn't one.
+    fn locationMethod(location: *value.Object, method_name: []const u8, argc: usize) ?Value {
+        if (argc != 0) return null;
+        const names = [_]struct { []const u8, []const u8 }{
+            .{ "path", "@path" },
+            .{ "absolute_path", "@path" },
+            .{ "lineno", "@lineno" },
+            .{ "label", "@label" },
+            .{ "base_label", "@label" },
+            .{ "to_s", "@to_s" },
+        };
+        for (names) |entry| {
+            if (std.mem.eql(u8, method_name, entry[0])) return location.ivars.get(entry[1]) orelse Value{ .nil = {} };
+        }
+        return null;
+    }
+
     /// Write the exception `run` left uncaught (`uncaught_exception`, after
     /// `error.UncaughtException`) the way `fola run` reports it for the
     /// tree-walker, naming the script `path`.
@@ -2227,6 +2448,7 @@ pub const VM = struct {
     /// `execute`'s loop, without its handling of `error.Unwind`.
     fn dispatch(self: *VM, stop_depth: usize) Error!Value {
         while (self.ip < self.chunk.code.items.len) {
+            self.inst_ip = self.ip;
             const byte = self.readByte();
             if (byte >= std.meta.fields(OpCode).len) return error.InvalidOpcode;
             const op: OpCode = @enumFromInt(byte);
@@ -3868,6 +4090,8 @@ test "raise: a matching handler unwinds the stack, pushes the exception, and jum
 
     var class_obj = value.Class{ .name = "MyError" };
     var obj = value.Object{ .class = &class_obj };
+    // The VM records where it was raised in its ivars.
+    defer obj.ivars.deinit(gpa);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = VM.init(gpa, &chunk, &discard.writer);
@@ -3894,6 +4118,8 @@ test "raise: a handler's class also matches the raised object's subclasses" {
     var base = value.Class{ .name = "StandardError" };
     var derived = value.Class{ .name = "MyError", .superclass = &base };
     var obj = value.Object{ .class = &derived };
+    // The VM records where it was raised in its ivars.
+    defer obj.ivars.deinit(gpa);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = VM.init(gpa, &chunk, &discard.writer);
@@ -3916,6 +4142,8 @@ test "raise: skips a non-matching handler, discarding it, and matches an outer o
     var class_a = value.Class{ .name = "ClassA" };
     var class_b = value.Class{ .name = "ClassB" };
     var obj = value.Object{ .class = &class_b };
+    // The VM records where it was raised in its ivars.
+    defer obj.ivars.deinit(gpa);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = VM.init(gpa, &chunk, &discard.writer);
@@ -3944,6 +4172,8 @@ test "raise: with no matching handler reports UncaughtException and records the 
     var class_obj = value.Class{ .name = "MyError" };
     var other_class = value.Class{ .name = "OtherError" };
     var obj = value.Object{ .class = &other_class };
+    // The VM records where it was raised in its ivars.
+    defer obj.ivars.deinit(gpa);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = VM.init(gpa, &chunk, &discard.writer);
@@ -4002,6 +4232,8 @@ test "acceptance: begin/raise/rescue by exception class, end to end through run(
     var class_obj = value.Class{ .name = "MyError" };
     const class_idx = try addConstantValue(&chunk, gpa, .{ .class = &class_obj });
     var obj = value.Object{ .class = &class_obj };
+    // The VM records where it was raised in its ivars.
+    defer obj.ivars.deinit(gpa);
     const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
     const answer = try chunk.constants.addInteger(gpa, 42);
 
@@ -4073,6 +4305,8 @@ test "acceptance: an ensure body still runs when its exception propagates past i
     var class_x = value.Class{ .name = "ClassX" };
     const class_x_idx = try addConstantValue(&chunk, gpa, .{ .class = &class_x });
     var obj_x = value.Object{ .class = &class_x };
+    // The VM records where it was raised in its ivars.
+    defer obj_x.ivars.deinit(gpa);
     const obj_x_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj_x });
     const ran_marker = try chunk.constants.addString(gpa, "ensure ran");
     const puts_idx = try chunk.constants.addSymbol(gpa, "puts");
@@ -4140,6 +4374,8 @@ test "acceptance: retry re-executes the protected region, and the second attempt
 
     var class_obj = value.Class{ .name = "MyError" };
     var obj = value.Object{ .class = &class_obj };
+    // The VM records where it was raised in its ivars.
+    defer obj.ivars.deinit(gpa);
     const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
 
     // fail() = raise obj -- what local 0 (the "action") initially holds.
@@ -4642,6 +4878,8 @@ test "acceptance: an exception raised inside a call_method-dispatched method unw
     var error_class = value.Class{ .name = "BoomError" };
     const error_class_idx = try addConstantValue(&chunk, gpa, .{ .class = &error_class });
     var error_obj = value.Object{ .class = &error_class };
+    // The VM records where it was raised in its ivars.
+    defer error_obj.ivars.deinit(gpa);
     const error_obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &error_obj });
     const answer = try chunk.constants.addInteger(gpa, 99);
 
@@ -4657,6 +4895,10 @@ test "acceptance: an exception raised inside a call_method-dispatched method unw
     try class_obj.methods.put(gpa, "explode", chunk.constants.get(explode_idx).function);
 
     var obj = value.Object{ .class = &class_obj };
+
+    // The VM records where it was raised in its ivars.
+
+    defer obj.ivars.deinit(gpa);
     const obj_idx = try addConstantValue(&chunk, gpa, .{ .object = &obj });
     const explode_sym = try chunk.constants.addSymbol(gpa, "explode");
 

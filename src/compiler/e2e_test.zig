@@ -44,9 +44,9 @@ test "e2e: arithmetic \"1 + 2\" disassembles to push_const, push_const, add" {
     defer gpa.free(text);
 
     try testing.expectEqualStrings(
-        \\0000 push_const 0 ; 1
-        \\0003 push_const 1 ; 2
-        \\0006 add
+        \\0000    1 push_const 0 ; 1
+        \\0003    | push_const 1 ; 2
+        \\0006    | add
         \\
     , text);
 }
@@ -57,12 +57,12 @@ test "e2e: variable assignment and access \"x = 9\\nx\" disassembles correctly" 
     defer gpa.free(text);
 
     try testing.expectEqualStrings(
-        \\0000 push_nil
-        \\0001 push_const 0 ; 9
-        \\0004 dup
-        \\0005 set_local 0
-        \\0008 pop
-        \\0009 push_local 0
+        \\0000    1 push_nil
+        \\0001    | push_const 0 ; 9
+        \\0004    | dup
+        \\0005    | set_local 0
+        \\0008    | pop
+        \\0009    2 push_local 0
         \\
     , text);
 }
@@ -73,9 +73,39 @@ test "e2e: method call \"puts 5\" disassembles to implicit push_self and call_me
     defer gpa.free(text);
 
     try testing.expectEqualStrings(
-        \\0000 push_self
-        \\0001 push_const 0 ; 5
-        \\0004 call_method 1 ; :puts 1 self
+        \\0000    1 push_self
+        \\0001    | push_const 0 ; 5
+        \\0004    | call_method 1 ; :puts 1 self
+        \\
+    , text);
+}
+
+test "e2e: each instruction shows its source line; a def body its own lines" {
+    const gpa = testing.allocator;
+    const text = try compileAndDisassemble(gpa,
+        \\def f(x)
+        \\  x +
+        \\    1
+        \\end
+        \\f(2)
+        \\
+    );
+    defer gpa.free(text);
+
+    // `x + 1` is one expression on line 2, though `1` is on line 3: its
+    // `add` is the binary node's, back on line 2.
+    try testing.expectEqualStrings(
+        \\0000    1 jump 11
+        \\0003    2 push_local 0
+        \\0006    3 push_const 1 ; 1
+        \\0009    2 add
+        \\0010    1 return_op
+        \\0011    | define_method 0 ; <def f> 0
+        \\0015    | push_const 2 ; :f
+        \\0018    | pop
+        \\0019    5 push_const 0 ; <def f>
+        \\0022    | push_const 3 ; 2
+        \\0025    | call 1 0
         \\
     , text);
 }
