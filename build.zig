@@ -303,11 +303,12 @@ pub fn build(b: *std.Build) void {
     test_spec.dependOn(&spec_cli_tests.step);
 
     // Fast, focused regression run for the interpreter's concurrency APIs.
+    const thread_test_filters: []const []const u8 = &.{ "e2e: Thread", "e2e: thread", "e2e: Mutex", "e2e: mutex", "e2e: compound assignment", "e2e: Queue", "e2e: ConditionVariable", "e2e: Fiber" };
     const thread_tests = b.addTest(.{
         .root_module = mod,
-        .filters = &.{ "e2e: Thread", "e2e: thread", "e2e: Mutex", "e2e: mutex", "e2e: compound assignment", "e2e: Queue", "e2e: ConditionVariable", "e2e: Fiber" },
+        .filters = thread_test_filters,
     });
-    const test_thread_step = b.step("test-thread", "Run concurrency integration tests");
+    const test_thread_step = b.step("test-thread", "Run concurrency integration tests on the tree-walker and the bytecode VM");
     test_thread_step.dependOn(&b.addRunArtifact(thread_tests).step);
 
     // Exposes the compiled `fola` executable's path to its own tests (as
@@ -766,6 +767,9 @@ pub fn build(b: *std.Build) void {
     run_vm_stress_tests.setEnvironmentVariable("FOLA_GC_STRESS", "1");
     const vm_stress_step = b.step("test-vm-gc-stress", "Run the VM tests with a garbage collection on every allocation");
     vm_stress_step.dependOn(&run_vm_stress_tests.step);
+    // The same concurrency tests on the bytecode VM.
+    const vm_thread_tests = b.addTest(.{ .root_module = vm_test_mod, .filters = thread_test_filters });
+    test_thread_step.dependOn(&b.addRunArtifact(vm_thread_tests).step);
     const ffi_tests = b.addTest(.{ .root_module = vm_test_mod, .filters = &.{"FFI"} });
     const ffi_step = b.step("test-ffi", "Run C FFI calls, structs, callbacks, and memory tests");
     ffi_step.dependOn(&b.addRunArtifact(ffi_tests).step);

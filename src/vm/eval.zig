@@ -9389,7 +9389,7 @@ fn secondsArg(env: *Environment, allocator: std.mem.Allocator, val: Value) EvalE
 /// own, so `return` in the block ends the thread with that value.
 fn runThread(t: *threads.Thread) void {
     const allocator = t.scheduler.allocator;
-    const root = t.scheduler.root;
+    const root = t.scheduler.root.?;
     var returned: Value = .{ .nil = {} };
     if (invokeClosureScoped(&t.block, t.args, null, &returned, allocator, t.writer)) |result| {
         t.result = result;

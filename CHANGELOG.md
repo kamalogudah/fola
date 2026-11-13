@@ -193,6 +193,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so inline caches and offsets stay valid. Backtraces name each frame's own
   file (`Chunk.files`/`Chunk.fileAt`). `VM.init` now takes a mutable
   `*Chunk`, which must be allocated from the VM's allocator.
+- `Thread`, `Mutex`, `Queue`, `SizedQueue`, `ConditionVariable`, `Fiber`
+  and `Ractor` run on the bytecode VM (#226), with the tree-walker's
+  methods and error messages, along with `Kernel#sleep` and `Thread::Mutex`.
+  Each Ruby thread runs on its own OS thread, and the threads take turns
+  holding an interpreter lock (the scheduler in `vm/thread.zig`, shared
+  with the tree-walker), so a built-in such as `Integer#times` can be
+  switched away from in the middle of its block, which is what lets a
+  `Fiber` yield from one. What each thread has of its own (instruction
+  pointer, operand stack, call frames, exception handlers) is a
+  `ThreadState`, saved and restored whenever the lock changes hands; the
+  constants, globals, classes and heap stay shared. A busy thread is
+  preempted every few thousand instructions, `Thread#kill` takes effect at
+  the next instruction (without running `ensure` clauses), and threads
+  still running when the main program ends are stopped. A block given to
+  `Thread.new`, `Fiber.new` or `Ractor.new` reads and writes the locals
+  around it (also in a method or block that has returned by the time the
+  thread runs them: they move to the heap when their frame returns). A
+  `Ractor` is a thread with no global variables, no class definitions, no
+  access to the locals around its block, and copies for messages, as on the
+  tree-walker; it shares the VM's heap and classes rather than having a VM
+  of its own. The collector scans the stack and `ThreadState` of every
+  waiting thread (`gc_heap.ForeignStack`), so the VM, unlike the
+  tree-walker, keeps collecting once a program has started a thread.
+  `zig build test-thread` now runs the concurrency tests on the VM as well,
+  and the VM's GC stress run covers them.
 
 ### Changed
 - The bytecode compiler no longer resolves a bare call to an earlier

@@ -11,6 +11,27 @@ const value = @import("value");
 
 const Value = value.Value;
 
+/// A frame that a block running on another thread was written in, kept for
+/// that block (`Thread.new { ... }`): the block reads and writes the frame's
+/// locals, and may outlive the frame. While the frame runs, its locals are
+/// still on its thread's operand stack (`state`, a `vm.ThreadState`, is that
+/// thread's saved state, current whenever the block runs, since only one
+/// thread runs at a time); when it returns, the VM moves them into `locals`
+/// (see `VM.detachFrames`), where the block goes on finding them.
+pub const Env = struct {
+    /// The frame, as it was when the block was written there: `self`, the
+    /// method it was running (for `super` and constants), and so on.
+    frame: CallFrame,
+    /// The frame's own `env_frame`/`captured_env` scope, if it's a block.
+    parent: ?*Env = null,
+    /// The frame's index in its thread's frame stack, and that thread's
+    /// state, while it still runs; `null` once it has returned.
+    index: usize = 0,
+    state: ?*anyopaque = null,
+    /// The frame's locals, after it has returned.
+    locals: []Value = &.{},
+};
+
 /// One activation on the VM's frame stack: a method call, a block invocation,
 /// or the top-level script.
 pub const CallFrame = struct {
@@ -42,6 +63,10 @@ pub const CallFrame = struct {
     /// was created in (its lexically enclosing scope). Followed by
     /// `push_upvalue`/`set_upvalue`, one hop per level of `depth`.
     env_frame: ?usize = null,
+    /// For the body of a thread, fiber or Ractor: the frame its block was
+    /// written in, which belongs to the thread that started this one (so
+    /// `env_frame` is `null`). See `Env`.
+    captured_env: ?*Env = null,
     /// The method receiver (`self`) for this call.
     self: Value = .{ .nil = {} },
     /// Set on an `initialize` frame started by the `new` builtin:

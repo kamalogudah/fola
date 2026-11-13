@@ -35,6 +35,11 @@
 //! tree-walker (`builtins.zig`), through `VMContext`. A built-in that runs
 //! a block re-enters the dispatch loop (`callBlock`, `execute`).
 //!
+//! `Thread`, `Mutex`, `Queue`, `ConditionVariable`, `Fiber` and `Ractor`
+//! come from `vm_threads.zig`: each Ruby thread runs on an OS thread, one
+//! at a time, and `ThreadState` is what each has of its own (stack,
+//! frames, handlers), swapped into the VM's fields when it takes its turn.
+//!
 //! Arrays, hashes and ranges come from `build_array`, `build_hash`,
 //! `append_splat` and `build_range`. A range is an `Object` of the builtin
 //! `Range` class carrying `native_range`, the same representation the
@@ -81,6 +86,8 @@ const exceptions = @import("exceptions.zig");
 const source_env = @import("env.zig");
 const vm_file = @import("file.zig");
 const loading = @import("loading.zig");
+const threads = @import("thread.zig");
+const vm_threads = @import("vm_threads.zig");
 
 const Value = value.Value;
 const OpCode = instructions.OpCode;
@@ -88,6 +95,8 @@ const Chunk = compiler.Chunk;
 const Stack = stack_mod.Stack;
 /// One activation on the frame stack.
 pub const CallFrame = frame_mod.CallFrame;
+/// A frame a block on another thread was written in.
+pub const Env = frame_mod.Env;
 
 /// Why bytecode execution failed.
 pub const Error = stack_mod.Error || error{
@@ -145,6 +154,10 @@ pub const Error = stack_mod.Error || error{
     /// Calls nested more than `VM.max_frames` deep, or deep enough to
     /// threaten the native stack (see `exceptions.stackExhausted`).
     SystemStackError,
+    /// The running thread was killed (`Thread#kill`, `Thread.exit`, or the
+    /// program ending): it unwinds to the top of its stack without running
+    /// `rescue`/`ensure` clauses. Never escapes `run`.
+    ThreadKilled,
 };
 
 /// The message for a failure the VM is reporting as a Zig error, when it
@@ -173,6 +186,39 @@ pub const Handler = struct {
     /// `push_handler` time, i.e. before the protected region ran.
     stack_len: usize,
     frame_len: usize,
+};
+
+/// What each thread of a program has of its own: its position in the code,
+/// operand stack, call frames and exception handlers. A `VM` runs one
+/// thread at a time (the others wait for the interpreter lock, see
+/// `thread.zig`), and holds the running thread's state in its own fields;
+/// when the lock changes hands, `VM.captureState` saves those into the
+/// state of the thread giving it up, and `VM.installState` loads the next
+/// thread's. Everything else a `VM` has (constants, globals, classes, the
+/// heap) is shared by every thread.
+///
+/// A state allocated from the VM's heap is found by the collector through
+/// the `Thread` that owns it, so each thread's stack, frames and handlers
+/// are roots as long as the thread is.
+pub const ThreadState = struct {
+    ip: usize = 0,
+    inst_ip: usize = 0,
+    stack: Stack = .{},
+    frames: std.ArrayListUnmanaged(CallFrame) = .empty,
+    handlers: std.ArrayListUnmanaged(Handler) = .empty,
+    active_handler: ?Handler = null,
+    uncaught_exception: Value = .{ .nil = {} },
+    unwinding: Value = .{ .nil = {} },
+    floor: usize = 0,
+    current_exception: Value = .{ .nil = {} },
+    failure: ?Failure = null,
+    calling: ?*value.UserFunction = null,
+    /// The frames of this thread that blocks running on other threads were
+    /// written in (see `frame.Env`), so their locals survive the frames.
+    captures: std.ArrayListUnmanaged(*Env) = .empty,
+    /// For a thread, fiber or Ractor started from a block: the frame that
+    /// block was written in, which its `push_upvalue`/`set_upvalue` reach.
+    env: ?*Env = null,
 };
 
 /// What marks `main` (see `VM.main_object`): its `Object.native_ffi` points
@@ -230,6 +276,8 @@ pub const VM = struct {
     /// in a backtrace if it fails before its frame starts (see
     /// `currentLabel`).
     calling: ?*value.UserFunction = null,
+    /// The running thread's `ThreadState.captures`.
+    captures: std.ArrayListUnmanaged(*Env) = .empty,
     /// The collected heap every value the VM creates at run time lives on
     /// (see `gc_heap.zig`, which the tree-walker uses too): `allocator`
     /// allocates from it. It finds what's live by scanning the machine
@@ -308,6 +356,9 @@ pub const VM = struct {
     loaded_names: std.ArrayListUnmanaged(std.heap.ArenaAllocator) = .empty,
     /// Output sink for builtins (`puts`/`print`).
     writer: *std.Io.Writer,
+    /// Runs the program's threads, once it has started one (see
+    /// `vm_threads.zig`). `null` while the program has only one.
+    scheduler: ?*threads.Scheduler = null,
 
     /// Sentinel `push_handler` class-pool index meaning "matches any
     /// exception" — used for a bare `rescue` and for `ensure`. Reserves the
@@ -346,9 +397,44 @@ pub const VM = struct {
         };
     }
 
+    /// Save the running thread's state into `st`.
+    pub fn captureState(self: *const VM, st: *ThreadState) void {
+        st.ip = self.ip;
+        st.inst_ip = self.inst_ip;
+        st.stack = self.stack;
+        st.frames = self.frames;
+        st.handlers = self.handlers;
+        st.active_handler = self.active_handler;
+        st.uncaught_exception = self.uncaught_exception;
+        st.unwinding = self.unwinding;
+        st.floor = self.floor;
+        st.current_exception = self.current_exception;
+        st.failure = self.failure;
+        st.calling = self.calling;
+        st.captures = self.captures;
+    }
+
+    /// Make `st` the running thread's state.
+    pub fn installState(self: *VM, st: *const ThreadState) void {
+        self.ip = st.ip;
+        self.inst_ip = st.inst_ip;
+        self.stack = st.stack;
+        self.frames = st.frames;
+        self.handlers = st.handlers;
+        self.active_handler = st.active_handler;
+        self.uncaught_exception = st.uncaught_exception;
+        self.unwinding = st.unwinding;
+        self.floor = st.floor;
+        self.current_exception = st.current_exception;
+        self.failure = st.failure;
+        self.calling = st.calling;
+        self.captures = st.captures;
+    }
+
     /// Free everything the VM allocated: its whole heap, and the string
     /// table. Values it returned become invalid.
     pub fn deinit(self: *VM) void {
+        vm_threads.shutdown(self);
         for (self.parsed_sources.items) |parsed| parsed.release(parsed.context);
         self.parsed_sources.deinit(self.backing);
         for (self.owned_paths.items) |path| self.backing.free(path);
@@ -446,9 +532,27 @@ pub const VM = struct {
     /// (everything on the operand stack from its `bp` onward) so the
     /// caller's stack depth is restored exactly as it was before the call.
     pub fn popFrame(self: *VM) Error!CallFrame {
+        if (self.captures.items.len != 0 and self.frames.items.len != 0) try self.detachFrames(self.frames.items.len - 1);
         const frame = self.frames.pop() orelse return error.FrameUnderflow;
         self.stack.items.shrinkRetainingCapacity(frame.bp);
         return frame;
+    }
+
+    /// Before the frames from index `keep` up are dropped: those that
+    /// blocks on other threads were written in (`captures`) hand their
+    /// locals over to the blocks (see `frame.Env`).
+    pub fn detachFrames(self: *VM, keep: usize) Error!void {
+        var i = self.captures.items.len;
+        while (i > 0) {
+            i -= 1;
+            const env = self.captures.items[i];
+            if (env.index < keep or env.index >= self.frames.items.len) continue;
+            const from = self.frames.items[env.index].bp;
+            const to = if (env.index + 1 < self.frames.items.len) self.frames.items[env.index + 1].bp else self.stack.len();
+            env.locals = self.allocator.dupe(Value, self.stack.items.items[from..@max(from, @min(to, self.stack.len()))]) catch return error.OutOfMemory;
+            env.state = null;
+            _ = self.captures.swapRemove(i);
+        }
     }
 
     /// The currently executing frame, or `null` if the frame stack is empty.
@@ -710,6 +814,10 @@ pub const VM = struct {
             return;
         }
 
+        // `Thread`, `Mutex`, `Queue`, `ConditionVariable`, `Fiber` and
+        // `Ractor` (`vm_threads.zig`), and `Kernel#sleep`.
+        if (try vm_threads.call(self, receiver, method_name, receiver_idx, block, implicit)) return;
+
         // `ClassName.new(args)`: a builtin, like `puts`/`print` above —
         // this ISA slice doesn't support a user `def self.new` override.
         // Allocates an instance and, if the class chain defines
@@ -937,12 +1045,40 @@ pub const VM = struct {
     /// or for a block, the frame it was written in (one `env_frame` hop
     /// per level of nesting).
     fn methodFrame(self: *const VM) Error!CallFrame {
-        var frame = (self.currentFrame() orelse return error.NoActiveFrame).*;
+        if (self.frames.items.len == 0) return error.NoActiveFrame;
+        var scope: Scope = .{ .own = self.frames.items.len - 1 };
+        var frame = self.scopeFrame(scope) orelse return error.NoActiveFrame;
         while (frame.closure != null) {
-            const env_idx = frame.env_frame orelse return error.UnknownMethod;
-            frame = self.frames.items[env_idx];
+            scope = self.scopeParent(scope) orelse return error.UnknownMethod;
+            frame = self.scopeFrame(scope) orelse return error.NoActiveFrame;
         }
         return frame;
+    }
+
+    /// A frame in the chain of scopes a block was written in: one of the
+    /// running thread's frames, or a frame of the thread that started this
+    /// one (see `frame.Env`).
+    const Scope = union(enum) { own: usize, captured: *Env };
+
+    fn scopeFrame(self: *const VM, scope: Scope) ?CallFrame {
+        return switch (scope) {
+            .own => |i| if (i < self.frames.items.len) self.frames.items[i] else null,
+            .captured => |env| env.frame,
+        };
+    }
+
+    /// The scope the block running in `scope` was written in, if it's a
+    /// block that knows.
+    fn scopeParent(self: *const VM, scope: Scope) ?Scope {
+        switch (scope) {
+            .own => {
+                const frame = self.scopeFrame(scope) orelse return null;
+                if (frame.captured_env) |env| return .{ .captured = env };
+                if (frame.env_frame) |index| return .{ .own = index };
+                return null;
+            },
+            .captured => |env| return if (env.parent) |parent| .{ .captured = parent } else null,
+        }
     }
 
     /// Push the arguments a bare `super` passes: the current values of the
@@ -1013,6 +1149,7 @@ pub const VM = struct {
     /// class/module, creating and registering it as a constant the first
     /// time and reopening it after that.
     fn execDefineClass(self: *VM, is_module: bool) Error!void {
+        if (self.scheduler != null and vm_threads.isolated(self)) return vm_threads.isolation(self, "Ractors cannot define or reopen classes and modules");
         const name = self.chunk.constants.get(self.readU16()).symbol;
         var superclass: ?*value.Class = null;
         if (!is_module and self.readByte() != 0) {
@@ -1073,6 +1210,7 @@ pub const VM = struct {
     /// inline cache, since a new or redefined method can change what any
     /// call site resolves to.
     fn execDefineMethod(self: *VM) Error!void {
+        if (self.scheduler != null and vm_threads.isolated(self)) return vm_threads.isolation(self, "Ractors cannot change shared classes");
         const func = switch (self.chunk.constants.get(self.readU16())) {
             .function => |f| f,
             else => return error.TypeMismatch,
@@ -1111,6 +1249,7 @@ pub const VM = struct {
     /// `nil` if it was never assigned. `$0`/`$PROGRAM_NAME` read
     /// `program_name` instead.
     fn execPushGlobal(self: *VM) Error!void {
+        if (self.scheduler != null and vm_threads.isolated(self)) return vm_threads.isolation(self, "global variables are not available inside a Ractor");
         const name = self.chunk.constants.get(self.readU16()).symbol;
         const v: Value = if (isProgramNameGlobal(name))
             if (self.program_name) |p| .{ .string = p } else .{ .nil = {} }
@@ -1126,6 +1265,7 @@ pub const VM = struct {
     /// Execute `set_global name_idx`: pop the top of the operand stack and
     /// store it into global `name_idx`.
     fn execSetGlobal(self: *VM) Error!void {
+        if (self.scheduler != null and vm_threads.isolated(self)) return vm_threads.isolation(self, "global variables are not available inside a Ractor");
         const name = self.chunk.constants.get(self.readU16()).symbol;
         const v = try self.stack.pop();
         self.globals.put(self.allocator, name, v) catch return error.OutOfMemory;
@@ -1142,20 +1282,22 @@ pub const VM = struct {
     /// frame it was written in. `null` at the top level and in top-level
     /// methods.
     fn lexicalClass(self: *const VM) ?*value.Class {
-        var i = self.frames.items.len;
-        while (i > 0) {
-            i -= 1;
-            const frame = self.frames.items[i];
+        if (self.frames.items.len == 0) return null;
+        var scope: Scope = .{ .own = self.frames.items.len - 1 };
+        while (true) {
+            const frame = self.scopeFrame(scope) orelse return null;
             if (frame.closure != null) {
                 // Continue from the block's defining frame, if known; else
                 // from the frame below (the one that ran it).
-                if (frame.env_frame) |env_idx| i = env_idx + 1;
+                scope = self.scopeParent(scope) orelse switch (scope) {
+                    .own => |i| if (i > 0) Scope{ .own = i - 1 } else return null,
+                    .captured => return null,
+                };
                 continue;
             }
             const func = frame.function orelse return null;
             return func.owner;
         }
-        return null;
     }
 
     /// Execute `push_constant name_idx`: the lexical scopes and the
@@ -1255,7 +1397,7 @@ pub const VM = struct {
     /// (`blk.call`): the `block_env` of the innermost frame holding it as
     /// its block. `null` if no frame does, e.g. once the method it was
     /// passed to has returned.
-    fn blockEnvOf(self: *const VM, block: *value.Closure) ?usize {
+    pub fn blockEnvOf(self: *const VM, block: *value.Closure) ?usize {
         var i = self.frames.items.len;
         while (i > 0) {
             i -= 1;
@@ -1268,16 +1410,29 @@ pub const VM = struct {
     /// Run `block` with the arguments sitting at `args_idx..` on top of the
     /// stack, in the scope of frame `block_env` (see `execYield`).
     fn invokeBlock(self: *VM, block: *value.Closure, block_env: ?usize, args_idx: usize) Error!void {
+        return self.invokeBlockIn(block, block_env, null, args_idx);
+    }
+
+    /// `invokeBlock` for a block written in `env`, a frame of the thread
+    /// that started this one, rather than in a frame of the running thread
+    /// (`null`): the body of a new thread, fiber or Ractor. Such a block
+    /// takes the `self` of that frame and reaches its locals, but not its
+    /// block.
+    pub fn invokeBlockIn(self: *VM, block: *value.Closure, block_env: ?usize, env: ?*Env, args_idx: usize) Error!void {
         const argc = self.stack.len() - args_idx;
         const frame = self.currentFrame().?;
         const start = block.bytecode_start orelse return error.TypeMismatch;
 
         var new_frame: CallFrame = .{ .closure = block, .bp = args_idx, .block = block, .self = frame.self, .call_ip = self.callSite() };
-        if (block_env) |env_idx| {
-            const env = self.frames.items[env_idx];
-            new_frame.self = env.self;
-            new_frame.block = env.block;
-            new_frame.block_env = env.block_env;
+        if (env) |captured| {
+            new_frame.self = captured.frame.self;
+            new_frame.block = null;
+            new_frame.captured_env = captured;
+        } else if (block_env) |env_idx| {
+            const outer = self.frames.items[env_idx];
+            new_frame.self = outer.self;
+            new_frame.block = outer.block;
+            new_frame.block_env = outer.block_env;
             new_frame.env_frame = env_idx;
         }
 
@@ -1293,34 +1448,54 @@ pub const VM = struct {
         self.ip = start;
     }
 
-    /// The absolute operand-stack index of local `slot` in the scope
-    /// `depth` block levels out from the current block frame, following
-    /// each frame's `env_frame`.
-    fn upvalueIndex(self: *VM, depth: u8, slot: u16) Error!usize {
-        var frame = self.currentFrame() orelse return error.NoActiveFrame;
+    /// Where local `slot` lives, in the scope `depth` block levels out from
+    /// the current block frame, following each frame's `env_frame` (or, for
+    /// the body of a thread, its `captured_env`); `null` if that slot was
+    /// never written.
+    fn upvalueRef(self: *VM, depth: u8, slot: u16) Error!?*Value {
+        if (self.frames.items.len == 0) return error.NoActiveFrame;
+        var scope: Scope = .{ .own = self.frames.items.len - 1 };
         for (0..depth) |_| {
-            const env_idx = frame.env_frame orelse return error.NoActiveFrame;
-            frame = &self.frames.items[env_idx];
+            scope = self.scopeParent(scope) orelse {
+                if (self.scheduler != null and vm_threads.isolated(self)) return vm_threads.isolation(self, "can not isolate a Proc because it accesses outer variables");
+                return error.NoActiveFrame;
+            };
         }
-        return frame.bp + slot;
+        switch (scope) {
+            .own => |i| {
+                if (i >= self.frames.items.len) return error.NoActiveFrame;
+                const index = self.frames.items[i].bp + slot;
+                return if (index < self.stack.len()) &self.stack.items.items[index] else null;
+            },
+            .captured => |env| return envSlot(env, slot),
+        }
+    }
+
+    /// Local `slot` of the frame `env` stands for.
+    fn envSlot(env: *Env, slot: u16) ?*Value {
+        if (env.state) |ptr| {
+            const state: *ThreadState = @ptrCast(@alignCast(ptr));
+            if (env.index >= state.frames.items.len) return null;
+            const index = state.frames.items[env.index].bp + slot;
+            return if (index < state.stack.len()) &state.stack.items.items[index] else null;
+        }
+        return if (slot < env.locals.len) &env.locals[slot] else null;
     }
 
     /// Execute `push_upvalue depth slot`.
     fn execPushUpvalue(self: *VM) Error!void {
         const depth = self.readByte();
-        const idx = try self.upvalueIndex(depth, self.readU16());
-        const v: Value = if (idx < self.stack.len()) self.stack.items.items[idx] else .{ .nil = {} };
-        try self.stack.push(self.allocator, v);
+        const ref = try self.upvalueRef(depth, self.readU16());
+        try self.stack.push(self.allocator, if (ref) |r| r.* else .{ .nil = {} });
     }
 
     /// Execute `set_upvalue depth slot`. The enclosing scope declared the
     /// local before the block was written, so its slot already exists.
     fn execSetUpvalue(self: *VM) Error!void {
         const depth = self.readByte();
-        const idx = try self.upvalueIndex(depth, self.readU16());
+        const ref = try self.upvalueRef(depth, self.readU16());
         const v = try self.stack.pop();
-        if (idx >= self.stack.len()) return error.StackUnderflow;
-        self.stack.items.items[idx] = v;
+        (ref orelse return error.StackUnderflow).* = v;
     }
 
     /// Execute `build_array count`.
@@ -1626,6 +1801,12 @@ pub const VM = struct {
     /// and return its value. The block runs in a nested dispatch loop that
     /// returns when the block does (see `execute`).
     pub fn callBlock(self: *VM, block: *value.Closure, block_env: ?usize, args: []const Value) Error!Value {
+        return self.callBlockIn(block, block_env, null, args);
+    }
+
+    /// `callBlock` for a block written in another thread's frame (see
+    /// `invokeBlockIn`).
+    pub fn callBlockIn(self: *VM, block: *value.Closure, block_env: ?usize, env: ?*Env, args: []const Value) Error!Value {
         // Each nested loop recurses in Zig: stop before the native stack
         // runs out.
         if (exceptions.stackExhausted()) return error.SystemStackError;
@@ -1640,7 +1821,7 @@ pub const VM = struct {
         defer self.floor = saved_floor;
         const args_idx = self.stack.len();
         for (args) |arg| try self.stack.push(self.allocator, arg);
-        try self.invokeBlock(block, block_env, args_idx);
+        try self.invokeBlockIn(block, block_env, env, args_idx);
         const result = try self.execute(depth);
         self.ip = saved_ip;
         return result;
@@ -1824,7 +2005,7 @@ pub const VM = struct {
     }
 
     /// A new instance of exception class `class` with `@message` set.
-    fn newException(self: *VM, class: *value.Class, message: Value) Error!Value {
+    pub fn newException(self: *VM, class: *value.Class, message: Value) Error!Value {
         const obj = try self.allocateObject(class);
         obj.ivars.put(self.allocator, "@message", message) catch return error.OutOfMemory;
         return .{ .object = obj };
@@ -1899,6 +2080,14 @@ pub const VM = struct {
         .{ .name = "UncaughtThrowError", .superclass = "ArgumentError" },
         .{ .name = "NoMatchingPatternError", .superclass = "StandardError" },
         .{ .name = "NoMatchingPatternKeyError", .superclass = "NoMatchingPatternError" },
+        .{ .name = "Thread" },
+        .{ .name = "Mutex" },
+        .{ .name = "Queue" },
+        .{ .name = "SizedQueue", .superclass = "Queue" },
+        .{ .name = "ConditionVariable" },
+        .{ .name = "Fiber" },
+        .{ .name = "Ractor" },
+        .{ .name = "Ractor::IsolationError", .superclass = "StandardError" },
         // What `caller_locations` returns. Not reachable as a constant:
         // there's no `Thread` here to look it up in.
         .{ .name = "Thread::Backtrace::Location" },
@@ -1917,7 +2106,7 @@ pub const VM = struct {
     /// The core class or module `name` (one of `builtin_classes`),
     /// creating it and its superclasses on first use, with its own
     /// constants (`Math::PI`, `Float::INFINITY`, ...).
-    fn builtinClass(self: *VM, name: []const u8) Error!*value.Class {
+    pub fn builtinClass(self: *VM, name: []const u8) Error!*value.Class {
         if (self.named_constants.get(name)) |v| switch (v) {
             .class => |c| return c,
             else => return error.TypeMismatch,
@@ -1939,6 +2128,13 @@ pub const VM = struct {
         else
             &.{};
         for (own) |c| cls.constants.put(self.allocator, c[0], .{ .float = c[1] }) catch return error.OutOfMemory;
+        // `Thread::Mutex`, `Thread::Queue`, ...
+        if (std.mem.eql(u8, entry.name, "Thread")) {
+            for ([_][]const u8{ "Mutex", "Queue", "SizedQueue", "ConditionVariable" }) |nested| {
+                const nested_class = try self.builtinClass(nested);
+                cls.constants.put(self.allocator, nested, .{ .class = nested_class }) catch return error.OutOfMemory;
+            }
+        }
         return cls;
     }
 
@@ -1989,6 +2185,7 @@ pub const VM = struct {
                 self.unwinding = exc;
                 return error.Unwind;
             }
+            if (self.captures.items.len != 0) try self.detachFrames(handler.frame_len);
             self.stack.items.shrinkRetainingCapacity(handler.stack_len);
             self.frames.shrinkRetainingCapacity(handler.frame_len);
             try self.stack.push(self.allocator, exc);
@@ -2006,6 +2203,7 @@ pub const VM = struct {
     /// `rescue` clause still applies to the retried attempt.
     fn execRetry(self: *VM) Error!void {
         const handler = self.active_handler orelse return error.InvalidRetry;
+        if (self.captures.items.len != 0) try self.detachFrames(handler.frame_len);
         self.stack.items.shrinkRetainingCapacity(handler.stack_len);
         self.frames.shrinkRetainingCapacity(handler.frame_len);
         self.handlers.append(self.allocator, handler) catch return error.OutOfMemory;
@@ -2196,7 +2394,7 @@ pub const VM = struct {
     /// The method `name` of `Object`: where the top-level `def`s are, and
     /// so what every receiver, a class or an Integer included, has left
     /// to try once its own lookup misses.
-    fn objectMethod(self: *VM, name: []const u8) ?*value.UserFunction {
+    pub fn objectMethod(self: *VM, name: []const u8) ?*value.UserFunction {
         const object = self.named_constants.get("Object") orelse return null;
         return findInstanceMethod(object.class, name);
     }
@@ -2506,6 +2704,8 @@ pub const VM = struct {
         }
         try self.pushFrame(self.allocator, null, null, self.main_object);
         defer _ = self.popFrame() catch {};
+        // The program is over when the main thread is: the others stop.
+        defer vm_threads.shutdown(self);
         return self.execute(0);
     }
 
@@ -2613,12 +2813,12 @@ pub const VM = struct {
     /// The name of the method the current frame is running in (for a
     /// block, the method it was written in), or `<main>` at the top level.
     fn methodLabel(self: *const VM) []const u8 {
-        var i = self.frames.items.len;
-        while (i > 0) {
-            const frame = self.frames.items[i - 1];
+        if (self.frames.items.len == 0) return "<main>";
+        var scope: Scope = .{ .own = self.frames.items.len - 1 };
+        while (self.scopeFrame(scope)) |frame| {
             if (frame.function) |f| return f.name;
             if (frame.closure == null) break;
-            i = (frame.env_frame orelse break) + 1;
+            scope = self.scopeParent(scope) orelse break;
         }
         return "<main>";
     }
@@ -2761,6 +2961,8 @@ pub const VM = struct {
     /// `execute`'s loop, without its handling of `error.Unwind`.
     fn dispatch(self: *VM, stop_depth: usize) Error!Value {
         while (self.ip < self.chunk.code.items.len and self.ip != self.main_end) {
+            // Let other threads run, and stop if this one was killed.
+            if (self.scheduler != null) try vm_threads.checkpoint(self);
             self.inst_ip = self.ip;
             const byte = self.readByte();
             if (byte >= std.meta.fields(OpCode).len) return error.InvalidOpcode;

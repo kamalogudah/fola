@@ -4435,3 +4435,414 @@ test "e2e VM: a required file runs under a collector that collects constantly" {
     try testing.expect(result.uncaught == null);
     try testing.expectEqualStrings("3000\n", result.output);
 }
+
+//------------------------------------------------------------------------------
+// Threads, Mutex, Queue, ConditionVariable, Fiber and Ractor (issue #226)
+//
+// The programs are the tree-walker's concurrency tests (`zig build
+// test-thread` runs both), written with what the VM compiles so far: `while`
+// loops and `times` where those use `map`/`each`.
+//------------------------------------------------------------------------------
+
+/// Runs `source` on the VM, collecting every `interval` allocations (0: only
+/// when the heap grows), and asserts it printed `expected`.
+fn expectThreadsPrint(source: [:0]const u8, expected: []const u8, interval: usize) !void {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const fola_node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(fola_node);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var machine = try VM.init(gpa, &c.chunk, &out.writer);
+    defer machine.deinit();
+    // The tree-walker's own thread tests turn collection off for the process.
+    gc_heap.unblockCollectionForTesting();
+    machine.heap.stress_interval = interval;
+    _ = machine.run() catch |err| {
+        std.debug.print("uncaught {s}: {s}\noutput so far:\n{s}\n", .{ @errorName(err), if (machine.uncaught_exception == .object) (machine.uncaught_exception.object.ivars.get("@message") orelse Value{ .string = "" }).string else "", out.written() });
+        return err;
+    };
+    try testing.expectEqualStrings(expected, out.written());
+}
+
+fn expectThreads(source: [:0]const u8, expected: []const u8) !void {
+    try expectThreadsPrint(source, expected, 0);
+    // And under a collector that runs constantly: the other threads' stacks
+    // and frames must survive it.
+    if (gc_heap.supported) try expectThreadsPrint(source, expected, 3);
+}
+
+test "e2e: Thread on the VM: threads increment a shared counter under a mutex" {
+    try expectThreads(
+        \\mutex = Mutex.new
+        \\count = 0
+        \\threads = []
+        \\i = 0
+        \\while i < 10
+        \\  threads << Thread.new do
+        \\    mutex.synchronize { count += 1 }
+        \\  end
+        \\  i += 1
+        \\end
+        \\j = 0
+        \\while j < threads.size
+        \\  threads[j].join
+        \\  j += 1
+        \\end
+        \\puts count == 10
+        \\
+    , "true\n");
+    // Enough iterations that the scheduler hands the lock on in the middle
+    // of the loops.
+    try expectThreadsPrint(
+        \\mutex = Mutex.new
+        \\count = 0
+        \\threads = []
+        \\i = 0
+        \\while i < 20
+        \\  threads << Thread.new do
+        \\    k = 0
+        \\    while k < 400
+        \\      mutex.synchronize { count += 1 }
+        \\      k += 1
+        \\    end
+        \\  end
+        \\  i += 1
+        \\end
+        \\threads.size.times { |n| threads[n].join }
+        \\p count
+        \\
+    , "8000\n", 0);
+}
+
+test "e2e: Thread on the VM: new, join, value, status, and kill" {
+    try expectThreads(
+        \\p Thread.new(3, 4) { |a, b| a * b }.value
+        \\t = Thread.new { 1 }
+        \\p t.join == t
+        \\p t.alive?
+        \\sleeper = Thread.new { sleep 10 }
+        \\Thread.pass while sleeper.status == "run"
+        \\p sleeper.status
+        \\sleeper.kill
+        \\sleeper.join
+        \\p sleeper.alive?
+        \\p sleeper.status
+        \\p Thread.current == Thread.main
+        \\p Thread.list.size
+        \\named = Thread.new { 1 }
+        \\named.name = "worker"
+        \\p named.name
+        \\
+    ,
+        \\12
+        \\true
+        \\false
+        \\"sleep"
+        \\false
+        \\false
+        \\true
+        \\1
+        \\"worker"
+        \\
+    );
+}
+
+test "e2e: Thread on the VM: busy threads are preempted, and sleep, wakeup, and join time out" {
+    try expectThreadsPrint(
+        \\flag = false
+        \\spinner = Thread.new do
+        \\  n = 0
+        \\  n += 1 while !flag
+        \\  n > 0
+        \\end
+        \\Thread.new { flag = true }
+        \\p spinner.value
+        \\sleeper = Thread.new { sleep; :woke }
+        \\p sleeper.join(0.01)
+        \\Thread.pass until sleeper.status == "sleep"
+        \\sleeper.wakeup
+        \\p sleeper.value
+        \\p sleep(0.01)
+        \\order = []
+        \\m = Mutex.new
+        \\a = Thread.new { m.synchronize { sleep 0.02; order << 1 } }
+        \\Thread.pass until m.locked?
+        \\b = Thread.new { m.synchronize { order << 2 } }
+        \\order << 3 if b.join(0.001) == nil
+        \\a.join
+        \\b.join
+        \\p order.size
+        \\
+    , "true\nnil\n:woke\n0\n3\n", 0);
+}
+
+test "e2e: Thread on the VM: thread-local storage" {
+    try expectThreads(
+        \\Thread.current[:x] = :main
+        \\t = Thread.new do
+        \\  Thread.current[:x] = 1
+        \\  Thread.current.thread_variable_set(:y, 2)
+        \\  [Thread.current[:x], Thread.current.thread_variable_get(:y), Thread.current.keys, Thread.current.key?(:x)]
+        \\end
+        \\p t.value
+        \\p Thread.current.thread_variable_get(:y)
+        \\p Thread.current["x"]
+        \\Thread.current[:x] = nil
+        \\p Thread.current.keys
+        \\
+    , "[1, 2, [:x], true]\nnil\n:main\n[]\n");
+}
+
+test "e2e: Mutex on the VM: lock, unlock, try_lock, and ownership" {
+    try expectThreads(
+        \\m = Mutex.new
+        \\p m.locked?
+        \\m.lock
+        \\p m.locked?
+        \\p m.owned?
+        \\p m.try_lock
+        \\p Thread.new { m.try_lock }.value
+        \\m.unlock
+        \\p m.locked?
+        \\p m.synchronize { :done }
+        \\# A thread that dies holding a mutex releases it.
+        \\Thread.new { m.lock }.join
+        \\p m.locked?
+        \\p Thread::Mutex == Mutex
+        \\
+    , "false\ntrue\ntrue\nfalse\nfalse\nfalse\n:done\nfalse\ntrue\n");
+}
+
+test "e2e: Queue on the VM: SizedQueue preserves order and blocks producers and consumers" {
+    try expectThreads(
+        \\q = Queue.new
+        \\p q.empty?
+        \\q.push(:a)
+        \\q.push(:b)
+        \\p q.size
+        \\p q.pop
+        \\p q.pop
+        \\p q.empty?
+        \\s = SizedQueue.new(1)
+        \\s.push(1)
+        \\producer = Thread.new { s.push(2) }
+        \\p [s.pop, s.pop]
+        \\producer.join
+        \\p s.max
+        \\consumer = Thread.new { q.pop }
+        \\q.push(2)
+        \\p consumer.value
+        \\
+    , "true\n2\n:a\n:b\ntrue\n[1, 2]\n1\n2\n");
+}
+
+test "e2e: ConditionVariable on the VM: wait, signal, and broadcast" {
+    try expectThreads(
+        \\m = Mutex.new
+        \\cv = ConditionVariable.new
+        \\ready = Queue.new
+        \\results = Queue.new
+        \\workers = []
+        \\2.times do |i|
+        \\  workers << Thread.new do
+        \\    m.lock
+        \\    ready.push(i)
+        \\    cv.wait(m)
+        \\    results.push(m.owned?)
+        \\    m.unlock
+        \\  end
+        \\end
+        \\2.times { ready.pop }
+        \\cv.broadcast
+        \\workers[0].join
+        \\workers[1].join
+        \\p results.size
+        \\p results.pop
+        \\p results.pop
+        \\worker = Thread.new do
+        \\  m.lock
+        \\  cv.wait(m)
+        \\  owned = m.owned?
+        \\  m.unlock
+        \\  owned
+        \\end
+        \\Thread.pass until worker.status == "sleep"
+        \\cv.signal
+        \\p worker.value
+        \\
+    , "2\ntrue\ntrue\ntrue\n");
+}
+
+test "e2e: Fiber on the VM: resume and yield pass values in both directions" {
+    try expectThreads(
+        \\fiber = Fiber.new do |a, b|
+        \\  x = Fiber.yield(a, b)
+        \\  Fiber.yield(x * 2)
+        \\  42
+        \\end
+        \\p !fiber.alive?
+        \\p fiber.resume(3, 4)
+        \\p fiber.resume(9)
+        \\p fiber.resume
+        \\p fiber.alive?
+        \\
+    , "false\n[3, 4]\n18\n42\nfalse\n");
+}
+
+test "e2e: Fiber on the VM: a fiber yields from inside a block a built-in is running" {
+    try expectThreads(
+        \\total = 0
+        \\f = Fiber.new do
+        \\  3.times { |i| total += Fiber.yield(i) }
+        \\  :done
+        \\end
+        \\p f.resume
+        \\p f.resume(10)
+        \\p f.resume(20)
+        \\p f.resume(30)
+        \\p total
+        \\p f.alive?
+        \\
+    , "0\n1\n2\n:done\n60\nfalse\n");
+}
+
+test "e2e: Fiber on the VM: errors, thread identity, and suspended fibers at shutdown" {
+    try expectThreads(
+        \\f = Fiber.new { [Thread.current == Thread.main, Thread.list.size] }
+        \\p f.resume[0]
+        \\p Thread.list.size
+        \\Fiber.new { 1 }
+        \\g = Fiber.new { Fiber.yield(1); 2 }
+        \\p g.resume
+        \\
+    , "true\n1\n1\n");
+    const gpa = testing.allocator;
+    try expectVmUncaught(gpa, "Fiber.yield\n", "FiberError", "attempt to yield on a root fiber");
+    try expectVmUncaught(gpa, "f = Fiber.new { 1 }\nf.resume\nf.resume\n", "FiberError", "dead fiber called");
+}
+
+test "e2e: Queue on the VM: nonblocking errors" {
+    const gpa = testing.allocator;
+    try expectVmUncaught(gpa, "Queue.new.pop(true)\n", "ThreadError", "queue empty");
+    try expectVmUncaught(gpa, "q = SizedQueue.new(1)\nq.push(1)\nq.push(2, true)\n", "ThreadError", "queue full");
+    try expectVmUncaught(gpa, "SizedQueue.new(0)\n", "ArgumentError", "queue size must be positive");
+}
+
+test "e2e: Thread on the VM: errors raise ThreadError, and join re-raises a thread's exception" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { source: [:0]const u8, class_name: []const u8, message: []const u8 }{
+        .{ .source = "m = Mutex.new\nm.lock\nm.lock\n", .class_name = "ThreadError", .message = "deadlock; recursive locking" },
+        .{ .source = "Mutex.new.unlock\n", .class_name = "ThreadError", .message = "Attempt to unlock a mutex which is not locked" },
+        .{ .source = "m = Mutex.new\nThread.new { m.lock; sleep }\nThread.pass until m.locked?\nm.unlock\n", .class_name = "ThreadError", .message = "Attempt to unlock a mutex which is locked by another thread/fiber" },
+        .{ .source = "Thread.current.join\n", .class_name = "ThreadError", .message = "Target thread must not be current thread" },
+        .{ .source = "Thread.new\n", .class_name = "ThreadError", .message = "must be called with a block" },
+        .{ .source = "t = Thread.new { raise \"boom\" }\nt.join\n", .class_name = "RuntimeError", .message = "boom" },
+        .{ .source = "m = Mutex.new\nm.synchronize { raise \"inside\" }\n", .class_name = "RuntimeError", .message = "inside" },
+    };
+    for (cases) |case| try expectVmUncaught(gpa, case.source, case.class_name, case.message);
+    // `synchronize` releases the lock when its block raises, and the thread
+    // that raised has no status.
+    try expectThreads(
+        \\m = Mutex.new
+        \\t = Thread.new { m.synchronize { raise "x" } }
+        \\Thread.pass while t.alive?
+        \\p m.locked?
+        \\p t.status
+        \\begin
+        \\  t.join
+        \\rescue => e
+        \\  puts e.message
+        \\end
+        \\
+    , "false\nnil\nx\n");
+}
+
+test "e2e: Thread on the VM: threads still running when the program ends are stopped" {
+    try expectThreads(
+        \\m = Mutex.new
+        \\m.lock
+        \\Thread.new { sleep }
+        \\Thread.new { m.lock }
+        \\Thread.new do
+        \\  spinning = true
+        \\  spinning = true while spinning
+        \\end
+        \\puts "bye"
+        \\
+    , "bye\n");
+}
+
+test "e2e: Thread on the VM: a thread started by a thread reaches the locals of both" {
+    try expectThreads(
+        \\total = 0
+        \\m = Mutex.new
+        \\outer = Thread.new do
+        \\  extra = 100
+        \\  inner = Thread.new { m.synchronize { total += 5 + extra } }
+        \\  inner.join
+        \\  m.synchronize { total += 1 }
+        \\end
+        \\outer.join
+        \\p total
+        \\
+    , "106\n");
+}
+
+test "e2e: Thread on the VM: every thread's values survive collection" {
+    // Each worker keeps its strings only in its own locals, on its own
+    // stack, while the others run and collect.
+    try expectThreadsPrint(
+        \\results = Queue.new
+        \\workers = []
+        \\4.times do |n|
+        \\  workers << Thread.new(n) do |id|
+        \\    list = []
+        \\    j = 0
+        \\    while j < 120
+        \\      list << "item-" + id.to_s + "-" + j.to_s
+        \\      Thread.pass if j % 40 == 0
+        \\      j += 1
+        \\    end
+        \\    results.push(list.size)
+        \\    list[119]
+        \\  end
+        \\end
+        \\4.times { |n| puts workers[n].value }
+        \\p results.size
+        \\
+    , "item-0-119\nitem-1-119\nitem-2-119\nitem-3-119\n4\n", 5);
+}
+
+test "e2e: Thread on the VM: Ractors run isolated and exchange copies" {
+    try expectThreads(
+        \\r = Ractor.new(5) { |n| n * 2 }
+        \\p r.take
+        \\echo = Ractor.new do
+        \\  msg = Ractor.receive
+        \\  Ractor.yield(msg + 1)
+        \\  :bye
+        \\end
+        \\echo.send(41)
+        \\p echo.take
+        \\p echo.take
+        \\p echo.alive?
+        \\data = ["a", [1, 2]]
+        \\copy = Ractor.new(data) { |d| d[1] << 3; d }.take
+        \\p copy
+        \\p data
+        \\
+    , "10\n42\n:bye\nfalse\n[\"a\", [1, 2, 3]]\n[\"a\", [1, 2]]\n");
+    const gpa = testing.allocator;
+    try expectVmUncaught(gpa, "x = 1\nRactor.new { x }.take\n", "Ractor::IsolationError", "can not isolate a Proc because it accesses outer variables");
+    try expectVmUncaught(gpa, "$g = 1\nRactor.new { $g }.take\n", "Ractor::IsolationError", "global variables are not available inside a Ractor");
+    try expectVmUncaught(gpa, "Ractor.new { 1 }.send(Object.new)\n", "Ractor::IsolationError", "message contains an unshareable object");
+}
