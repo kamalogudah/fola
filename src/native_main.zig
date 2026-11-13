@@ -188,27 +188,7 @@ fn embeddedPayload(io: std.Io, arena: std.mem.Allocator) !?[]u8 {
 
 /// Print an error that escaped the program, as `fola run` does.
 fn reportError(err: fola.eval.EvalError, env: *fola.env.Environment, script_name: []const u8, stderr: *std.Io.Writer) !void {
-    switch (err) {
-        error.RaisedException => {
-            const message = switch (env.pending_exception) {
-                .object => |o| if (o.ivars.get("@message")) |m| switch (m) {
-                    .string => |s| s,
-                    else => o.class.name,
-                } else o.class.name,
-                else => "unhandled exception",
-            };
-            try stderr.print("{s}: {s}\n", .{ script_name, message });
-            if (env.pending_exception == .object) {
-                if (env.pending_exception.object.ivars.get("@backtrace")) |trace| {
-                    if (trace == .array) for (trace.array.items) |entry| {
-                        if (entry == .string) try stderr.print("\tfrom {s}\n", .{entry.string});
-                    };
-                }
-            }
-        },
-        error.Thrown => try stderr.print("{s}: uncaught throw\n", .{script_name}),
-        else => try stderr.print("{s}: {s}\n", .{ script_name, eval_mod.errorMessage(err) }),
-    }
+    try eval_mod.reportError(stderr, script_name, err, env);
 }
 
 fn pruneObjectRegistry(context: *anyopaque, heap: *fola.gc_heap.Heap) void {

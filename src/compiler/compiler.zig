@@ -932,6 +932,7 @@ pub const Compiler = struct {
             }
         }
 
+        if (n.args.len > instructions.MAX_CALL_ARGS) return error.UnsupportedNode;
         if (n.receiver) |receiver| {
             try self.compileNode(receiver);
         } else {
@@ -944,7 +945,8 @@ pub const Compiler = struct {
         const name_idx = try self.addConstant(.{ .symbol = n.method });
         try self.emitOp(if (block != null) .call_method_block else .call_method);
         try self.emitU16(name_idx);
-        try self.emitByte(@intCast(n.args.len));
+        const implicit: u8 = if (n.receiver == null) instructions.IMPLICIT_SELF else 0;
+        try self.emitByte(@as(u8, @intCast(n.args.len)) | implicit);
     }
 
     /// Compiles `super`, `super(args)` and `super(args) { block }`:
@@ -2098,7 +2100,7 @@ test "bare call compiles with an implicit push_self receiver" {
         @intFromEnum(OpCode.call_method),
         0x00,
         0x01,
-        0x01,
+        0x01 | instructions.IMPLICIT_SELF,
     }, c.chunk.code.items);
     try testing.expectEqualStrings("puts", c.chunk.constants.get(1).symbol);
 }

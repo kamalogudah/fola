@@ -137,8 +137,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On the tree-walker too: pins, captures, `unless` guards, `Const(...)`
   patterns, `deconstruct`/`deconstruct_keys`, `**rest`/`**nil`, and
   `value in pattern` / `value => pattern` (all previously rejected).
+- Runtime failures are Ruby exceptions that `rescue` catches, on both
+  engines (#221): dividing by zero raises `ZeroDivisionError` ("divided by
+  0"), a missing method `NoMethodError` ("undefined method 'foo' for nil",
+  "... for an instance of Foo", "... for class Foo", "... for main"), a
+  wrong argument count `ArgumentError` ("wrong number of arguments (given
+  2, expected 1)"), an operand of the wrong type `TypeError`, an undefined
+  constant `NameError` ("uninitialized constant Foo"), `yield` without a
+  block `LocalJumpError`, and `super` with no method above it
+  `NoMethodError` ("super: no superclass method 'go' ..."). The two engines
+  share the class and message for each (`src/vm/exceptions.zig`).
+- Runaway recursion raises `SystemStackError` ("stack level too deep") on
+  both engines instead of crashing: the VM allows 10,000 nested calls, and
+  both stop before the native stack runs out.
+- `Exception#full_message` returns the report `fola run` prints for an
+  uncaught exception, on both engines. On the VM, `Exception#backtrace`
+  answers `nil` until it records where exceptions are raised (#222).
+- `VM.writeUncaught` reports an exception the VM didn't rescue the way
+  `fola run` reports one for the tree-walker. `call_method`'s argc operand
+  carries an `IMPLICIT_SELF` flag for receiver-less calls, so a call has at
+  most 127 arguments.
 
 ### Changed
+- An uncaught exception's report names its class, as in Ruby:
+  `script.rb: bad input (ArgumentError)`. A runtime failure nobody rescued
+  (such as `1 / 0`) is reported the same way and exits with status 1,
+  rather than printing a Zig error trace.
 - `case`/`in` value patterns test with `===`, as in Ruby, so `in Integer`,
   `in 1..5` and a class's own `===` work (they were compared with `==`).
   A pattern's variables are assigned as it matches, as in Ruby, so a

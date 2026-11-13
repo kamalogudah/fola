@@ -89,7 +89,10 @@ run time by `define_class`/`define_module`/`define_method`), blocks (a
 `.closure` constant passed to the call; the callee's frame records which
 frame wrote the block, and the block reaches that frame's locals with
 `push_upvalue`/`set_upvalue`), and `begin`/`rescue` (one catch-all handler
-whose body tests each clause's classes with `match_exception`). Each scope
+whose body tests each clause's classes with `match_exception`). A failure
+the VM detects itself comes out of the failing instruction as a Zig error,
+which `execute` raises as the Ruby exception `exceptions.zig` names for it,
+with a specific message where the VM knew more (`VM.fail`). Each scope
 reserves its locals' stack slots when it starts, so unwinding to a handler
 never discards a local. Compiler output is checked by disassembly
 (`src/compiler/e2e_test.zig`) and by running it end to end on the VM
@@ -106,7 +109,7 @@ evaluator (`src/vm/eval.zig`).
 | 3. Fola AST | `src/compiler/ast.zig` | **Implemented** — full node set, arena wrapper, pretty-printer |
 | 4. Type checker | `src/compiler/type_checker.zig` | **Partial** — checker exists; no source syntax for annotations yet |
 | 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Partial** — literals, binary/unary operators, `&&`/`\|\|`, array and hash literals, local variables, method calls, blocks with positional params (closing over enclosing locals), `yield`, `block_given?`, `if`/`unless`/`while`, `def` with every parameter kind (optionals, `*rest`, posts, keywords, `**kwrest`, `&block`; bound by `src/vm/args.zig`, shared with the tree-walker) and `return`, `class`/`module` (superclass, `include`, `def self.`), ivars, globals, `self`, constants (`MAX = 10`, `Foo::Bar`, nested in classes and modules), class variables, `Foo.new(...)` with `initialize`, `raise`, `begin`/`rescue`/`else`/`ensure`/`retry`, `case`/`when`, `case`/`in` pattern matching (and `x in pattern` / `x => pattern`), `super` (explicit, empty and implicit, in instance, class and module methods), `for`, `break`/`next`/`redo` in loops, `next` in blocks, multiple assignment, and `\|\|=`/`&&=`/`op=` on any target; `break`/`redo` and `return` in a block, and `when *list` compile to `error.UnsupportedNode` for now |
-| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc.zig`, `intern.zig`, `builtins.zig` + `builtins/` (standard library shared with the tree-walker) | **Partial** — runs all opcodes; Integer, Float, Symbol, `nil`/`true`/`false` methods and `puts`/`print`/`p` come from the shared standard library, while Strings, Arrays, Hashes and Ranges have few methods yet; errors it detects itself (e.g. division by zero) aren't rescuable Ruby exceptions yet; not yet wired into `fola run` |
+| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc.zig`, `intern.zig`, `builtins.zig` + `builtins/` (standard library shared with the tree-walker) | **Partial** — runs all opcodes; Integer, Float, Symbol, `nil`/`true`/`false` methods and `puts`/`print`/`p` come from the shared standard library, while Strings, Arrays, Hashes and Ranges have few methods yet; failures it detects itself (division by zero, a missing method, ...) raise the same Ruby exceptions as on the tree-walker (`exceptions.zig`), and deep recursion raises `SystemStackError`, but exceptions have no backtrace yet; not yet wired into `fola run` |
 
 ---
 

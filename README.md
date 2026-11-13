@@ -438,8 +438,8 @@ More detail is in [docs/architecture.md](docs/architecture.md),
   block-taking ones such as `times` and `upto`) and `puts`/`print`/`p`
   work on the VM so far. It doesn't compile `break` or `return` from
   inside a block yet, Strings, Arrays
-  and Hashes have only `[]`, `[]=` and `<<` so far, and errors the VM
-  detects itself (such as dividing by zero) can't be rescued yet. `fola run` still
+  and Hashes have only `[]`, `[]=` and `<<` so far, and its exceptions
+  have no backtrace yet. `fola run` still
   uses the tree walker. `zig build bench` compares the two.
 - **Translator coverage.** Some Ruby syntax is rejected with
   `unsupported syntax`. Notably, string interpolation (`"#{x}"`) isn't

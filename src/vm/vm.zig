@@ -18,8 +18,12 @@
 //! emits all of these; blocks additionally use `call_method_block`,
 //! `push_upvalue`/`set_upvalue` and `block_given`, and `begin`/`rescue`
 //! uses `match_exception` and `build_exception` (see `instructions.zig`).
-//! Errors the VM detects itself (e.g. `DivisionByZero`) are Zig errors, not
-//! Ruby exceptions, so `rescue` can't catch them yet. Binary operators
+//! Failures the VM detects itself (`1 / 0`, a missing method, a wrong
+//! argument count, ...) surface as Zig errors (`DivisionByZero`, ...) from
+//! the instruction that failed, and `execute` raises the Ruby exception
+//! for each (see `exceptions.zig`, shared with the tree-walker), so
+//! `rescue` catches them. Calls nest at most `max_frames` deep before
+//! raising `SystemStackError`. Binary operators
 //! follow the tree-walker's `evalBinaryValues` (`eval.zig`) for every
 //! operand type the VM can produce, including `"ab" * 3` (repeat),
 //! `array << x` (append in place) and `"a" << "b"` (concatenate).
@@ -70,6 +74,7 @@ const array_mod = @import("array.zig");
 const hash_mod = @import("hash.zig");
 const string = @import("string.zig");
 const builtins = @import("builtins.zig");
+const exceptions = @import("exceptions.zig");
 
 const Value = value.Value;
 const OpCode = instructions.OpCode;
@@ -131,6 +136,16 @@ pub const Error = stack_mod.Error || error{
     /// An exception is on its way out of a block a built-in ran, to a
     /// handler in the code that called the built-in. Never escapes `run`.
     Unwind,
+    /// Calls nested more than `VM.max_frames` deep, or deep enough to
+    /// threaten the native stack (see `exceptions.stackExhausted`).
+    SystemStackError,
+};
+
+/// The message for a failure the VM is reporting as a Zig error, when it
+/// knows more than `exceptions.forError` does (see `VM.fail`).
+const Failure = struct {
+    err: anyerror,
+    message: []const u8,
 };
 
 /// An exception handler registered by `push_handler`, covering the
@@ -197,6 +212,8 @@ pub const VM = struct {
     /// The exception most recently caught by a handler: what a bare
     /// `raise` (`build_exception 0`) re-raises. `nil` until one is caught.
     current_exception: Value = .{ .nil = {} },
+    /// The message for the failure on its way to `execute` (see `fail`).
+    failure: ?Failure = null,
     /// Every heap `Object` the VM has allocated (via `allocateObject`,
     /// e.g. dispatching the `new` builtin — see `execCallMethod`), in
     /// allocation order. There's no real collector yet: this is the
@@ -253,6 +270,10 @@ pub const VM = struct {
     /// very last constant-pool slot (index `maxInt(u16)`), which no
     /// realistic program's constant pool reaches.
     pub const CATCH_ALL_CLASS: u16 = instructions.CATCH_ALL_CLASS;
+
+    /// How deep calls (methods and blocks) may nest before the next one
+    /// raises `SystemStackError`, about where Ruby stops by default.
+    pub const max_frames = 10_000;
 
     /// A VM ready to run `chunk`, printing to `writer`.
     pub fn init(allocator: std.mem.Allocator, chunk: *const Chunk, writer: *std.Io.Writer) VM {
@@ -416,6 +437,7 @@ pub const VM = struct {
         block: ?*value.Closure,
         self_value: Value,
     ) Error!void {
+        if (self.frames.items.len >= max_frames) return error.SystemStackError;
         self.frames.append(allocator, .{
             .function = function,
             .bp = bp,
@@ -573,7 +595,7 @@ pub const VM = struct {
     fn invokeBytecodeMethod(self: *VM, func: *value.UserFunction, argc: usize, slot_idx: usize, self_value: Value, block: ?*value.Closure) Error!void {
         const start = func.bytecode_start orelse return error.TypeMismatch;
         const simple = args_mod.isSimple(func.params);
-        if (simple and func.params.len != argc) return error.ArityMismatch;
+        if (simple and func.params.len != argc) return self.arityError(func.params, slot_idx + 1, argc);
 
         self.removeSlot(slot_idx);
         const missing_args = if (simple) 0 else try self.bindArguments(func.params, slot_idx, argc, block);
@@ -585,6 +607,15 @@ pub const VM = struct {
         // The block was written in the calling frame: `yield` runs it there.
         if (block != null) frame.block_env = caller_idx;
         self.ip = start;
+    }
+
+    /// The `ArgumentError` for the `argc` arguments at `args_idx..` on the
+    /// stack not fitting `params` (see `args.arityMessage`).
+    fn arityError(self: *VM, params: []const ast.ParameterNode, args_idx: usize, argc: usize) Error {
+        const args = self.stack.items.items[args_idx .. args_idx + argc];
+        const buf = args_mod.arityMessage(self.allocator, params, args) catch return error.OutOfMemory;
+        defer self.allocator.free(buf);
+        return self.fail(error.ArityMismatch, try self.internString(buf));
     }
 
     /// Replace the `argc` arguments at `args_idx..` on the stack with one
@@ -601,7 +632,7 @@ pub const VM = struct {
         const args = self.stack.items.items[args_idx .. args_idx + argc];
         const missing = args_mod.bind(self.allocator, params, args, block, out) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            error.ArityMismatch => error.ArityMismatch,
+            error.ArityMismatch => self.arityError(params, args_idx, argc),
             error.MissingKeyword => error.MissingKeyword,
             error.UnknownKeyword => error.UnknownKeyword,
             error.TooManyParameters => error.TooManyParameters,
@@ -654,7 +685,9 @@ pub const VM = struct {
     fn execCallMethod(self: *VM, has_block: bool) Error!void {
         const call_site = self.ip;
         const name_idx = self.readU16();
-        const argc: usize = self.readByte();
+        const argc_operand = self.readByte();
+        const argc: usize = argc_operand & ~instructions.IMPLICIT_SELF;
+        const implicit = argc_operand & instructions.IMPLICIT_SELF != 0;
         const method_name = self.chunk.constants.get(name_idx).symbol;
 
         var block: ?*value.Closure = null;
@@ -689,7 +722,7 @@ pub const VM = struct {
         // to `initialize`'s result. Without an `initialize`, `new` takes no
         // arguments.
         if (receiver == .class and std.mem.eql(u8, method_name, "new")) {
-            if (receiver.class.is_module) return error.UnknownMethod;
+            if (receiver.class.is_module) return self.noMethod(method_name, receiver, implicit);
             const obj = try self.allocateObject(receiver.class);
             const obj_value: Value = .{ .object = obj };
             self.stack.items.items[receiver_idx] = obj_value;
@@ -705,7 +738,7 @@ pub const VM = struct {
                 self.stack.items.shrinkRetainingCapacity(receiver_idx + 1);
                 return;
             }
-            if (argc != 0) return error.ArityMismatch;
+            if (argc != 0) return self.failFmt(error.ArityMismatch, "wrong number of arguments (given {d}, expected 0)", .{argc});
             return;
         }
 
@@ -783,7 +816,7 @@ pub const VM = struct {
             else => {
                 // Top-level `def`s are reachable from any `self`, including
                 // the top-level frame's `nil`.
-                const func = self.main_methods.get(method_name) orelse return error.InvalidOpcode;
+                const func = self.main_methods.get(method_name) orelse return self.noMethod(method_name, receiver, implicit);
                 try self.invokeBytecodeMethod(func, argc, receiver_idx, receiver, block);
                 return;
             },
@@ -805,25 +838,50 @@ pub const VM = struct {
             return;
         }
 
-        // `Exception#message`/`#to_s`, unless a user method overrides them:
-        // the message given to `raise`/`new`, or else the class name.
-        if (receiver == .object and argc == 0 and self.isExceptionClass(class_obj) and
-            (std.mem.eql(u8, method_name, "message") or std.mem.eql(u8, method_name, "to_s")))
-        {
-            const message = receiver.object.ivars.get("@message") orelse Value{ .string = class_obj.name };
-            self.stack.items.shrinkRetainingCapacity(receiver_idx);
-            try self.stack.push(self.allocator, message);
-            return;
+        // `Exception#message`/`#to_s`, `#full_message` and `#backtrace`,
+        // unless a user method overrides them, as the tree-walker answers
+        // them (`evalObjectBuiltin`).
+        if (receiver == .object and self.isExceptionClass(class_obj)) {
+            if (try self.exceptionMethod(receiver, method_name, argc)) |result| {
+                self.stack.items.shrinkRetainingCapacity(receiver_idx);
+                try self.stack.push(self.allocator, result);
+                return;
+            }
         }
 
         const missing: *value.UserFunction = (switch (receiver) {
             .object => findInstanceMethod(class_obj, "method_missing"),
             .class => findSingletonMethod(class_obj, "method_missing"),
             else => unreachable,
-        }) orelse return error.UnknownMethod;
+        }) orelse return self.noMethod(method_name, receiver, implicit);
 
         self.stack.items.insert(self.allocator, receiver_idx + 1, .{ .symbol = method_name }) catch return error.OutOfMemory;
         try self.invokeBytecodeMethod(missing, argc + 1, receiver_idx, receiver, block);
+    }
+
+    /// `exception.method_name` with `argc` arguments for the built-in
+    /// `Exception` methods, or `null` if it isn't one:
+    ///
+    /// - `message`/`to_s`: the message given to `raise`/`new`, or else the
+    ///   class name.
+    /// - `full_message` (its `highlight:`/`order:` options change nothing):
+    ///   the report `fola run` prints for it uncaught.
+    /// - `backtrace`: `nil` until the VM records where exceptions are
+    ///   raised (#222).
+    fn exceptionMethod(self: *VM, exception: Value, method_name: []const u8, argc: usize) Error!?Value {
+        const obj = exception.object;
+        if (argc == 0 and (std.mem.eql(u8, method_name, "message") or std.mem.eql(u8, method_name, "to_s"))) {
+            return obj.ivars.get("@message") orelse Value{ .string = obj.class.name };
+        }
+        if (argc == 0 and std.mem.eql(u8, method_name, "backtrace")) {
+            return obj.ivars.get("@backtrace") orelse Value{ .nil = {} };
+        }
+        if (argc <= 1 and std.mem.eql(u8, method_name, "full_message")) {
+            const buf = exceptions.fullMessage(self.allocator, self.program_name orelse "(eval)", exception) catch return error.OutOfMemory;
+            defer self.allocator.free(buf);
+            return .{ .string = try self.internString(buf) };
+        }
+        return null;
     }
 
     /// Execute `invoke_super argc flags` (see `instructions.zig`).
@@ -846,9 +904,11 @@ pub const VM = struct {
         }
 
         const method_frame = try self.methodFrame();
-        const func = method_frame.function orelse return error.UnknownMethod;
-        const owner = func.owner orelse return error.UnknownMethod;
+        const func = method_frame.function orelse return self.raiseNamed("RuntimeError", "super called outside of method");
         const self_value = method_frame.self;
+        // A top-level method's `self` is the top-level object.
+        const named: exceptions.Receiver = if (self_value == .nil) .main else .{ .value = self_value };
+        const owner = func.owner orelse return self.failFmt(error.UnknownMethod, "super: no superclass method '{s}' for {f}", .{ func.name, named });
         // Without a block of its own, `super` passes on the method's.
         if (block == null) block = method_frame.block;
 
@@ -858,7 +918,7 @@ pub const VM = struct {
             .object => |o| findMethodAfter(o.class, owner, func.name),
             .class => |c| findMethodAfter(c, owner, func.name),
             else => null,
-        }) orelse return error.UnknownMethod;
+        }) orelse return self.failFmt(error.UnknownMethod, "super: no superclass method '{s}' for {f}", .{ func.name, named });
 
         if (self.stack.len() < argc + 1) return error.StackUnderflow;
         const receiver_idx = self.stack.len() - argc - 1;
@@ -1083,7 +1143,7 @@ pub const VM = struct {
     fn execPushConstant(self: *VM) Error!void {
         const name = self.chunk.constants.get(self.readU16()).symbol;
         const v = (if (self.lexicalClass()) |cref| cref.lookupConstant(name) else null) orelse
-            try self.lookupConstant(name) orelse return error.UndefinedConstant;
+            try self.lookupConstant(name) orelse return self.failFmt(error.UndefinedConstant, "uninitialized constant {s}", .{name});
         try self.stack.push(self.allocator, v);
     }
 
@@ -1103,9 +1163,9 @@ pub const VM = struct {
             else => return error.TypeMismatch,
         };
         const v = parent.scopedConstant(name) orelse if (self.isObjectClass(parent))
-            try self.lookupConstant(name) orelse return error.UndefinedConstant
+            try self.lookupConstant(name) orelse return self.failFmt(error.UndefinedConstant, "uninitialized constant {s}", .{name})
         else
-            return error.UndefinedConstant;
+            return self.failFmt(error.UndefinedConstant, "uninitialized constant {s}::{s}", .{ parent.name, name });
         try self.stack.push(self.allocator, v);
     }
 
@@ -1553,6 +1613,9 @@ pub const VM = struct {
     /// and return its value. The block runs in a nested dispatch loop that
     /// returns when the block does (see `execute`).
     pub fn callBlock(self: *VM, block: *value.Closure, block_env: ?usize, args: []const Value) Error!Value {
+        // Each nested loop recurses in Zig: stop before the native stack
+        // runs out.
+        if (exceptions.stackExhausted()) return error.SystemStackError;
         const depth = self.frames.items.len;
         const saved_floor = self.floor;
         const saved_ip = self.ip;
@@ -2107,16 +2170,58 @@ pub const VM = struct {
     /// one comes out of the nested loop as `error.Unwind` (see
     /// `execRaise`), through the built-in, and is raised again here, in
     /// the loop that can reach the handler.
+    ///
+    /// A runtime failure (a Zig error such as `error.DivisionByZero`) is
+    /// raised here as its Ruby exception (see `exceptions.forError`), with
+    /// the message `fail` recorded for it if any.
     fn execute(self: *VM, stop_depth: usize) Error!Value {
         while (true) {
             return self.dispatch(stop_depth) catch |err| {
-                if (err != error.Unwind) return err;
-                try self.stack.push(self.allocator, self.unwinding);
-                self.unwinding = .{ .nil = {} };
-                try self.execRaise();
+                if (err == error.Unwind) {
+                    try self.stack.push(self.allocator, self.unwinding);
+                    self.unwinding = .{ .nil = {} };
+                    try self.execRaise();
+                    continue;
+                }
+                const failure = self.failure;
+                self.failure = null;
+                const exc = exceptions.forError(err) orelse return err;
+                const message = if (failure) |f| (if (f.err == err) f.message else exc.message) else exc.message;
+                try self.raiseNamed(exc.class, message);
                 continue;
             };
         }
+    }
+
+    /// Record `message` as what the exception for `err` should say, and
+    /// return `err` for the failing instruction to report (`execute`
+    /// raises it). For failures where the VM knows more than
+    /// `exceptions.forError`'s generic message.
+    fn fail(self: *VM, err: Error, message: []const u8) Error {
+        self.failure = .{ .err = err, .message = message };
+        return err;
+    }
+
+    /// `fail` with a message built from `fmt` and `args`.
+    fn failFmt(self: *VM, err: Error, comptime fmt: []const u8, args: anytype) Error {
+        const buf = std.fmt.allocPrint(self.allocator, fmt, args) catch return error.OutOfMemory;
+        defer self.allocator.free(buf);
+        return self.fail(err, try self.internString(buf));
+    }
+
+    /// The `NoMethodError` for calling `method_name` on `receiver`
+    /// (`implicit`: a receiver-less call, whose `nil` self is the
+    /// top-level object), worded as the tree-walker words it.
+    fn noMethod(self: *VM, method_name: []const u8, receiver: Value, implicit: bool) Error {
+        const named: exceptions.Receiver = if (implicit and receiver == .nil) .main else .{ .value = receiver };
+        return self.failFmt(error.UnknownMethod, "undefined method '{s}' for {f}", .{ method_name, named });
+    }
+
+    /// Write the exception `run` left uncaught (`uncaught_exception`, after
+    /// `error.UncaughtException`) the way `fola run` reports it for the
+    /// tree-walker, naming the script `path`.
+    pub fn writeUncaught(self: *const VM, writer: *std.Io.Writer, path: []const u8) std.Io.Writer.Error!void {
+        try exceptions.writeExceptionReport(writer, path, self.uncaught_exception);
     }
 
     /// `execute`'s loop, without its handling of `error.Unwind`.
@@ -2374,6 +2479,16 @@ const BuiltinCache = struct {
 //------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+/// Runs `vm`, expecting it to end with an uncaught `class_name` exception
+/// saying `message`.
+fn expectUncaught(vm: *VM, class_name: []const u8, message: []const u8) !void {
+    try testing.expectError(error.UncaughtException, vm.run());
+    const exc = vm.uncaught_exception;
+    try testing.expect(exc == .object);
+    try testing.expectEqualStrings(class_name, exc.object.class.name);
+    try testing.expectEqualStrings(message, exc.object.ivars.get("@message").?.string);
+}
 
 fn emitOp(chunk: *Chunk, allocator: std.mem.Allocator, op: OpCode) !void {
     try chunk.code.append(allocator, @intFromEnum(op));
@@ -3072,7 +3187,7 @@ test "call: a call from inside a function body nests correctly (various arities)
     try testing.expectEqual(@as(usize, 0), vm.frames.items.len);
 }
 
-test "call: argc mismatched against the callee's declared arity reports ArityMismatch" {
+test "call: argc mismatched against the callee's declared arity raises ArgumentError" {
     const gpa = testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
@@ -3098,10 +3213,10 @@ test "call: argc mismatched against the callee's declared arity reports ArityMis
     var vm = VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try testing.expectError(error.ArityMismatch, vm.run());
+    try expectUncaught(&vm, "ArgumentError", "wrong number of arguments (given 1, expected 2)");
 }
 
-test "call: calling a non-function value reports TypeMismatch" {
+test "call: calling a non-function value raises TypeError" {
     const gpa = testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
@@ -3117,7 +3232,7 @@ test "call: calling a non-function value reports TypeMismatch" {
     var vm = VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try testing.expectError(error.TypeMismatch, vm.run());
+    try expectUncaught(&vm, "TypeError", "type mismatch");
 }
 
 test "call: self is inherited from the caller's frame (receiver binding)" {
@@ -3237,7 +3352,7 @@ test "call_method: puts writes each arg on its own line and returns nil" {
     try testing.expectEqualStrings("7\nhi\n", out.written());
 }
 
-test "call_method: an unimplemented method name reports InvalidOpcode" {
+test "call_method: an unimplemented method name raises NoMethodError, naming main for an implicit self" {
     const gpa = testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
@@ -3247,13 +3362,13 @@ test "call_method: an unimplemented method name reports InvalidOpcode" {
     try emitOp(&chunk, gpa, .push_self);
     try emitOp(&chunk, gpa, .call_method);
     try emitU16(&chunk, gpa, name_idx);
-    try emitByte(&chunk, gpa, 0);
+    try emitByte(&chunk, gpa, instructions.IMPLICIT_SELF); // argc 0, receiver-less
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try testing.expectError(error.InvalidOpcode, vm.run());
+    try expectUncaught(&vm, "NoMethodError", "undefined method 'frobnicate' for main");
 }
 
 //------------------------------------------------------------------------------
@@ -3454,7 +3569,7 @@ test "call_method: falls back to method_missing, prepending the missing method's
     try testing.expectEqualStrings("mystery", result.symbol);
 }
 
-test "call_method: no method and no method_missing reports UnknownMethod" {
+test "call_method: no method and no method_missing raises NoMethodError" {
     const gpa = testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
@@ -3477,7 +3592,7 @@ test "call_method: no method and no method_missing reports UnknownMethod" {
     var vm = VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try testing.expectError(error.UnknownMethod, vm.run());
+    try expectUncaught(&vm, "NoMethodError", "undefined method 'nope' for an instance of Empty");
 }
 
 //------------------------------------------------------------------------------
@@ -3555,7 +3670,7 @@ test "yield: a block frame inherits self from the yielding frame" {
     try testing.expectEqual(&closure, vm.currentFrame().?.closure.?);
 }
 
-test "yield: with no block passed to the current call reports NoBlockGiven" {
+test "yield: with no block passed to the current call raises LocalJumpError" {
     const gpa = testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
@@ -3575,7 +3690,7 @@ test "yield: with no block passed to the current call reports NoBlockGiven" {
     var vm = VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try testing.expectError(error.NoBlockGiven, vm.run());
+    try expectUncaught(&vm, "LocalJumpError", "no block given (yield)");
 }
 
 test "yield: like a Ruby block, missing args read as nil and extra args are dropped" {
@@ -4305,7 +4420,7 @@ test "call_method: \"new\" on a class allocates a tracked, empty instance of tha
     try testing.expectEqual(@as(usize, 1), vm.allocated_objects.items.len);
 }
 
-test "call_method: \"new\" with arguments on a class without initialize reports ArityMismatch" {
+test "call_method: \"new\" with arguments on a class without initialize raises ArgumentError" {
     const gpa = testing.allocator;
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
@@ -4327,7 +4442,7 @@ test "call_method: \"new\" with arguments on a class without initialize reports 
     var vm = VM.init(gpa, &chunk, &discard.writer);
     defer vm.deinit();
 
-    try testing.expectError(error.ArityMismatch, vm.run());
+    try expectUncaught(&vm, "ArgumentError", "wrong number of arguments (given 1, expected 0)");
 }
 
 test "call_method: \"instance_variable_get\" reads an ivar by symbol, nil if unset" {

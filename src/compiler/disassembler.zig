@@ -53,7 +53,11 @@ pub fn disassembleInstruction(chunk: *const Chunk, offset: usize, writer: *std.I
     for (kinds, 0..) |kind, i| {
         switch (kind) {
             .u8 => {
-                try writer.print(" {d}", .{code[cur]});
+                // A `call_method`'s argc carries the `IMPLICIT_SELF` flag.
+                const is_call_argc = op == .call_method or op == .call_method_block;
+                if (is_call_argc and code[cur] & instructions.IMPLICIT_SELF != 0) {
+                    try writer.print(" {d} self", .{code[cur] & ~instructions.IMPLICIT_SELF});
+                } else try writer.print(" {d}", .{code[cur]});
                 cur += 1;
             },
             .u16 => {
@@ -137,7 +141,7 @@ test "disassemble: call_method prints its name-index preview and argc" {
     try testing.expectEqualStrings(
         \\0000 push_self
         \\0001 push_const 0 ; 5
-        \\0004 call_method 1 ; :puts 1
+        \\0004 call_method 1 ; :puts 1 self
         \\
     , out.written());
 }

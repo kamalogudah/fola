@@ -127,7 +127,8 @@ pub const OpCode = enum(u8) {
     /// Pops `argc` args plus the callee, pushes the result.
     call,
     /// Dispatch a method call by name (operands: u16 name-pool index, u8 argc).
-    /// Pops `argc` args plus the receiver, pushes the result.
+    /// Pops `argc` args plus the receiver, pushes the result. The argc
+    /// byte's top bit is the `IMPLICIT_SELF` flag.
     call_method,
     /// Yield to the current block (operand: u8 argc). Pops `argc` args, pushes the block's result.
     yield_op,
@@ -416,6 +417,14 @@ pub const OpCode = enum(u8) {
 pub const SUPER_HAS_BLOCK: u8 = 1;
 /// `invoke_super` flag: forward the method's own arguments (bare `super`).
 pub const SUPER_FORWARD: u8 = 2;
+
+/// `call_method`/`call_method_block` argc flag: the call has no explicit
+/// receiver (`foo(1)`, not `x.foo(1)`), so a `nil` receiver is the
+/// top-level object, which a `NoMethodError` names `main`. The argc itself
+/// is the low 7 bits, so a call passes at most `MAX_CALL_ARGS` arguments.
+pub const IMPLICIT_SELF: u8 = 0x80;
+/// The most arguments a `call_method` can pass (see `IMPLICIT_SELF`).
+pub const MAX_CALL_ARGS: usize = IMPLICIT_SELF - 1;
 
 /// `push_handler` class-pool index meaning "matches any exception", used
 /// for `ensure` and for the compiler's `rescue` dispatch. Reserves the very

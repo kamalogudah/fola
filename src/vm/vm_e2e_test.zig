@@ -451,7 +451,7 @@ test "actors reject unshareable message objects" {
 test "actors cannot reach shared thread state" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    try testing.expectError(error.UndefinedConstant, runTreeWalker(arena.allocator(),
+    try testing.expectError(error.RaisedException, runTreeWalker(arena.allocator(),
         \\actor = Ractor.new { Thread.main }
         \\actor.take
     ));
@@ -555,6 +555,31 @@ fn runVm(gpa: std.mem.Allocator, source: [:0]const u8) !struct { value: Value, o
 
     const result = try machine.run();
     return .{ .value = result, .output = try gpa.dupe(u8, out.written()) };
+}
+
+/// Runs `source` on the VM, expecting it to end with an uncaught
+/// `class_name` exception saying `message`.
+fn expectVmUncaught(gpa: std.mem.Allocator, source: [:0]const u8, class_name: []const u8, message: []const u8) !void {
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const fola_node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(fola_node);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var machine = VM.init(gpa, &c.chunk, &out.writer);
+    defer machine.deinit();
+    try testing.expectError(error.UncaughtException, machine.run());
+    const exc = machine.uncaught_exception;
+    try testing.expect(exc == .object);
+    try testing.expectEqualStrings(class_name, exc.object.class.name);
+    try testing.expectEqualStrings(message, exc.object.ivars.get("@message").?.string);
 }
 
 /// Runs `source` through both execution strategies and asserts they produce
@@ -1287,8 +1312,8 @@ test "tree-walker: a reopened module adds methods seen by classes that already i
     );
 }
 
-test "e2e VM: an undefined constant reports UndefinedConstant" {
-    try testing.expectError(error.UndefinedConstant, runVm(testing.allocator, "Missing.new\n"));
+test "e2e VM: an undefined constant raises NameError" {
+    try expectBothRaise("Missing.new", "NameError", "uninitialized constant Missing");
 }
 
 test "e2e VM: $count = 0; $count += 1 (issue #210 acceptance)" {
@@ -1388,6 +1413,20 @@ fn expectBothUncaught(source: [:0]const u8, expected_output: []const u8) !void {
     defer machine.deinit();
     try testing.expectError(error.UncaughtException, machine.run());
     try testing.expectEqualStrings(expected_output, vm_out.written());
+}
+
+/// Runs `source` on both engines inside `begin ... rescue class_name =>
+/// e`, checking each rescues it and reads `message` from it.
+fn expectBothRaise(source: []const u8, class_name: []const u8, message: []const u8) !void {
+    const gpa = testing.allocator;
+    const wrapped = try std.fmt.allocPrintSentinel(gpa, "begin\n{s}\nrescue {s} => e\n  puts e.message\nend\n", .{ source, class_name }, 0);
+    defer gpa.free(wrapped);
+    const expected = try std.fmt.allocPrint(gpa, "{s}\n", .{message});
+    defer gpa.free(expected);
+    expectBothPrint(wrapped, expected) catch |err| {
+        std.debug.print("raising mismatch for: {s}\n", .{source});
+        return err;
+    };
 }
 
 test "e2e VM: a block passed to a user method, yielded to with arguments (issue #211 acceptance)" {
@@ -2056,13 +2095,13 @@ test "e2e VM: return outside a method, or inside a block, is rejected" {
     ));
 }
 
-test "e2e VM: bad arguments report arity and keyword errors" {
-    const gpa = testing.allocator;
-    try testing.expectError(error.ArityMismatch, runVm(gpa, "def f(a, b = 1)\n  a\nend\nf\n"));
-    try testing.expectError(error.ArityMismatch, runVm(gpa, "def f(a, b = 1)\n  a\nend\nf(1, 2, 3)\n"));
-    try testing.expectError(error.ArityMismatch, runVm(gpa, "def f(a, *r, z)\n  a\nend\nf(1)\n"));
-    try testing.expectError(error.MissingKeyword, runVm(gpa, "def f(k:)\n  k\nend\nf\n"));
-    try testing.expectError(error.UnknownKeyword, runVm(gpa, "def f(k: 1)\n  k\nend\nf(z: 2)\n"));
+test "e2e VM: bad arguments raise ArgumentError with Ruby's arity messages" {
+    try expectBothRaise("def f(a, b = 1)\n  a\nend\nf", "ArgumentError", "wrong number of arguments (given 0, expected 1..2)");
+    try expectBothRaise("def f(a, b = 1)\n  a\nend\nf(1, 2, 3)", "ArgumentError", "wrong number of arguments (given 3, expected 1..2)");
+    try expectBothRaise("def f(a, *r, z)\n  a\nend\nf(1)", "ArgumentError", "wrong number of arguments (given 1, expected 2+)");
+    try expectBothRaise("def f(a)\n  a\nend\nf(1, 2)", "ArgumentError", "wrong number of arguments (given 2, expected 1)");
+    try expectBothRaise("def f(k:)\n  k\nend\nf", "ArgumentError", "missing keyword");
+    try expectBothRaise("def f(k: 1)\n  k\nend\nf(z: 2)", "ArgumentError", "unknown keyword");
 }
 
 test "e2e VM: String * Integer repeats the string (issue #213)" {
@@ -2125,10 +2164,11 @@ test "e2e VM: operand-type errors match the tree-walker (issue #213)" {
     const cases = [_][:0]const u8{ "\"ab\" * \"c\"\n", "\"a\" << 1\n", "\"a\" + 1\n", "1 + \"a\"\n", "nil * 2\n" };
     for (cases) |source| {
         try testing.expectError(error.TypeMismatch, runTreeWalker(arena.allocator(), source));
-        try testing.expectError(error.TypeMismatch, runVm(gpa, source));
+        try expectVmUncaught(gpa, source, "TypeError", "type mismatch");
+        try expectBothRaise(source, "TypeError", "type mismatch");
     }
     try testing.expectError(error.ArgumentError, runTreeWalker(arena.allocator(), "\"ab\" * -1\n"));
-    try testing.expectError(error.ArgumentError, runVm(gpa, "\"ab\" * -1\n"));
+    try expectBothRaise("\"ab\" * -1", "ArgumentError", "wrong number of arguments");
 }
 
 test "e2e VM: ranges build and answer their own methods (issue #215)" {
@@ -2255,18 +2295,16 @@ test "e2e VM: collection errors match the tree-walker (issue #215)" {
             std.debug.print("tree-walker mismatch for: {s}", .{source});
             return err;
         };
-        testing.expectError(error.TypeMismatch, runVm(gpa, source)) catch |err| {
-            std.debug.print("VM mismatch for: {s}", .{source});
-            return err;
-        };
+        try expectVmUncaught(gpa, source, "TypeError", "type mismatch");
+        try expectBothRaise(source, "TypeError", "type mismatch");
     }
     const index_cases = [_][:0]const u8{ "a = [1]\na[-5] = 2\n", "\"ab\"[5] = \"x\"\n" };
     for (index_cases) |source| {
         try testing.expectError(error.IndexError, runTreeWalker(arena.allocator(), source));
-        try testing.expectError(error.IndexError, runVm(gpa, source));
+        try expectBothRaise(source, "IndexError", "index out of bounds");
     }
     try testing.expectError(error.ArgumentError, runTreeWalker(arena.allocator(), "[1][0, 1]\n"));
-    try testing.expectError(error.ArgumentError, runVm(gpa, "[1][0, 1]\n"));
+    try expectBothRaise("[1][0, 1]", "ArgumentError", "wrong number of arguments");
 }
 
 test "e2e VM: an array or hash that contains itself prints as [...] / {...} (issue #215)" {
@@ -2584,16 +2622,18 @@ test "e2e VM: undefined and misplaced constants are errors on both engines (issu
         "class A\n  def f\n    HIDDEN\n  end\nend\nclass B\n  HIDDEN = 1\nend\nA.new.f\n",
     };
     for (cases) |source| {
-        testing.expectError(error.UndefinedConstant, runTreeWalker(arena.allocator(), source)) catch |err| {
+        testing.expectError(error.RaisedException, runTreeWalker(arena.allocator(), source)) catch |err| {
             std.debug.print("tree-walker mismatch for: {s}", .{source});
             return err;
         };
-        testing.expectError(error.UndefinedConstant, runVm(testing.allocator, source)) catch |err| {
+        testing.expectError(error.UncaughtException, runVm(testing.allocator, source)) catch |err| {
             std.debug.print("VM mismatch for: {s}", .{source});
             return err;
         };
     }
-    try testing.expectError(error.TypeMismatch, runVm(testing.allocator, "x = 5\nx::Y\n"));
+    try expectBothRaise("Missing", "NameError", "uninitialized constant Missing");
+    try expectBothRaise("module M\nend\nM::Missing", "NameError", "uninitialized constant M::Missing");
+    try expectVmUncaught(testing.allocator, "x = 5\nx::Y\n", "TypeError", "type mismatch");
 }
 
 test "e2e VM: class variables are shared by a class, its instances and subclasses (issue #217)" {
@@ -3422,10 +3462,7 @@ test "e2e VM: super with no next method fails on both engines (issue #220)" {
         \\end
         \\Lone.new.go
     ;
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    try testing.expectError(error.UnknownMethod, runTreeWalker(arena.allocator(), source));
-    try testing.expectError(error.UnknownMethod, runVm(testing.allocator, source));
+    try expectBothRaise(source, "NoMethodError", "super: no superclass method 'go' for an instance of Lone");
 }
 
 test "e2e VM: super outside a method doesn't compile (issue #220)" {
@@ -3441,4 +3478,232 @@ test "e2e VM: super outside a method doesn't compile (issue #220)" {
     var c = compiler.Compiler.init(gpa);
     defer c.deinit();
     try testing.expectError(error.UnsupportedNode, c.compileProgram(node));
+}
+
+//------------------------------------------------------------------------------
+// Runtime errors as Ruby exceptions, SystemStackError, and how exceptions
+// are reported (issue #221)
+//------------------------------------------------------------------------------
+
+test "e2e VM: runtime failures raise core exceptions with Ruby's messages (issue #221)" {
+    try expectBothRaise("1 / 0", "ZeroDivisionError", "divided by 0");
+    try expectBothRaise("1 + nil", "TypeError", "type mismatch");
+    try expectBothRaise("nil.upcase", "NoMethodError", "undefined method 'upcase' for nil");
+    try expectBothRaise("true.frobnicate", "NoMethodError", "undefined method 'frobnicate' for true");
+    try expectBothRaise("5.frobnicate", "NoMethodError", "undefined method 'frobnicate' for an instance of Integer");
+    try expectBothRaise("class Foo\nend\nFoo.new.bar", "NoMethodError", "undefined method 'bar' for an instance of Foo");
+    try expectBothRaise("class Foo\nend\nFoo.zap", "NoMethodError", "undefined method 'zap' for class Foo");
+    try expectBothRaise("module M\nend\nM.new", "NoMethodError", "undefined method 'new' for module M");
+    try expectBothRaise("nonexistent_helper(1)", "NoMethodError", "undefined method 'nonexistent_helper' for main");
+    try expectBothRaise("def helper\n  missing_inside\nend\nhelper", "NoMethodError", "undefined method 'missing_inside' for main");
+    try expectBothRaise("class Foo\n  def go\n    gone\n  end\nend\nFoo.new.go", "NoMethodError", "undefined method 'gone' for an instance of Foo");
+    try expectBothRaise("def f(a)\n  a\nend\nf", "ArgumentError", "wrong number of arguments (given 0, expected 1)");
+    try expectBothRaise("def f\n  yield\nend\nf", "LocalJumpError", "no block given (yield)");
+    // A NoMethodError is a NameError, as in Ruby.
+    try expectBothRaise("nil.upcase", "NameError", "undefined method 'upcase' for nil");
+}
+
+test "e2e VM: a rescued runtime failure retries, runs ensure, and unwinds out of blocks (issue #221)" {
+    try expectBothPrint(
+        \\def risky(d)
+        \\  10 / d
+        \\end
+        \\attempts = 0
+        \\d = 0
+        \\begin
+        \\  attempts += 1
+        \\  puts risky(d)
+        \\rescue ZeroDivisionError => e
+        \\  puts e.message
+        \\  d = 2
+        \\  retry
+        \\ensure
+        \\  puts "ensure"
+        \\end
+        \\puts attempts
+        \\total = 0
+        \\begin
+        \\  3.times { |i| total += 10 / (1 - i) }
+        \\rescue ZeroDivisionError
+        \\  puts "block"
+        \\end
+        \\puts total
+        \\
+    , "divided by 0\n5\nensure\n2\nblock\n10\n");
+}
+
+test "e2e VM: runaway recursion raises SystemStackError, and the program carries on (issue #221)" {
+    try expectBothPrint(
+        \\def down(n)
+        \\  down(n + 1)
+        \\end
+        \\begin
+        \\  down(0)
+        \\rescue SystemStackError => e
+        \\  puts e.message
+        \\end
+        \\def again(n)
+        \\  n
+        \\end
+        \\puts again(7)
+        \\
+    , "stack level too deep\n7\n");
+    // Recursing through blocks a built-in runs nests the dispatch loop in
+    // Zig too.
+    try expectBothPrint(
+        \\def nest(n)
+        \\  1.times { nest(n + 1) }
+        \\end
+        \\begin
+        \\  nest(0)
+        \\rescue SystemStackError => e
+        \\  puts e.message
+        \\end
+        \\
+    , "stack level too deep\n");
+}
+
+test "e2e VM: SystemStackError isn't a StandardError (issue #221)" {
+    try expectBothPrint(
+        \\def down(n)
+        \\  down(n + 1)
+        \\end
+        \\begin
+        \\  begin
+        \\    down(0)
+        \\  rescue => e
+        \\    puts "standard"
+        \\  end
+        \\rescue Exception => e
+        \\  puts e.message
+        \\end
+        \\
+    , "stack level too deep\n");
+}
+
+test "e2e VM: raise forms and Exception#message/to_s, re-raising with a bare raise (issue #221)" {
+    try expectBothPrint(
+        \\begin
+        \\  raise "plain"
+        \\rescue RuntimeError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  raise ArgumentError
+        \\rescue ArgumentError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  raise TypeError, "typed"
+        \\rescue TypeError => e
+        \\  puts e.to_s
+        \\end
+        \\begin
+        \\  raise IndexError.new("built")
+        \\rescue IndexError => e
+        \\  puts e.message
+        \\end
+        \\begin
+        \\  begin
+        \\    1 / 0
+        \\  rescue ZeroDivisionError
+        \\    raise
+        \\  end
+        \\rescue ZeroDivisionError => e
+        \\  puts e.message
+        \\end
+        \\
+    , "plain\nArgumentError\ntyped\nbuilt\ndivided by 0\n");
+}
+
+/// `text` without its backtrace lines (`\tfrom ...`): the VM doesn't
+/// record where exceptions are raised yet (#222).
+fn withoutBacktrace(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "\tfrom ")) continue;
+        if (!first) try out.append(gpa, '\n');
+        first = false;
+        try out.appendSlice(gpa, line);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "e2e VM: Exception#full_message is the uncaught-exception report (issue #221)" {
+    const source =
+        \\e = ArgumentError.new("bad")
+        \\print e.full_message
+        \\print e.full_message(highlight: false)
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const walked = try runTreeWalker(a, source);
+    const compiled = try runVm(a, source);
+    const expected = "(eval): bad (ArgumentError)\n(eval): bad (ArgumentError)\n";
+    try testing.expectEqualStrings(expected, compiled.output);
+    try testing.expectEqualStrings(expected, try withoutBacktrace(a, walked.output));
+}
+
+/// Runs `source` on both engines, expecting it to end with an uncaught
+/// exception that each reports (as `fola run` would for `t.rb`) as
+/// `expected`, apart from the backtrace.
+fn expectBothReport(source: [:0]const u8, expected: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tree = ast.Ast.init(a);
+    defer tree.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(a, &tree, source);
+    defer trans.deinit();
+    const node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var env = env_mod.Environment.init(a, null);
+    defer env.deinit();
+    const err = if (eval_mod.eval(node, &env, a, &discard.writer)) |_| return error.TestExpectedError else |e| e;
+    var walker_report: std.Io.Writer.Allocating = .init(a);
+    try eval_mod.reportError(&walker_report.writer, "t.rb", err, &env);
+    try testing.expectEqualStrings(expected, try withoutBacktrace(a, walker_report.written()));
+
+    const gpa = testing.allocator;
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(node);
+    var machine = VM.init(gpa, &c.chunk, &discard.writer);
+    defer machine.deinit();
+    try testing.expectError(error.UncaughtException, machine.run());
+    var vm_report: std.Io.Writer.Allocating = .init(a);
+    try machine.writeUncaught(&vm_report.writer, "t.rb");
+    try testing.expectEqualStrings(expected, vm_report.written());
+}
+
+test "e2e VM: an uncaught exception is reported as the tree-walker reports it (issue #221)" {
+    try expectBothReport("1 / 0\n", "t.rb: divided by 0 (ZeroDivisionError)\n");
+    try expectBothReport("raise ArgumentError, \"bad\"\n", "t.rb: bad (ArgumentError)\n");
+    try expectBothReport("raise \"plain\"\n", "t.rb: plain (RuntimeError)\n");
+    try expectBothReport("def f\n  nil.zork\nend\nf\n", "t.rb: undefined method 'zork' for nil (NoMethodError)\n");
+    try expectBothReport("class Oops < StandardError\nend\nraise Oops\n", "t.rb: Oops (Oops)\n");
+}
+
+test "e2e VM: Exception#backtrace is nil until the VM records raise sites (#222)" {
+    const gpa = testing.allocator;
+    const result = try runVm(gpa,
+        \\begin
+        \\  raise "x"
+        \\rescue => e
+        \\  e.backtrace
+        \\end
+        \\
+    );
+    defer gpa.free(result.output);
+    try testing.expect(result.value == .nil);
 }

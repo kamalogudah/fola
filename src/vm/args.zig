@@ -68,6 +68,21 @@ pub fn takesKeywords(params: []const ast.ParameterNode) bool {
     return false;
 }
 
+/// The `ArgumentError` message for a call passing `args` to a method with
+/// `params` whose positional arguments don't fit, as Ruby words it:
+/// `wrong number of arguments (given 2, expected 1)`, `... expected 1..2)`
+/// with optionals, `... expected 1+)` with a `*rest`. A trailing keyword
+/// Hash the method would take as keywords isn't counted.
+pub fn arityMessage(allocator: std.mem.Allocator, params: []const ast.ParameterNode, args: []const Value) error{OutOfMemory}![]u8 {
+    const shape = shapeOf(params);
+    var given = args.len;
+    if (takesKeywords(params) and args.len > shape.required and isKeywordHash(args[args.len - 1])) given -= 1;
+    const prefix = "wrong number of arguments";
+    if (shape.has_rest) return std.fmt.allocPrint(allocator, prefix ++ " (given {d}, expected {d}+)", .{ given, shape.required });
+    if (shape.optional > 0) return std.fmt.allocPrint(allocator, prefix ++ " (given {d}, expected {d}..{d})", .{ given, shape.required, shape.required + shape.optional });
+    return std.fmt.allocPrint(allocator, prefix ++ " (given {d}, expected {d})", .{ given, shape.required });
+}
+
 /// How a parameter list's positional parameters break down.
 const Shape = struct {
     /// Required positionals (pre and post).

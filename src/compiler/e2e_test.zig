@@ -75,7 +75,7 @@ test "e2e: method call \"puts 5\" disassembles to implicit push_self and call_me
     try testing.expectEqualStrings(
         \\0000 push_self
         \\0001 push_const 0 ; 5
-        \\0004 call_method 1 ; :puts 1
+        \\0004 call_method 1 ; :puts 1 self
         \\
     , text);
 }

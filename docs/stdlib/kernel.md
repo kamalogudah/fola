@@ -157,7 +157,13 @@ libraries.
 `begin`/`rescue`/`else`/`ensure`/`retry` work as in Ruby; `raise` with a
 class creates an instance, and a class you define must inherit from
 `Exception` (normally `StandardError`) to be raised. An exception has
-`message`, `class` and `backtrace`; `$!` is the exception being handled.
+`message`, `class`, `backtrace` and `full_message` (the report printed for
+it uncaught); `$!` is the exception being handled. Runtime failures raise
+the Ruby exception for them, so `rescue` catches them: `ZeroDivisionError`
+for `1 / 0`, `NoMethodError` for a missing method, `ArgumentError` for a
+wrong argument count, `TypeError`, `NameError` for an undefined constant,
+`LocalJumpError` for `yield` without a block, and `SystemStackError` for
+runaway recursion.
 
 ## Not yet supported
 
@@ -179,5 +185,5 @@ are:
   and [Hash](hash.md)), Array and Hash defaults (`Array.new`,
   `Hash.new(0)`), and infix `+`/`-`/`&`/`|` on Arrays.
 - `StringIO`, `Set` (use [`SortedSet`](collections.md)), Regexp flags and
-  lazy quantifiers, String ranges, `Exception#cause` and `#full_message`,
+  lazy quantifiers, String ranges, `Exception#cause`,
   and enforcement of `freeze`.

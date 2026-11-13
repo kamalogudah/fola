@@ -207,29 +207,9 @@ pub fn main(init: std.process.Init) !void {
             eval_mod.runExitTrap(&env, rt, stdout) catch {};
             try stdout.flush();
             if (profile) |output| finishProfile(io, output, stderr);
-            switch (err) {
-                error.RaisedException => {
-                    const message = switch (env.pending_exception) {
-                        .object => |o| if (o.ivars.get("@message")) |m| switch (m) {
-                            .string => |s| s,
-                            else => o.class.name,
-                        } else o.class.name,
-                        else => "unhandled exception",
-                    };
-                    try stderr.print("{s}: {s}\n", .{ file_path, message });
-                    if (env.pending_exception == .object) {
-                        if (env.pending_exception.object.ivars.get("@backtrace")) |trace| {
-                            if (trace == .array) for (trace.array.items) |entry| {
-                                if (entry == .string) try stderr.print("\tfrom {s}\n", .{entry.string});
-                            };
-                        }
-                    }
-                },
-                error.Thrown => try stderr.print("{s}: uncaught throw\n", .{file_path}),
-                else => try stderr.print("{s}: {s}\n", .{ file_path, eval_mod.errorMessage(err) }),
-            }
+            try eval_mod.reportError(stderr, file_path, err, &env);
             try stderr.flush();
-            if (err == error.RaisedException) std.process.exit(1);
+            if (eval_mod.isRubyException(err)) std.process.exit(1);
             return err;
         }
         eval_mod.runExitTrap(&env, rt, stdout) catch |err| {

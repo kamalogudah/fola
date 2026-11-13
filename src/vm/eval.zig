@@ -24,6 +24,8 @@ const array = @import("array.zig");
 const builtins = @import("builtins.zig");
 const hash = @import("hash.zig");
 const args_mod = @import("args.zig");
+/// The exceptions both engines raise for their own runtime failures.
+pub const exceptions = @import("exceptions.zig");
 const string = @import("string.zig");
 const regexp = @import("regexp.zig");
 const kernel = @import("kernel.zig");
@@ -127,7 +129,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         else if (try builtinConstant(env, allocator, n.name)) |v|
             v
         else
-            error.UndefinedConstant,
+            uninitializedConstant(env, allocator, null, n.name),
         .constant_write => |n| evalConstantWrite(n, env, allocator, writer),
         .class_variable_read => |n| evalClassVariableRead(n.name, env, allocator),
         .class_variable_write => |n| evalClassVariableWrite(n, env, allocator, writer),
@@ -216,7 +218,11 @@ fn evalBegin(n: *ast.BeginNode, env: *Environment, allocator: std.mem.Allocator,
         outcome = eval(n.body, env, allocator, writer);
         if (outcome) |body_value| {
             outcome = if (n.else_branch) |branch| eval(branch, env, allocator, writer) else body_value;
-        } else |body_error| {
+        } else |failure| {
+            // A runtime failure (`1 / 0`, ...) is a Ruby exception a
+            // `rescue` can catch.
+            const body_error = if (n.rescues.len > 0) raiseFor(failure, env, allocator) else failure;
+            outcome = body_error;
             if (body_error == error.RaisedException) {
                 const exception = root.pending_exception;
                 for (n.rescues) |clause| {
@@ -259,6 +265,20 @@ fn evalBegin(n: *ast.BeginNode, env: *Environment, allocator: std.mem.Allocator,
         if (err != error.RaisedException) root.current_exception = prior_exception;
     }
     return outcome;
+}
+
+/// Raise the `NameError` for reading the undefined constant `name` (in
+/// class or module `scope`, if given). The VM raises the same message.
+fn uninitializedConstant(env: *Environment, allocator: std.mem.Allocator, scope: ?[]const u8, name: []const u8) EvalError {
+    const message = exceptions.uninitializedConstantMessage(allocator, scope, name) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "NameError", message, null);
+}
+
+/// `err` as a raised Ruby exception, when it's a runtime failure Ruby
+/// raises one for (see `exceptions.forError`); otherwise `err` itself.
+pub fn raiseFor(err: EvalError, env: *Environment, allocator: std.mem.Allocator) EvalError {
+    const exc = exceptions.forError(err) orelse return err;
+    return raiseNamed(env, allocator, exc.class, exc.message, null);
 }
 
 fn evalStatements(statements: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -1137,20 +1157,29 @@ fn evalYield(n: *ast.YieldNode, env: *Environment, allocator: std.mem.Allocator,
     return invokeClosure(block, n.args, env, allocator, writer);
 }
 
+/// The `NoMethodError` for a `super` with no method above the current
+/// one, as Ruby words it. The VM raises the same message.
+fn noSuperMethod(env: *Environment, allocator: std.mem.Allocator) EvalError {
+    const func = env.findCurrentFunction() orelse return raiseNamed(env, allocator, "RuntimeError", "super called outside of method", null);
+    const receiver: exceptions.Receiver = if (env.findSelf()) |v| .{ .value = v } else .main;
+    const message = exceptions.superMessage(allocator, func.name, receiver) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "NoMethodError", message, null);
+}
+
 fn evalSuper(n: *ast.SuperNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    const current_func = env.findCurrentFunction() orelse return error.UnknownMethod;
-    const owner = current_func.owner orelse return error.UnknownMethod;
-    const self_value = env.findSelf() orelse return error.UnknownMethod;
+    const current_func = env.findCurrentFunction() orelse return noSuperMethod(env, allocator);
+    const owner = current_func.owner orelse return noSuperMethod(env, allocator);
+    const self_value = env.findSelf() orelse return noSuperMethod(env, allocator);
     const parent_func = if (current_func.kind == .singleton) blk: {
-        const parent = owner.superclass orelse return error.UnknownMethod;
-        break :blk findSingletonMethod(parent, current_func.name) orelse return error.UnknownMethod;
+        const parent = owner.superclass orelse return noSuperMethod(env, allocator);
+        break :blk findSingletonMethod(parent, current_func.name) orelse return noSuperMethod(env, allocator);
     } else blk: {
         const receiver_class = switch (self_value) {
             .object => |object| object.class,
             .class => |class_obj| class_obj,
-            else => return error.UnknownMethod,
+            else => return noSuperMethod(env, allocator),
         };
-        break :blk findMethodAfter(receiver_class, owner, current_func.name) orelse return error.UnknownMethod;
+        break :blk findMethodAfter(receiver_class, owner, current_func.name) orelse return noSuperMethod(env, allocator);
     };
 
     var closure: value.Closure = undefined;
@@ -1183,6 +1212,9 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
 }
 
 fn evalCallInner(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    // Each Ruby call recurses here in Zig: stop runaway recursion before
+    // it overflows the native stack.
+    if (exceptions.stackExhausted()) return raiseNamed(env, allocator, "SystemStackError", exceptions.stack_level_too_deep, null);
     const previous = env.call_frame;
     const frame = @import("env.zig").CallFrame{
         .previous = previous,
@@ -1215,7 +1247,7 @@ fn evalCallInner(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocat
             defer env.call_frame = &frame;
             break :blk try eval(receiver_node, env, allocator, writer);
         };
-        return evalReceiverCall(receiver, n, env, allocator, writer);
+        return evalReceiverCall(receiver, n, env, allocator, writer) catch |err| return noMethodError(err, .{ .value = receiver }, n.method, env, allocator);
     }
 
     // puts / print builtins.
@@ -1254,13 +1286,22 @@ fn evalCallInner(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocat
 
     // Implicit receiver inside a method body: dispatch on `self`.
     if (env.findSelf()) |self_val| {
-        return evalReceiverCall(self_val, n, env, allocator, writer);
+        return evalReceiverCall(self_val, n, env, allocator, writer) catch |err| return noMethodError(err, .{ .value = self_val }, n.method, env, allocator);
     }
 
     // `get "/" do ... end` at the top level, once `fola/web` is required.
     if (try webClassicCall(n, env, allocator, writer)) |result| return result;
 
-    return error.UnknownMethod;
+    return noMethodError(error.UnknownMethod, .main, n.method, env, allocator);
+}
+
+/// `err`, unless it's `error.UnknownMethod`: then the `NoMethodError` for
+/// calling `method` on `receiver`, raised at the call that failed (so an
+/// enclosing call doesn't claim it). The VM raises the same message.
+fn noMethodError(err: EvalError, receiver: exceptions.Receiver, method: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError {
+    if (err != error.UnknownMethod) return err;
+    const message = exceptions.noMethodMessage(allocator, method, receiver) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "NoMethodError", message, null);
 }
 
 /// Dispatch table for the bare (no-receiver) `Kernel` builtins added past
@@ -6877,6 +6918,28 @@ fn processClockGettime(env: *Environment, allocator: std.mem.Allocator, args: []
     return .{ .integer = @intCast(@divFloor(nanos, per)) };
 }
 
+/// Report an error that escaped a script named `path` the way `fola run`
+/// does: an uncaught exception (`env.pending_exception`) with its class
+/// and backtrace (see `exceptions.writeReport`), a runtime failure as the
+/// exception Ruby would raise for it, and anything else by `errorMessage`.
+pub fn reportError(writer: *std.Io.Writer, path: []const u8, err: EvalError, env: *Environment) std.Io.Writer.Error!void {
+    switch (err) {
+        error.RaisedException => try exceptions.writeExceptionReport(writer, path, env.pending_exception),
+        error.Thrown => try writer.print("{s}: uncaught throw\n", .{path}),
+        else => if (exceptions.forError(err)) |exc|
+            try exceptions.writeReport(writer, path, exc.message, exc.class, &.{})
+        else
+            try writer.print("{s}: {s}\n", .{ path, errorMessage(err) }),
+    }
+}
+
+/// Whether `err` escaping a script is a Ruby exception (raised, or a
+/// runtime failure Ruby raises one for), which ends the script with status
+/// 1 after `reportError`, rather than an internal error.
+pub fn isRubyException(err: EvalError) bool {
+    return err == error.RaisedException or exceptions.forError(err) != null;
+}
+
 /// The message a script runner prints for an evaluation error that
 /// escaped the script (not a Fola exception, which carries its own).
 pub fn errorMessage(err: EvalError) []const u8 {
@@ -8920,7 +8983,8 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
             }
             if (try evalClassIntrospection(class_obj, n, env, allocator, writer)) |result| return result;
             if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
-            return if (n.constant_path) error.UndefinedConstant else error.UnknownMethod;
+            if (n.constant_path) return uninitializedConstant(env, allocator, if (isBuiltinClass(env, class_obj, "Object")) null else class_obj.name, n.method);
+            return error.UnknownMethod;
         },
         .object => |obj| {
             if (try evalEnumeratorCall(obj, n, block, env, allocator, writer)) |result| return result;
@@ -11082,6 +11146,15 @@ fn evalObjectBuiltin(receiver: Value, n: *ast.CallNode, env: *Environment, alloc
             if (n.args.len != 0) return error.ArgumentError;
             return receiver.object.ivars.get("@backtrace") orelse Value{ .nil = {} };
         }
+        // `full_message(highlight: false, order: :top)`: the report `fola
+        // run` prints for it uncaught. Its options change nothing (there's
+        // no highlighting, and the order is always top first).
+        if (std.mem.eql(u8, m, "full_message")) {
+            if (n.args.len > 1) return error.ArgumentError;
+            for (n.args) |arg| _ = try eval(arg, env, allocator, writer);
+            const path = env.root().script_path orelse "(eval)";
+            return .{ .string = exceptions.fullMessage(allocator, path, receiver) catch return error.OutOfMemory };
+        }
     }
     if (std.mem.eql(u8, m, "send") or std.mem.eql(u8, m, "__send__") or std.mem.eql(u8, m, "public_send")) {
         return try evalSend(receiver, n, env, allocator, writer);
@@ -11822,7 +11895,7 @@ fn evalSend(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std
     var synthetic = n.*;
     synthetic.method = name;
     synthetic.args = n.args[1..];
-    return evalReceiverCall(receiver, &synthetic, env, allocator, writer);
+    return evalReceiverCall(receiver, &synthetic, env, allocator, writer) catch |err| return noMethodError(err, .{ .value = receiver }, name, env, allocator);
 }
 
 /// `Object#respond_to?`: true if `name` is a universal method, a native
@@ -14302,7 +14375,7 @@ pub fn evalArguments(arg_nodes: []ast.Node, env: *Environment, allocator: std.me
 }
 
 fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?*value.Closure, self_value: ?Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    if (args_mod.isSimple(func.params) and args.len != func.params.len) return error.ArgumentError;
+    if (args_mod.isSimple(func.params) and args.len != func.params.len) return arityError(func.params, args, env, allocator);
     const profile_token = profiler.enter(@intFromPtr(func), ProfileFunctionLabel{ .func = func });
     defer profiler.exit(profile_token);
 
@@ -14333,6 +14406,13 @@ fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?
     }
 }
 
+/// Raise the `ArgumentError` for passing `args` to a method with `params`
+/// whose positional arguments don't fit (see `args.arityMessage`).
+fn arityError(params: []const ast.ParameterNode, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError {
+    const message = args_mod.arityMessage(allocator, params, args) catch return error.OutOfMemory;
+    return raiseNamed(env, allocator, "ArgumentError", message, null);
+}
+
 /// Bind a method call's evaluated `args` and `block` to `params` in
 /// `call_env`, following Ruby's rules for optionals, `*rest`, keywords,
 /// `**kwrest` and `&block` (see `args.zig`, which the VM shares), then
@@ -14352,7 +14432,8 @@ fn bindParams(params: []const ast.ParameterNode, args: []const Value, block: ?*v
 
     const missing = args_mod.bind(allocator, params, args, block, bound) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.ArityMismatch, error.TooManyParameters => error.ArgumentError,
+        error.ArityMismatch => arityError(params, args, call_env, allocator),
+        error.TooManyParameters => error.ArgumentError,
         error.MissingKeyword => raiseNamed(call_env, allocator, "ArgumentError", "missing keyword", null),
         error.UnknownKeyword => raiseNamed(call_env, allocator, "ArgumentError", "unknown keyword", null),
     };
@@ -14672,11 +14753,21 @@ test "eval: generic assignment node with local_variable_read target" {
     try std.testing.expectEqual(@as(i64, 9), env.get("x").?.integer);
 }
 
-test "eval: unknown method call errors" {
+/// Checks the exception `eval` left pending is a `class_name` with
+/// `message`.
+fn expectRaised(env: *Environment, class_name: []const u8, message: []const u8) !void {
+    const exc = env.root().pending_exception;
+    try std.testing.expect(exc == .object);
+    try std.testing.expectEqualStrings(class_name, exc.object.class.name);
+    try std.testing.expectEqualStrings(message, exc.object.ivars.get("@message").?.string);
+}
+
+test "eval: unknown method call raises NoMethodError" {
     var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_impl.deinit();
     const arena = ast.AstArena.init(arena_impl.allocator());
-    const alloc = std.testing.allocator;
+    // Exceptions outlive `eval`: run in the arena.
+    const alloc = arena_impl.allocator();
 
     var env = Environment.init(alloc, null);
     defer env.deinit();
@@ -14684,7 +14775,8 @@ test "eval: unknown method call errors" {
     var w: std.Io.Writer = .fixed(&buf);
 
     const node = ast.makeCall(arena, null, "frobnicate", &.{}, null);
-    try std.testing.expectError(error.UnknownMethod, eval(node, &env, alloc, &w));
+    try std.testing.expectError(error.RaisedException, eval(node, &env, alloc, &w));
+    try expectRaised(&env, "NoMethodError", "undefined method 'frobnicate' for main");
 }
 
 test "eval: if takes then branch when condition is truthy" {
@@ -14994,11 +15086,12 @@ test "eval: def with a default parameter value used when arg omitted" {
     try std.testing.expectEqual(@as(i64, 105), (try eval(call_override, &env, alloc, &w)).integer);
 }
 
-test "eval: calling a method with too few args and no default errors ArgumentError" {
+test "eval: calling a method with too few args and no default raises ArgumentError" {
     var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_impl.deinit();
     const arena = ast.AstArena.init(arena_impl.allocator());
-    const alloc = std.testing.allocator;
+    // Exceptions outlive `eval`: run in the arena.
+    const alloc = arena_impl.allocator();
 
     var env = Environment.init(alloc, null);
     defer env.deinit();
@@ -15015,14 +15108,16 @@ test "eval: calling a method with too few args and no default errors ArgumentErr
     const args = arena.alloc(ast.Node, 1);
     args[0] = ast.makeInteger(arena, 2);
     const call_node = ast.makeCall(arena, null, "add", args, null);
-    try std.testing.expectError(error.ArgumentError, eval(call_node, &env, alloc, &w));
+    try std.testing.expectError(error.RaisedException, eval(call_node, &env, alloc, &w));
+    try expectRaised(&env, "ArgumentError", "wrong number of arguments (given 1, expected 2)");
 }
 
-test "eval: calling a method with too many args errors ArgumentError" {
+test "eval: calling a method with too many args raises ArgumentError" {
     var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_impl.deinit();
     const arena = ast.AstArena.init(arena_impl.allocator());
-    const alloc = std.testing.allocator;
+    // Exceptions outlive `eval`: run in the arena.
+    const alloc = arena_impl.allocator();
 
     var env = Environment.init(alloc, null);
     defer env.deinit();
@@ -15038,7 +15133,8 @@ test "eval: calling a method with too many args errors ArgumentError" {
     args[0] = ast.makeInteger(arena, 1);
     args[1] = ast.makeInteger(arena, 2);
     const call_node = ast.makeCall(arena, null, "identity", args, null);
-    try std.testing.expectError(error.ArgumentError, eval(call_node, &env, alloc, &w));
+    try std.testing.expectError(error.RaisedException, eval(call_node, &env, alloc, &w));
+    try expectRaised(&env, "ArgumentError", "wrong number of arguments (given 2, expected 1)");
 }
 
 test "eval: recursive method call (factorial)" {
@@ -15339,11 +15435,12 @@ test "eval: class definition creates a class object and registers a constant" {
     try std.testing.expectEqualStrings("Point", constant.class.name);
 }
 
-test "eval: reading an undefined constant errors UndefinedConstant" {
+test "eval: reading an undefined constant raises NameError" {
     var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_impl.deinit();
     const arena = ast.AstArena.init(arena_impl.allocator());
-    const alloc = std.testing.allocator;
+    // Exceptions outlive `eval`: run in the arena.
+    const alloc = arena_impl.allocator();
 
     var env = Environment.init(alloc, null);
     defer env.deinit();
@@ -15351,7 +15448,8 @@ test "eval: reading an undefined constant errors UndefinedConstant" {
     var w: std.Io.Writer = .fixed(&buf);
 
     const node = ast.makeConstantRead(arena, "Missing");
-    try std.testing.expectError(error.UndefinedConstant, eval(node, &env, alloc, &w));
+    try std.testing.expectError(error.RaisedException, eval(node, &env, alloc, &w));
+    try expectRaised(&env, "NameError", "uninitialized constant Missing");
 }
 
 test "eval: Math.sqrt computes the square root of an integer argument" {
@@ -15424,11 +15522,12 @@ test "eval: Math.sqrt with arity != 1 errors ArgumentError" {
     try std.testing.expectError(error.ArgumentError, eval(call, &env, alloc, &w));
 }
 
-test "eval: calling a method on an undefined class errors UnknownMethod" {
+test "eval: calling a method on an undefined class raises NameError" {
     var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_impl.deinit();
     const arena = ast.AstArena.init(arena_impl.allocator());
-    const alloc = std.testing.allocator;
+    // Exceptions outlive `eval`: run in the arena.
+    const alloc = arena_impl.allocator();
 
     var env = Environment.init(alloc, null);
     defer env.deinit();
@@ -15436,7 +15535,8 @@ test "eval: calling a method on an undefined class errors UnknownMethod" {
     var w: std.Io.Writer = .fixed(&buf);
 
     const call = ast.makeCall(arena, ast.makeConstantRead(arena, "Missing"), "new", &.{}, null);
-    try std.testing.expectError(error.UndefinedConstant, eval(call, &env, alloc, &w));
+    try std.testing.expectError(error.RaisedException, eval(call, &env, alloc, &w));
+    try expectRaised(&env, "NameError", "uninitialized constant Missing");
 }
 
 test "eval: Point.new(1, 2) creates a Point instance with instance variables" {
@@ -15666,11 +15766,12 @@ test "eval: self inside an instance method resolves to an object of the class" {
     try std.testing.expectEqualStrings("Ego", result.object.class.name);
 }
 
-test "eval: calling an undefined method on an object errors UnknownMethod" {
+test "eval: calling an undefined method on an object raises NoMethodError" {
     var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_impl.deinit();
     const arena = ast.AstArena.init(arena_impl.allocator());
-    const alloc = std.testing.allocator;
+    // Exceptions outlive `eval`: run in the arena.
+    const alloc = arena_impl.allocator();
 
     var env = Environment.init(alloc, null);
     defer env.deinit();
@@ -15682,14 +15783,16 @@ test "eval: calling an undefined method on an object errors UnknownMethod" {
     const new_call = ast.makeCall(arena, ast.makeConstantRead(arena, "Foo"), "new", &.{}, null);
     const call = ast.makeCall(arena, new_call, "no_such_method", &.{}, null);
 
-    try std.testing.expectError(error.UnknownMethod, eval(call, &env, alloc, &w));
+    try std.testing.expectError(error.RaisedException, eval(call, &env, alloc, &w));
+    try expectRaised(&env, "NoMethodError", "undefined method 'no_such_method' for an instance of Foo");
 }
 
-test "eval: calling an undefined class method on a class errors UnknownMethod" {
+test "eval: calling an undefined class method on a class raises NoMethodError" {
     var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_impl.deinit();
     const arena = ast.AstArena.init(arena_impl.allocator());
-    const alloc = std.testing.allocator;
+    // Exceptions outlive `eval`: run in the arena.
+    const alloc = arena_impl.allocator();
 
     var env = Environment.init(alloc, null);
     defer env.deinit();
@@ -15700,7 +15803,8 @@ test "eval: calling an undefined class method on a class errors UnknownMethod" {
     _ = try eval(class_def, &env, alloc, &w);
 
     const call = ast.makeCall(arena, ast.makeConstantRead(arena, "Foo"), "explode", &.{}, null);
-    try std.testing.expectError(error.UnknownMethod, eval(call, &env, alloc, &w));
+    try std.testing.expectError(error.RaisedException, eval(call, &env, alloc, &w));
+    try expectRaised(&env, "NoMethodError", "undefined method 'explode' for class Foo");
 }
 
 test "eval: attr_reader generates a getter method for an instance variable" {
