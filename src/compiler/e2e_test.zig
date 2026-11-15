@@ -46,12 +46,12 @@ test "e2e: arithmetic on locals disassembles to push_local, push_const, add" {
     try testing.expectEqualStrings(
         \\0000    1 push_nil
         \\0001    | push_const 0 ; 1
-        \\0004    | dup
-        \\0005    | set_local 0
-        \\0008    | pop
-        \\0009    2 push_local 0
-        \\0012    | push_const 1 ; 2
-        \\0015    | add
+        \\0006    | dup
+        \\0007    | set_local 0
+        \\0010    | pop
+        \\0011    2 push_local 0
+        \\0014    | push_const 1 ; 2
+        \\0019    | add
         \\
     , text);
 }
@@ -75,10 +75,10 @@ test "e2e: variable assignment and access \"x = 9\\nx\" disassembles correctly" 
     try testing.expectEqualStrings(
         \\0000    1 push_nil
         \\0001    | push_const 0 ; 9
-        \\0004    | dup
-        \\0005    | set_local 0
-        \\0008    | pop
-        \\0009    2 push_local 0
+        \\0006    | dup
+        \\0007    | set_local 0
+        \\0010    | pop
+        \\0011    2 push_local 0
         \\
     , text);
 }
@@ -91,7 +91,7 @@ test "e2e: method call \"puts 5\" disassembles to implicit push_self and call_me
     try testing.expectEqualStrings(
         \\0000    1 push_self
         \\0001    | push_const 0 ; 5
-        \\0004    | call_method 1 ; :puts 1 self
+        \\0006    | call_method 1 ; :puts 1 self
         \\
     , text);
 }
@@ -111,17 +111,17 @@ test "e2e: each instruction shows its source line; a def body its own lines" {
     // `x + 1` is one expression on line 2, though `1` is on line 3: its
     // `add` is the binary node's, back on line 2.
     try testing.expectEqualStrings(
-        \\0000    1 jump 13
+        \\0000    1 jump 15
         \\0005    2 push_local 0
         \\0008    3 push_const 1 ; 1
-        \\0011    2 add
-        \\0012    1 return_op
-        \\0013    | define_method 0 ; <def f> 0
-        \\0017    | push_const 2 ; :f
-        \\0020    | pop
-        \\0021    5 push_self
-        \\0022    | push_const 3 ; 2
-        \\0025    | call_method 2 ; :f 1 self
+        \\0013    2 add
+        \\0014    1 return_op
+        \\0015    | define_method 0 ; <def f> 0
+        \\0021    | push_const 2 ; :f
+        \\0026    | pop
+        \\0027    5 push_self
+        \\0028    | push_const 3 ; 2
+        \\0033    | call_method 2 ; :f 1 self
         \\
     , text);
 }

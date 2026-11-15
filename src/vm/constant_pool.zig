@@ -1,6 +1,6 @@
 //! Constant pool for compiled bytecode `Chunk`s.
 //!
-//! Backs `push_const`/`call_method`'s `u16` index operand (see
+//! Backs `push_const`/`call_method`'s `u32` index operand (see
 //! `instructions.zig`) with a flat `Value` list, so every constant kind
 //! shares one index space regardless of type. String and symbol literals
 //! are interned: adding an already-seen string/symbol returns the existing
@@ -16,15 +16,23 @@ const value = @import("value");
 
 const Value = value.Value;
 
-/// `TooManyConstants`: a chunk can index at most 65536 constants.
+/// `TooManyConstants`: a chunk can index at most `max_constants` constants.
 pub const Error = error{ OutOfMemory, TooManyConstants };
 
-/// A chunk's literals and functions, addressed by `u16` index from bytecode
+/// A constant-pool index, as carried by bytecode operands.
+pub const Index = u32;
+
+/// The most constants a pool holds. The last three `Index` values are
+/// reserved for `instructions.CATCH_ALL_CLASS`, `BREAK_CLASS` and
+/// `RETURN_CLASS`, which `push_handler` uses in place of a class index.
+pub const max_constants: usize = std.math.maxInt(Index) - 3;
+
+/// A chunk's literals and functions, addressed by `u32` index from bytecode
 /// operands. Strings and symbols are interned.
 pub const ConstantPool = struct {
     items: std.ArrayListUnmanaged(Value) = .empty,
-    strings: std.StringHashMapUnmanaged(u16) = .empty,
-    symbols: std.StringHashMapUnmanaged(u16) = .empty,
+    strings: std.StringHashMapUnmanaged(Index) = .empty,
+    symbols: std.StringHashMapUnmanaged(Index) = .empty,
     /// `*UserFunction`s allocated by `addFunction`, owned by the pool so
     /// they can be freed on `deinit` alongside the constants that reference them.
     functions: std.ArrayListUnmanaged(*value.UserFunction) = .empty,
@@ -49,30 +57,30 @@ pub const ConstantPool = struct {
     }
 
     /// The constant stored at `idx`.
-    pub fn get(self: *const ConstantPool, idx: u16) Value {
+    pub fn get(self: *const ConstantPool, idx: Index) Value {
         return self.items.items[idx];
     }
 
-    fn appendRaw(self: *ConstantPool, allocator: std.mem.Allocator, v: Value) Error!u16 {
-        if (self.items.items.len > std.math.maxInt(u16))
+    fn appendRaw(self: *ConstantPool, allocator: std.mem.Allocator, v: Value) Error!Index {
+        if (self.items.items.len >= max_constants)
             return error.TooManyConstants;
-        const idx: u16 = @intCast(self.items.items.len);
+        const idx: Index = @intCast(self.items.items.len);
         try self.items.append(allocator, v);
         return idx;
     }
 
     /// Add an Integer constant; returns its index.
-    pub fn addInteger(self: *ConstantPool, allocator: std.mem.Allocator, v: i64) Error!u16 {
+    pub fn addInteger(self: *ConstantPool, allocator: std.mem.Allocator, v: i64) Error!Index {
         return self.appendRaw(allocator, .{ .integer = v });
     }
 
     /// Add a Float constant; returns its index.
-    pub fn addFloat(self: *ConstantPool, allocator: std.mem.Allocator, v: f64) Error!u16 {
+    pub fn addFloat(self: *ConstantPool, allocator: std.mem.Allocator, v: f64) Error!Index {
         return self.appendRaw(allocator, .{ .float = v });
     }
 
     /// Interned: a string equal to one already in the pool reuses its index.
-    pub fn addString(self: *ConstantPool, allocator: std.mem.Allocator, s: []const u8) Error!u16 {
+    pub fn addString(self: *ConstantPool, allocator: std.mem.Allocator, s: []const u8) Error!Index {
         if (self.strings.get(s)) |idx| return idx;
         const idx = try self.appendRaw(allocator, .{ .string = s });
         try self.strings.put(allocator, s, idx);
@@ -81,7 +89,7 @@ pub const ConstantPool = struct {
 
     /// Interned: a symbol equal to one already in the pool reuses its index.
     /// Method names are compiled as symbols, so this also interns them.
-    pub fn addSymbol(self: *ConstantPool, allocator: std.mem.Allocator, s: []const u8) Error!u16 {
+    pub fn addSymbol(self: *ConstantPool, allocator: std.mem.Allocator, s: []const u8) Error!Index {
         if (self.symbols.get(s)) |idx| return idx;
         const idx = try self.appendRaw(allocator, .{ .symbol = s });
         try self.symbols.put(allocator, s, idx);
@@ -91,7 +99,7 @@ pub const ConstantPool = struct {
     /// Heap-allocates `func` (owned by the pool, freed on `deinit`) and adds
     /// it as a `.function` constant. Not interned/deduped: every `def`
     /// compiles its own function.
-    pub fn addFunction(self: *ConstantPool, allocator: std.mem.Allocator, func: value.UserFunction) Error!u16 {
+    pub fn addFunction(self: *ConstantPool, allocator: std.mem.Allocator, func: value.UserFunction) Error!Index {
         const ptr = allocator.create(value.UserFunction) catch return error.OutOfMemory;
         errdefer allocator.destroy(ptr);
         ptr.* = func;
@@ -102,7 +110,7 @@ pub const ConstantPool = struct {
     /// Heap-allocates `closure` (owned by the pool, freed on `deinit`) and
     /// adds it as a `.closure` constant: a compiled block literal, pushed
     /// with `push_const` at the call site that passes it.
-    pub fn addClosure(self: *ConstantPool, allocator: std.mem.Allocator, closure: value.Closure) Error!u16 {
+    pub fn addClosure(self: *ConstantPool, allocator: std.mem.Allocator, closure: value.Closure) Error!Index {
         const ptr = allocator.create(value.Closure) catch return error.OutOfMemory;
         errdefer allocator.destroy(ptr);
         ptr.* = closure;
@@ -125,8 +133,8 @@ test "addInteger: appends without deduping" {
     const a = try pool.addInteger(gpa, 42);
     const b = try pool.addInteger(gpa, 42);
 
-    try testing.expectEqual(@as(u16, 0), a);
-    try testing.expectEqual(@as(u16, 1), b);
+    try testing.expectEqual(@as(u32, 0), a);
+    try testing.expectEqual(@as(u32, 1), b);
     try testing.expectEqual(@as(usize, 2), pool.count());
 }
 
@@ -138,8 +146,8 @@ test "addFloat: appends without deduping" {
     const a = try pool.addFloat(gpa, 1.5);
     const b = try pool.addFloat(gpa, 1.5);
 
-    try testing.expectEqual(@as(u16, 0), a);
-    try testing.expectEqual(@as(u16, 1), b);
+    try testing.expectEqual(@as(u32, 0), a);
+    try testing.expectEqual(@as(u32, 1), b);
 }
 
 test "addString: identical strings are interned to the same index" {
@@ -194,4 +202,19 @@ test "get: returns the value stored at each index" {
     try testing.expectEqual(@as(f64, 3.25), pool.get(f).float);
     try testing.expectEqualStrings("hi", pool.get(s).string);
     try testing.expectEqualStrings("hi", pool.get(sym).symbol);
+}
+
+test "a pool holds more than 65536 constants and indexes them past u16" {
+    const gpa = testing.allocator;
+    var pool: ConstantPool = .{};
+    defer pool.deinit(gpa);
+
+    const n: usize = 70_000;
+    var last: Index = 0;
+    for (0..n) |i| last = try pool.addInteger(gpa, @intCast(i));
+
+    try testing.expectEqual(@as(usize, n), pool.count());
+    try testing.expectEqual(@as(Index, n - 1), last);
+    try testing.expectEqual(@as(i64, n - 1), pool.get(last).integer);
+    try testing.expectEqual(@as(i64, 65_536), pool.get(65_536).integer);
 }

@@ -76,7 +76,7 @@ pub const CompileError = error{
     /// `retry` outside a `rescue` clause.
     UnsupportedNode,
     /// The constant pool (or method-name pool, which shares it) exceeded
-    /// `u16` addressable slots.
+    /// `u32` addressable slots (`ConstantPool.max_constants`).
     TooManyConstants,
     /// The locals table exceeded `u16` addressable slots.
     TooManyLocals,
@@ -291,6 +291,11 @@ pub const Compiler = struct {
         try self.emitByte(@intCast(v & 0xff));
     }
 
+    /// Emits a constant-pool index operand (a `u32`).
+    fn emitPool(self: *Compiler, idx: constant_pool.Index) CompileError!void {
+        try self.emitU32(idx);
+    }
+
     fn emitU32(self: *Compiler, v: u32) CompileError!void {
         try self.emitU16(@intCast(v >> 16));
         try self.emitU16(@intCast(v & 0xffff));
@@ -304,7 +309,7 @@ pub const Compiler = struct {
 
     /// Adds `v` to the constant pool, returning its index. Strings and
     /// symbols (which cover method names) are interned by `ConstantPool`.
-    fn addConstant(self: *Compiler, v: Value) CompileError!u16 {
+    fn addConstant(self: *Compiler, v: Value) CompileError!constant_pool.Index {
         return switch (v) {
             .integer => |i| self.chunk.constants.addInteger(self.allocator, i),
             .float => |f| self.chunk.constants.addFloat(self.allocator, f),
@@ -318,7 +323,7 @@ pub const Compiler = struct {
     fn emitConstant(self: *Compiler, v: Value) CompileError!void {
         const idx = try self.addConstant(v);
         try self.emitOp(.push_const);
-        try self.emitU16(idx);
+        try self.emitPool(idx);
     }
 
     /// Emits `op` followed by a four-byte placeholder operand, returning the
@@ -794,7 +799,7 @@ pub const Compiler = struct {
                 try self.compileNode(n.object);
                 try self.compileNode(n.index);
                 try self.emitOp(.call_method);
-                try self.emitU16(try self.addConstant(.{ .symbol = "[]" }));
+                try self.emitPool(try self.addConstant(.{ .symbol = "[]" }));
                 try self.emitByte(1);
             },
 
@@ -885,7 +890,7 @@ pub const Compiler = struct {
     fn emitNamed(self: *Compiler, op: OpCode, name: []const u8) CompileError!void {
         const idx = try self.addConstant(.{ .symbol = name });
         try self.emitOp(op);
-        try self.emitU16(idx);
+        try self.emitPool(idx);
     }
 
     /// Compiles `body` as a zero-argument function placed inline behind a
@@ -898,7 +903,7 @@ pub const Compiler = struct {
         params: []const ast.ParameterNode,
         body: ast.Node,
         is_def: bool,
-    ) CompileError!u16 {
+    ) CompileError!constant_pool.Index {
         const skip_jump = try self.emitJump(.jump);
         const start_ip = self.chunk.code.items.len;
 
@@ -978,7 +983,7 @@ pub const Compiler = struct {
         // ```
         const return_handler: ?usize = if (is_def and hasJump(.ret, body, false)) blk: {
             try self.emitOp(.push_handler);
-            try self.emitU16(instructions.RETURN_CLASS);
+            try self.emitPool(instructions.RETURN_CLASS);
             const offset = self.chunk.code.items.len;
             try self.emitU32(0);
             try self.handler_scopes.append(self.allocator, .rescue);
@@ -1031,10 +1036,10 @@ pub const Compiler = struct {
         if (superclass) |sc| try self.compileNode(sc);
         if (is_module) {
             try self.emitOp(.define_module);
-            try self.emitU16(name_idx);
+            try self.emitPool(name_idx);
         } else {
             try self.emitOp(.define_class);
-            try self.emitU16(name_idx);
+            try self.emitPool(name_idx);
             try self.emitByte(@intFromBool(superclass != null));
         }
 
@@ -1044,7 +1049,7 @@ pub const Compiler = struct {
         const body_idx = try self.compileFunctionBody(name, &.{}, body, false);
 
         try self.emitOp(.exec_class_body);
-        try self.emitU16(body_idx);
+        try self.emitPool(body_idx);
     }
 
     /// Compiles an array literal. Without a splat it's one `build_array`.
@@ -1170,7 +1175,7 @@ pub const Compiler = struct {
         if (block == null and scopedCall(n.method)) try self.emitScopeHint();
         const name_idx = try self.addConstant(.{ .symbol = n.method });
         try self.emitOp(if (block != null) .call_method_block else .call_method);
-        try self.emitU16(name_idx);
+        try self.emitPool(name_idx);
         const implicit: u8 = if (n.receiver == null) instructions.IMPLICIT_SELF else 0;
         try self.emitByte(@as(u8, @intCast(n.args.len)) | implicit);
 
@@ -1194,7 +1199,7 @@ pub const Compiler = struct {
     /// offset operand's position for `patchJump`.
     fn emitBreakHandler(self: *Compiler) CompileError!usize {
         try self.emitOp(.push_handler);
-        try self.emitU16(instructions.BREAK_CLASS);
+        try self.emitPool(instructions.BREAK_CLASS);
         const offset = self.chunk.code.items.len;
         try self.emitU32(0);
         return offset;
@@ -1276,7 +1281,7 @@ pub const Compiler = struct {
         const kept = self.names.allocator().dupe(u8, text.items) catch return error.OutOfMemory;
         const idx = try self.addConstant(.{ .string = kept });
         try self.emitOp(.scope_hint);
-        try self.emitU16(idx);
+        try self.emitPool(idx);
     }
 
     fn appendScope(self: *Compiler, text: *std.ArrayListUnmanaged(u8), names: []const []const u8) CompileError!void {
@@ -1414,14 +1419,14 @@ pub const Compiler = struct {
             .bytecode_start = start_ip,
         });
         try self.emitOp(.push_const);
-        try self.emitU16(idx);
+        try self.emitPool(idx);
     }
 
     /// Emits `push_handler CATCH_ALL_CLASS, <placeholder>`, returning the
     /// handler-offset operand's position for `patchJump`.
     fn emitCatchAllHandler(self: *Compiler) CompileError!usize {
         try self.emitOp(.push_handler);
-        try self.emitU16(instructions.CATCH_ALL_CLASS);
+        try self.emitPool(instructions.CATCH_ALL_CLASS);
         const offset = self.chunk.code.items.len;
         try self.emitU32(0);
         return offset;
@@ -1585,7 +1590,7 @@ pub const Compiler = struct {
         const func_idx = try self.compileFunctionBody(n.name, n.params, n.body, true);
 
         try self.emitOp(.define_method);
-        try self.emitU16(func_idx);
+        try self.emitPool(func_idx);
         try self.emitByte(@intFromBool(n.kind == .singleton));
 
         // `def` is itself an expression in Ruby, evaluating to a symbol of
@@ -1833,7 +1838,7 @@ pub const Compiler = struct {
     fn emitCallMethod(self: *Compiler, name: []const u8, argc: u8) CompileError!void {
         const idx = try self.addConstant(.{ .symbol = name });
         try self.emitOp(.call_method);
-        try self.emitU16(idx);
+        try self.emitPool(idx);
         try self.emitByte(argc);
     }
 
@@ -2405,7 +2410,7 @@ test "literal: integer compiles to a single push_const" {
     try c.compileProgram(ast.makeInteger(arena, 42));
 
     try testing.expectEqualSlices(u8, &.{
-        @intFromEnum(OpCode.push_const), 0x00, 0x00,
+        @intFromEnum(OpCode.push_const), 0x00, 0x00, 0x00, 0x00,
     }, c.chunk.code.items);
     try testing.expectEqual(@as(usize, 1), c.chunk.constants.count());
     try testing.expectEqual(@as(i64, 42), c.chunk.constants.get(0).integer);
@@ -2425,7 +2430,7 @@ test "acceptance: \"1 + 2\" compiles to the folded constant 3" {
 
     // Integer-literal arithmetic is folded: one constant, 3.
     try testing.expectEqualSlices(u8, &.{
-        @intFromEnum(OpCode.push_const), 0x00, 0x00,
+        @intFromEnum(OpCode.push_const), 0x00, 0x00, 0x00, 0x00,
     }, c.chunk.code.items);
     try testing.expectEqual(@as(usize, 1), c.chunk.constants.count());
     try testing.expectEqual(@as(i64, 3), c.chunk.constants.get(0).integer);
@@ -2475,6 +2480,8 @@ test "local variable: write then read resolves to the same slot" {
         @intFromEnum(OpCode.push_const),
         0x00,
         0x00,
+        0x00,
+        0x00,
         @intFromEnum(OpCode.dup),
         @intFromEnum(OpCode.set_local),
         0x00,
@@ -2519,7 +2526,11 @@ test "bare call compiles with an implicit push_self receiver" {
         @intFromEnum(OpCode.push_const),
         0x00,
         0x00,
+        0x00,
+        0x00,
         @intFromEnum(OpCode.call_method),
+        0x00,
+        0x00,
         0x00,
         0x01,
         0x01 | instructions.IMPLICIT_SELF,
@@ -2571,10 +2582,10 @@ test "if/else: false branch jumps over the then-branch to the else-branch" {
     try testing.expectEqual(@intFromEnum(OpCode.jump_if_false), code[1]);
     const else_target = readTarget(code, 2);
     try testing.expectEqual(@intFromEnum(OpCode.push_const), code[6]);
-    try testing.expectEqual(@intFromEnum(OpCode.jump), code[9]);
-    const end_target = readTarget(code, 10);
-    try testing.expectEqual(@as(usize, else_target), 14);
-    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[14]);
+    try testing.expectEqual(@intFromEnum(OpCode.jump), code[11]);
+    const end_target = readTarget(code, 12);
+    try testing.expectEqual(@as(usize, else_target), 16);
+    try testing.expectEqual(@intFromEnum(OpCode.push_const), code[16]);
     try testing.expectEqual(@as(usize, end_target), code.len);
     try testing.expectEqual(@as(i64, 1), c.chunk.constants.get(0).integer);
     try testing.expectEqual(@as(i64, 2), c.chunk.constants.get(1).integer);
@@ -2599,9 +2610,9 @@ test "while: condition re-checked each iteration, body value discarded, loop yie
     try testing.expectEqual(@intFromEnum(OpCode.jump_if_false), code[5]);
     // body: push_const 0; pop; jump loop_start
     try testing.expectEqual(@intFromEnum(OpCode.push_const), code[10]);
-    try testing.expectEqual(@intFromEnum(OpCode.pop), code[13]);
-    try testing.expectEqual(@intFromEnum(OpCode.jump), code[14]);
-    const back_target = readTarget(code, 15);
+    try testing.expectEqual(@intFromEnum(OpCode.pop), code[15]);
+    try testing.expectEqual(@intFromEnum(OpCode.jump), code[16]);
+    const back_target = readTarget(code, 17);
     try testing.expectEqual(@as(usize, 4), back_target);
     try testing.expectEqual(@intFromEnum(OpCode.push_nil), code[code.len - 1]);
 }
@@ -2628,7 +2639,7 @@ test "e2e: \"1 + 2\" parsed through prism compiles to the same bytecode" {
 
     // Integer-literal arithmetic is folded: one constant, 3.
     try testing.expectEqualSlices(u8, &.{
-        @intFromEnum(OpCode.push_const), 0x00, 0x00,
+        @intFromEnum(OpCode.push_const), 0x00, 0x00, 0x00, 0x00,
     }, c.chunk.code.items);
 }
 
@@ -2681,11 +2692,13 @@ test "interning: repeated string/symbol literals reuse the same constant slot" {
     // push_const 0 (x); pop; push_const 0 (x, interned); pop;
     // push_const 1 (1); pop; push_const 2 (1)
     try testing.expectEqualSlices(u8, &.{
-        @intFromEnum(OpCode.push_const), 0x00,                            0x00,
-        @intFromEnum(OpCode.pop),        @intFromEnum(OpCode.push_const), 0x00,
-        0x00,                            @intFromEnum(OpCode.pop),        @intFromEnum(OpCode.push_const),
-        0x00,                            0x01,                            @intFromEnum(OpCode.pop),
-        @intFromEnum(OpCode.push_const), 0x00,                            0x02,
+        @intFromEnum(OpCode.push_const), 0, 0, 0, 0,
+        @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.push_const), 0, 0, 0, 0,
+        @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.push_const), 0, 0, 0, 1,
+        @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.push_const), 0, 0, 0, 2,
     }, code);
 }
 
@@ -2699,7 +2712,7 @@ fn containsOp(code: []const u8, op: OpCode) bool {
         for (instructions.operands(here)) |kind| i += switch (kind) {
             .u8 => 1,
             .u16 => 2,
-            .u32 => 4,
+            .u32, .pool => 4,
         };
     }
     return false;
@@ -2721,10 +2734,12 @@ test "ivar write compiles to push_const, dup, set_ivar; read to get_ivar" {
     try c.compileProgram(ast.makeProgram(arena, statements));
 
     try testing.expectEqualSlices(u8, &.{
-        @intFromEnum(OpCode.push_const), 0x00,                          0x00,
-        @intFromEnum(OpCode.dup),        @intFromEnum(OpCode.set_ivar), 0x00,
-        0x01,                            @intFromEnum(OpCode.pop),      @intFromEnum(OpCode.get_ivar),
-        0x00,                            0x01,                          @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.push_const), 0, 0, 0, 0,
+        @intFromEnum(OpCode.dup),
+        @intFromEnum(OpCode.set_ivar),   0, 0, 0, 1,
+        @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.get_ivar),   0, 0, 0, 1,
+        @intFromEnum(OpCode.pop),
         @intFromEnum(OpCode.push_self),
     }, c.chunk.code.items);
     try testing.expectEqualStrings("@x", c.chunk.constants.get(1).symbol);
@@ -2745,10 +2760,11 @@ test "global write compiles to push_const, dup, set_global; read to push_global"
     try c.compileProgram(ast.makeProgram(arena, statements));
 
     try testing.expectEqualSlices(u8, &.{
-        @intFromEnum(OpCode.push_const), 0x00,                            0x00,
-        @intFromEnum(OpCode.dup),        @intFromEnum(OpCode.set_global), 0x00,
-        0x01,                            @intFromEnum(OpCode.pop),        @intFromEnum(OpCode.push_global),
-        0x00,                            0x01,
+        @intFromEnum(OpCode.push_const), 0, 0, 0, 0,
+        @intFromEnum(OpCode.dup),
+        @intFromEnum(OpCode.set_global), 0, 0, 0, 1,
+        @intFromEnum(OpCode.pop),
+        @intFromEnum(OpCode.push_global), 0, 0, 0, 1,
     }, c.chunk.code.items);
     try testing.expectEqualStrings("$x", c.chunk.constants.get(1).symbol);
 }
@@ -2770,22 +2786,22 @@ test "class Foo < Bar: superclass, define_class, jumped-over body, exec_class_bo
     const name = c.chunk.constants.get(0).symbol; // interned before the superclass
     try testing.expectEqualStrings("Foo", name);
     try testing.expectEqual(@intFromEnum(OpCode.push_constant), code[0]);
-    try testing.expectEqual(@intFromEnum(OpCode.define_class), code[3]);
-    try testing.expectEqual(@as(u8, 1), code[6]); // has_superclass
-    try testing.expectEqual(@intFromEnum(OpCode.jump), code[7]);
-    const after_body = readTarget(code, 8);
+    try testing.expectEqual(@intFromEnum(OpCode.define_class), code[5]);
+    try testing.expectEqual(@as(u8, 1), code[10]); // has_superclass
+    try testing.expectEqual(@intFromEnum(OpCode.jump), code[11]);
+    const after_body = readTarget(code, 12);
 
     // The class body holds the method's own jumped-over body, then
     // installs it with define_method (not a top-level function).
-    try testing.expectEqual(@intFromEnum(OpCode.jump), code[12]);
-    try testing.expect(containsOp(code[12..after_body], .define_method));
+    try testing.expectEqual(@intFromEnum(OpCode.jump), code[16]);
+    try testing.expect(containsOp(code[16..after_body], .define_method));
     try testing.expectEqual(@intFromEnum(OpCode.return_op), code[after_body - 1]);
 
     try testing.expectEqual(@intFromEnum(OpCode.exec_class_body), code[after_body]);
-    try testing.expectEqual(after_body + 3, code.len);
-    const body_idx = (@as(u16, code[after_body + 1]) << 8) | code[after_body + 2];
+    try testing.expectEqual(after_body + 5, code.len);
+    const body_idx = std.mem.readInt(u32, code[after_body + 1 ..][0..4], .big);
     try testing.expectEqualStrings("Foo", c.chunk.constants.get(body_idx).function.name);
-    try testing.expectEqual(@as(?usize, 12), c.chunk.constants.get(body_idx).function.bytecode_start);
+    try testing.expectEqual(@as(?usize, 16), c.chunk.constants.get(body_idx).function.bytecode_start);
 }
 
 test "a top-level def is installed with define_method and still callable directly" {
@@ -2800,10 +2816,10 @@ test "a top-level def is installed with define_method and still callable directl
     try c.compileProgram(ast.makeDef(arena, "f", &.{}, ast.makeInteger(arena, 1)));
     const code = c.chunk.code.items;
     // jump; push_const 1; return_op; define_method func_idx, 0; push_const :f
-    try testing.expectEqual(@intFromEnum(OpCode.define_method), code[9]);
-    const func_idx = (@as(u16, code[10]) << 8) | code[11];
+    try testing.expectEqual(@intFromEnum(OpCode.define_method), code[11]);
+    const func_idx = std.mem.readInt(u32, code[12..16], .big);
     try testing.expectEqualStrings("f", c.chunk.constants.get(func_idx).function.name);
-    try testing.expectEqual(@as(u8, 0), code[12]);
+    try testing.expectEqual(@as(u8, 0), code[16]);
 }
 
 test "def, class and module are rejected inside a def body" {
@@ -2870,7 +2886,7 @@ fn superOperands(gpa: std.mem.Allocator, code: []const u8) ![][2]u8 {
         for (instructions.operands(here)) |kind| i += switch (kind) {
             .u8 => 1,
             .u16 => 2,
-            .u32 => 4,
+            .u32, .pool => 4,
         };
     }
     return found.toOwnedSlice(gpa);
@@ -2942,7 +2958,7 @@ test "a bare call to a top-level def with a block is an implicit-self call_metho
     try testing.expect(containsOp(code, .call_method_block));
     try testing.expect(!containsOp(code, .call));
     // The program ends with `call_method_block name 0|implicit`.
-    try testing.expectEqual(@intFromEnum(OpCode.call_method_block), code[code.len - 4]);
+    try testing.expectEqual(@intFromEnum(OpCode.call_method_block), code[code.len - 6]);
     try testing.expectEqual(instructions.IMPLICIT_SELF, code[code.len - 1]);
 }
 
@@ -2967,9 +2983,9 @@ test "begin/rescue/ensure lowers to catch-all handlers and match_exception" {
     // Locals (`e`) are reserved up front, then the ensure handler opens.
     try testing.expectEqual(@intFromEnum(OpCode.push_nil), code[0]);
     try testing.expectEqual(@intFromEnum(OpCode.push_handler), code[1]);
-    try testing.expectEqual(instructions.CATCH_ALL_CLASS, (@as(u16, code[2]) << 8) | code[3]);
+    try testing.expectEqual(instructions.CATCH_ALL_CLASS, std.mem.readInt(u32, code[2..6], .big));
     // The rescue handler follows; `retry` jumps back to it.
-    try testing.expectEqual(@intFromEnum(OpCode.push_handler), code[8]);
+    try testing.expectEqual(@intFromEnum(OpCode.push_handler), code[10]);
     try testing.expect(containsOp(code, .build_exception));
     try testing.expect(containsOp(code, .match_exception));
     try testing.expect(containsOp(code, .pop_handler));
@@ -2977,12 +2993,12 @@ test "begin/rescue/ensure lowers to catch-all handlers and match_exception" {
     var retry_jump_found = false;
     while (i < code.len) {
         const op: OpCode = @enumFromInt(code[i]);
-        if (op == .jump and readTarget(code, i + 1) == 8) retry_jump_found = true;
+        if (op == .jump and readTarget(code, i + 1) == 10) retry_jump_found = true;
         i += 1;
         for (instructions.operands(op)) |kind| i += switch (kind) {
             .u8 => 1,
             .u16 => 2,
-            .u32 => 4,
+            .u32, .pool => 4,
         };
     }
     try testing.expect(retry_jump_found);
@@ -3046,10 +3062,10 @@ test "a def with a default opens with jump_if_arg_given over the default's code"
     try testing.expectEqual(@as(u8, 1), code[6]);
     const after = readTarget(code, 7);
     try testing.expectEqual(@intFromEnum(OpCode.push_const), code[11]);
-    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.set_local), 0, 1 }, code[14..17]);
-    try testing.expectEqual(@as(u32, 17), after);
+    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.set_local), 0, 1 }, code[16..19]);
+    try testing.expectEqual(@as(u32, 19), after);
     // The body reads `b` from slot 1; params fill slots 0..5.
-    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.push_local), 0, 1, @intFromEnum(OpCode.return_op) }, code[17..21]);
+    try testing.expectEqualSlices(u8, &.{ @intFromEnum(OpCode.push_local), 0, 1, @intFromEnum(OpCode.return_op) }, code[19..23]);
     try testing.expectEqual(@as(usize, 1), countOp(code, .jump_if_arg_given));
 }
 
@@ -3081,11 +3097,13 @@ test "return inside begin/ensure pops the handlers it leaves and runs the ensure
     try testing.expectEqual(@as(usize, 4), countOp(code, .pop_handler));
     // The ensure code (`push_const :done`) is emitted three times: on the
     // return path, the normal path and the exceptional path.
-    var done_idx: ?u16 = null;
+    var done_idx: ?u32 = null;
     for (c.chunk.constants.items.items, 0..) |v, idx| {
         if (v == .symbol and std.mem.eql(u8, v.symbol, "done")) done_idx = @intCast(idx);
     }
-    const push_done = [_]u8{ @intFromEnum(OpCode.push_const), @intCast(done_idx.? >> 8), @intCast(done_idx.? & 0xff) };
+    var push_done: [5]u8 = undefined;
+    push_done[0] = @intFromEnum(OpCode.push_const);
+    std.mem.writeInt(u32, push_done[1..5], done_idx.?, .big);
     try testing.expectEqual(@as(usize, 3), std.mem.count(u8, code, &push_done));
 }
 
@@ -3121,9 +3139,9 @@ test "an array literal with splats builds its plain runs and spreads each splat 
     const C = @intFromEnum(OpCode.push_const);
     const N = @intFromEnum(OpCode.push_nil);
     try testing.expectEqualSlices(u8, &.{
-        C, 0, 0, B, 0, 1, // [1]
+        C, 0, 0, 0, 0, B, 0, 1, // [1]
         N, S, // *nil
-        C, 0, 1, C, 0, 2, B, 0, 2, S, // 2, 3
+        C, 0, 0, 0, 1, C, 0, 0, 0, 2, B, 0, 2, S, // 2, 3
         N, S, // *nil
     }, c.chunk.code.items);
 }
@@ -3167,7 +3185,7 @@ test "ranges compile to build_range with an exclusive flag; an index node to cal
     try testing.expect(std.mem.indexOf(u8, code, &.{ R, 0 }) != null);
     try testing.expect(std.mem.indexOf(u8, code, &.{ R, 1 }) != null);
     try testing.expectEqual(@as(usize, 1), countOp(code, .call_method));
-    const name_idx = std.mem.readInt(u16, code[code.len - 3 ..][0..2], .big);
+    const name_idx = std.mem.readInt(u32, code[code.len - 5 ..][0..4], .big);
     try testing.expectEqualStrings("[]", c.chunk.constants.get(name_idx).symbol);
 }
 
@@ -3182,7 +3200,7 @@ fn countOp(code: []const u8, op: OpCode) usize {
         for (instructions.operands(here)) |kind| i += switch (kind) {
             .u8 => 1,
             .u16 => 2,
-            .u32 => 4,
+            .u32, .pool => 4,
         };
     }
     return n;
@@ -3219,7 +3237,7 @@ test "&& and || compile to dup and a conditional jump over the right side; ~ to 
     const P = @intFromEnum(OpCode.pop);
     const C = @intFromEnum(OpCode.push_const);
     // push_const 1; dup; jump_if_false end; pop; push_const 2; end:
-    try testing.expectEqualSlices(u8, &.{ C, 0, 0, D, @intFromEnum(OpCode.jump_if_false), 0, 0, 0, 13, P, C, 0, 1 }, c.chunk.code.items);
+    try testing.expectEqualSlices(u8, &.{ C, 0, 0, 0, 0, D, @intFromEnum(OpCode.jump_if_false), 0, 0, 0, 17, P, C, 0, 0, 0, 1 }, c.chunk.code.items);
 
     var o = Compiler.init(gpa);
     defer o.deinit();
@@ -3290,7 +3308,7 @@ test "break in a block registers a BREAK_CLASS handler at the call and raises wi
     try compileSource(gpa, &fola_ast, &c, "[1].each { break 5 }\n");
     const code = c.chunk.code.items;
     try testing.expectEqual(@intFromEnum(OpCode.push_handler), code[0]);
-    try testing.expectEqual(instructions.BREAK_CLASS, (@as(u16, code[1]) << 8) | code[2]);
+    try testing.expectEqual(instructions.BREAK_CLASS, std.mem.readInt(u32, code[1..5], .big));
     try testing.expect(containsOp(code, .break_block));
     try testing.expect(containsOp(code, .break_value));
 }
@@ -3338,6 +3356,6 @@ test "compiling records each node's line; a node without a location keeps its pa
 
     // push_const 1 (4), push_const 2 (3), add (3).
     try testing.expectEqual(@as(u32, 4), c.chunk.lineAt(0));
-    try testing.expectEqual(@as(u32, 3), c.chunk.lineAt(3));
-    try testing.expectEqual(@as(u32, 3), c.chunk.lineAt(6));
+    try testing.expectEqual(@as(u32, 3), c.chunk.lineAt(5));
+    try testing.expectEqual(@as(u32, 3), c.chunk.lineAt(10));
 }

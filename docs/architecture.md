@@ -330,7 +330,9 @@ fola/
 
 Defined in `src/vm/instructions.zig` (`OpCode` enum, 1-byte opcode + `u8`/`u16`/`u32`
 operands per instruction; see `operands()` for the per-opcode layout and
-`mnemonic()` for debug string names):
+`mnemonic()` for debug string names). Jump and handler targets and
+constant-pool indices are `u32`; local slots and collection counts are `u16`;
+`argc` and flags are `u8`:
 
 - **Stack**: `push_const`, `push_local`, `push_global`, `push_self`, `push_nil`, `push_true`, `push_false`, `pop`, `dup`, `swap`
 - **Arithmetic**: `add`, `sub`, `mul`, `div`, `mod`, `pow`, `negate`

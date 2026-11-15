@@ -14,6 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it used the VM (#214). `tests/parity/time_operators.fola` covers it.
 
 ### Changed
+- Bytecode constant-pool indices are now 32-bit (#232), so a program with
+  more than 65,536 constants no longer fails with `TooManyConstants`. Every
+  operand that names a pool slot (`push_const`, `call_method`,
+  `call_method_block`, `define_class`, `define_module`, `define_method`,
+  `exec_class_body`, `push_constant`, `set_constant`,
+  `push_scoped_constant`, `push_class_var`, `set_class_var`, `get_ivar`,
+  `set_ivar`, `push_global`, `set_global`, `scope_hint` and the class of
+  `push_handler`) takes 2 more bytes (`OperandKind.pool`); local and upvalue
+  slots stay 16-bit. `CATCH_ALL_CLASS`, `BREAK_CLASS` and `RETURN_CLASS` are
+  now the last three `u32` values, and `ConstantPool.max_constants` stops
+  short of them.
 - `docs/architecture.md` and the README now say that `fola run` runs on the
   bytecode VM by default, falling back to the tree walker (#214).
 - Faster bytecode VM (#228): `add`, `sub`, `mul`, `<`, `>`, `<=` and `>=`
@@ -305,8 +316,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   offsets (#224), so a program no longer fails with `JumpTooFar` once it
   compiles to more than 64 KB of bytecode. `jump`, `jump_if_false`,
   `jump_if_true`, `jump_if_arg_given` and `push_handler` each take 2 more
-  operand bytes; the disassembler prints them as before. Constant-pool
-  indices stay 16-bit (65,536 constants per program).
+  operand bytes; the disassembler prints them as before. (Constant-pool
+  indices were widened too in #232.)
 - An uncaught exception's report names its class, as in Ruby:
   `script.rb: bad input (ArgumentError)`. A runtime failure nobody rescued
   (such as `1 / 0`) is reported the same way and exits with status 1,

@@ -10,9 +10,11 @@
 //!
 //! Jump and handler targets are absolute `u32` bytecode offsets, so a
 //! program (every def body and required file compiles into one chunk) can
-//! exceed 64 KB. Other index operands (constant pool slots, local/global
-//! slots, ivar slots, method-name pool slots) are `u16`: a `u8` index would cap
-//! constant pools and locals at 256 entries, too small even for a modest
+//! exceed 64 KB. Constant-pool indices (constants, method/ivar/global/class
+//! names, function slots) are `u32` too (`OperandKind.pool`), since every def
+//! body and required file shares one pool. Local and upvalue slots, and
+//! collection counts, are `u16` (per function, so 65,536 is not a practical
+//! limit); a `u8` index would cap locals at 256, too small even for a modest
 //! script. Call arity (`argc`) and the `has_block` flag stay `u8` since
 //! call arity realistically never exceeds 255.
 //!
@@ -26,11 +28,11 @@ const std = @import("std");
 pub const OpCode = enum(u8) {
     // -- Stack --
 
-    /// Push `constants[idx]` (operand: u16 constant-pool index).
+    /// Push `constants[idx]` (operand: u32 constant-pool index).
     push_const,
     /// Push the value of local slot `idx` (operand: u16 local index).
     push_local,
-    /// Push the value of global `idx` (operand: u16 global-name pool index).
+    /// Push the value of global `idx` (operand: u32 global-name pool index).
     push_global,
     /// Push the current method receiver (`self`). No operand.
     push_self,
@@ -116,11 +118,11 @@ pub const OpCode = enum(u8) {
 
     /// Pop value; store into local slot `idx` (operand: u16 local index).
     set_local,
-    /// Pop value; store into global `idx` (operand: u16 global-name pool index).
+    /// Pop value; store into global `idx` (operand: u32 global-name pool index).
     set_global,
-    /// Push instance variable `idx` of `self` (operand: u16 ivar-name pool index).
+    /// Push instance variable `idx` of `self` (operand: u32 ivar-name pool index).
     get_ivar,
-    /// Pop value; store into instance variable `idx` of `self` (operand: u16 ivar-name pool index).
+    /// Pop value; store into instance variable `idx` of `self` (operand: u32 ivar-name pool index).
     set_ivar,
 
     // -- Calls --
@@ -128,7 +130,7 @@ pub const OpCode = enum(u8) {
     /// Call a value on the stack directly (operands: u8 argc, u8 has_block).
     /// Pops `argc` args plus the callee, pushes the result.
     call,
-    /// Dispatch a method call by name (operands: u16 name-pool index, u8 argc).
+    /// Dispatch a method call by name (operands: u32 name-pool index, u8 argc).
     /// Pops `argc` args plus the receiver, pushes the result. The argc
     /// byte's top bit is the `IMPLICIT_SELF` flag.
     call_method,
@@ -161,7 +163,7 @@ pub const OpCode = enum(u8) {
     /// `error.UncaughtException`.
     raise,
     /// Register an exception handler for the protected region starting
-    /// right after this instruction (operands: u16 class-pool index —
+    /// right after this instruction (operands: u32 class-pool index —
     /// `VM.CATCH_ALL_CLASS` matches any exception — and u32 absolute
     /// bytecode offset of the handler body).
     push_handler,
@@ -185,27 +187,27 @@ pub const OpCode = enum(u8) {
     // with the class as `self`, and every `def` inside it lowers to
     // `define_method`, which installs the method on the current `self`.
 
-    /// Create or reopen the class named by `name_idx` (operands: u16
+    /// Create or reopen the class named by `name_idx` (operands: u32
     /// name-pool index, a `.symbol` constant; u8 `has_superclass`). When
     /// `has_superclass` is set, pops the superclass (a `.class`) first.
     /// Reopening an existing class with a different superclass reports
     /// `error.SuperclassMismatch`. Pushes the class.
     define_class,
-    /// Create or reopen the module named by `name_idx` (operand: u16
+    /// Create or reopen the module named by `name_idx` (operand: u32
     /// name-pool index). Pushes the module.
     define_module,
     /// Pop a class/module and run the zero-argument bytecode function at
-    /// constant `func_idx` with it as `self` (operand: u16 constant-pool
+    /// constant `func_idx` with it as `self` (operand: u32 constant-pool
     /// index). Pushes the body's result once it returns.
     exec_class_body,
     /// Install the function at constant `func_idx` as a method named after
-    /// the function on the current `self` (operands: u16 constant-pool
+    /// the function on the current `self` (operands: u32 constant-pool
     /// index, u8 `singleton`). `self` must be a class/module, or `nil` (the
     /// top-level frame), where the method becomes a top-level method that
     /// any receiver can reach as a last resort. `singleton` installs it as
     /// a class method (`def self.foo`) instead. No stack effect.
     define_method,
-    /// Push the named constant (operand: u16 name-pool index), looked up
+    /// Push the named constant (operand: u32 name-pool index), looked up
     /// as described under "-- Constants & Class Variables --" below.
     /// Reports `error.UndefinedConstant` if there's none.
     push_constant,
@@ -315,20 +317,20 @@ pub const OpCode = enum(u8) {
     // ancestors.
 
     /// Pop a value and bind it as the named constant in the lexical
-    /// class's body, or at the top level (operand: u16 name-pool index).
+    /// class's body, or at the top level (operand: u32 name-pool index).
     set_constant,
-    /// Pop a class or module and push its constant `name` (operand: u16
+    /// Pop a class or module and push its constant `name` (operand: u32
     /// name-pool index): `Parent::Name`. Searches `Parent` and its
     /// ancestors, but not the top level (except for `::Name`, whose
     /// `Parent` is `Object`). Reports `error.TypeMismatch` if the popped
     /// value isn't a class or module, `error.UndefinedConstant` if the
     /// constant isn't found.
     push_scoped_constant,
-    /// Push class variable `name` (operand: u16 name-pool index). Raises
+    /// Push class variable `name` (operand: u32 name-pool index). Raises
     /// `NameError` if neither the lexical class nor its ancestors set it,
     /// and `RuntimeError` at the top level.
     push_class_var,
-    /// Pop a value and store it as class variable `name` (operand: u16
+    /// Pop a value and store it as class variable `name` (operand: u32
     /// name-pool index), on the ancestor that already has it, or else on
     /// the lexical class. Raises `RuntimeError` at the top level.
     set_class_var,
@@ -416,7 +418,7 @@ pub const OpCode = enum(u8) {
 
     // -- Run-time evaluation (issue #227) --
 
-    /// Tell the `call_method` right after it (operand: u16 constant-pool
+    /// Tell the `call_method` right after it (operand: u32 constant-pool
     /// index of a string) which local variables are in scope there, for
     /// the calls that evaluate code at run time (`eval`, `binding`,
     /// `instance_eval`, `class_eval`, `local_variables`). The string lists
@@ -455,31 +457,40 @@ pub const MAX_CALL_ARGS: usize = IMPLICIT_SELF - 1;
 
 /// `push_handler` class-pool index meaning "matches any exception", used
 /// for `ensure` and for the compiler's `rescue` dispatch. Reserves the very
-/// last constant-pool slot, which no realistic program's pool reaches.
-pub const CATCH_ALL_CLASS: u16 = std.math.maxInt(u16);
+/// last constant-pool index (`ConstantPool.max_constants` stops short of it).
+pub const CATCH_ALL_CLASS: u32 = std.math.maxInt(u32);
 /// `push_handler` class-pool index for the handler of a call whose block
 /// has a `break`: it catches only the `break_block` that ends that call.
 /// Also reserved.
-pub const BREAK_CLASS: u16 = std.math.maxInt(u16) - 1;
+pub const BREAK_CLASS: u32 = std.math.maxInt(u32) - 1;
 /// `push_handler` class-pool index for the handler a method with a
 /// `return` in a block registers at its start: it catches only the
 /// `return_method` that returns from that call. Also reserved.
-pub const RETURN_CLASS: u16 = std.math.maxInt(u16) - 2;
+pub const RETURN_CLASS: u32 = std.math.maxInt(u32) - 2;
 
 /// Width of a single operand value.
-pub const OperandKind = enum { u8, u16, u32 };
+pub const OperandKind = enum {
+    u8,
+    u16,
+    /// An absolute bytecode offset (jump or handler target).
+    u32,
+    /// A constant-pool index (also four bytes, big-endian).
+    pool,
+};
 
 /// Operand layout for each opcode, in the order operands are encoded
 /// immediately after the opcode byte. Empty for opcodes with no operands.
 pub fn operands(op: OpCode) []const OperandKind {
     return switch (op) {
         .push_const,
-        .push_local,
         .push_global,
-        .set_local,
         .set_global,
         .get_ivar,
         .set_ivar,
+        => &.{.pool},
+
+        .push_local,
+        .set_local,
         => &.{.u16},
 
         .jump,
@@ -494,10 +505,10 @@ pub fn operands(op: OpCode) []const OperandKind {
 
         .call => &.{ .u8, .u8 }, // argc, has_block
         .invoke_super => &.{ .u8, .u8 }, // argc, flags
-        .call_method, .call_method_block => &.{ .u16, .u8 }, // name_idx, argc
+        .call_method, .call_method_block => &.{ .pool, .u8 }, // name_idx, argc
         .push_upvalue, .set_upvalue => &.{ .u8, .u16 }, // depth, slot
 
-        .push_handler => &.{ .u16, .u32 }, // class_idx, handler_ip
+        .push_handler => &.{ .pool, .u32 }, // class_idx, handler_ip
 
         .define_module,
         .exec_class_body,
@@ -506,15 +517,15 @@ pub fn operands(op: OpCode) []const OperandKind {
         .push_scoped_constant,
         .push_class_var,
         .set_class_var,
-        => &.{.u16},
+        => &.{.pool},
 
         .mark_stack, .reset_stack => &.{.u16}, // slot
-        .scope_hint => &.{.u16}, // constant index
+        .scope_hint => &.{.pool}, // constant index
         .match_length => &.{ .u16, .u8 }, // count, flags
         .destructure => &.{ .u8, .u8, .u8 }, // lefts, has_rest, rights
 
-        .define_class => &.{ .u16, .u8 }, // name_idx, has_superclass
-        .define_method => &.{ .u16, .u8 }, // func_idx, singleton
+        .define_class => &.{ .pool, .u8 }, // name_idx, has_superclass
+        .define_method => &.{ .pool, .u8 }, // func_idx, singleton
 
         .push_self,
         .push_nil,
@@ -592,10 +603,11 @@ test "operands: no-operand opcodes" {
     try std.testing.expectEqual(@as(usize, 0), operands(.add).len);
 }
 
-test "operands: single u16 index operand" {
+test "operands: single pool index operand" {
     const kinds = operands(.push_const);
     try std.testing.expectEqual(@as(usize, 1), kinds.len);
-    try std.testing.expectEqual(OperandKind.u16, kinds[0]);
+    try std.testing.expectEqual(OperandKind.pool, kinds[0]);
+    try std.testing.expectEqual(OperandKind.u16, operands(.push_local)[0]);
 }
 
 test "operands: call takes two u8 operands" {
@@ -603,9 +615,9 @@ test "operands: call takes two u8 operands" {
     try std.testing.expectEqualSlices(OperandKind, &.{ .u8, .u8 }, kinds);
 }
 
-test "operands: call_method takes a u16 name index and u8 argc" {
+test "operands: call_method takes a pool name index and u8 argc" {
     const kinds = operands(.call_method);
-    try std.testing.expectEqualSlices(OperandKind, &.{ .u16, .u8 }, kinds);
+    try std.testing.expectEqualSlices(OperandKind, &.{ .pool, .u8 }, kinds);
 }
 
 test "opcode fits in one byte and every variant has an operand layout" {
@@ -681,9 +693,9 @@ test "operands: stack marks take a u16 slot; destructure three u8 counts" {
     try std.testing.expectEqual(@as(usize, 0), operands(.bit_not).len);
 }
 
-test "operands: constant and class variable opcodes take a u16 name index" {
+test "operands: constant and class variable opcodes take a pool name index" {
     for ([_]OpCode{ .set_constant, .push_scoped_constant, .push_class_var, .set_class_var }) |op| {
-        try std.testing.expectEqualSlices(OperandKind, &.{.u16}, operands(op));
+        try std.testing.expectEqualSlices(OperandKind, &.{.pool}, operands(op));
     }
 }
 
@@ -701,18 +713,18 @@ test "operands: jump_if_arg_given takes a u8 param index and u32 target" {
 test "operands: upvalue access takes a u8 depth and u16 slot" {
     try std.testing.expectEqualSlices(OperandKind, &.{ .u8, .u16 }, operands(.push_upvalue));
     try std.testing.expectEqualSlices(OperandKind, &.{ .u8, .u16 }, operands(.set_upvalue));
-    try std.testing.expectEqualSlices(OperandKind, &.{ .u16, .u8 }, operands(.call_method_block));
+    try std.testing.expectEqualSlices(OperandKind, &.{ .pool, .u8 }, operands(.call_method_block));
 }
 
-test "operands: define_class and define_method take a u16 index and a u8 flag" {
-    try std.testing.expectEqualSlices(OperandKind, &.{ .u16, .u8 }, operands(.define_class));
-    try std.testing.expectEqualSlices(OperandKind, &.{ .u16, .u8 }, operands(.define_method));
-    try std.testing.expectEqualSlices(OperandKind, &.{.u16}, operands(.exec_class_body));
+test "operands: define_class and define_method take a pool index and a u8 flag" {
+    try std.testing.expectEqualSlices(OperandKind, &.{ .pool, .u8 }, operands(.define_class));
+    try std.testing.expectEqualSlices(OperandKind, &.{ .pool, .u8 }, operands(.define_method));
+    try std.testing.expectEqualSlices(OperandKind, &.{.pool}, operands(.exec_class_body));
 }
 
-test "operands: push_handler takes a u16 class index and u32 handler offset" {
+test "operands: push_handler takes a pool class index and u32 handler offset" {
     const kinds = operands(.push_handler);
-    try std.testing.expectEqualSlices(OperandKind, &.{ .u16, .u32 }, kinds);
+    try std.testing.expectEqualSlices(OperandKind, &.{ .pool, .u32 }, kinds);
 }
 
 test "operands: raise/pop_handler/retry_op take no operands" {

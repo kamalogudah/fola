@@ -5299,3 +5299,51 @@ test "VM: break in a block ends the call the block was given to" {
         \\
     );
 }
+
+test "e2e VM: a program with more than 65,536 constants compiles and runs (issue #232)" {
+    const gpa = testing.allocator;
+    var src: std.Io.Writer.Allocating = .init(gpa);
+    defer src.deinit();
+    // Integer literals aren't deduplicated, so each `x += 1` adds a
+    // constant. Method names, a class, an ivar, a global and a rescue
+    // handler all come after the 16-bit limit and index the pool past it.
+    try src.writer.writeAll("x = 0\n");
+    for (0..70_000) |_| try src.writer.writeAll("x += 1\n");
+    try src.writer.writeAll(
+        \\class Late
+        \\  def initialize
+        \\    @n = 5
+        \\  end
+        \\  def twice
+        \\    @n * 2
+        \\  end
+        \\end
+        \\$g = Late.new.twice
+        \\r = begin
+        \\  raise "boom"
+        \\rescue
+        \\  $g
+        \\end
+        \\x + r
+        \\
+    );
+    const source = try gpa.dupeZ(u8, src.written());
+    defer gpa.free(source);
+
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const node = translator.translate(&trans, prism.parse(prism_arena, source));
+    try testing.expect(!trans.hasErrors());
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(node);
+    try testing.expect(c.chunk.constants.count() > std.math.maxInt(u16) + 1);
+
+    const run = try runVm(gpa, source);
+    defer gpa.free(run.output);
+    try testing.expectEqual(@as(i64, 70_010), run.value.integer);
+}

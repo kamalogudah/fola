@@ -3,7 +3,7 @@
 //! Walks `chunk.code` using `instructions.operands()` to know each
 //! instruction's operand layout (so this never duplicates that hand
 //! -maintained switch) and `instructions.mnemonic()` for opcode names.
-//! `u16`/`u32` operands (`u32`: jump and handler targets) are decoded
+//! `u16` slots, `u32` jump and handler targets, and `u32` pool indices are decoded
 //! big-endian, matching `compiler.zig`'s
 //! `emitU16`. Constant-pool index operands (`push_const`, and
 //! `call_method`'s name index) also print a short preview of the
@@ -34,9 +34,6 @@ const OpCode = instructions.OpCode;
 const Chunk = compiler.Chunk;
 const Value = value.Value;
 
-fn readU16(code: []const u8, at: usize) u16 {
-    return (@as(u16, code[at]) << 8) | code[at + 1];
-}
 
 fn writeConstantPreview(v: Value, writer: *std.Io.Writer) !void {
     switch (v) {
@@ -85,9 +82,13 @@ pub fn disassembleInstruction(chunk: *const Chunk, offset: usize, previous: ?usi
                 cur += 4;
             },
             .u16 => {
-                const idx = readU16(code, cur);
-                try writer.print(" {d}", .{idx});
+                try writer.print(" {d}", .{std.mem.readInt(u16, code[cur..][0..2], .big)});
                 cur += 2;
+            },
+            .pool => {
+                const idx = std.mem.readInt(u32, code[cur..][0..4], .big);
+                try writer.print(" {d}", .{idx});
+                cur += 4;
 
                 const is_const_index = i == 0 and switch (op) {
                     .push_const, .call_method, .call_method_block, .get_ivar, .set_ivar, .push_constant, .define_class, .define_module, .exec_class_body, .define_method => true,
@@ -167,7 +168,7 @@ test "disassemble: call_method prints its name-index preview and argc" {
     try testing.expectEqualStrings(
         \\0000 push_self
         \\0001 push_const 0 ; 5
-        \\0004 call_method 1 ; :puts 1 self
+        \\0006 call_method 1 ; :puts 1 self
         \\
     , out.written());
 }
@@ -193,10 +194,10 @@ test "disassemble: no-operand and local-index opcodes format without a constant 
     try testing.expectEqualStrings(
         \\0000 push_nil
         \\0001 push_const 0 ; 9
-        \\0004 dup
-        \\0005 set_local 0
-        \\0008 pop
-        \\0009 push_local 0
+        \\0006 dup
+        \\0007 set_local 0
+        \\0010 pop
+        \\0011 push_local 0
         \\
     , out.written());
 }
@@ -221,9 +222,9 @@ test "disassemble: build_range prints its exclusive flag; append_splat has no op
     try testing.expectEqualStrings(
         \\0000 build_array 0
         \\0003 push_const 0 ; 1
-        \\0006 push_const 1 ; 3
-        \\0009 build_range 1
-        \\0011 append_splat
+        \\0008 push_const 1 ; 3
+        \\0013 build_range 1
+        \\0015 append_splat
         \\
     , out.written());
 }

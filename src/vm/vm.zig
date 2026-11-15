@@ -395,9 +395,9 @@ pub const VM = struct {
 
     /// Sentinel `push_handler` class-pool index meaning "matches any
     /// exception" — used for a bare `rescue` and for `ensure`. Reserves the
-    /// very last constant-pool slot (index `maxInt(u16)`), which no
+    /// very last constant-pool slot (index `maxInt(u32)`), which no
     /// realistic program's constant pool reaches.
-    pub const CATCH_ALL_CLASS: u16 = instructions.CATCH_ALL_CLASS;
+    pub const CATCH_ALL_CLASS: u32 = instructions.CATCH_ALL_CLASS;
 
     /// How deep calls (methods and blocks) may nest before the next one
     /// raises `SystemStackError`, about where Ruby stops by default.
@@ -637,7 +637,7 @@ pub const VM = struct {
     /// uninitialized Ruby ivar; any other `self` (e.g. the top-level
     /// frame's `nil`) also reads as `nil` rather than erroring.
     fn execGetIvar(self: *VM) Error!void {
-        const name_idx = self.readU16();
+        const name_idx = self.readPool();
         const name = self.chunk.constants.get(name_idx).symbol;
         const self_value = self.currentFrame().?.self;
         const val = switch (self_value) {
@@ -654,7 +654,7 @@ pub const VM = struct {
     /// top-level `nil` self) reports `TypeMismatch`, since there's nowhere
     /// to store the ivar.
     fn execSetIvar(self: *VM) Error!void {
-        const name_idx = self.readU16();
+        const name_idx = self.readPool();
         const name = self.chunk.constants.get(name_idx).symbol;
         const val = try self.stack.pop();
         switch (self.currentFrame().?.self) {
@@ -864,7 +864,7 @@ pub const VM = struct {
     fn execCallMethod(self: *VM, has_block: bool) Error!void {
         const call_site = self.ip;
         if (self.bridge != null) try vm_bridge.runPendingTraps(self);
-        const name_idx = self.readU16();
+        const name_idx = self.readPool();
         const argc_operand = self.readByte();
         const argc: usize = argc_operand & ~instructions.IMPLICIT_SELF;
         const implicit = argc_operand & instructions.IMPLICIT_SELF != 0;
@@ -1290,7 +1290,7 @@ pub const VM = struct {
     /// time and reopening it after that.
     fn execDefineClass(self: *VM, is_module: bool) Error!void {
         if (self.scheduler != null and vm_threads.isolated(self)) return vm_threads.isolation(self, "Ractors cannot define or reopen classes and modules");
-        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const name = self.chunk.constants.get(self.readPool()).symbol;
         var superclass: ?*value.Class = null;
         if (!is_module and self.readByte() != 0) {
             superclass = switch (try self.stack.pop()) {
@@ -1335,7 +1335,7 @@ pub const VM = struct {
     /// as `self`. The class's stack slot becomes the body's locals window,
     /// just as a receiver's does for `call_method`.
     fn execClassBody(self: *VM) Error!void {
-        const func = switch (self.chunk.constants.get(self.readU16())) {
+        const func = switch (self.chunk.constants.get(self.readPool())) {
             .function => |f| f,
             else => return error.TypeMismatch,
         };
@@ -1354,7 +1354,7 @@ pub const VM = struct {
     /// call site resolves to.
     fn execDefineMethod(self: *VM) Error!void {
         if (self.scheduler != null and vm_threads.isolated(self)) return vm_threads.isolation(self, "Ractors cannot change shared classes");
-        const func = switch (self.chunk.constants.get(self.readU16())) {
+        const func = switch (self.chunk.constants.get(self.readPool())) {
             .function => |f| f,
             else => return error.TypeMismatch,
         };
@@ -1393,7 +1393,7 @@ pub const VM = struct {
     /// `program_name` instead.
     fn execPushGlobal(self: *VM) Error!void {
         if (self.scheduler != null and vm_threads.isolated(self)) return vm_threads.isolation(self, "global variables are not available inside a Ractor");
-        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const name = self.chunk.constants.get(self.readPool()).symbol;
         const v: Value = if (isProgramNameGlobal(name))
             if (self.program_name) |p| .{ .string = p } else .{ .nil = {} }
         else if (std.mem.eql(u8, name, "$LOAD_PATH") or std.mem.eql(u8, name, "$:") or std.mem.eql(u8, name, "$-I"))
@@ -1411,7 +1411,7 @@ pub const VM = struct {
     /// store it into global `name_idx`.
     fn execSetGlobal(self: *VM) Error!void {
         if (self.scheduler != null and vm_threads.isolated(self)) return vm_threads.isolation(self, "global variables are not available inside a Ractor");
-        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const name = self.chunk.constants.get(self.readPool()).symbol;
         const v = try self.stack.pop();
         self.globals.put(self.allocator, name, v) catch return error.OutOfMemory;
     }
@@ -1449,7 +1449,7 @@ pub const VM = struct {
     /// lexical class's ancestors (`Class.lookupConstant`), then the top
     /// level and core classes.
     fn execPushConstant(self: *VM) Error!void {
-        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const name = self.chunk.constants.get(self.readPool()).symbol;
         const v = (if (self.lexicalClass()) |cref| cref.lookupConstant(name) else null) orelse
             try self.lookupConstant(name) orelse return self.failFmt(error.UndefinedConstant, "uninitialized constant {s}", .{name});
         try self.stack.push(self.allocator, v);
@@ -1457,7 +1457,7 @@ pub const VM = struct {
 
     /// Execute `set_constant name_idx`.
     fn execSetConstant(self: *VM) Error!void {
-        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const name = self.chunk.constants.get(self.readPool()).symbol;
         const v = try self.stack.pop();
         const table = if (self.lexicalClass()) |cref| &cref.constants else &self.named_constants;
         table.put(self.allocator, name, v) catch return error.OutOfMemory;
@@ -1465,7 +1465,7 @@ pub const VM = struct {
 
     /// Execute `push_scoped_constant name_idx` (`Parent::Name`).
     fn execPushScopedConstant(self: *VM) Error!void {
-        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const name = self.chunk.constants.get(self.readPool()).symbol;
         const parent = switch (try self.stack.pop()) {
             .class => |c| c,
             else => return error.TypeMismatch,
@@ -1494,7 +1494,7 @@ pub const VM = struct {
 
     /// Execute `push_class_var name_idx`.
     fn execPushClassVar(self: *VM) Error!void {
-        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const name = self.chunk.constants.get(self.readPool()).symbol;
         const cref = try self.classVariableScope() orelse return;
         if (cref.classVariableOwner(name)) |owner| {
             try self.stack.push(self.allocator, owner.class_variables.get(name).?);
@@ -1507,7 +1507,7 @@ pub const VM = struct {
 
     /// Execute `set_class_var name_idx`.
     fn execSetClassVar(self: *VM) Error!void {
-        const name = self.chunk.constants.get(self.readU16()).symbol;
+        const name = self.chunk.constants.get(self.readPool()).symbol;
         const v = try self.stack.pop();
         const cref = try self.classVariableScope() orelse return;
         const owner = cref.classVariableOwner(name) orelse cref;
@@ -2366,7 +2366,7 @@ pub const VM = struct {
     /// right after this instruction's operands (which is also where
     /// `retry` resumes).
     fn execPushHandler(self: *VM) Error!void {
-        const class_idx = self.readU16();
+        const class_idx = self.readPool();
         const handler_ip = self.readU32();
         const class: ?*value.Class = if (class_idx == CATCH_ALL_CLASS) null else if (class_idx == instructions.BREAK_CLASS) try self.builtinClass("BreakSignal") else if (class_idx == instructions.RETURN_CLASS) try self.builtinClass("ReturnSignal") else switch (self.chunk.constants.get(class_idx)) {
             .class => |c| c,
@@ -2596,6 +2596,11 @@ pub const VM = struct {
     fn readU32(self: *VM) u32 {
         const hi: u32 = self.readU16();
         return (hi << 16) | self.readU16();
+    }
+
+    /// Reads a constant-pool index operand (a `u32`).
+    fn readPool(self: *VM) u32 {
+        return self.readU32();
     }
 
     fn readU16(self: *VM) u16 {
@@ -3415,7 +3420,7 @@ pub const VM = struct {
     /// instruction at `offset`.
     fn calledName(self: *const VM, offset: usize) []const u8 {
         const code = self.chunk.code.items;
-        const idx = (@as(u16, code[offset + 1]) << 8) | code[offset + 2];
+        const idx = std.mem.readInt(u32, code[offset + 1 ..][0..4], .big);
         return self.chunk.constants.get(idx).symbol;
     }
 
@@ -3586,7 +3591,7 @@ pub const VM = struct {
             const op: OpCode = @enumFromInt(byte);
             switch (op) {
                 .push_const => {
-                    const idx = self.readU16();
+                    const idx = self.readPool();
                     try self.stack.push(self.allocator, self.chunk.constants.get(idx));
                 },
                 .push_local => {
@@ -3777,7 +3782,7 @@ pub const VM = struct {
                 // than fallen into during ordinary top-level execution.
                 .jump => self.ip = self.readU32(),
                 .scope_hint => {
-                    const idx = self.readU16();
+                    const idx = self.readPool();
                     self.scope_hint = self.chunk.constants.get(idx).string;
                     self.scope_hint_ip = self.ip;
                 },
@@ -3890,7 +3895,7 @@ fn patchU16At(chunk: *Chunk, pos: usize, v: u32) void {
     std.mem.writeInt(u32, chunk.code.items[pos..][0..4], v, .big);
 }
 
-const Instr = struct { op: OpCode, u16_operand: ?u16 = null, u8_operands: []const u8 = &.{} };
+const Instr = struct { op: OpCode, u16_operand: ?u32 = null, u8_operands: []const u8 = &.{} };
 
 /// Compiles a bytecode body inline into `chunk` (guarded by a `jump` so it
 /// isn't fallen into), returning the start ip callers wrap in their own
@@ -3905,9 +3910,10 @@ fn emitBytecodeBody(chunk: *Chunk, allocator: std.mem.Allocator, body: []const I
     for (body) |instr| {
         try emitOp(chunk, allocator, instr.op);
         if (instr.u16_operand) |v| {
-            switch (instr.op) {
-                .jump, .jump_if_false, .jump_if_true => try emitU32(chunk, allocator, v),
-                else => try emitU16(chunk, allocator, v),
+            switch (instructions.operands(instr.op)[0]) {
+                .u32, .pool => try emitU32(chunk, allocator, v),
+                .u16 => try emitU16(chunk, allocator, @intCast(v)),
+                .u8 => try emitByte(chunk, allocator, @intCast(v)),
             }
         }
         for (instr.u8_operands) |b| try emitByte(chunk, allocator, b);
@@ -3927,7 +3933,7 @@ fn emitFunction(
     name: []const u8,
     params: []const ast.ParameterNode,
     body: []const Instr,
-) !u16 {
+) !u32 {
     const start_ip = try emitBytecodeBody(chunk, allocator, body);
     return chunk.constants.addFunction(allocator, .{
         .name = name,
@@ -3966,9 +3972,9 @@ test "acceptance: push_const 1, push_const 2, add, pop runs to nil with 3 popped
     const b = try chunk.constants.addInteger(gpa, 2);
 
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, a);
+    try emitU32(&chunk, gpa, a);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, b);
+    try emitU32(&chunk, gpa, b);
     try emitOp(&chunk, gpa, .add);
     try emitOp(&chunk, gpa, .pop);
 
@@ -3989,9 +3995,9 @@ test "push_const, add: leaving the sum on the stack for an implicit return" {
     const b = try chunk.constants.addInteger(gpa, 2);
 
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, a);
+    try emitU32(&chunk, gpa, a);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, b);
+    try emitU32(&chunk, gpa, b);
     try emitOp(&chunk, gpa, .add);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -4010,7 +4016,7 @@ test "return_op: pops and returns immediately, ignoring trailing bytecode" {
     const a = try chunk.constants.addInteger(gpa, 42);
 
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, a);
+    try emitU32(&chunk, gpa, a);
     try emitOp(&chunk, gpa, .return_op);
     try emitOp(&chunk, gpa, .push_nil); // unreachable
 
@@ -4030,7 +4036,7 @@ test "set_local then push_local round-trips through the same slot" {
     const c = try chunk.constants.addInteger(gpa, 9);
 
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, c);
+    try emitU32(&chunk, gpa, c);
     try emitOp(&chunk, gpa, .set_local);
     try emitU16(&chunk, gpa, 0);
     try emitOp(&chunk, gpa, .push_local);
@@ -4068,7 +4074,7 @@ test "dup duplicates the top of stack" {
     const c = try chunk.constants.addInteger(gpa, 7);
 
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, c);
+    try emitU32(&chunk, gpa, c);
     try emitOp(&chunk, gpa, .dup);
     try emitOp(&chunk, gpa, .add);
 
@@ -4089,9 +4095,9 @@ test "swap exchanges the top two values" {
     const b = try chunk.constants.addInteger(gpa, 3);
 
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, a);
+    try emitU32(&chunk, gpa, a);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, b);
+    try emitU32(&chunk, gpa, b);
     try emitOp(&chunk, gpa, .swap);
     try emitOp(&chunk, gpa, .pop); // after swap, top is 10; pop discards it
 
@@ -4124,7 +4130,7 @@ test "add with fewer than two operands reports StackUnderflow" {
 
     const c = try chunk.constants.addInteger(gpa, 1);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, c);
+    try emitU32(&chunk, gpa, c);
     try emitOp(&chunk, gpa, .add);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -4156,11 +4162,11 @@ test "set_global then push_global round-trips a value through a global" {
     const forty_two = try chunk.constants.addInteger(gpa, 42);
     const name = try chunk.constants.addSymbol(gpa, "$answer");
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, forty_two);
+    try emitU32(&chunk, gpa, forty_two);
     try emitOp(&chunk, gpa, .set_global);
-    try emitU16(&chunk, gpa, name);
+    try emitU32(&chunk, gpa, name);
     try emitOp(&chunk, gpa, .push_global);
-    try emitU16(&chunk, gpa, name);
+    try emitU32(&chunk, gpa, name);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = try VM.init(gpa, &chunk, &discard.writer);
@@ -4177,7 +4183,7 @@ test "push_global of a never-assigned global pushes nil" {
 
     const name = try chunk.constants.addSymbol(gpa, "$unset");
     try emitOp(&chunk, gpa, .push_global);
-    try emitU16(&chunk, gpa, name);
+    try emitU32(&chunk, gpa, name);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = try VM.init(gpa, &chunk, &discard.writer);
@@ -4202,13 +4208,13 @@ test "a global set inside a function is visible after it returns" {
     });
     // f(); $g
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, f_idx);
+    try emitU32(&chunk, gpa, f_idx);
     try emitOp(&chunk, gpa, .call);
     try emitByte(&chunk, gpa, 0);
     try emitByte(&chunk, gpa, 0);
     try emitOp(&chunk, gpa, .pop);
     try emitOp(&chunk, gpa, .push_global);
-    try emitU16(&chunk, gpa, name);
+    try emitU32(&chunk, gpa, name);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = try VM.init(gpa, &chunk, &discard.writer);
@@ -4225,10 +4231,10 @@ test "$0 and $PROGRAM_NAME read program_name, or nil without one" {
     const zero = try chunk.constants.addSymbol(gpa, "$0");
     const program_name = try chunk.constants.addSymbol(gpa, "$PROGRAM_NAME");
     try emitOp(&chunk, gpa, .push_global);
-    try emitU16(&chunk, gpa, zero);
+    try emitU32(&chunk, gpa, zero);
     try emitOp(&chunk, gpa, .pop);
     try emitOp(&chunk, gpa, .push_global);
-    try emitU16(&chunk, gpa, program_name);
+    try emitU32(&chunk, gpa, program_name);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     {
@@ -4467,7 +4473,7 @@ test "call: zero-arity function returns its constant body value" {
     });
 
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, func_idx);
+    try emitU32(&chunk, gpa, func_idx);
     try emitOp(&chunk, gpa, .call);
     try emitByte(&chunk, gpa, 0); // argc
     try emitByte(&chunk, gpa, 0); // has_block
@@ -4499,11 +4505,11 @@ test "acceptance: def add(a, b); a + b; end; add(3, 4) returns 7 and resumes the
     const hundred = try chunk.constants.addInteger(gpa, 100);
 
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, func_idx);
+    try emitU32(&chunk, gpa, func_idx);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, three);
+    try emitU32(&chunk, gpa, three);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, four);
+    try emitU32(&chunk, gpa, four);
     try emitOp(&chunk, gpa, .call);
     try emitByte(&chunk, gpa, 2); // argc
     try emitByte(&chunk, gpa, 0); // has_block
@@ -4511,7 +4517,7 @@ test "acceptance: def add(a, b); a + b; end; add(3, 4) returns 7 and resumes the
     // just returning the callee's value straight out of `run`) by using
     // the result in one more instruction.
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, hundred);
+    try emitU32(&chunk, gpa, hundred);
     try emitOp(&chunk, gpa, .add);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -4550,9 +4556,9 @@ test "call: a call from inside a function body nests correctly (various arities)
 
     const five = try chunk.constants.addInteger(gpa, 5);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, double_idx);
+    try emitU32(&chunk, gpa, double_idx);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, five);
+    try emitU32(&chunk, gpa, five);
     try emitOp(&chunk, gpa, .call);
     try emitByte(&chunk, gpa, 1); // argc
     try emitByte(&chunk, gpa, 0); // has_block
@@ -4582,9 +4588,9 @@ test "call: argc mismatched against the callee's declared arity raises ArgumentE
 
     const one = try chunk.constants.addInteger(gpa, 1);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, func_idx);
+    try emitU32(&chunk, gpa, func_idx);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, one);
+    try emitU32(&chunk, gpa, one);
     try emitOp(&chunk, gpa, .call);
     try emitByte(&chunk, gpa, 1); // argc: only 1, but add wants 2
     try emitByte(&chunk, gpa, 0);
@@ -4603,7 +4609,7 @@ test "call: calling a non-function value raises TypeError" {
 
     const five = try chunk.constants.addInteger(gpa, 5);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, five);
+    try emitU32(&chunk, gpa, five);
     try emitOp(&chunk, gpa, .call);
     try emitByte(&chunk, gpa, 0);
     try emitByte(&chunk, gpa, 0);
@@ -4715,11 +4721,11 @@ test "call_method: puts writes each arg on its own line and returns nil" {
 
     try emitOp(&chunk, gpa, .push_self);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, seven);
+    try emitU32(&chunk, gpa, seven);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, hi);
+    try emitU32(&chunk, gpa, hi);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 2); // argc
 
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -4741,7 +4747,7 @@ test "call_method: an unimplemented method name raises NoMethodError, naming mai
 
     try emitOp(&chunk, gpa, .push_self);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, instructions.IMPLICIT_SELF); // argc 0, receiver-less
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -4758,8 +4764,8 @@ test "call_method: an unimplemented method name raises NoMethodError, naming mai
 /// Appends `v` to `chunk`'s constant pool directly (bypassing the
 /// type-specific `add*` helpers, none of which accept `.object`/`.class`
 /// values), returning its index for use with `push_const`.
-fn addConstantValue(chunk: *Chunk, allocator: std.mem.Allocator, v: Value) !u16 {
-    const idx: u16 = @intCast(chunk.constants.items.items.len);
+fn addConstantValue(chunk: *Chunk, allocator: std.mem.Allocator, v: Value) !u32 {
+    const idx: u32 = @intCast(chunk.constants.items.items.len);
     try chunk.constants.items.append(allocator, v);
     return idx;
 }
@@ -4788,9 +4794,9 @@ test "call_method: dispatches to a method defined directly on the receiver's cla
 
     const name_idx = try chunk.constants.addSymbol(gpa, "greet");
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, obj_idx);
+    try emitU32(&chunk, gpa, obj_idx);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 0); // argc
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -4827,9 +4833,9 @@ test "call_method: walks the superclass chain when the method isn't on the recei
 
     const name_idx = try chunk.constants.addSymbol(gpa, "answer");
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, obj_idx);
+    try emitU32(&chunk, gpa, obj_idx);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -4866,9 +4872,9 @@ test "call_method: resolves methods contributed by an included module" {
 
     const name_idx = try chunk.constants.addSymbol(gpa, "speak");
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, obj_idx);
+    try emitU32(&chunk, gpa, obj_idx);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -4900,9 +4906,9 @@ test "call_method: a .class receiver dispatches through singleton methods, walki
 
     const name_idx = try chunk.constants.addSymbol(gpa, "create");
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, class_idx);
+    try emitU32(&chunk, gpa, class_idx);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -4936,9 +4942,9 @@ test "call_method: falls back to method_missing, prepending the missing method's
 
     const name_idx = try chunk.constants.addSymbol(gpa, "mystery");
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, obj_idx);
+    try emitU32(&chunk, gpa, obj_idx);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 0); // argc: 0 real args; method_missing still gets the name
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -4963,9 +4969,9 @@ test "call_method: no method and no method_missing raises NoMethodError" {
 
     const name_idx = try chunk.constants.addSymbol(gpa, "nope");
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, obj_idx);
+    try emitU32(&chunk, gpa, obj_idx);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -5005,11 +5011,11 @@ test "yield: invokes the passed block with its args, resuming the caller after r
 
     const five = try chunk.constants.addInteger(gpa, 5);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, each_like_idx);
+    try emitU32(&chunk, gpa, each_like_idx);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, five);
+    try emitU32(&chunk, gpa, five);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, closure_idx);
+    try emitU32(&chunk, gpa, closure_idx);
     try emitOp(&chunk, gpa, .call);
     try emitByte(&chunk, gpa, 1); // argc
     try emitByte(&chunk, gpa, 1); // has_block
@@ -5061,7 +5067,7 @@ test "yield: with no block passed to the current call raises LocalJumpError" {
     });
 
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, no_block_idx);
+    try emitU32(&chunk, gpa, no_block_idx);
     try emitOp(&chunk, gpa, .call);
     try emitByte(&chunk, gpa, 0); // argc
     try emitByte(&chunk, gpa, 0); // has_block
@@ -5111,17 +5117,17 @@ test "yield: like a Ruby block, missing args read as nil and extra args are drop
     const second_idx = try addConstantValue(&chunk, gpa, .{ .closure = &second });
 
     // (too_few { |x, y| x == nil }) && (too_many { |x, y| y } == 2)
-    for ([_][2]u16{ .{ too_few_idx, x_is_nil_idx }, .{ too_many_idx, second_idx } }) |pair| {
+    for ([_][2]u32{ .{ too_few_idx, x_is_nil_idx }, .{ too_many_idx, second_idx } }) |pair| {
         try emitOp(&chunk, gpa, .push_const);
-        try emitU16(&chunk, gpa, pair[0]);
+        try emitU32(&chunk, gpa, pair[0]);
         try emitOp(&chunk, gpa, .push_const);
-        try emitU16(&chunk, gpa, pair[1]);
+        try emitU32(&chunk, gpa, pair[1]);
         try emitOp(&chunk, gpa, .call);
         try emitByte(&chunk, gpa, 0); // argc
         try emitByte(&chunk, gpa, 1); // has_block
     }
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, two);
+    try emitU32(&chunk, gpa, two);
     try emitOp(&chunk, gpa, .eq);
     try emitOp(&chunk, gpa, .and_op);
 
@@ -5176,7 +5182,7 @@ test "push_handler: records the handler's class, target, and current stack/frame
     // The three operand bytes `execPushHandler` reads (class_idx,
     // handler_ip); its opcode byte is assumed already consumed, same
     // pattern as `execCall`'s direct-drive tests.
-    try emitU16(&chunk, gpa, class_idx);
+    try emitU32(&chunk, gpa, class_idx);
     try emitU32(&chunk, gpa, 42); // handler_ip
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -5191,7 +5197,7 @@ test "push_handler: records the handler's class, target, and current stack/frame
     const handler = vm.handlers.items[0];
     try testing.expectEqual(&class_obj, handler.class.?);
     try testing.expectEqual(@as(usize, 42), handler.handler_ip);
-    try testing.expectEqual(@as(usize, 6), handler.retry_ip); // right after the 6 operand bytes
+    try testing.expectEqual(@as(usize, 8), handler.retry_ip); // right after the 8 operand bytes
     try testing.expectEqual(@as(usize, 1), handler.stack_len);
     try testing.expectEqual(@as(usize, 1), handler.frame_len);
 }
@@ -5201,7 +5207,7 @@ test "push_handler: VM.CATCH_ALL_CLASS records a null (match-anything) class" {
     var chunk: Chunk = .{};
     defer chunk.deinit(gpa);
 
-    try emitU16(&chunk, gpa, VM.CATCH_ALL_CLASS);
+    try emitU32(&chunk, gpa, VM.CATCH_ALL_CLASS);
     try emitU32(&chunk, gpa, 0);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -5391,13 +5397,13 @@ test "acceptance: begin/raise/rescue by exception class, end to end through run(
     const answer = try chunk.constants.addInteger(gpa, 42);
 
     try emitOp(&chunk, gpa, .push_handler);
-    try emitU16(&chunk, gpa, class_idx);
+    try emitU32(&chunk, gpa, class_idx);
     const handler_ip_operand = chunk.code.items.len;
     try emitU32(&chunk, gpa, 0); // placeholder, patched below
 
     // Protected region: unconditionally raises `obj`.
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, obj_idx);
+    try emitU32(&chunk, gpa, obj_idx);
     try emitOp(&chunk, gpa, .raise);
 
     const handler_ip: u32 = @intCast(chunk.code.items.len);
@@ -5406,7 +5412,7 @@ test "acceptance: begin/raise/rescue by exception class, end to end through run(
     // Handler body: discard the caught exception, produce 42.
     try emitOp(&chunk, gpa, .pop);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, answer);
+    try emitU32(&chunk, gpa, answer);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = try VM.init(gpa, &chunk, &discard.writer);
@@ -5427,19 +5433,19 @@ test "acceptance: an ensure body (a catch-all push_handler + duplicated code) ru
     const ten = try chunk.constants.addInteger(gpa, 10);
 
     try emitOp(&chunk, gpa, .push_handler);
-    try emitU16(&chunk, gpa, VM.CATCH_ALL_CLASS);
+    try emitU32(&chunk, gpa, VM.CATCH_ALL_CLASS);
     try emitU32(&chunk, gpa, 0); // never reached: nothing raises in this test
 
     // Protected region: just a value, no exception.
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, one);
+    try emitU32(&chunk, gpa, one);
     try emitOp(&chunk, gpa, .pop_handler);
 
     // The `ensure` body, inlined on the normal-completion path (see
     // `instructions.zig`'s `push_handler` doc comment): adds 10 to prove
     // it ran, regardless of the (unmatched) protected-region value.
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, ten);
+    try emitU32(&chunk, gpa, ten);
     try emitOp(&chunk, gpa, .add);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -5466,20 +5472,20 @@ test "acceptance: an ensure body still runs when its exception propagates past i
 
     // Outer handler: catches ClassX specifically.
     try emitOp(&chunk, gpa, .push_handler);
-    try emitU16(&chunk, gpa, class_x_idx);
+    try emitU32(&chunk, gpa, class_x_idx);
     const outer_handler_operand = chunk.code.items.len;
     try emitU32(&chunk, gpa, 0);
 
     // Inner "ensure" handler: catches everything, runs the ensure body,
     // then re-raises to let the outer handler above take over.
     try emitOp(&chunk, gpa, .push_handler);
-    try emitU16(&chunk, gpa, VM.CATCH_ALL_CLASS);
+    try emitU32(&chunk, gpa, VM.CATCH_ALL_CLASS);
     const ensure_handler_operand = chunk.code.items.len;
     try emitU32(&chunk, gpa, 0);
 
     // Protected region: unconditionally raises a ClassX instance.
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, obj_x_idx);
+    try emitU32(&chunk, gpa, obj_x_idx);
     try emitOp(&chunk, gpa, .raise);
 
     const ensure_handler_ip: u32 = @intCast(chunk.code.items.len);
@@ -5493,9 +5499,9 @@ test "acceptance: an ensure body still runs when its exception propagates past i
     // top of stack, untouched by `puts`) to keep propagating outward.
     try emitOp(&chunk, gpa, .push_self);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, ran_marker);
+    try emitU32(&chunk, gpa, ran_marker);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, puts_idx);
+    try emitU32(&chunk, gpa, puts_idx);
     try emitByte(&chunk, gpa, 1); // argc
     try emitOp(&chunk, gpa, .pop); // discard puts's nil return
     try emitOp(&chunk, gpa, .raise);
@@ -5506,7 +5512,7 @@ test "acceptance: an ensure body still runs when its exception propagates past i
     // Outer handler body: discard the exception, produce 42.
     try emitOp(&chunk, gpa, .pop);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, answer);
+    try emitU32(&chunk, gpa, answer);
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -5543,12 +5549,12 @@ test "acceptance: retry re-executes the protected region, and the second attempt
 
     // local 0 = fail, initially.
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, fail_idx);
+    try emitU32(&chunk, gpa, fail_idx);
     try emitOp(&chunk, gpa, .set_local);
     try emitU16(&chunk, gpa, 0);
 
     try emitOp(&chunk, gpa, .push_handler);
-    try emitU16(&chunk, gpa, VM.CATCH_ALL_CLASS);
+    try emitU32(&chunk, gpa, VM.CATCH_ALL_CLASS);
     const handler_operand = chunk.code.items.len;
     try emitU32(&chunk, gpa, 0);
 
@@ -5571,7 +5577,7 @@ test "acceptance: retry re-executes the protected region, and the second attempt
     // Handler body: swap local 0 to `succeed`, then retry the call above.
     try emitOp(&chunk, gpa, .pop); // discard the caught exception
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, succeed_idx);
+    try emitU32(&chunk, gpa, succeed_idx);
     try emitOp(&chunk, gpa, .set_local);
     try emitU16(&chunk, gpa, 0);
     try emitOp(&chunk, gpa, .retry_op);
@@ -5598,7 +5604,7 @@ test "get_ivar: an unset ivar reads as nil" {
     defer chunk.deinit(gpa);
 
     const name_idx = try chunk.constants.addSymbol(gpa, "@count");
-    try emitU16(&chunk, gpa, name_idx); // operand for the direct-drive execGetIvar call below
+    try emitU32(&chunk, gpa, name_idx); // operand for the direct-drive execGetIvar call below
 
     var class_obj = value.Class{ .name = "Widget" };
     var obj = value.Object{ .class = &class_obj };
@@ -5619,7 +5625,7 @@ test "set_ivar then get_ivar: round-trips a value through the same object" {
     defer chunk.deinit(gpa);
 
     const name_idx = try chunk.constants.addSymbol(gpa, "@count");
-    try emitU16(&chunk, gpa, name_idx); // the u16 operand both direct-drive calls below read
+    try emitU32(&chunk, gpa, name_idx); // the pool-index operand both direct-drive calls below read
 
     var class_obj = value.Class{ .name = "Widget" };
     var obj = value.Object{ .class = &class_obj };
@@ -5646,7 +5652,7 @@ test "set_ivar: with a non-object/class self reports TypeMismatch" {
     defer chunk.deinit(gpa);
 
     const name_idx = try chunk.constants.addSymbol(gpa, "@count");
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = try VM.init(gpa, &chunk, &discard.writer);
@@ -5672,9 +5678,9 @@ test "call_method: \"new\" on a class allocates a tracked, empty instance of tha
     const name_idx = try chunk.constants.addSymbol(gpa, "new");
 
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, class_idx);
+    try emitU32(&chunk, gpa, class_idx);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 0); // argc
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -5697,11 +5703,11 @@ test "call_method: \"new\" with arguments on a class without initialize raises A
     const one = try chunk.constants.addInteger(gpa, 1);
 
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, class_idx);
+    try emitU32(&chunk, gpa, class_idx);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, one);
+    try emitU32(&chunk, gpa, one);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 1); // argc
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -5727,21 +5733,21 @@ test "call_method: \"instance_variable_get\" reads an ivar by symbol, nil if uns
 
     // obj.instance_variable_get(:@count)
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, obj_idx);
+    try emitU32(&chunk, gpa, obj_idx);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, count_sym);
+    try emitU32(&chunk, gpa, count_sym);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 1);
     try emitOp(&chunk, gpa, .pop);
 
     // obj.instance_variable_get(:@missing)
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, obj_idx);
+    try emitU32(&chunk, gpa, obj_idx);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, missing_sym);
+    try emitU32(&chunk, gpa, missing_sym);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 1);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -5801,9 +5807,9 @@ test "acceptance: Counter class -- new/initialize, two increments, instance_vari
     // c = Counter.new  (`new` runs initialize itself and evaluates to the
     // instance — see execCallMethod's "new" comment)
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, class_idx);
+    try emitU32(&chunk, gpa, class_idx);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, new_sym);
+    try emitU32(&chunk, gpa, new_sym);
     try emitByte(&chunk, gpa, 0);
     try emitOp(&chunk, gpa, .set_local);
     try emitU16(&chunk, gpa, 0); // local 0 = c
@@ -5813,7 +5819,7 @@ test "acceptance: Counter class -- new/initialize, two increments, instance_vari
         try emitOp(&chunk, gpa, .push_local);
         try emitU16(&chunk, gpa, 0);
         try emitOp(&chunk, gpa, .call_method);
-        try emitU16(&chunk, gpa, increment_sym);
+        try emitU32(&chunk, gpa, increment_sym);
         try emitByte(&chunk, gpa, 0);
         try emitOp(&chunk, gpa, .pop);
     }
@@ -5823,12 +5829,12 @@ test "acceptance: Counter class -- new/initialize, two increments, instance_vari
     try emitOp(&chunk, gpa, .push_local);
     try emitU16(&chunk, gpa, 0);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, count_ivar);
+    try emitU32(&chunk, gpa, count_ivar);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, ivar_get_sym);
+    try emitU32(&chunk, gpa, ivar_get_sym);
     try emitByte(&chunk, gpa, 1);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, puts_sym);
+    try emitU32(&chunk, gpa, puts_sym);
     try emitByte(&chunk, gpa, 1);
 
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -5929,7 +5935,7 @@ test "acceptance: an exception raised inside a call_method-dispatched method unw
     const explode_sym = try chunk.constants.addSymbol(gpa, "explode");
 
     try emitOp(&chunk, gpa, .push_handler);
-    try emitU16(&chunk, gpa, error_class_idx);
+    try emitU32(&chunk, gpa, error_class_idx);
     const handler_operand = chunk.code.items.len;
     try emitU32(&chunk, gpa, 0);
 
@@ -5937,9 +5943,9 @@ test "acceptance: an exception raised inside a call_method-dispatched method unw
     // into a user-defined method that raises — proving the handler stack
     // correctly unwinds across a `call_method`-opened frame too.
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, obj_idx);
+    try emitU32(&chunk, gpa, obj_idx);
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, explode_sym);
+    try emitU32(&chunk, gpa, explode_sym);
     try emitByte(&chunk, gpa, 0);
 
     const handler_ip: u32 = @intCast(chunk.code.items.len);
@@ -5947,7 +5953,7 @@ test "acceptance: an exception raised inside a call_method-dispatched method unw
 
     try emitOp(&chunk, gpa, .pop); // discard the caught exception
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, answer);
+    try emitU32(&chunk, gpa, answer);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var vm = try VM.init(gpa, &chunk, &discard.writer);
@@ -6013,7 +6019,7 @@ test "execCallMethod: a fresh call site's cache starts uninitialized" {
     const name_idx = try chunk.constants.addSymbol(gpa, "greet");
     const call_site = chunk.code.items.len + 1; // past the call_method opcode byte
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 0); // argc
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -6053,7 +6059,7 @@ test "execCallMethod: repeated calls at the same call site hit the inline cache 
     const name_idx = try chunk.constants.addSymbol(gpa, "greet");
     const call_site = chunk.code.items.len + 1;
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 0); // argc
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -6106,7 +6112,7 @@ test "execCallMethod: distinct classes at the same call site make its cache poly
     const name_idx = try chunk.constants.addSymbol(gpa, "greet");
     const call_site = chunk.code.items.len + 1;
     try emitOp(&chunk, gpa, .call_method);
-    try emitU16(&chunk, gpa, name_idx);
+    try emitU32(&chunk, gpa, name_idx);
     try emitByte(&chunk, gpa, 0); // argc
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -6213,9 +6219,9 @@ test "lshift past 64 bits promotes to a big integer; rshift saturates" {
     const one = try chunk.constants.addInteger(gpa, 1);
     const seventy = try chunk.constants.addInteger(gpa, 70);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, one);
+    try emitU32(&chunk, gpa, one);
     try emitOp(&chunk, gpa, .push_const);
-    try emitU16(&chunk, gpa, seventy);
+    try emitU32(&chunk, gpa, seventy);
     try emitOp(&chunk, gpa, .lshift);
 
     var discard: std.Io.Writer.Discarding = .init(&.{});
@@ -6227,9 +6233,9 @@ test "lshift past 64 bits promotes to a big integer; rshift saturates" {
     const minus = try chunk2.constants.addInteger(gpa, -5);
     const big_count = try chunk2.constants.addInteger(gpa, 100);
     try emitOp(&chunk2, gpa, .push_const);
-    try emitU16(&chunk2, gpa, minus);
+    try emitU32(&chunk2, gpa, minus);
     try emitOp(&chunk2, gpa, .push_const);
-    try emitU16(&chunk2, gpa, big_count);
+    try emitU32(&chunk2, gpa, big_count);
     try emitOp(&chunk2, gpa, .rshift);
     var vm2 = try VM.init(gpa, &chunk2, &discard.writer);
     try testing.expectEqual(@as(i64, -1), (try vm2.run()).integer);
