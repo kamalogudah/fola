@@ -302,6 +302,14 @@ pub fn build(b: *std.Build) void {
     spec_cli_tests.addArtifactArg(exe);
     test_spec.dependOn(&spec_cli_tests.step);
 
+    // Every program in tests/parity runs on the tree-walker and on the
+    // bytecode VM, which must agree on its output and exit status.
+    const parity_tests = b.addSystemCommand(&.{"python3"});
+    parity_tests.addFileArg(b.path("tests/engine_parity.py"));
+    parity_tests.addArtifactArg(exe);
+    const test_parity = b.step("test-parity", "Run the programs in tests/parity on both engines and compare");
+    test_parity.dependOn(&parity_tests.step);
+
     // Fast, focused regression run for the interpreter's concurrency APIs.
     const thread_test_filters: []const []const u8 = &.{ "e2e: Thread", "e2e: thread", "e2e: Mutex", "e2e: mutex", "e2e: compound assignment", "e2e: Queue", "e2e: ConditionVariable", "e2e: Fiber" };
     const thread_tests = b.addTest(.{
@@ -870,6 +878,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&native_cli_tests.step);
     test_step.dependOn(&spec_cli_tests.step);
+    test_step.dependOn(&parity_tests.step);
     test_step.dependOn(&run_doc_tests.step);
     test_step.dependOn(&run_generator_tests.step);
     test_step.dependOn(&b.addRunArtifact(folagem_tests).step);

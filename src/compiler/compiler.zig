@@ -211,6 +211,15 @@ pub const Compiler = struct {
     /// where the block starts, which a `next` in it leaves open. `null`
     /// outside a block.
     block_handler_base: ?usize = null,
+    /// Set by a call right before it compiles its block, when it has
+    /// registered the handler a `break` in that block ends at (see
+    /// `compileCall`); the block takes it as `break_ok`.
+    pending_break: bool = false,
+    /// Whether a `break` in the block being compiled has that handler.
+    break_ok: bool = false,
+    /// Whether the `def` being compiled registered the handler a `return`
+    /// in one of its blocks returns to (see `compileFunctionBody`).
+    return_ok: bool = false,
     /// Names of the hidden locals (see `hiddenName`) and of the setters
     /// compound assignments call, alive as long as the compiler.
     names: std.heap.ArenaAllocator,
@@ -910,6 +919,8 @@ pub const Compiler = struct {
         const saved_handlers = self.handler_scopes;
         const saved_loops = self.loops;
         const saved_block_base = self.block_handler_base;
+        const saved_return_ok = self.return_ok;
+        self.return_ok = false;
         self.locals = .empty;
         self.outer_scopes = .empty;
         self.retry_target = null;
@@ -930,6 +941,7 @@ pub const Compiler = struct {
             self.handler_scopes = saved_handlers;
             self.loops = saved_loops;
             self.block_handler_base = saved_block_base;
+            self.return_ok = saved_return_ok;
         }
         self.reserved_locals = params.len;
         for (params) |p| _ = try self.declareLocal(paramSlotName(p));
@@ -954,7 +966,34 @@ pub const Compiler = struct {
             try self.patchJump(skip);
         }
 
+        // A `return` in a block returns from this method: it is caught by a
+        // handler registered before anything else of the body runs.
+        //
+        // ```
+        //     push_handler RETURN_CLASS, handler
+        //     <body>
+        //     pop_handler; return_op
+        // handler:                       ; the ReturnSignal is on the stack
+        //     break_value; return_op
+        // ```
+        const return_handler: ?usize = if (is_def and hasJump(.ret, body, false)) blk: {
+            try self.emitOp(.push_handler);
+            try self.emitU16(instructions.RETURN_CLASS);
+            const offset = self.chunk.code.items.len;
+            try self.emitU32(0);
+            try self.handler_scopes.append(self.allocator, .rescue);
+            self.return_ok = true;
+            break :blk offset;
+        } else null;
+
         try self.compileNode(body);
+        if (return_handler) |handler| {
+            _ = self.handler_scopes.pop();
+            try self.emitOp(.pop_handler);
+            try self.emitOp(.return_op);
+            try self.patchJump(handler);
+            try self.emitOp(.break_value);
+        }
         try self.emitOp(.return_op);
 
         try self.patchJump(skip_jump);
@@ -1109,6 +1148,13 @@ pub const Compiler = struct {
         } else null;
 
         if (n.args.len > instructions.MAX_CALL_ARGS) return error.UnsupportedNode;
+        // A `break` in the block ends this call: it is caught by a handler
+        // registered before anything of the call is on the stack.
+        const break_handler: ?usize = if (block) |blk| if (blockHasBreak(blk.body)) blk: {
+            const offset = try self.emitBreakHandler();
+            try self.handler_scopes.append(self.allocator, .rescue);
+            break :blk offset;
+        } else null else null;
         if (n.receiver) |receiver| {
             try self.compileNode(receiver);
         } else {
@@ -1116,7 +1162,10 @@ pub const Compiler = struct {
             try self.emitOp(.push_self);
         }
         for (n.args) |arg| try self.compileNode(arg);
-        if (block) |blk| try self.compileBlock(blk);
+        if (block) |blk| {
+            self.pending_break = break_handler != null;
+            try self.compileBlock(blk);
+        }
 
         if (block == null and scopedCall(n.method)) try self.emitScopeHint();
         const name_idx = try self.addConstant(.{ .symbol = n.method });
@@ -1124,7 +1173,82 @@ pub const Compiler = struct {
         try self.emitU16(name_idx);
         const implicit: u8 = if (n.receiver == null) instructions.IMPLICIT_SELF else 0;
         try self.emitByte(@as(u8, @intCast(n.args.len)) | implicit);
+
+        if (break_handler) |handler| {
+            // ```
+            //     pop_handler; jump done
+            // handler:                         ; the BreakSignal is on the stack
+            //     break_value
+            // done:
+            // ```
+            _ = self.handler_scopes.pop();
+            try self.emitOp(.pop_handler);
+            const done = try self.emitJump(.jump);
+            try self.patchJump(handler);
+            try self.emitOp(.break_value);
+            try self.patchJump(done);
+        }
     }
+
+    /// `push_handler BREAK_CLASS, <placeholder>`, returning the handler
+    /// offset operand's position for `patchJump`.
+    fn emitBreakHandler(self: *Compiler) CompileError!usize {
+        try self.emitOp(.push_handler);
+        try self.emitU16(instructions.BREAK_CLASS);
+        const offset = self.chunk.code.items.len;
+        try self.emitU32(0);
+        return offset;
+    }
+
+    /// Whether `node`, a block's body, has a `break` that ends the block's
+    /// call (`.brk`), or `node`, a method's body, has a block with a `return`
+    /// that returns from the method (`.ret`). A `break` in a loop or a nested
+    /// block or definition isn't the block's; a nested definition's `return`
+    /// isn't the method's.
+    const JumpKind = enum { brk, ret };
+
+    fn hasJump(comptime kind: JumpKind, node: ast.Node, in_block: bool) bool {
+        return switch (node) {
+            .break_node => kind == .brk,
+            .return_node => |r| kind == .ret and (in_block or (if (r.value) |v| hasJump(kind, v, false) else false)),
+            .block => |b| if (kind == .ret) hasJump(kind, b.body, true) else false,
+            .def, .class_def, .module_def => false,
+            inline .while_node, .for_node => |ptr| if (kind == .brk) false else anyJump(kind, ptr.*, in_block),
+            inline else => |ptr| if (@typeInfo(@TypeOf(ptr)) == .pointer) anyJump(kind, ptr.*, in_block) else false,
+        };
+    }
+
+    fn blockHasBreak(body: ast.Node) bool {
+        return hasJump(.brk, body, false);
+    }
+
+    fn anyJump(comptime kind: JumpKind, v: anytype, in_block: bool) bool {
+        const T = @TypeOf(v);
+        if (T == ast.Node) return hasJump(kind, v, in_block);
+        switch (@typeInfo(T)) {
+            .@"struct" => |info| {
+                inline for (info.fields) |field| {
+                    if (anyJump(kind, @field(v, field.name), in_block)) return true;
+                }
+                return false;
+            },
+            .optional => return if (v) |inner| anyJump(kind, inner, in_block) else false,
+            .pointer => |info| switch (info.size) {
+                .slice => {
+                    if (@typeInfo(info.child) == .int) return false;
+                    for (v) |item| if (anyJump(kind, item, in_block)) return true;
+                    return false;
+                },
+                .one => return if (@typeInfo(info.child) == .@"struct") anyJump(kind, v.*, in_block) else false,
+                else => return false,
+            },
+            .@"union" => switch (v) {
+                inline else => |inner| return anyJump(kind, inner, in_block),
+            },
+            else => return false,
+        }
+    }
+
 
     /// Whether a call of `name` evaluates code at run time, and so needs
     /// to know the variables in scope (see `scope_hint`).
@@ -1256,6 +1380,9 @@ pub const Compiler = struct {
             const saved_retry = self.retry_target;
             const saved_loops = self.loops;
             const saved_block_base = self.block_handler_base;
+            const saved_break_ok = self.break_ok;
+            self.break_ok = self.pending_break;
+            self.pending_break = false;
             self.locals = .empty;
             self.retry_target = null; // `retry` inside a block is invalid
             // A loop around the block isn't the block's: `break`/`next`
@@ -1270,6 +1397,7 @@ pub const Compiler = struct {
                 self.loops.deinit(self.allocator); // empty: each loop pops itself
                 self.loops = saved_loops;
                 self.block_handler_base = saved_block_base;
+                self.break_ok = saved_break_ok;
             }
             self.reserved_locals = n.params.len;
             for (n.params) |p| _ = try self.declareLocal(p.name);
@@ -1473,7 +1601,14 @@ pub const Compiler = struct {
     /// (which would return from the method the block was written in), is
     /// rejected.
     fn compileReturn(self: *Compiler, n: *ast.ReturnNode) CompileError!void {
-        if (!self.in_def or self.outer_scopes.items.len > 0) return error.UnsupportedNode;
+        if (!self.in_def) return error.UnsupportedNode;
+        if (self.outer_scopes.items.len > 0) {
+            // In a block: returns from the method it was written in.
+            if (!self.return_ok) return error.UnsupportedNode;
+            if (n.value) |v| try self.compileNode(v) else try self.emitOp(.push_nil);
+            try self.emitOp(.return_method);
+            return;
+        }
         if (n.value) |v| try self.compileNode(v) else try self.emitOp(.push_nil);
         try self.emitUnwindHandlers(0);
         try self.emitOp(.return_op);
@@ -1722,7 +1857,13 @@ pub const Compiler = struct {
     /// block (which would end the method call the block was passed to) is
     /// rejected.
     fn compileBreak(self: *Compiler, n: *ast.BreakNode) CompileError!void {
-        const loop = self.innermostLoop() orelse return error.UnsupportedNode;
+        const loop = self.innermostLoop() orelse {
+            // In a block: ends the call the block was given to (`break_block`).
+            if (!self.break_ok) return error.UnsupportedNode;
+            if (n.value) |v| try self.compileNode(v) else try self.emitOp(.push_nil);
+            try self.emitOp(.break_block);
+            return;
+        };
         try self.emitLocal(.reset_stack, loop.mark_slot);
         if (n.value) |v| try self.compileNode(v) else try self.emitOp(.push_nil);
         // `compileNode` may have grown `loops`; look the loop up again.
@@ -3129,15 +3270,29 @@ test "multiple assignment destructures into each target, keeping the value" {
     try testing.expectEqual(@as(usize, 3), countOp(code, .set_local));
 }
 
-test "break and redo in a block, and when *list, are unsupported" {
+test "redo in a block, and when *list, are unsupported" {
     const gpa = testing.allocator;
-    for ([_][:0]const u8{ "[1].each { break }\n", "[1].each { redo }\n", "case 1\nwhen *[1] then 2\nend\n" }) |source| {
+    for ([_][:0]const u8{ "[1].each { redo }\n", "case 1\nwhen *[1] then 2\nend\n" }) |source| {
         var fola_ast = ast.Ast.init(gpa);
         defer fola_ast.deinit();
         var c = Compiler.init(gpa);
         defer c.deinit();
         try testing.expectError(error.UnsupportedNode, compileSource(gpa, &fola_ast, &c, source));
     }
+}
+
+test "break in a block registers a BREAK_CLASS handler at the call and raises with break_block" {
+    const gpa = testing.allocator;
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    var c = Compiler.init(gpa);
+    defer c.deinit();
+    try compileSource(gpa, &fola_ast, &c, "[1].each { break 5 }\n");
+    const code = c.chunk.code.items;
+    try testing.expectEqual(@intFromEnum(OpCode.push_handler), code[0]);
+    try testing.expectEqual(instructions.BREAK_CLASS, (@as(u16, code[1]) << 8) | code[2]);
+    try testing.expect(containsOp(code, .break_block));
+    try testing.expect(containsOp(code, .break_value));
 }
 
 test "Chunk line table: one entry per run of same-line code, looked up by offset" {

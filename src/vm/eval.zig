@@ -97,6 +97,25 @@ pub const EvalError = error{
     ThreadKilled,
 };
 
+/// The method name of the call that stands for a block the bytecode VM
+/// compiled, in the block syntax a built-in rebuilds a closure from (see
+/// `bridgeCall`): its first argument is the block's address, the others
+/// the values of the block's parameters. Compared by address.
+const vm_block_method: []const u8 = "__vm_block";
+
+/// Run the VM's block a `vm_block_method` call stands for.
+fn evalVmBlock(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const bridge = vm_bridge orelse return error.UnsupportedNode;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const closure: *value.Closure = @ptrFromInt(@as(usize, @intCast(args[0].integer)));
+    return bridge.call_closure(bridge.context, closure, args[1..], null) catch |err| return @errorCast(err);
+}
+
+/// How code the bytecode VM compiled is run, while the VM has the
+/// tree-walker run one of its built-in methods (see `bridgeCall`).
+pub var vm_bridge: ?env_mod.VmBridge = null;
+
 /// Evaluate `node` against `env`, using `allocator` for any heap allocation
 /// (e.g. string concatenation) and `writer` for builtin output (`puts`).
 pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -1213,6 +1232,7 @@ fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
 }
 
 fn evalCallInner(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.method.ptr == vm_block_method.ptr and n.method.len == vm_block_method.len) return evalVmBlock(n, env, allocator, writer);
     // Each Ruby call recurses here in Zig: stop runaway recursion before
     // it overflows the native stack.
     if (exceptions.stackExhausted()) return raiseNamed(env, allocator, "SystemStackError", exceptions.stack_level_too_deep, null);
@@ -8869,8 +8889,14 @@ fn anonymousFile(env: *Environment, text: []const u8) !std.Io.File {
 /// milestone). Blocks attached to the call are passed through to the method
 /// body, where they're available to `yield`.
 pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    return evalReceiverCallWithBlock(receiver, n, null, env, allocator, writer);
+}
+
+/// `evalReceiverCall`, passing `given_block` (a block already made, such
+/// as one the bytecode VM compiled) as the call's block.
+pub fn evalReceiverCallWithBlock(receiver: Value, n: *ast.CallNode, given_block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     var closure: value.Closure = undefined;
-    var block: ?*value.Closure = null;
+    var block: ?*value.Closure = given_block;
     if (n.block) |block_node| {
         closure = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
         block = &closure;
@@ -10745,7 +10771,7 @@ fn evalRangeCall(object: *value.Object, range: value.Range, n: *ast.CallNode, bl
     } else std.mem.eql(u8, m, "first") or std.mem.eql(u8, m, "last");
     if (!enumerable) return null;
     const list = try rangeToArray(range, env, allocator);
-    return try evalReceiverCall(.{ .array = list }, n, env, allocator, writer);
+    return try evalReceiverCallWithBlock(.{ .array = list }, n, block, env, allocator, writer);
 }
 
 fn enumerableSource(v: Value) bool {
@@ -14376,6 +14402,11 @@ pub fn evalArguments(arg_nodes: []ast.Node, env: *Environment, allocator: std.me
 }
 
 fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?*value.Closure, self_value: ?Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    // A method the bytecode VM compiled runs there.
+    if (func.bytecode_start != null or func.accessor != .none) {
+        const bridge = vm_bridge orelse return error.UnsupportedNode;
+        return bridge.call_function(bridge.context, func, args, block, self_value) catch |err| return @errorCast(err);
+    }
     if (args_mod.isSimple(func.params) and args.len != func.params.len) return arityError(func.params, args, env, allocator);
     const profile_token = profiler.enter(@intFromPtr(func), ProfileFunctionLabel{ .func = func });
     defer profiler.exit(profile_token);
@@ -14480,6 +14511,11 @@ pub fn invokeClosureValues(closure: *value.Closure, args: []const Value, allocat
 /// from the block instead of the enclosing method's, and `self_value` (if
 /// any) as `self` in the block, like `instance_exec`.
 fn invokeClosureScoped(closure: *value.Closure, args: []const Value, self_value: ?Value, return_slot: ?*Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    // A block the bytecode VM compiled runs there.
+    if (closure.bytecode_start != null) {
+        const bridge = vm_bridge orelse return error.UnsupportedNode;
+        return bridge.call_closure(bridge.context, closure, args, self_value) catch |err| return @errorCast(err);
+    }
     const captured_env: *Environment = @ptrCast(@alignCast(closure.env));
     const profile_token = profiler.enter(nodeKey(closure.body), ProfileBlockLabel{ .closure = closure, .env = captured_env });
     defer profiler.exit(profile_token);
@@ -28382,4 +28418,75 @@ fn i18nNormalizeError(env: *Environment, allocator: std.mem.Allocator, err: icu.
         error.InvalidUtf8 => raiseNamed(env, allocator, "ArgumentError", "invalid byte sequence in UTF-8", null),
         error.Icu => raiseNamed(env, allocator, "I18n::ArgumentError", "ICU could not normalize the string", null),
     };
+}
+
+//------------------------------------------------------------------------------
+// The bytecode VM's bridge to the tree-walker's built-ins
+//------------------------------------------------------------------------------
+
+/// Run the method `method` the tree-walker builtins define on `receiver`
+/// (or, with no receiver, the `Kernel` function) for the bytecode VM, with
+/// already-evaluated `args` and the VM's `block`. `null` if there is no such
+/// method. `env` is the scope the VM keeps for this (see `vm_bridge.zig`).
+pub fn bridgeCall(receiver: ?Value, method: []const u8, args: []const Value, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const scope = Environment.create(allocator, env) catch return error.OutOfMemory;
+    defer scope.release();
+    const nodes = allocator.alloc(ast.Node, args.len) catch return error.OutOfMemory;
+    defer allocator.free(nodes);
+    for (args, nodes, 0..) |arg, *node, i| {
+        const name = std.fmt.allocPrint(allocator, "__bridge_arg{d}", .{i}) catch return error.OutOfMemory;
+        scope.set(name, arg) catch return error.OutOfMemory;
+        const read = allocator.create(ast.LocalVariableReadNode) catch return error.OutOfMemory;
+        read.* = .{ .loc = ast.Location.none(), .name = name };
+        node.* = .{ .local_variable_read = read };
+    }
+    const call = allocator.create(ast.CallNode) catch return error.OutOfMemory;
+    call.* = .{ .loc = ast.Location.none(), .receiver = null, .method = method, .args = nodes, .block = null };
+    // A `Kernel` function or class method (`trap`, `Signal.trap`, ...) may
+    // build its closure from the call's block syntax rather than take the
+    // block: give it one whose body calls the VM's block.
+    if (block) |vm_block| if (receiver == null or receiver.? == .class) {
+        const inner = allocator.alloc(ast.Node, 1 + vm_block.params.len) catch return error.OutOfMemory;
+        const address = allocator.create(ast.IntegerLiteralNode) catch return error.OutOfMemory;
+        address.* = .{ .loc = ast.Location.none(), .value = @intCast(@intFromPtr(vm_block)) };
+        inner[0] = .{ .integer_literal = address };
+        for (vm_block.params, inner[1..]) |param, *slot| {
+            const read = allocator.create(ast.LocalVariableReadNode) catch return error.OutOfMemory;
+            read.* = .{ .loc = ast.Location.none(), .name = param.name };
+            slot.* = .{ .local_variable_read = read };
+        }
+        const body = allocator.create(ast.CallNode) catch return error.OutOfMemory;
+        body.* = .{ .loc = ast.Location.none(), .receiver = null, .method = vm_block_method, .args = inner, .block = null };
+        const block_node = allocator.create(ast.BlockNode) catch return error.OutOfMemory;
+        block_node.* = .{ .loc = ast.Location.none(), .params = @constCast(vm_block.params), .body = .{ .call = body } };
+        call.block = .{ .block = block_node };
+    };
+    if (receiver) |r| {
+        if (r == .class and std.mem.eql(u8, r.class.name, "Math") and r.class.is_builtin) {
+            return evalMathModuleCall(call, scope, allocator, writer) catch |err| if (err == error.UnknownMethod) return null else return err;
+        }
+        return evalReceiverCallWithBlock(r, call, block, scope, allocator, writer) catch |err| if (err == error.UnknownMethod) return null else return err;
+    }
+    return evalKernelBuiltin(call, scope, allocator, writer);
+}
+
+/// `ENV`, `ARGV` and `DATA`, or any other built-in class the tree-walker
+/// defines (`Time`, `File`, ...): the constant `name`, or `null`.
+pub fn bridgeConstant(env: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!?Value {
+    // Constants the tree-walker's built-ins define, such as a native extension's.
+    if (env.root().constants.get(name)) |v| return v;
+    if (try specialConstant(env, allocator, name)) |v| return v;
+    if (isBuiltinClassName(name)) return .{ .class = try getBuiltinClass(env.root(), allocator, name) };
+    return null;
+}
+
+/// `parent::name`, as a constant the tree-walker's built-in classes define.
+pub fn bridgeScopedConstant(env: *Environment, allocator: std.mem.Allocator, parent: *value.Class, name: []const u8) EvalError!?Value {
+    return scopedConstant(.{ .class = parent }, name, env, allocator);
+}
+
+/// Run the handlers of the signals that have arrived (see `runPendingTraps`),
+/// for the bytecode VM, at the points it chooses.
+pub fn bridgeRunPendingTraps(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
+    return runPendingTraps(env, allocator, writer);
 }

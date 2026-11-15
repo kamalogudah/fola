@@ -292,6 +292,10 @@ pub const UserFunction = struct {
     /// A private method (a top-level `def`, on the VM): only a call without
     /// an explicit receiver, or on `self`, reaches it.
     private: bool = false,
+    /// What an `attr_reader`/`attr_writer`/`attr_accessor` method does on
+    /// the VM, with no code behind it: read or write `accessor_ivar`.
+    accessor: enum { none, getter, setter } = .none,
+    accessor_ivar: []const u8 = "",
 };
 
 /// A block/closure passed to a method call (e.g. `foo { |x| x * 2 }`).

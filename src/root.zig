@@ -146,6 +146,7 @@ pub const frame = @import("vm/frame.zig");
 /// VM frame stack, bp-relative local variable storage, and the bytecode
 /// execution engine that runs a compiled `Chunk` on a `Stack`.
 pub const vm = @import("vm/vm.zig");
+pub const vm_bridge = @import("vm/vm_bridge.zig");
 
 /// Basic math helper (placeholder from scaffold).
 pub fn add(a: i32, b: i32) i32 {

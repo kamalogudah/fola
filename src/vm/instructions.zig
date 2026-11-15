@@ -424,6 +424,20 @@ pub const OpCode = enum(u8) {
     /// its variables' names in slot order, separated by `name_separator`.
     /// No stack effect, and ignored by every other call.
     scope_hint,
+
+    // -- `break` in a block --
+
+    /// Pop a value and end the call the running block was passed to, with
+    /// that value as the call's result. It raises a `BreakSignal` that the
+    /// call's `push_handler BREAK_CLASS` catches (no operand).
+    break_block,
+    /// Pop the `BreakSignal` a `BREAK_CLASS` handler caught and push its
+    /// value (no operand).
+    break_value,
+    /// Pop a value and return it from the method the running block was
+    /// written in (`return` in a block): it raises a `ReturnSignal` that
+    /// the method's `push_handler RETURN_CLASS` catches (no operand).
+    return_method,
 };
 
 /// `invoke_super` flag: a block literal is on top of the stack.
@@ -443,6 +457,14 @@ pub const MAX_CALL_ARGS: usize = IMPLICIT_SELF - 1;
 /// for `ensure` and for the compiler's `rescue` dispatch. Reserves the very
 /// last constant-pool slot, which no realistic program's pool reaches.
 pub const CATCH_ALL_CLASS: u16 = std.math.maxInt(u16);
+/// `push_handler` class-pool index for the handler of a call whose block
+/// has a `break`: it catches only the `break_block` that ends that call.
+/// Also reserved.
+pub const BREAK_CLASS: u16 = std.math.maxInt(u16) - 1;
+/// `push_handler` class-pool index for the handler a method with a
+/// `return` in a block registers at its start: it catches only the
+/// `return_method` that returns from that call. Also reserved.
+pub const RETURN_CLASS: u16 = std.math.maxInt(u16) - 2;
 
 /// Width of a single operand value.
 pub const OperandKind = enum { u8, u16, u32 };
@@ -536,6 +558,9 @@ pub fn operands(op: OpCode) []const OperandKind {
         .match_key,
         .hash_except,
         .slice_array,
+        .break_block,
+        .break_value,
+        .return_method,
         => &.{},
     };
 }
@@ -591,47 +616,51 @@ test "opcode fits in one byte and every variant has an operand layout" {
 }
 
 test "instruction count: 43 opcodes transcribed from fola_plan.md's Week 9 spec" {
-    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 36);
+    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 39);
 }
 
 test "instruction count: 4 exception-handling opcodes added for Week 11" {
-    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 32);
+    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 35);
 }
 
 test "instruction count: 5 class/module opcodes added for issue #209" {
-    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 27);
+    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 30);
 }
 
 test "instruction count: 6 block/exception opcodes added for issue #211" {
-    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 21);
+    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 24);
 }
 
 test "instruction count: 3 parameter opcodes added for issue #212" {
-    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 18);
+    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 21);
 }
 
 test "instruction count: 2 collection opcodes added for issue #215" {
-    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len - 16);
+    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len - 19);
 }
 
 test "instruction count: 4 constant/class-variable opcodes added for issue #217" {
-    try std.testing.expectEqual(@as(usize, 67), std.meta.fields(OpCode).len - 12);
+    try std.testing.expectEqual(@as(usize, 67), std.meta.fields(OpCode).len - 15);
 }
 
 test "instruction count: 4 loop/assignment opcodes added for issue #218" {
-    try std.testing.expectEqual(@as(usize, 71), std.meta.fields(OpCode).len - 8);
+    try std.testing.expectEqual(@as(usize, 71), std.meta.fields(OpCode).len - 11);
 }
 
 test "instruction count: 6 pattern-matching opcodes added for issue #219" {
-    try std.testing.expectEqual(@as(usize, 77), std.meta.fields(OpCode).len - 2);
+    try std.testing.expectEqual(@as(usize, 77), std.meta.fields(OpCode).len - 5);
 }
 
 test "instruction count: 1 super opcode added for issue #220" {
-    try std.testing.expectEqual(@as(usize, 78), std.meta.fields(OpCode).len - 1);
+    try std.testing.expectEqual(@as(usize, 78), std.meta.fields(OpCode).len - 4);
 }
 
 test "instruction count: 1 scope_hint opcode added for issue #227" {
-    try std.testing.expectEqual(@as(usize, 79), std.meta.fields(OpCode).len);
+    try std.testing.expectEqual(@as(usize, 79), std.meta.fields(OpCode).len - 3);
+}
+
+test "instruction count: 3 opcodes for break and return in a block added for issue #214" {
+    try std.testing.expectEqual(@as(usize, 82), std.meta.fields(OpCode).len);
 }
 
 test "operands: invoke_super takes a u8 argc and u8 flags" {

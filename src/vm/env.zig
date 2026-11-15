@@ -181,6 +181,15 @@ pub const Locals = struct {
     }
 };
 
+/// What the tree-walker calls to run code the bytecode VM compiled. The
+/// errors are the tree-walker's (`eval.EvalError`), which the VM's side
+/// maps its own onto.
+pub const VmBridge = struct {
+    context: *anyopaque,
+    call_closure: *const fn (context: *anyopaque, closure: *value.Closure, args: []const Value, self_value: ?Value) anyerror!Value,
+    call_function: *const fn (context: *anyopaque, func: *value.UserFunction, args: []const Value, block: ?*value.Closure, self_value: ?Value) anyerror!Value,
+};
+
 /// A lexical scope: its locals, plus, on the root scope, the interpreter's
 /// global state (classes, constants, globals, loaded files, sandbox and
 /// security settings, threads). Child scopes reach that state through

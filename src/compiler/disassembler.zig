@@ -124,7 +124,7 @@ pub fn disassemble(chunk: *const Chunk, writer: *std.Io.Writer) !void {
 const testing = std.testing;
 const ast = @import("ast");
 
-test "disassemble: \"1 + 2\" prints push_const with constant previews, then add" {
+test "disassemble: \"1 + 2\" is folded to one push_const with a constant preview" {
     const gpa = testing.allocator;
     var fola_ast = ast.Ast.init(gpa);
     defer fola_ast.deinit();
@@ -140,10 +140,9 @@ test "disassemble: \"1 + 2\" prints push_const with constant previews, then add"
     defer out.deinit();
     try disassemble(&c.chunk, &out.writer);
 
+    // Integer-literal arithmetic is folded: `1 + 2` is the constant 3.
     try testing.expectEqualStrings(
-        \\0000 push_const 0 ; 1
-        \\0003 push_const 1 ; 2
-        \\0006 add
+        \\0000 push_const 0 ; 3
         \\
     , out.written());
 }

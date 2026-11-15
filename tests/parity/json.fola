@@ -1,0 +1,32 @@
+class Pt
+  attr_reader :x
+  def initialize(x); @x = x; end
+  def to_json(*a); "{\"pt\":" + @x.to_s + "}"; end
+end
+class Tag
+  def to_s; "tag!"; end
+end
+h = {name: "a", list: [1, 2.5, nil, true], nested: {k: "v"}}
+s = JSON.generate(h)
+puts s
+puts JSON.pretty_generate(h)
+puts JSON.parse(s) == h
+puts JSON.generate(JSON.parse(s, symbolize_names: false))
+puts JSON.generate([Pt.new(3), Tag.new])
+puts [1, "a"].to_json
+puts 5.to_json
+puts "x".to_json
+begin
+  JSON.parse("{bad")
+rescue JSON::ParserError => e
+  puts "parser: " + e.message
+end
+begin
+  JSON.generate(Float::NAN)
+rescue JSON::GeneratorError => e
+  puts "gen: " + e.message
+end
+begin
+  JSON.parse("nope")
+rescue JSON::JSONError => e
+end

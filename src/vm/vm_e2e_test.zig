@@ -2081,19 +2081,26 @@ test "e2e VM: return from a method called with a block, and from initialize" {
     );
 }
 
-test "e2e VM: return outside a method, or inside a block, is rejected" {
+test "e2e VM: return outside a method is rejected; in a block it returns from the method" {
     const gpa = testing.allocator;
     try testing.expectError(error.UnsupportedNode, runVm(gpa, "return 1\n"));
     try testing.expectError(error.UnsupportedNode, runVm(gpa, "class Foo\n  return\nend\n"));
-    try testing.expectError(error.UnsupportedNode, runVm(gpa,
+    // A block outside a method has no method to return from.
+    try testing.expectError(error.UnsupportedNode, runVm(gpa, "[1].each { |x| return x }\n"));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try expectSameResult(arena.allocator(),
         \\def each_one
         \\  yield 1
+        \\  yield 2
         \\end
         \\def find
-        \\  each_one { |x| return x }
+        \\  each_one { |x| return x * 10 if x == 2 }
+        \\  :none
         \\end
+        \\find
         \\
-    ));
+    );
 }
 
 test "e2e VM: bad arguments raise ArgumentError with Ruby's arity messages" {
@@ -2598,6 +2605,35 @@ test "e2e VM: a reopened class keeps its constants, and a nested class is its ow
     );
 }
 
+test "e2e VM: constants of a class body outlive it: nested classes, A::B, reopening (issue #231)" {
+    try expectSameValue(
+        \\class A
+        \\  LIMIT = 3
+        \\  class B
+        \\    def hi
+        \\      1
+        \\    end
+        \\  end
+        \\  def make
+        \\    B.new
+        \\  end
+        \\  def limit
+        \\    LIMIT
+        \\  end
+        \\end
+        \\class A
+        \\  class B
+        \\    def two
+        \\      2
+        \\    end
+        \\  end
+        \\end
+        \\b = A.new.make
+        \\[b.hi, b.two, A::B.new.hi, A::B.new.two, A::LIMIT, A.new.limit, b.class == A::B]
+        \\
+    );
+}
+
 test "e2e VM: core classes and modules are constants (issue #217)" {
     try expectSameValue(
         \\x = Integer
@@ -2895,9 +2931,8 @@ test "e2e VM: next in a block (issue #218)" {
     );
 }
 
-test "e2e VM: break and redo in a block are rejected by the compiler (issue #218)" {
+test "e2e VM: redo in a block is rejected by the compiler (issue #218)" {
     const gpa = testing.allocator;
-    try testing.expectError(error.UnsupportedNode, runVm(gpa, "[1, 2].each { |e| break e }\n"));
     try testing.expectError(error.UnsupportedNode, runVm(gpa, "[1, 2].each { |e| redo }\n"));
     // The tree-walker ends the call the block was passed to.
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -5017,4 +5052,250 @@ test "VM eval: instance_eval and class_eval of a string" {
         \\puts b.doubled
     );
     try testing.expectEqualStrings("12\n18\n", result.output);
+}
+
+test "VM: attr_reader, attr_writer and attr_accessor match the tree-walker" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try expectSameResult(arena.allocator(),
+        \\class P
+        \\  attr_accessor :x, :y
+        \\  attr_reader :z
+        \\  attr_writer :w
+        \\  def initialize(x); @x = x; @z = 9; end
+        \\  def w_val; @w; end
+        \\end
+        \\a = P.new(1)
+        \\a.y = 5
+        \\a.x += 2
+        \\a.w = 7
+        \\puts a.x, a.y, a.z, a.w_val
+        \\begin
+        \\  a.z = 1
+        \\rescue NoMethodError
+        \\  puts "no writer"
+        \\end
+        \\
+    );
+}
+
+test "VM: JSON.parse, generate and pretty_generate match the tree-walker" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try expectSameResult(arena.allocator(),
+        \\class Pt
+        \\  def initialize(x); @x = x; end
+        \\  def to_json(*a); "{\"pt\":" + @x.to_s + "}"; end
+        \\end
+        \\class Tag
+        \\  def to_s; "tag!"; end
+        \\end
+        \\h = {name: "a", list: [1, 2.5, nil, true], nested: {k: "v"}}
+        \\s = JSON.generate(h)
+        \\puts s
+        \\puts JSON.pretty_generate(h)
+        \\puts JSON.parse(s) == h
+        \\puts JSON.generate(JSON.parse(s, symbolize_names: false))
+        \\puts JSON.generate([Pt.new(3), Tag.new, {k: Pt.new(4)}])
+        \\puts [1, "a"].to_json
+        \\begin
+        \\  JSON.parse("{bad")
+        \\rescue JSON::ParserError => e
+        \\  puts "parser: " + e.message
+        \\end
+        \\begin
+        \\  JSON.generate(Float::NAN)
+        \\rescue JSON::GeneratorError => e
+        \\  puts "gen: " + e.message
+        \\end
+        \\begin
+        \\  JSON.parse("nope")
+        \\rescue JSON::JSONError
+        \\  puts "json error"
+        \\end
+        \\
+    );
+}
+
+test "VM: Array, Hash, String and Range methods match the tree-walker" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try expectSameResult(arena.allocator(),
+        \\class Pt
+        \\  attr_reader :x
+        \\  def initialize(x); @x = x; end
+        \\  def to_s; "Pt" + @x.to_s; end
+        \\end
+        \\a = [3, 1, 2]
+        \\puts a.map { |i| i * 2 }.inspect
+        \\puts a.sort.inspect
+        \\puts a.select { |i| i > 1 }.inspect
+        \\puts a.each_with_index.map { |v, i| v * i }.inspect
+        \\puts a.inject(0) { |s, i| s + i }
+        \\puts [Pt.new(1), Pt.new(2)].map { |p| p.to_s }.join(",")
+        \\puts [Pt.new(1), Pt.new(2)].map { |p| p.x }.sum
+        \\h = {a: 1, b: 2}
+        \\puts h.inspect
+        \\h.each { |k, v| puts k.to_s + "=" + v.to_s }
+        \\puts h.map { |k, v| v }.inspect
+        \\puts "hello".upcase
+        \\puts "a,b,c".split(",").inspect
+        \\puts((1..5).map { |i| i * i }.inspect)
+        \\puts (1..4).select { |i| i > 2 }.inspect
+        \\puts Math.sqrt(16)
+        \\puts Pt.new(2).is_a?(Pt)
+        \\puts Pt.new(2).respond_to?(:x)
+        \\puts format("%05.1f|%s", 3.14159, "z")
+        \\begin
+        \\  [1].fetch(9)
+        \\rescue IndexError => e
+        \\  puts "idx: " + e.message
+        \\end
+        \\begin
+        \\  [1, 2].each { |i| raise "in block " + i.to_s }
+        \\rescue => e
+        \\  puts e.message
+        \\end
+        \\
+    );
+}
+
+test "VM: at_exit blocks run last-in first-out when the program ends" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runVm(arena.allocator(),
+        \\x = 1
+        \\at_exit { puts "bye " + x.to_s }
+        \\at_exit { puts "first" }
+        \\x = 2
+        \\puts "main"
+        \\
+    );
+    try testing.expectEqualStrings("main\nfirst\nbye 2\n", result.output);
+}
+
+test "VM: ARGV and ENV come from the embedder" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const source: [:0]const u8 = "puts ARGV.inspect\nputs ENV[\"FOLA_TEST\"]\nputs ENV.key?(\"NOPE_X\")\n";
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    var trans = translator.Translator.init(gpa, &fola_ast, source);
+    defer trans.deinit();
+    const node = translator.translate(&trans, prism.parse(prism_arena, source));
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(node);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var machine = try VM.init(gpa, &c.chunk, &out.writer);
+    defer machine.deinit();
+    var environ = std.process.Environ.Map.init(gpa);
+    defer environ.deinit();
+    try environ.put("FOLA_TEST", "yes");
+    machine.environ = &environ;
+    machine.argv = &.{ "one", "two" };
+    _ = try machine.run();
+    try testing.expectEqualStrings("[\"one\", \"two\"]\nyes\nfalse\n", out.written());
+}
+
+test "VM: string interpolation matches the tree-walker" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try expectSameResult(arena.allocator(),
+        \\class Pt
+        \\  def initialize(x); @x = x; end
+        \\  def to_s; "Pt(#{@x})"; end
+        \\  def show; "x is #@x"; end
+        \\end
+        \\n = 5
+        \\name = "fola"
+        \\puts "hello #{name}!"
+        \\puts "#{n} + #{n} = #{n + n}"
+        \\puts "#{name}"
+        \\puts "pt: #{Pt.new(3)} and #{Pt.new(4).show}"
+        \\puts "nil: [#{nil}] sym: #{:a} float: #{1.5} arr: #{[1, "b"]}"
+        \\puts "nested #{"inner #{n}"} done"
+        \\puts "a" "b#{n}"
+        \\
+    );
+}
+
+test "VM: break in a block ends the call the block was given to" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try expectSameResult(arena.allocator(),
+        \\def each_twice
+        \\  yield 1
+        \\  yield 2
+        \\  yield 3
+        \\  :finished
+        \\end
+        \\def with_ensure
+        \\  yield 1
+        \\  yield 2
+        \\ensure
+        \\  puts "ensure ran"
+        \\end
+        \\def pass_through
+        \\  [10, 20, 30].each { |v| yield v }
+        \\  :not_broken
+        \\end
+        \\r = [1, 2, 3].each { |i| break i * 10 if i == 2 }
+        \\puts r
+        \\puts [1, 2, 3].each { |i| break }.inspect
+        \\puts [4, 5, 6].map { |i| break "early" if i == 5; i }
+        \\r = each_twice { |i| break i + 100 if i == 2 }
+        \\puts r
+        \\puts each_twice { |i| i }
+        \\r = with_ensure { |i| break "from ensure" }
+        \\puts r
+        \\r = (1..10).each { |i| break i if i * i > 20 }
+        \\puts r
+        \\r = [1, 2].each { |i| [10, 20].each { |j| break j if j == 20 }; puts "outer " + i.to_s }
+        \\puts r.inspect
+        \\r = [1, 2, 3].each do |i|
+        \\  begin
+        \\    break "in begin" if i == 2
+        \\  rescue => e
+        \\    puts "wrongly rescued"
+        \\  end
+        \\end
+        \\puts r
+        \\r = [1, 2, 3].each do |i|
+        \\  begin
+        \\    raise "x" if i == 2
+        \\  rescue => e
+        \\    break "rescued then broke"
+        \\  end
+        \\end
+        \\puts r
+        \\def rec(n)
+        \\  return :base if n == 0
+        \\  [1].each { |i| break rec(n - 1) }
+        \\end
+        \\puts rec(3)
+        \\x = 0
+        \\[1, 2, 3].each { |i| x += i; break if x > 2 }
+        \\puts x
+        \\h = {a: 1, b: 2}
+        \\r = h.each { |k, v| break k if v == 2 }
+        \\puts r
+        \\puts pass_through { |i| break i if i == 20 }
+        \\n = 0
+        \\r = while true
+        \\  n += 1
+        \\  break n if n == 3
+        \\end
+        \\puts r
+        \\r = loop do
+        \\  n += 1
+        \\  break n * 2 if n > 5
+        \\end
+        \\puts r
+        \\
+    );
 }

@@ -100,6 +100,9 @@ pub const PM_FLOAT_NODE: pm_node_type_t = 55;
 pub const PM_RANGE_NODE: pm_node_type_t = 123;
 pub const PM_PARENTHESES_NODE: pm_node_type_t = 117;
 pub const PM_STRING_NODE: pm_node_type_t = 142;
+pub const PM_INTERPOLATED_STRING_NODE: pm_node_type_t = 86;
+pub const PM_EMBEDDED_STATEMENTS_NODE: pm_node_type_t = 48;
+pub const PM_EMBEDDED_VARIABLE_NODE: pm_node_type_t = 49;
 pub const PM_REGULAR_EXPRESSION_NODE: pm_node_type_t = 126;
 pub const PM_MATCH_WRITE_NODE: pm_node_type_t = 103;
 pub const PM_SYMBOL_NODE: pm_node_type_t = 144;
@@ -277,6 +280,30 @@ pub const pm_string_node_t = extern struct {
     content_loc: pm_location_t,
     closing_loc: pm_location_t,
     unescaped: pm_string_t,
+};
+
+/// InterpolatedStringNode — `"a#{b}c"`: `parts` are string, embedded
+/// statements and embedded variable nodes.
+pub const pm_interpolated_string_node_t = extern struct {
+    base: pm_node_t,
+    opening_loc: pm_location_t,
+    parts: pm_node_list_t,
+    closing_loc: pm_location_t,
+};
+
+/// EmbeddedStatementsNode — the `#{...}` of an interpolated string.
+pub const pm_embedded_statements_node_t = extern struct {
+    base: pm_node_t,
+    opening_loc: pm_location_t,
+    statements: ?*pm_statements_node_t,
+    closing_loc: pm_location_t,
+};
+
+/// EmbeddedVariableNode — the `#@x` of an interpolated string.
+pub const pm_embedded_variable_node_t = extern struct {
+    base: pm_node_t,
+    operator_loc: pm_location_t,
+    variable: *pm_node_t,
 };
 
 pub const pm_regular_expression_node_t = extern struct {

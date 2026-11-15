@@ -1,0 +1,68 @@
+def each_twice
+  yield 1
+  yield 2
+  yield 3
+  :finished
+end
+def with_ensure
+  yield 1
+  yield 2
+ensure
+  puts "ensure ran"
+end
+def pass_through
+  [10, 20, 30].each { |v| yield v }
+  :not_broken
+end
+r = [1, 2, 3].each { |i| break i * 10 if i == 2 }
+puts r
+puts [1, 2, 3].each { |i| break }.inspect
+puts [4, 5, 6].map { |i| break "early" if i == 5; i }
+r = each_twice { |i| break i + 100 if i == 2 }
+puts r
+puts each_twice { |i| i }
+r = with_ensure { |i| break "from ensure" }
+puts r
+r = (1..10).each { |i| break i if i * i > 20 }
+puts r
+r = [1, 2].each { |i| [10, 20].each { |j| break j if j == 20 }; puts "outer " + i.to_s }
+puts r.inspect
+r = [1, 2, 3].each do |i|
+  begin
+    break "in begin" if i == 2
+  rescue => e
+    puts "wrongly rescued"
+  end
+end
+puts r
+r = [1, 2, 3].each do |i|
+  begin
+    raise "x" if i == 2
+  rescue => e
+    break "rescued then broke"
+  end
+end
+puts r
+def rec(n)
+  return :base if n == 0
+  [1].each { |i| break rec(n - 1) }
+end
+puts rec(3)
+x = 0
+[1, 2, 3].each { |i| x += i; break if x > 2 }
+puts x
+h = {a: 1, b: 2}
+r = h.each { |k, v| break k if v == 2 }
+puts r
+puts pass_through { |i| break i if i == 20 }
+n = 0
+r = while true
+  n += 1
+  break n if n == 3
+end
+puts r
+r = loop do
+  n += 1
+  break n * 2 if n > 5
+end
+puts r

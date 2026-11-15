@@ -1,0 +1,28 @@
+a = [5, 3, 8, 1]
+puts a.sort.inspect
+puts a.sort { |x, y| y <=> x }.inspect
+puts a.min, a.max, a.sum
+puts a.select(&:even?).inspect
+puts a.reject { |x| x > 4 }.inspect
+puts a.each_slice(2).to_a.inspect
+puts a.zip([1, 2, 3, 4]).inspect
+puts a.partition { |x| x > 3 }.inspect
+puts a.group_by { |x| x % 2 }.inspect
+puts a.take(2).inspect, a.drop(2).inspect
+puts a.include?(8), a.index(3)
+puts a.reverse.inspect, a.rotate.inspect
+puts a.each_with_object([]) { |x, acc| acc << x * 2 }.inspect
+h = {b: 2, a: 1}
+puts h.sort_by { |k, v| v }.inspect
+puts h.to_a.inspect, h.keys.inspect, h.values.inspect
+puts h.select { |k, v| v > 1 }.inspect
+puts h.merge({c: 3}).inspect
+puts h.fetch(:a), h.fetch(:z, 0)
+puts h.min_by { |k, v| v }.inspect
+puts (1..10).step(3).to_a.inspect
+puts (1..4).each_cons(2).to_a.inspect
+puts "hello world".split.map(&:capitalize).join(" ")
+puts "abc".reverse, "abc" * 2
+puts "a-b-c".tr("-", "_"), "hello".sub("l", "L"), "hello".gsub("l", "L")
+puts "abc".start_with?("a"), "abc".end_with?("c")
+puts "  pad ".strip + "|"

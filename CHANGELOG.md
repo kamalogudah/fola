@@ -15,6 +15,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   emits code after a `return`.
 
 ### Added
+- `return` in a block on the bytecode VM (#214) returns from the method the
+  block was written in, through `yield`, built-ins and `ensure`. A method
+  with such a block registers a `RETURN_CLASS` handler when it starts, and
+  the new `return_method` opcode unwinds to it.
+- `zig build test-parity` (also part of `zig build test`, and run in CI)
+  runs each program in `tests/parity` on the tree walker and on the
+  bytecode VM (`tests/engine_parity.py`) and fails if their output, exit
+  status or first error line differ (#214).
+- `break` in a block on the bytecode VM (#214): it ends the call the block
+  was given to with its value, through `yield`, built-ins, `ensure` and
+  nested blocks. New `break_block` and `break_value` opcodes; the call
+  registers a `BREAK_CLASS` handler, and the break unwinds to it as an
+  exception does. `loop do ... end` now works on both engines (it is
+  `while true`).
+- String interpolation (`"a#{x}b"`, `"a#@x"`, adjacent literals) on both
+  engines (#214): the translator turns it into `"a" + (x).to_s + "b"`, so
+  each value goes through its own `to_s`.
+- `fola run` now runs on the bytecode VM by default (#214), falling back to
+  the tree walker for a program the compiler can't handle yet (`redo`,
+  `when *list`), for `--profile`, and for a program that uses FolaSpec. `--vm` runs on the VM only and reports
+  such a program as an error, `--tree-walker` forces the evaluator, and
+  `FOLA_ENGINE` (`vm`, `auto`, `tree_walker`) sets the default. The sandbox
+  options (`--sandbox`, `--sandbox-root`, `--allow-net`, `--safe`) and
+  `$SAFE` work on the VM. On `fola run` its calls are about 2x faster than
+  the tree walker's (the larger ratios in `docs/benchmarks.md` are against
+  the tree walker on a slower allocator). The REPL still uses the tree
+  walker.
+- The VM runs the tree-walker's built-in methods (`vm_bridge.zig`): the
+  methods of Array, Hash, String, Range and Object (`class`, `inspect`,
+  `is_a?`, ...), `Math`, `Time`, `File`, `Process` and other built-in
+  classes (`Regexp.new`, `Set.new`, ...), the `Kernel` functions `format`,
+  `rand`, `warn`, `exit`, `trap`, ..., and `ENV`, `ARGV` and `DATA`. The
+  tree-walker is given the receiver, the arguments and the block, and runs
+  the blocks and methods it calls back on the VM, so an exception raised
+  inside a block passes through unchanged. The VM and the tree-walker share
+  one class per built-in name.
+- `at_exit` on the VM runs its blocks, last registered first, when the
+  program ends, after an uncaught exception (which is reported after
+  them), and before `exit` and `abort`; the tree walker has no `at_exit`
+  yet.
+- The bytecode VM supports `attr_reader`, `attr_writer` and `attr_accessor`
+  (#214), and `JSON` (`parse`, `generate`, `pretty_generate`, `#to_json`,
+  the `JSON::*Error` classes), with the tree walker's output. A user
+  `to_json` or `to_s` on an object is called while generating, through a
+  new `VM.callMethodNamed`; a method called from a built-in now returns to
+  it (`return_op` honors the nested loop's stop depth).
 - `zig build bench` gains method-call, block and string/array benchmarks.
 - The bytecode compiler compiles classes and objects (#209): `class Foo`
   and `class Foo < Bar`, `module` with `include`, instance methods and
@@ -85,11 +131,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `true.to_s`/`false.to_s` and `&`, `|`, `^` on `nil`, `true` and `false`.
 - `respond_to?` knows the built-in methods of Integers, Floats, Symbols,
   `nil`, `true` and `false`.
-- Constants and class variables (#217), on both the tree-walker and the
+- Constants and class variables (#217, #231), on both the tree-walker and the
   bytecode VM. `MAX = 10` defines a constant in the enclosing class or
   module body, or at the top level; `class`/`module` statements nested in
   a module define their constant there, so `Outer::Inner` and
-  `Outer::LIMIT` work. A bare constant is found as in Ruby: through the
+  `Outer::LIMIT` work. Constants outlive the class body that defined
+  them: a method sees its class's nested classes, `A::B.new` resolves by
+  path, and reopening `A` then `B` adds to the existing `A::B`. A bare constant is found as in Ruby: through the
   enclosing class bodies, then the current class's superclasses and
   included modules, then the top level (`::MAX`). `@@count`, `@@count =`
   and `@@count += 1` share a class variable between a class, its instances

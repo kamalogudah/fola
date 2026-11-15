@@ -38,15 +38,31 @@ fn compileAndDisassemble(gpa: std.mem.Allocator, source: [:0]const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-test "e2e: arithmetic \"1 + 2\" disassembles to push_const, push_const, add" {
+test "e2e: arithmetic on locals disassembles to push_local, push_const, add" {
+    const gpa = testing.allocator;
+    const text = try compileAndDisassemble(gpa, "x = 1\nx + 2\n");
+    defer gpa.free(text);
+
+    try testing.expectEqualStrings(
+        \\0000    1 push_nil
+        \\0001    | push_const 0 ; 1
+        \\0004    | dup
+        \\0005    | set_local 0
+        \\0008    | pop
+        \\0009    2 push_local 0
+        \\0012    | push_const 1 ; 2
+        \\0015    | add
+        \\
+    , text);
+}
+
+test "e2e: Integer-literal arithmetic is folded at compile time" {
     const gpa = testing.allocator;
     const text = try compileAndDisassemble(gpa, "1 + 2\n");
     defer gpa.free(text);
 
     try testing.expectEqualStrings(
-        \\0000    1 push_const 0 ; 1
-        \\0003    | push_const 1 ; 2
-        \\0006    | add
+        \\0000    1 push_const 0 ; 3
         \\
     , text);
 }
@@ -103,9 +119,9 @@ test "e2e: each instruction shows its source line; a def body its own lines" {
         \\0013    | define_method 0 ; <def f> 0
         \\0017    | push_const 2 ; :f
         \\0020    | pop
-        \\0021    5 push_const 0 ; <def f>
-        \\0024    | push_const 3 ; 2
-        \\0027    | call 1 0
+        \\0021    5 push_self
+        \\0022    | push_const 3 ; 2
+        \\0025    | call_method 2 ; :f 1 self
         \\
     , text);
 }

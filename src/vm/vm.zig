@@ -87,6 +87,8 @@ const source_env = @import("env.zig");
 const vm_file = @import("file.zig");
 const loading = @import("loading.zig");
 const threads = @import("thread.zig");
+const vm_bridge = @import("vm_bridge.zig");
+const vm_json = @import("vm_json.zig");
 const vm_threads = @import("vm_threads.zig");
 
 const Value = value.Value;
@@ -349,6 +351,22 @@ pub const VM = struct {
     locals_parser: ?source_env.LocalsParser = null,
     /// What `require` reads files with. `null` reads the real file system.
     io: ?std.Io = null,
+    /// The script's command-line arguments (`ARGV`).
+    argv: []const []const u8 = &.{},
+    /// The process environment `ENV` starts from.
+    environ: ?*const std.process.Environ.Map = null,
+    /// Where a temporary file goes, and the time zone (`TMPDIR`, `TZ`).
+    tmp_dir: ?[]const u8 = null,
+    time_zone: ?[]const u8 = null,
+    /// Where the text after the script's `__END__` starts (`DATA`), or
+    /// the text itself.
+    data_offset: ?usize = null,
+    data_text: ?[]const u8 = null,
+    /// The blocks `at_exit` registered, run last-registered first when the
+    /// program ends normally.
+    at_exit_blocks: std.ArrayListUnmanaged(*value.Closure) = .empty,
+    /// What runs the tree-walker's built-in methods (see `vm_bridge.zig`).
+    bridge: ?*vm_bridge.State = null,
     /// The directories `$LOAD_PATH` starts with (`-I` directories,
     /// `$FOLALIB`, the paths of installed folagem packages), as for
     /// `Environment.lib_paths`.
@@ -710,6 +728,7 @@ pub const VM = struct {
     /// arguments as they are, after an exact arity check. Any other
     /// parameter list goes through `bindArguments`.
     fn invokeBytecodeMethod(self: *VM, func: *value.UserFunction, argc: usize, slot_idx: usize, self_value: Value, block: ?*value.Closure) Error!void {
+        if (func.accessor != .none) return self.invokeAccessor(func, argc, slot_idx, self_value);
         const start = func.bytecode_start orelse return error.TypeMismatch;
         const simple = args_mod.isSimple(func.params);
         if (simple and func.params.len != argc) return self.arityError(func.params, slot_idx + 1, argc);
@@ -725,6 +744,62 @@ pub const VM = struct {
         // The block was written in the calling frame: `yield` runs it there.
         if (block != null) frame.block_env = caller_idx;
         self.ip = start;
+    }
+
+    /// Run an `attr_*` method: the getter replaces the call with the
+    /// instance variable, the setter stores its argument and evaluates to it.
+    fn invokeAccessor(self: *VM, func: *value.UserFunction, argc: usize, slot_idx: usize, self_value: Value) Error!void {
+        const expected: usize = if (func.accessor == .setter) 1 else 0;
+        if (argc != expected) return self.failFmt(error.ArityMismatch, "wrong number of arguments (given {d}, expected {d})", .{ argc, expected });
+        const obj = switch (self_value) {
+            .object => |o| o,
+            else => return error.TypeMismatch,
+        };
+        var result: Value = undefined;
+        if (func.accessor == .setter) {
+            result = self.stack.items.items[slot_idx + 1];
+            obj.ivars.put(self.allocator, func.accessor_ivar, result) catch return error.OutOfMemory;
+        } else {
+            result = obj.ivars.get(func.accessor_ivar) orelse Value{ .nil = {} };
+        }
+        self.stack.items.shrinkRetainingCapacity(slot_idx);
+        try self.stack.push(self.allocator, result);
+    }
+
+    /// `attr_reader`/`attr_writer`/`attr_accessor` in a class body: install
+    /// a getter and/or setter for each Symbol or String argument. The call
+    /// evaluates to `nil`.
+    fn execAttr(self: *VM, class: *value.Class, method_name: []const u8, receiver_idx: usize, argc: usize) Error!void {
+        const reader = !std.mem.eql(u8, method_name, "attr_writer");
+        const writer = !std.mem.eql(u8, method_name, "attr_reader");
+        for (self.stack.items.items[receiver_idx + 1 ..][0..argc]) |arg| {
+            const name = switch (arg) {
+                .symbol, .string => |text| text,
+                else => return self.failFmt(error.TypeMismatch, "{s} is not a symbol nor a string", .{@tagName(arg)}),
+            };
+            const ivar = try self.internString(std.fmt.allocPrint(self.allocator, "@{s}", .{name}) catch return error.OutOfMemory);
+            if (reader) try self.installAccessor(class, name, ivar, .getter);
+            if (writer) {
+                const setter = try self.internString(std.fmt.allocPrint(self.allocator, "{s}=", .{name}) catch return error.OutOfMemory);
+                try self.installAccessor(class, setter, ivar, .setter);
+            }
+        }
+        self.inline_caches.clearRetainingCapacity();
+        self.stack.items.shrinkRetainingCapacity(receiver_idx);
+        try self.stack.push(self.allocator, .{ .nil = {} });
+    }
+
+    fn installAccessor(self: *VM, class: *value.Class, name: []const u8, ivar: []const u8, kind: @TypeOf(@as(value.UserFunction, undefined).accessor)) Error!void {
+        const func = self.allocator.create(value.UserFunction) catch return error.OutOfMemory;
+        func.* = .{
+            .name = try self.internString(name),
+            .params = &.{},
+            .body = undefined,
+            .owner = class,
+            .accessor = kind,
+            .accessor_ivar = ivar,
+        };
+        class.installMethod(self.allocator, &class.methods, func.name, func) catch return error.OutOfMemory;
     }
 
     /// The `ArgumentError` for the `argc` arguments at `args_idx..` on the
@@ -788,6 +863,7 @@ pub const VM = struct {
     /// whichever user method the call resolves to (builtins ignore it).
     fn execCallMethod(self: *VM, has_block: bool) Error!void {
         const call_site = self.ip;
+        if (self.bridge != null) try vm_bridge.runPendingTraps(self);
         const name_idx = self.readU16();
         const argc_operand = self.readByte();
         const argc: usize = argc_operand & ~instructions.IMPLICIT_SELF;
@@ -818,6 +894,14 @@ pub const VM = struct {
             return;
         }
 
+        // `at_exit { ... }`.
+        if (implicit and block != null and std.mem.eql(u8, method_name, "at_exit") and self.objectMethod("at_exit") == null) {
+            try self.at_exit_blocks.append(self.allocator, block.?);
+            self.stack.items.shrinkRetainingCapacity(receiver_idx);
+            try self.stack.push(self.allocator, .{ .closure = block.? });
+            return;
+        }
+
         // `require`, `require_relative` and `load` (`Kernel` methods).
         if (implicit) if (self.loadKind(method_name)) |kind| return self.execLoad(kind, receiver_idx, argc);
 
@@ -843,6 +927,16 @@ pub const VM = struct {
         // arguments.
         if (receiver == .class and std.mem.eql(u8, method_name, "new")) {
             if (receiver.class.is_module) return self.noMethod(method_name, receiver, implicit);
+            // `Regexp.new`, `Time.new`, `Hash.new`, `Set.new`, ...: the
+            // tree-walker's (see `vm_bridge.zig`).
+            if (receiver.class.is_builtin and !self.isExceptionClass(receiver.class) and !std.mem.eql(u8, receiver.class.name, "Object")) {
+                if (try vm_bridge.call(self, receiver, method_name, receiver_idx, argc, block)) return;
+            }
+            // A class of a native extension, or one inheriting from it, with
+            // no `initialize` of its own: the tree-walker builds the object.
+            if (self.bridge) |bridge| if (bridge.env.root().native_extensions.items.len != 0 and findInstanceMethod(receiver.class, "initialize") == null) {
+                if (try vm_bridge.call(self, receiver, method_name, receiver_idx, argc, block)) return;
+            };
             const obj = try self.allocateObject(receiver.class);
             const obj_value: Value = .{ .object = obj };
             self.stack.items.items[receiver_idx] = obj_value;
@@ -861,6 +955,13 @@ pub const VM = struct {
             if (argc != 0) return self.failFmt(error.ArityMismatch, "wrong number of arguments (given {d}, expected 0)", .{argc});
             return;
         }
+
+        if (receiver == .class and implicit) {
+            if (std.mem.eql(u8, method_name, "attr_reader") or std.mem.eql(u8, method_name, "attr_writer") or std.mem.eql(u8, method_name, "attr_accessor"))
+                return self.execAttr(receiver.class, method_name, receiver_idx, argc);
+        }
+
+        if (try vm_json.call(self, receiver, method_name, receiver_idx)) return;
 
         // `include Mod, ...` inside a class body: mixes each module into
         // the receiver class. Ruby includes the arguments last-to-first, so
@@ -924,7 +1025,8 @@ pub const VM = struct {
         // receiver's class defines its own. A Range's is handled above.
         if (argc == 1 and !has_block and std.mem.eql(u8, method_name, "===")) {
             const user_defined = switch (receiver) {
-                .object => |o| findInstanceMethod(o.class, "===") != null,
+                // A Regexp, Date, ... answers `===` itself (see `vm_bridge.zig`).
+                .object => |o| findInstanceMethod(o.class, "===") != null or o.class.is_builtin,
                 .class => |c| findSingletonMethod(c, "===") != null,
                 else => false,
             };
@@ -941,6 +1043,15 @@ pub const VM = struct {
             .object => |obj| obj.class,
             .class => |cls| cls,
             else => {
+                // The tree-walker's built-ins: the methods of Array, Hash,
+                // String, ... and the `Kernel` functions.
+                if (implicit and kernel_functions.has(method_name)) {
+                    try self.beforeExit(method_name);
+                    if (try vm_bridge.call(self, null, method_name, receiver_idx, argc, block)) return;
+                }
+                if (!implicit or receiver != .nil) {
+                    if (try vm_bridge.call(self, receiver, method_name, receiver_idx, argc, block)) return;
+                }
                 // Every value is an `Object`, so it reaches the top-level
                 // `def`s.
                 const func = self.objectMethod(method_name) orelse return self.noMethod(method_name, receiver, implicit);
@@ -984,6 +1095,12 @@ pub const VM = struct {
                 return;
             }
         }
+
+        if (implicit and kernel_functions.has(method_name)) {
+            try self.beforeExit(method_name);
+            if (try vm_bridge.call(self, null, method_name, receiver_idx, argc, block)) return;
+        }
+        if (try vm_bridge.call(self, receiver, method_name, receiver_idx, argc, block)) return;
 
         const missing: *value.UserFunction = (switch (receiver) {
             .object => findInstanceMethod(class_obj, "method_missing"),
@@ -1207,6 +1324,9 @@ pub const VM = struct {
         self.classes.appendAssumeCapacity(cls);
         const cls_value: Value = .{ .class = cls };
         table.putAssumeCapacity(name, cls_value);
+        // The tree-walker's built-ins find a class by its name (a native
+        // extension raising `CustomError`).
+        if (cref == null) if (self.bridge) |bridge| bridge.env.constants.put(self.allocator, name, cls_value) catch return error.OutOfMemory;
         try self.stack.push(self.allocator, cls_value);
     }
 
@@ -1280,6 +1400,8 @@ pub const VM = struct {
             .{ .array = try self.loadPathArray() }
         else if (std.mem.eql(u8, name, "$LOADED_FEATURES") or std.mem.eql(u8, name, "$\""))
             .{ .array = try self.loadedFeaturesArray() }
+        else if (std.mem.eql(u8, name, "$SAFE"))
+            .{ .integer = if (self.bridge) |b| b.env.security.policy.safe_level else 0 }
         else
             self.globals.get(name) orelse .{ .nil = {} };
         try self.stack.push(self.allocator, v);
@@ -1351,7 +1473,7 @@ pub const VM = struct {
         const v = parent.scopedConstant(name) orelse if (self.isObjectClass(parent))
             try self.lookupConstant(name) orelse return self.failFmt(error.UndefinedConstant, "uninitialized constant {s}", .{name})
         else
-            return self.failFmt(error.UndefinedConstant, "uninitialized constant {s}::{s}", .{ parent.name, name });
+            try vm_bridge.scopedConstant(self, parent, name) orelse return self.failFmt(error.UndefinedConstant, "uninitialized constant {s}::{s}", .{ parent.name, name });
         try self.stack.push(self.allocator, v);
     }
 
@@ -1831,6 +1953,42 @@ pub const VM = struct {
         return self.callBlockIn(block, block_env, null, args);
     }
 
+    /// Call the method `name` the program defines on `receiver` (an
+    /// object) from Zig, with `args`, returning its value; `null` if
+    /// there is none. A method called from a built-in runs in a nested
+    /// dispatch loop, as a block does (see `callBlock`).
+    pub fn callMethodNamed(self: *VM, receiver: Value, name: []const u8, args: []const Value) Error!?Value {
+        const func = switch (receiver) {
+            .object => |o| findInstanceMethod(o.class, name),
+            else => null,
+        } orelse return null;
+        if (func.bytecode_start == null and func.accessor == .none) return null;
+        return try self.callFunction(func, receiver, args, null);
+    }
+
+    /// Call `func` on `receiver` from Zig, with `args` and `block`.
+    pub fn callFunction(self: *VM, func: *value.UserFunction, receiver: Value, args: []const Value, block: ?*value.Closure) Error!Value {
+        if (exceptions.stackExhausted()) return error.SystemStackError;
+        const depth = self.frames.items.len;
+        const saved_floor = self.floor;
+        const saved_ip = self.ip;
+        const saved_inst_ip = self.inst_ip;
+        defer self.inst_ip = saved_inst_ip;
+        self.floor = depth;
+        defer self.floor = saved_floor;
+        const slot_idx = self.stack.len();
+        try self.stack.push(self.allocator, receiver);
+        for (args) |arg| try self.stack.push(self.allocator, arg);
+        try self.invokeBytecodeMethod(func, args.len, slot_idx, receiver, block);
+        if (func.accessor != .none) {
+            self.ip = saved_ip;
+            return try self.stack.pop();
+        }
+        const result = try self.execute(depth);
+        self.ip = saved_ip;
+        return result;
+    }
+
     /// `callBlock` for a block written in another thread's frame (see
     /// `invokeBlockIn`).
     pub fn callBlockIn(self: *VM, block: *value.Closure, block_env: ?usize, env: ?*Env, args: []const Value) Error!Value {
@@ -2118,7 +2276,25 @@ pub const VM = struct {
         // What `caller_locations` returns. Not reachable as a constant:
         // there's no `Thread` here to look it up in.
         .{ .name = "Thread::Backtrace::Location" },
+        // What `break` in a block raises, to the call it ends.
+        .{ .name = "BreakSignal", .superclass = null },
+        // What `return` in a block raises, to the method it returns from.
+        .{ .name = "ReturnSignal", .superclass = null },
+        .{ .name = "JSON", .superclass = null, .is_module = true },
+        .{ .name = "JSON::JSONError", .superclass = "StandardError" },
+        .{ .name = "JSON::ParserError", .superclass = "JSON::JSONError" },
+        .{ .name = "JSON::NestingError", .superclass = "JSON::ParserError" },
+        .{ .name = "JSON::GeneratorError", .superclass = "JSON::JSONError" },
     };
+
+    /// The `Kernel` functions the tree-walker answers that the VM has no
+    /// instruction for (see `vm_bridge.zig`).
+    const kernel_functions = std.StaticStringMap(void).initComptime(.{
+        .{ "format", {} },  .{ "sprintf", {} }, .{ "rand", {} },    .{ "srand", {} },
+        .{ "warn", {} },    .{ "exit", {} },    .{ "abort", {} },   .{ "trap", {} },
+        .{ "Complex", {} }, .{ "Rational", {} }, .{ "URI", {} },    .{ "Pathname", {} },
+        .{ "open", {} },    .{ "exec", {} },
+    });
 
     /// The top-level constant `name`, creating it first if it's one of
     /// `builtin_classes`. `null` if there's no such constant.
@@ -2127,7 +2303,18 @@ pub const VM = struct {
         for (builtin_classes) |entry| {
             if (std.mem.eql(u8, entry.name, name)) return .{ .class = try self.builtinClass(name) };
         }
-        return null;
+        // `ENV`, `ARGV`, `DATA`, and the core classes the tree-walker defines.
+        return try vm_bridge.constant(self, name);
+    }
+
+    /// Create every core class and put each in `registry` under its name,
+    /// so the tree-walker's built-ins use the VM's classes (see
+    /// `vm_bridge.zig`).
+    pub fn registerBuiltinClasses(self: *VM, registry: *std.StringHashMapUnmanaged(*value.Class)) Error!void {
+        for (builtin_classes) |entry| {
+            const class = try self.builtinClass(entry.name);
+            registry.put(self.allocator, entry.name, class) catch return error.OutOfMemory;
+        }
     }
 
     /// The core class or module `name` (one of `builtin_classes`),
@@ -2162,6 +2349,15 @@ pub const VM = struct {
                 cls.constants.put(self.allocator, nested, .{ .class = nested_class }) catch return error.OutOfMemory;
             }
         }
+        // `JSON::ParserError`, ...
+        if (std.mem.eql(u8, entry.name, "JSON")) {
+            for ([_][]const u8{ "JSONError", "ParserError", "NestingError", "GeneratorError" }) |nested| {
+                const full = std.fmt.allocPrint(self.allocator, "JSON::{s}", .{nested}) catch return error.OutOfMemory;
+                defer self.allocator.free(full);
+                const nested_class = try self.builtinClass(full);
+                cls.constants.put(self.allocator, nested, .{ .class = nested_class }) catch return error.OutOfMemory;
+            }
+        }
         return cls;
     }
 
@@ -2172,7 +2368,7 @@ pub const VM = struct {
     fn execPushHandler(self: *VM) Error!void {
         const class_idx = self.readU16();
         const handler_ip = self.readU32();
-        const class: ?*value.Class = if (class_idx == CATCH_ALL_CLASS) null else switch (self.chunk.constants.get(class_idx)) {
+        const class: ?*value.Class = if (class_idx == CATCH_ALL_CLASS) null else if (class_idx == instructions.BREAK_CLASS) try self.builtinClass("BreakSignal") else if (class_idx == instructions.RETURN_CLASS) try self.builtinClass("ReturnSignal") else switch (self.chunk.constants.get(class_idx)) {
             .class => |c| c,
             else => return error.TypeMismatch,
         };
@@ -2197,14 +2393,17 @@ pub const VM = struct {
     /// `raise` doc comment for the full search/unwind/dispatch behavior).
     fn execRaise(self: *VM) Error!void {
         const exc = try self.stack.pop();
+        const is_break = isJumpSignal(exc);
         // Where it was first raised: re-raising (a bare `raise`, `ensure`
         // passing it on, `raise e` again) keeps that, as in Ruby.
-        if (exc == .object and exc.object.ivars.get("@backtrace") == null) {
+        if (!is_break and exc == .object and exc.object.ivars.get("@backtrace") == null) {
             const trace = try self.backtrace(true, 0, null, false);
             exc.object.ivars.put(self.allocator, "@backtrace", trace) catch return error.OutOfMemory;
         }
         while (self.handlers.pop()) |handler| {
             if (!exceptionMatches(exc, handler.class)) continue;
+            // A `break` ends only the call it was written for.
+            if (handler.class) |class| if (isJumpClass(class) and breakTarget(exc) != handler.frame_len) continue;
             // The handler belongs to code outside the block a built-in is
             // running: unwind out of the nested dispatch loop first.
             if (handler.frame_len <= self.floor) {
@@ -2216,13 +2415,77 @@ pub const VM = struct {
             self.stack.items.shrinkRetainingCapacity(handler.stack_len);
             self.frames.shrinkRetainingCapacity(handler.frame_len);
             try self.stack.push(self.allocator, exc);
-            self.active_handler = handler;
-            self.current_exception = exc;
+            // A `break` passing through `rescue` and `ensure` isn't `$!`.
+            if (!is_break) {
+                self.active_handler = handler;
+                self.current_exception = exc;
+            }
             self.ip = handler.handler_ip;
             return;
         }
-        self.uncaught_exception = exc;
+        // A `break` or `return` whose call has returned: a block called
+        // after the method it was given to.
+        self.uncaught_exception = if (is_break)
+            try self.newException(try self.builtinClass("LocalJumpError"), .{ .string = if (exc.object.class.name[0] == 'B') "break from proc-closure" else "unexpected return" })
+        else
+            exc;
         return error.UncaughtException;
+    }
+
+    /// `BreakSignal` and `ReturnSignal`: the classes of what `break` and
+    /// `return` in a block raise, which only their own handlers catch.
+    fn isJumpClass(class: *value.Class) bool {
+        return class.is_builtin and (std.mem.eql(u8, class.name, "BreakSignal") or std.mem.eql(u8, class.name, "ReturnSignal"));
+    }
+
+    fn isJumpSignal(exc: Value) bool {
+        return exc == .object and isJumpClass(exc.object.class);
+    }
+
+    /// The frame count a `BreakSignal` ends the call at (see `execBreakBlock`).
+    fn breakTarget(exc: Value) usize {
+        return @intCast(exc.object.ivars.get("@target").?.integer);
+    }
+
+    /// Execute `break_block`: end the call the running block was passed
+    /// to, with the value on top of the stack as its result. The call is
+    /// the one in the frame the block was written in (`env_frame`), whose
+    /// `push_handler BREAK_CLASS` was registered with that frame on top,
+    /// i.e. `env_frame + 1` frames deep.
+    fn execBreakBlock(self: *VM) Error!void {
+        const result = try self.stack.pop();
+        const frame = self.currentFrame() orelse return error.NoActiveFrame;
+        const written_in = frame.env_frame orelse return error.TypeMismatch;
+        const signal = try self.allocateObject(try self.builtinClass("BreakSignal"));
+        signal.ivars.put(self.allocator, "@value", result) catch return error.OutOfMemory;
+        signal.ivars.put(self.allocator, "@target", .{ .integer = @intCast(written_in + 1) }) catch return error.OutOfMemory;
+        try self.stack.push(self.allocator, .{ .object = signal });
+        try self.execRaise();
+    }
+
+    /// Execute `return_method`: return the value on top of the stack from
+    /// the method the running block was written in, found by following the
+    /// block frames' `env_frame`s out to a method frame; the handler its
+    /// `push_handler RETURN_CLASS` registered was pushed with that frame on
+    /// top.
+    fn execReturnMethod(self: *VM) Error!void {
+        const result = try self.stack.pop();
+        var index = self.frames.items.len -| 1;
+        while (self.frames.items[index].closure != null) {
+            index = self.frames.items[index].env_frame orelse return error.TypeMismatch;
+        }
+        const signal = try self.allocateObject(try self.builtinClass("ReturnSignal"));
+        signal.ivars.put(self.allocator, "@value", result) catch return error.OutOfMemory;
+        signal.ivars.put(self.allocator, "@target", .{ .integer = @intCast(index + 1) }) catch return error.OutOfMemory;
+        try self.stack.push(self.allocator, .{ .object = signal });
+        try self.execRaise();
+    }
+
+    /// Execute `break_value`: the value of the `BreakSignal` on the stack.
+    fn execBreakValue(self: *VM) Error!void {
+        const signal = try self.stack.pop();
+        if (!isJumpSignal(signal)) return error.TypeMismatch;
+        try self.stack.push(self.allocator, signal.object.ivars.get("@value") orelse .{ .nil = {} });
     }
 
     /// Execute `retry`: re-enter the most recently dispatched handler's
@@ -2499,6 +2762,20 @@ pub const VM = struct {
 
     const LoadKind = enum { require, require_relative, load };
 
+    /// `exit` and `abort` end the process at once, so the `at_exit` blocks
+    /// run first.
+    fn beforeExit(self: *VM, method_name: []const u8) Error!void {
+        if (std.mem.eql(u8, method_name, "exit") or std.mem.eql(u8, method_name, "abort")) try self.runAtExit();
+    }
+
+    /// Run the `at_exit` blocks, the last registered first. One that
+    /// registers another runs it next.
+    fn runAtExit(self: *VM) Error!void {
+        while (self.at_exit_blocks.pop()) |block| {
+            _ = try self.callBlock(block, self.blockEnvOf(block) orelse 0, &.{});
+        }
+    }
+
     /// Which of `require`, `require_relative` and `load` a receiver-less
     /// call to `name` is, if any. A method named `load` is common, so a
     /// user-defined one wins.
@@ -2562,6 +2839,9 @@ pub const VM = struct {
                     features.append(self.allocator, .{ .string = recorded }) catch return error.OutOfMemory;
                     return true;
                 }
+                // Not a Fola file: a native extension, which the tree-walker
+                // loads (see `vm_bridge.zig`), or a `LoadError`.
+                if (try vm_bridge.invoke(self, null, "require", &.{.{ .string = feature }}, null)) |loaded| return loaded.isTruthy();
                 try self.raiseLoadError(feature);
                 return null;
             },
@@ -2763,7 +3043,7 @@ pub const VM = struct {
 
     /// Whether the program defines a method `name` that a call on
     /// `receiver` would reach.
-    fn hasUserMethod(self: *VM, receiver: Value, name: []const u8) bool {
+    pub fn hasUserMethod(self: *VM, receiver: Value, name: []const u8) bool {
         const found = switch (receiver) {
             .object => |o| findInstanceMethod(o.class, name),
             .class => |c| findSingletonMethod(c, name),
@@ -3011,7 +3291,29 @@ pub const VM = struct {
         defer _ = self.popFrame() catch {};
         // The program is over when the main thread is: the others stop.
         defer vm_threads.shutdown(self);
-        return self.execute(0);
+        const result = self.execute(0) catch |err| {
+            // An uncaught exception: the `at_exit` blocks still run (the
+            // frames it left are what they see), and it is reported after.
+            if (err == error.UncaughtException) {
+                const uncaught = self.uncaught_exception;
+                self.runAtExit() catch {};
+                vm_bridge.runExitTrap(self) catch {};
+                self.uncaught_exception = uncaught;
+            }
+            // The main thread was killed (a signal trapped with "EXIT",
+            // `Thread.main.kill`): the script ends normally.
+            if (err == error.ThreadKilled) {
+                self.runAtExit() catch {};
+                vm_bridge.runExitTrap(self) catch {};
+                return .{ .nil = {} };
+            }
+            return err;
+        };
+        // The program ended normally: its `at_exit` blocks run, then its
+        // `EXIT` trap, while its locals are still there.
+        try self.runAtExit();
+        try vm_bridge.runExitTrap(self);
+        return result;
     }
 
     /// Register the VM struct as a heap root, wherever it now lives (it may
@@ -3372,7 +3674,10 @@ pub const VM = struct {
                     // ends a block, always resuming its yielding caller.
                     if (frame.function == null and frame.closure == null) return result;
                     self.ip = self.currentFrame().?.ip;
-                    try self.stack.push(self.allocator, if (frame.return_self) frame.self else result);
+                    const returned = if (frame.return_self) frame.self else result;
+                    // A method a built-in ran (`callMethodNamed`) is done.
+                    if (self.frames.items.len == stop_depth) return returned;
+                    try self.stack.push(self.allocator, returned);
                 },
 
                 .return_block => {
@@ -3446,6 +3751,9 @@ pub const VM = struct {
                 .match_key => try self.execMatchKey(),
                 .hash_except => try self.execHashExcept(),
                 .slice_array => try self.execSliceArray(),
+                .break_block => try self.execBreakBlock(),
+                .break_value => try self.execBreakValue(),
+                .return_method => try self.execReturnMethod(),
                 .set_global => try self.execSetGlobal(),
                 // Unconditional jump: needed at runtime so `call`-compiled
                 // function bodies (guarded by a `jump` over them; see
@@ -3470,6 +3778,7 @@ pub const VMContext = struct {
     pub const Error = vm_error;
     /// The one object with special `to_s`/`inspect` text: `main`.
     pub const format_hooks = struct {
+        /// `main` prints as `main`; every other object is left to the caller.
         pub fn writeObject(_: @This(), w: *std.Io.Writer, _: std.mem.Allocator, o: *value.Object, _: builtins.format.Mode) builtins.format.WriteError!bool {
             if (!VM.isMainObject(o)) return false;
             try w.writeAll("main");

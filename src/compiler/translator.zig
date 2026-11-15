@@ -131,6 +131,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
             return if (parens.body) |body| translateNode(ctx, body) else ast.makeNil(ctx.arena);
         },
         prism.PM_STRING_NODE => return translateStringNode(ctx, node),
+        prism.PM_INTERPOLATED_STRING_NODE => return translateInterpolatedString(ctx, node),
         prism.PM_REGULAR_EXPRESSION_NODE => return translateRegexpNode(ctx, node),
         prism.PM_MATCH_WRITE_NODE => {
             const match = @as(*prism.pm_match_write_node_t, @ptrCast(@alignCast(node)));
@@ -336,6 +337,44 @@ fn translateStringNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .loc = loc,
         .value = prism.stringValue(string_node.unescaped),
     });
+}
+
+/// `"a#{x}b"` (and `"a#@x"`): the parts joined with `+`, each interpolated
+/// value through its `to_s`, as Ruby builds the string: `"a" + (x).to_s + "b"`.
+fn translateInterpolatedString(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const interpolated = @as(*prism.pm_interpolated_string_node_t, @ptrCast(@alignCast(node)));
+    var result: ?ast.Node = null;
+    var i: usize = 0;
+    while (i < interpolated.parts.size) : (i += 1) {
+        const part = interpolated.parts.nodes.?[i];
+        const piece: ast.Node = switch (part.type) {
+            prism.PM_STRING_NODE => translateStringNode(ctx, part),
+            // Adjacent literals: `"a" "b#{c}"`.
+            prism.PM_INTERPOLATED_STRING_NODE => translateInterpolatedString(ctx, part),
+            prism.PM_EMBEDDED_STATEMENTS_NODE => blk: {
+                const embedded = @as(*prism.pm_embedded_statements_node_t, @ptrCast(@alignCast(part)));
+                const inner = translateOptionalStatements(ctx, embedded.statements, locationFromPrism(ctx.source, part.location));
+                break :blk interpolatedToS(ctx, inner, locationFromPrism(ctx.source, part.location));
+            },
+            prism.PM_EMBEDDED_VARIABLE_NODE => blk: {
+                const embedded = @as(*prism.pm_embedded_variable_node_t, @ptrCast(@alignCast(part)));
+                break :blk interpolatedToS(ctx, translateNode(ctx, embedded.variable), locationFromPrism(ctx.source, part.location));
+            },
+            else => {
+                ctx.reportError(.UnsupportedNode, locationFromPrism(ctx.source, part.location), "unsupported Ruby syntax: {s} in a string", .{prism.nodeTypeName(part)});
+                return ast.makeNil(ctx.arena);
+            },
+        };
+        result = if (result) |left| ast.makeNode(ctx.arena, ast.BinaryNode{ .loc = loc, .op = .add, .left = left, .right = piece }) else piece;
+    }
+    return result orelse ast.makeNode(ctx.arena, ast.StringLiteralNode{ .loc = loc, .value = "" });
+}
+
+/// `value.to_s`, or `value` itself for a String literal.
+fn interpolatedToS(ctx: *Translator, value: ast.Node, loc: ast.Location) ast.Node {
+    if (value == .string_literal) return value;
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = loc, .receiver = value, .method = "to_s", .args = &.{}, .block = null });
 }
 
 fn translateRegexpNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
@@ -904,6 +943,19 @@ fn translateCallNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
             args[i] = translateNode(ctx, body.nodes.?[i]);
         }
     }
+
+    // `loop do ... end` (no receiver, no arguments, a literal block without
+    // parameters) is `while true ... end`: `break value` ends it with the
+    // value, and `next` starts the next round.
+    if (call.receiver == null and args.len == 0 and std.mem.eql(u8, message, "loop")) if (call.block) |block_ptr| {
+        if (block_ptr.type == prism.PM_BLOCK_NODE) {
+            const block = @as(*prism.pm_block_node_t, @ptrCast(@alignCast(block_ptr)));
+            if (block.parameters == null) {
+                const body = if (block.body) |b| translateNode(ctx, b) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc });
+                return ast.makeWhile(ctx.arena, ast.makeTrue(ctx.arena), body);
+            }
+        }
+    };
 
     return ast.makeNode(ctx.arena, ast.CallNode{
         .loc = loc,
