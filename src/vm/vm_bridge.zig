@@ -49,6 +49,9 @@ pub fn state(vm: *VM) Error!*State {
     env.environ = vm.environ;
     env.argv = vm.argv;
     env.lib_paths = vm.lib_paths;
+    // Built-ins that parse source (`Fola::Web::Template`, `require` of a
+    // template, `eval`) use the VM's parser.
+    env.source_parser = vm.parser;
     env.script_path = vm.program_name;
     env.active_path = vm.program_name;
     env.data_offset = vm.data_offset;
@@ -73,9 +76,12 @@ fn hooks(st: *State) env_mod.VmBridge {
     return .{ .context = st, .call_closure = callClosure, .call_function = callFunction };
 }
 
-fn callClosure(context: *anyopaque, closure: *value.Closure, args: []const Value, _: ?Value) anyerror!Value {
+fn callClosure(context: *anyopaque, closure: *value.Closure, args: []const Value, self_value: ?Value) anyerror!Value {
     const st: *State = @ptrCast(@alignCast(context));
     const vm = st.vm;
+    // A block the tree-walker runs with another `self` (`Router.new { get "/" ... }`,
+    // `Builder.new { use ... }`) runs on the VM with that `self`.
+    if (self_value) |v| vm.eval_self = v;
     const block_env = vm.blockEnvOf(closure) orelse vm.frames.items.len -| 1;
     return vm.callBlock(closure, block_env, args) catch |err| return keep(st, err);
 }
