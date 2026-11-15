@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- On the bytecode VM, `Time + 60`, `Time - Time`, comparisons of Times, and
+  the operators of `Date`, `Pathname` and URI objects raised `TypeError`;
+  they now go through the tree walker's operators, as `fola run` did before
+  it used the VM (#214). `tests/parity/time_operators.fola` covers it.
+
 ### Changed
+- `docs/architecture.md` and the README now say that `fola run` runs on the
+  bytecode VM by default, falling back to the tree walker (#214).
 - Faster bytecode VM (#228): `add`, `sub`, `mul`, `<`, `>`, `<=` and `>=`
   on two Integers run in place without calling the general operators
   (about 20% faster on the `loop`, `fib` and `objects` benchmarks). The

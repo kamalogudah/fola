@@ -101,8 +101,10 @@ way the tree-walker does. Each scope
 reserves its locals' stack slots when it starts, so unwinding to a handler
 never discards a local. Compiler output is checked by disassembly
 (`src/compiler/e2e_test.zig`) and by running it end to end on the VM
-(`src/vm/vm_e2e_test.zig`). `fola run` and the REPL still use the tree-walking
-evaluator (`src/vm/eval.zig`).
+(`src/vm/vm_e2e_test.zig`). `fola run` runs a program on the VM by default and
+falls back to the tree-walking evaluator (`src/vm/eval.zig`) for what the
+compiler can't handle yet and for `--profile`; `--vm` and `--tree-walker`
+pick an engine explicitly (see `src/main.zig`).
 
 ### Stage status
 

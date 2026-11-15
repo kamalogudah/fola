@@ -179,3 +179,12 @@ pub fn scopedConstant(vm: *VM, parent: *value.Class, name: []const u8) Error!?Va
     // answers a call of that name with.
     return invoke(vm, .{ .class = parent }, name, &.{}, null);
 }
+
+/// `left op right` for an object with operators of the tree-walker's
+/// (`Time + 5`, `Date - Date`, `Pathname / "x"`, ...), or `null` if `left`
+/// has none.
+pub fn binary(vm: *VM, op: @import("ast").BinOp, left: Value, right: Value) Error!?Value {
+    if (left != .object) return null;
+    const st = try state(vm);
+    return eval.bridgeBinary(op, left, right, st.env, vm.allocator) catch |err| return convert(st, err);
+}

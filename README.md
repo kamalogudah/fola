@@ -590,7 +590,7 @@ in [`fola_plan.md`](fola_plan.md), and progress is on the
 | **Q4** | Ecosystem & Production | Web Framework & Networking, Production Readiness, Ecosystem Launch |
 
 Every quarter's work has at least a first implementation. The main open
-items are finishing the bytecode VM (and moving `fola run` onto it), the
+items are finishing the bytecode VM (`fola run` already uses it by default), the
 type-annotation frontend, and wider Ruby syntax coverage in the translator.
 
 ---

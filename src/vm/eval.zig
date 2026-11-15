@@ -28424,6 +28424,18 @@ fn i18nNormalizeError(env: *Environment, allocator: std.mem.Allocator, err: icu.
 // The bytecode VM's bridge to the tree-walker's built-ins
 //------------------------------------------------------------------------------
 
+/// `left op right` for an object whose class the tree-walker gives operators
+/// to (`Time + 5`, `Date - Date`, `Pathname / "x"`, a URI, ...), for the
+/// bytecode VM's operator instructions. `null` if `left` isn't one of those.
+pub fn bridgeBinary(op: ast.BinOp, left: Value, right: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
+    if (left != .object) return null;
+    if (isBuiltinClass(env, left.object.class, "Pathname")) return evalPathnameBinary(op, left.object, right, env, allocator);
+    if (uriKindOf(left.object) != null) return evalUriBinary(op, left.object, right, env, allocator);
+    if (isTimeObject(env, left.object)) return evalTimeBinary(op, left.object, right, env, allocator);
+    if (isDateObject(env, left.object)) return evalDateBinary(op, left.object, right, env, allocator);
+    return null;
+}
+
 /// Run the method `method` the tree-walker builtins define on `receiver`
 /// (or, with no receiver, the `Kernel` function) for the bytecode VM, with
 /// already-evaluated `args` and the VM's `block`. `null` if there is no such

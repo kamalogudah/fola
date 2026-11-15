@@ -2649,12 +2649,22 @@ pub const VM = struct {
     fn execAdd(self: *VM) Error!void {
         const b = try self.stack.pop();
         const a = try self.stack.pop();
+        if (try vm_bridge.binary(self, .add, a, b)) |result| return self.stack.push(self.allocator, result);
         const result = a.add(b, self.allocator) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.TypeMismatch => error.TypeMismatch,
             error.DivisionByZero => unreachable, // add never divides
         };
         try self.stack.push(self.allocator, if (result == .string) try self.ownString(result.string) else result);
+    }
+
+    /// Execute `sub`: an object with a `-` of the tree-walker's (`Time - Time`)
+    /// answers itself, everything else is numeric `Value.sub`.
+    fn execSub(self: *VM) Error!void {
+        const b = try self.stack.pop();
+        const a = try self.stack.pop();
+        const result = if (try vm_bridge.binary(self, .sub, a, b)) |r| r else a.sub(b, self.allocator) catch |err| return mapOpError(err);
+        try self.stack.push(self.allocator, result);
     }
 
     /// Execute `mul`, matching the tree-walker's `evalBinaryValues`:
@@ -3592,7 +3602,7 @@ pub const VM = struct {
                 .swap => try self.stack.swap(),
 
                 .add => if (!self.intArith(.add)) try self.execAdd(),
-                .sub => if (!self.intArith(.sub)) try self.execBinaryOpValue(Value.sub),
+                .sub => if (!self.intArith(.sub)) try self.execSub(),
                 .mul => if (!self.intArith(.mul)) try self.execMul(),
                 .div => try self.execBinaryOpValue(Value.div),
                 .mod => try self.execBinaryOpValue(Value.mod),
@@ -3603,20 +3613,26 @@ pub const VM = struct {
                 .lshift => try self.execLshift(),
                 .rshift => try self.execBinaryOpValue(Value.rshift),
 
-                .eq => {
+                .eq, .neq => {
                     const b = try self.stack.pop();
                     const a = try self.stack.pop();
-                    try self.stack.push(self.allocator, .{ .boolean = a.equals(b) });
-                },
-                .neq => {
-                    const b = try self.stack.pop();
-                    const a = try self.stack.pop();
-                    try self.stack.push(self.allocator, .{ .boolean = !a.equals(b) });
+                    const bop: ast.BinOp = if (op == .eq) .eq else .neq;
+                    const result = (try vm_bridge.binary(self, bop, a, b)) orelse Value{ .boolean = a.equals(b) == (op == .eq) };
+                    try self.stack.push(self.allocator, result);
                 },
                 .lt, .gt, .leq, .geq => {
                     if (self.intCompare(op)) continue;
                     const b = try self.stack.pop();
                     const a = try self.stack.pop();
+                    if (try vm_bridge.binary(self, switch (op) {
+                        .lt => .lt,
+                        .gt => .gt,
+                        .leq => .leq,
+                        else => .geq,
+                    }, a, b)) |result| {
+                        try self.stack.push(self.allocator, result);
+                        continue;
+                    }
                     const order = a.compare(b) catch return error.TypeMismatch;
                     const result = switch (op) {
                         .lt => order == .lt,
