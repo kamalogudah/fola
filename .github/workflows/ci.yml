@@ -60,6 +60,12 @@ jobs:
       - name: Test
         run: zig build test
 
+      - name: Test the VM collecting on every allocation
+        run: zig build test-vm-gc-stress
+
+      - name: Check that the bytecode VM and the tree walker agree
+        run: zig build test-parity
+
       - name: Test interactive REPL
         run: python3 tests/repl_terminal.py zig-out/bin/fola
 

@@ -36,6 +36,28 @@ pub fn copy(allocator: std.mem.Allocator, items: []const Value) Error!*List {
     return list;
 }
 
+/// Where a multiple assignment (`a, *b, c = list`) splits `len` values:
+/// `lefts` targets take the first ones, `rights` targets the last ones not
+/// already taken (any left over get `nil`), and the splat gets
+/// `rest_start..rest_end`. Shared by the tree-walker and the VM's
+/// `destructure`.
+pub fn splitForTargets(len: usize, lefts: usize, rights: usize) struct { rest_start: usize, rest_end: usize } {
+    const rest_start = @min(lefts, len);
+    return .{ .rest_start = rest_start, .rest_end = len - @min(rights, len - rest_start) };
+}
+
+test "splitForTargets gives lefts first, then rights, and the rest between" {
+    const a = splitForTargets(5, 1, 1); // a, *b, c = [1, 2, 3, 4, 5]
+    try std.testing.expectEqual(@as(usize, 1), a.rest_start);
+    try std.testing.expectEqual(@as(usize, 4), a.rest_end);
+    const b = splitForTargets(2, 1, 2); // a, *b, c, d = [1, 2]: c = 2, d = nil
+    try std.testing.expectEqual(@as(usize, 1), b.rest_start);
+    try std.testing.expectEqual(@as(usize, 1), b.rest_end);
+    const c = splitForTargets(0, 2, 1);
+    try std.testing.expectEqual(@as(usize, 0), c.rest_start);
+    try std.testing.expectEqual(@as(usize, 0), c.rest_end);
+}
+
 /// Normalize a Ruby-style index: negatives count back from the end. Returns
 /// null when the normalized index falls outside `0..len`.
 pub fn normalizeIndex(len: usize, index: i64) ?usize {

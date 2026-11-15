@@ -1,0 +1,36 @@
+class Pt
+  attr_reader :x
+  def initialize(x); @x = x; end
+  def to_s; "Pt(" + @x.to_s + ")"; end
+  def <=>(o); x <=> o.x; end
+end
+a = [3, 1, 2]
+puts a.map { |i| i * 2 }.inspect
+puts a.sort.inspect
+puts a.select { |i| i > 1 }.inspect
+puts a.each_with_index.map { |v, i| v * i }.inspect
+puts a.inject(0) { |s, i| s + i }
+h = {a: 1, b: 2}
+puts h.inspect
+h.each { |k, v| puts k.to_s + "=" + v.to_s }
+puts h.map { |k, v| v }.inspect
+puts "hello".upcase
+puts "a,b,c".split(",").inspect
+puts "abc".length
+puts((1..5).map { |i| i * i }.inspect)
+puts Math.sqrt(16)
+puts 5.class
+puts Pt.new(1).class
+puts Pt.new(2).is_a?(Pt)
+puts Pt.new(2).respond_to?(:x)
+puts format("%05.1f|%s", 3.14159, "z")
+begin
+  [1].fetch(9)
+rescue IndexError => e
+  puts "idx: " + e.message
+end
+begin
+  [1, 2].each { |i| raise "in block " + i.to_s }
+rescue => e
+  puts e.message
+end

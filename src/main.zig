@@ -70,8 +70,17 @@ pub fn main(init: std.process.Init) !void {
         var lib_paths: std.ArrayList([]const u8) = .empty;
         var profile: ?ProfileOutput = null;
         var security_options: SecurityOptions = .{};
+        // `--vm` runs on the bytecode VM, `--tree-walker` on the evaluator;
+        // `FOLA_ENGINE` (`vm`, `auto` or `tree_walker`) sets the default, which is
+        // `auto`: the VM, falling back to the tree walker for a program the
+        // compiler can't handle yet.
+        var engine: Engine = if (init.environ_map.get("FOLA_ENGINE")) |name| (std.meta.stringToEnum(Engine, name) orelse .auto) else .auto;
         var file_index: usize = 2;
-        while (file_index < args.len and (std.mem.startsWith(u8, args[file_index], "-I") or isProfileFlag(args[file_index]) or SecurityOptions.isFlag(args[file_index]))) : (file_index += 1) {
+        while (file_index < args.len and (std.mem.startsWith(u8, args[file_index], "-I") or isProfileFlag(args[file_index]) or isEngineFlag(args[file_index]) or SecurityOptions.isFlag(args[file_index]))) : (file_index += 1) {
+            if (isEngineFlag(args[file_index])) {
+                engine = if (std.mem.eql(u8, args[file_index], "--vm")) .vm else .tree_walker;
+                continue;
+            }
             if (SecurityOptions.isFlag(args[file_index])) {
                 security_options.parse(gpa, args[file_index]) catch |err| {
                     try stderr.print("Error: invalid option '{s}': {s}\n", .{ args[file_index], @errorName(err) });
@@ -151,6 +160,17 @@ pub fn main(init: std.process.Init) !void {
             return error.TypeCheckFailed;
         }
 
+        // FolaSpec's DSL is the tree-walker's: a program that uses it stays there.
+        const uses_folaspec = engine == .auto and std.ascii.indexOfIgnoreCase(source, "folaspec") != null;
+        if (engine != .tree_walker and profile == null and !uses_folaspec) {
+            switch (try runOnVm(gpa, io, init.environ_map, fola_ast, loader.dataOffsetOf(source, root), args[file_index + 1 ..], file_path, lib_paths.items, security_options, stdout, stderr, engine == .vm)) {
+                .done => return,
+                .failed => std.process.exit(1),
+                // The VM can't compile it (yet): the tree walker runs it.
+                .unsupported => {},
+            }
+        }
+
         // Evaluate the translated AST on a collecting heap, so values the
         // script stops using are reclaimed. `FOLA_GC=0` uses the system
         // allocator instead (nothing is reclaimed until exit),
@@ -207,29 +227,9 @@ pub fn main(init: std.process.Init) !void {
             eval_mod.runExitTrap(&env, rt, stdout) catch {};
             try stdout.flush();
             if (profile) |output| finishProfile(io, output, stderr);
-            switch (err) {
-                error.RaisedException => {
-                    const message = switch (env.pending_exception) {
-                        .object => |o| if (o.ivars.get("@message")) |m| switch (m) {
-                            .string => |s| s,
-                            else => o.class.name,
-                        } else o.class.name,
-                        else => "unhandled exception",
-                    };
-                    try stderr.print("{s}: {s}\n", .{ file_path, message });
-                    if (env.pending_exception == .object) {
-                        if (env.pending_exception.object.ivars.get("@backtrace")) |trace| {
-                            if (trace == .array) for (trace.array.items) |entry| {
-                                if (entry == .string) try stderr.print("\tfrom {s}\n", .{entry.string});
-                            };
-                        }
-                    }
-                },
-                error.Thrown => try stderr.print("{s}: uncaught throw\n", .{file_path}),
-                else => try stderr.print("{s}: {s}\n", .{ file_path, eval_mod.errorMessage(err) }),
-            }
+            try eval_mod.reportError(stderr, file_path, err, &env);
             try stderr.flush();
-            if (err == error.RaisedException) std.process.exit(1);
+            if (eval_mod.isRubyException(err)) std.process.exit(1);
             return err;
         }
         eval_mod.runExitTrap(&env, rt, stdout) catch |err| {
@@ -264,6 +264,11 @@ const SecurityOptions = struct {
     writable: bool = false,
     network: ?[]const fola.security.Rule = null,
     safe_level: u8 = 0,
+
+    /// Whether any option changes the policy from its default.
+    fn any(self: SecurityOptions) bool {
+        return self.sandbox or self.root != null or self.network != null or self.safe_level != 0;
+    }
 
     fn isFlag(arg: []const u8) bool {
         return std.mem.eql(u8, arg, "--sandbox") or std.mem.eql(u8, arg, "--sandbox-writable") or
@@ -315,6 +320,81 @@ const SecurityOptions = struct {
 const ProfileOutput = struct {
     path: ?[]const u8,
 };
+
+/// `vm` runs on the bytecode VM or fails; `auto` falls back to the tree
+/// walker for what the compiler can't handle yet.
+const Engine = enum { vm, auto, tree_walker };
+
+fn isEngineFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--vm") or std.mem.eql(u8, arg, "--tree-walker");
+}
+
+const VmOutcome = enum { done, failed, unsupported };
+
+/// Run the translated program `root` on the bytecode VM. A program the
+/// compiler can't handle yet is `.unsupported`, untouched, for the tree
+/// walker; an uncaught exception is reported as the tree walker does.
+fn runOnVm(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    root: ast.Node,
+    data_offset: ?usize,
+    argv: []const []const u8,
+    file_path: []const u8,
+    lib_paths: []const []const u8,
+    security_options: SecurityOptions,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    strict: bool,
+) !VmOutcome {
+    var c = fola.compiler.Compiler.init(gpa);
+    defer c.deinit();
+    c.compileProgram(root) catch |err| {
+        if (!strict) return .unsupported;
+        try stderr.print("{s}: the bytecode VM cannot compile this program ({s})\n", .{ file_path, @errorName(err) });
+        try stderr.flush();
+        return .failed;
+    };
+
+    c.chunk.file = file_path;
+    var machine = try fola.vm.VM.init(std.heap.smp_allocator, &c.chunk, stdout);
+    defer machine.deinit();
+    machine.parser = loader.parseSource;
+    machine.locals_parser = loader.parseWithLocals;
+    machine.io = io;
+    machine.lib_paths = lib_paths;
+    machine.home_dir = environ.get("HOME");
+    machine.program_name = file_path;
+    machine.argv = argv;
+    machine.environ = environ;
+    machine.tmp_dir = environ.get("TMPDIR");
+    machine.time_zone = environ.get("TZ");
+    machine.data_offset = data_offset;
+    // The policy is the tree-walker's, which runs the built-ins that touch
+    // files, processes and sockets for the VM (see `vm_bridge.zig`).
+    if (security_options.any()) {
+        const bridge = try fola.vm_bridge.state(&machine);
+        security_options.apply(bridge.env, gpa, io) catch |err| {
+            try stderr.print("Error: cannot set up the sandbox: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            return .failed;
+        };
+    }
+    if (machine.run()) |_| {
+        try stdout.flush();
+        return .done;
+    } else |err| {
+        try stdout.flush();
+        if (err == error.UncaughtException) {
+            try machine.writeUncaught(stderr, file_path);
+        } else {
+            try stderr.print("{s}: {s}\n", .{ file_path, @errorName(err) });
+        }
+        try stderr.flush();
+        return .failed;
+    }
+}
 
 fn isProfileFlag(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "--profile") or std.mem.startsWith(u8, arg, "--profile=");
@@ -561,6 +641,24 @@ test "CLI: --safe and --allow-net set the policy, and bad values are usage error
         try std.testing.expect(try exitCode(bad.term) != 0);
         try std.testing.expect(std.mem.indexOf(u8, bad.stderr, "invalid option") != null);
     }
+}
+
+test "CLI: --vm runs a script on the bytecode VM and reports uncaught exceptions" {
+    const gpa = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const source =
+        \\def fib(n) = n < 2 ? n : fib(n - 1) + fib(n - 2)
+        \\puts fib(15)
+        \\raise ArgumentError, "bad"
+        \\
+    ;
+    const result = try runSandboxedScript(gpa, &tmp_dir, &.{"--vm"}, source);
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    try std.testing.expectEqualStrings("610\n", result.stdout);
+    try std.testing.expectEqual(@as(u8, 1), try exitCode(result.term));
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "bad (ArgumentError)") != null);
 }
 
 test "CLI: exit with no arguments exits 0" {

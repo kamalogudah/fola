@@ -1,0 +1,27 @@
+module Greet
+  def hi; "hi " + name; end
+end
+class Person
+  include Greet
+  attr_accessor :name
+  @@count = 0
+  COLORS = [:r, :g]
+  def initialize(name); @name = name; @@count += 1; end
+  def self.count; @@count; end
+  def to_s; "Person(" + name + ")"; end
+end
+class Student < Person
+  def initialize(name, school); super(name); @school = school; end
+  def to_s; super + "@" + @school; end
+end
+a = Person.new("ann")
+puts a.hi
+s = Student.new("bob", "mit")
+puts s
+puts Person.count
+puts Person::COLORS.inspect
+puts s.is_a?(Person)
+puts s.respond_to?(:hi)
+puts "#{a} and #{s}"
+puts [a, s].map { |x| x.to_s }.join(", ")
+puts a.frozen?

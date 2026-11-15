@@ -34,6 +34,7 @@ pub const pm_parser_t = opaque {};
 
 /// Parsing options (encoding, command-line flags, etc.).
 pub const pm_options_t = opaque {};
+pub const pm_options_scope_t = opaque {};
 
 /// A diagnostic (error or warning) generated during parsing.
 pub const pm_diagnostic_t = opaque {};
@@ -66,6 +67,32 @@ pub const pm_node_t = extern struct {
 pub const pm_node_type_t = u16;
 
 /// Common Prism node type constants (from `enum pm_node_type` in ast.h).
+pub const PM_BREAK_NODE: pm_node_type_t = 17;
+pub const PM_NEXT_NODE: pm_node_type_t = 107;
+pub const PM_REDO_NODE: pm_node_type_t = 125;
+pub const PM_MULTI_WRITE_NODE: pm_node_type_t = 106;
+pub const PM_MULTI_TARGET_NODE: pm_node_type_t = 105;
+pub const PM_IMPLICIT_REST_NODE: pm_node_type_t = 71;
+pub const PM_INSTANCE_VARIABLE_TARGET_NODE: pm_node_type_t = 81;
+pub const PM_GLOBAL_VARIABLE_TARGET_NODE: pm_node_type_t = 64;
+pub const PM_CLASS_VARIABLE_TARGET_NODE: pm_node_type_t = 31;
+pub const PM_INDEX_TARGET_NODE: pm_node_type_t = 76;
+pub const PM_CALL_TARGET_NODE: pm_node_type_t = 22;
+pub const PM_LOCAL_VARIABLE_OR_WRITE_NODE: pm_node_type_t = 96;
+pub const PM_LOCAL_VARIABLE_AND_WRITE_NODE: pm_node_type_t = 94;
+pub const PM_INSTANCE_VARIABLE_OR_WRITE_NODE: pm_node_type_t = 79;
+pub const PM_INSTANCE_VARIABLE_AND_WRITE_NODE: pm_node_type_t = 77;
+pub const PM_GLOBAL_VARIABLE_OR_WRITE_NODE: pm_node_type_t = 62;
+pub const PM_GLOBAL_VARIABLE_AND_WRITE_NODE: pm_node_type_t = 60;
+pub const PM_INDEX_OPERATOR_WRITE_NODE: pm_node_type_t = 74;
+pub const PM_INDEX_OR_WRITE_NODE: pm_node_type_t = 75;
+pub const PM_INDEX_AND_WRITE_NODE: pm_node_type_t = 73;
+pub const PM_CALL_OPERATOR_WRITE_NODE: pm_node_type_t = 20;
+pub const PM_CALL_OR_WRITE_NODE: pm_node_type_t = 21;
+pub const PM_CALL_AND_WRITE_NODE: pm_node_type_t = 18;
+/// `PM_WHILE_NODE`/`PM_UNTIL_NODE` flag for `begin ... end while cond`,
+/// whose body runs once before the condition is first checked.
+pub const PM_LOOP_FLAGS_BEGIN_MODIFIER: pm_node_flags_t = 4;
 pub const PM_PROGRAM_NODE: pm_node_type_t = 122;
 pub const PM_STATEMENTS_NODE: pm_node_type_t = 141;
 pub const PM_INTEGER_NODE: pm_node_type_t = 83;
@@ -73,6 +100,9 @@ pub const PM_FLOAT_NODE: pm_node_type_t = 55;
 pub const PM_RANGE_NODE: pm_node_type_t = 123;
 pub const PM_PARENTHESES_NODE: pm_node_type_t = 117;
 pub const PM_STRING_NODE: pm_node_type_t = 142;
+pub const PM_INTERPOLATED_STRING_NODE: pm_node_type_t = 86;
+pub const PM_EMBEDDED_STATEMENTS_NODE: pm_node_type_t = 48;
+pub const PM_EMBEDDED_VARIABLE_NODE: pm_node_type_t = 49;
 pub const PM_REGULAR_EXPRESSION_NODE: pm_node_type_t = 126;
 pub const PM_MATCH_WRITE_NODE: pm_node_type_t = 103;
 pub const PM_SYMBOL_NODE: pm_node_type_t = 144;
@@ -90,6 +120,10 @@ pub const PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 95;
 pub const PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 78;
 pub const PM_BLOCK_ARGUMENT_NODE: pm_node_type_t = 12;
 pub const PM_CLASS_VARIABLE_READ_NODE: pm_node_type_t = 30;
+pub const PM_CLASS_VARIABLE_WRITE_NODE: pm_node_type_t = 32;
+pub const PM_CLASS_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 28;
+pub const PM_CONSTANT_WRITE_NODE: pm_node_type_t = 44;
+pub const PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE: pm_node_type_t = 61;
 pub const PM_GLOBAL_VARIABLE_READ_NODE: pm_node_type_t = 63;
 pub const PM_GLOBAL_VARIABLE_WRITE_NODE: pm_node_type_t = 65;
 pub const PM_CONSTANT_READ_NODE: pm_node_type_t = 42;
@@ -119,6 +153,13 @@ pub const PM_HASH_PATTERN_NODE: pm_node_type_t = 67;
 pub const PM_IMPLICIT_NODE: pm_node_type_t = 70;
 pub const PM_SPLAT_NODE: pm_node_type_t = 140;
 pub const PM_ALTERNATION_PATTERN_NODE: pm_node_type_t = 3;
+pub const PM_ASSOC_SPLAT_NODE: pm_node_type_t = 9;
+pub const PM_CAPTURE_PATTERN_NODE: pm_node_type_t = 23;
+pub const PM_MATCH_PREDICATE_NODE: pm_node_type_t = 101;
+pub const PM_MATCH_REQUIRED_NODE: pm_node_type_t = 102;
+pub const PM_NO_KEYWORDS_PARAMETER_NODE: pm_node_type_t = 110;
+pub const PM_PINNED_EXPRESSION_NODE: pm_node_type_t = 118;
+pub const PM_PINNED_VARIABLE_NODE: pm_node_type_t = 119;
 pub const PM_LOCAL_VARIABLE_TARGET_NODE: pm_node_type_t = 98;
 pub const PM_WHEN_NODE: pm_node_type_t = 149;
 pub const PM_AND_NODE: pm_node_type_t = 4;
@@ -241,6 +282,30 @@ pub const pm_string_node_t = extern struct {
     unescaped: pm_string_t,
 };
 
+/// InterpolatedStringNode — `"a#{b}c"`: `parts` are string, embedded
+/// statements and embedded variable nodes.
+pub const pm_interpolated_string_node_t = extern struct {
+    base: pm_node_t,
+    opening_loc: pm_location_t,
+    parts: pm_node_list_t,
+    closing_loc: pm_location_t,
+};
+
+/// EmbeddedStatementsNode — the `#{...}` of an interpolated string.
+pub const pm_embedded_statements_node_t = extern struct {
+    base: pm_node_t,
+    opening_loc: pm_location_t,
+    statements: ?*pm_statements_node_t,
+    closing_loc: pm_location_t,
+};
+
+/// EmbeddedVariableNode — the `#@x` of an interpolated string.
+pub const pm_embedded_variable_node_t = extern struct {
+    base: pm_node_t,
+    operator_loc: pm_location_t,
+    variable: *pm_node_t,
+};
+
 pub const pm_regular_expression_node_t = extern struct {
     base: pm_node_t,
     opening_loc: pm_location_t,
@@ -318,6 +383,21 @@ pub const pm_instance_variable_operator_write_node_t = extern struct {
     value: *pm_node_t,
     binary_operator: pm_constant_id_t,
 };
+
+/// GlobalVariableOperatorWriteNode — a compound assignment to a global
+/// variable (`$x += 1`).
+pub const pm_global_variable_operator_write_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    binary_operator_loc: pm_location_t,
+    value: *pm_node_t,
+    binary_operator: pm_constant_id_t,
+};
+
+/// ClassVariableOperatorWriteNode (`@@n += 1`) shares
+/// GlobalVariableOperatorWriteNode's layout.
+pub const pm_class_variable_operator_write_node_t = pm_global_variable_operator_write_node_t;
 
 /// BlockArgumentNode — a block passed as an argument (`map(&:to_s)`).
 pub const pm_block_argument_node_t = extern struct {
@@ -517,6 +597,11 @@ pub const pm_global_variable_write_node_t = extern struct {
     operator_loc: pm_location_t,
 };
 
+/// ConstantWriteNode (`MAX = 10`) and ClassVariableWriteNode (`@@n = 0`)
+/// share GlobalVariableWriteNode's layout.
+pub const pm_constant_write_node_t = pm_global_variable_write_node_t;
+pub const pm_class_variable_write_node_t = pm_global_variable_write_node_t;
+
 /// AssocNode — a `key => value` or `key: value` pair within a HashNode.
 pub const pm_assoc_node_t = extern struct {
     base: pm_node_t,
@@ -588,6 +673,130 @@ pub const pm_for_node_t = extern struct {
     end_keyword_loc: pm_location_t,
 };
 
+/// BreakNode / NextNode — `break [value]` / `next [value]`. Several values
+/// arrive as several `arguments`.
+pub const pm_break_node_t = extern struct {
+    base: pm_node_t,
+    arguments: ?*pm_arguments_node_t,
+    keyword_loc: pm_location_t,
+};
+pub const pm_next_node_t = pm_break_node_t;
+
+/// MultiWriteNode — `a, (b, *c), d = value`. `rest` is a splat (whose
+/// `expression` may be null for a bare `*`) or an implicit rest (`a, = v`).
+pub const pm_multi_write_node_t = extern struct {
+    base: pm_node_t,
+    lefts: pm_node_list_t,
+    rest: ?*pm_node_t,
+    rights: pm_node_list_t,
+    lparen_loc: pm_location_t,
+    rparen_loc: pm_location_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+
+/// MultiTargetNode — a parenthesized target list nested in a multiple
+/// assignment or a `for` index (`for a, b in pairs`).
+pub const pm_multi_target_node_t = extern struct {
+    base: pm_node_t,
+    lefts: pm_node_list_t,
+    rest: ?*pm_node_t,
+    rights: pm_node_list_t,
+    lparen_loc: pm_location_t,
+    rparen_loc: pm_location_t,
+};
+
+/// IndexTargetNode — `recv[args]` as an assignment target.
+pub const pm_index_target_node_t = extern struct {
+    base: pm_node_t,
+    receiver: *pm_node_t,
+    opening_loc: pm_location_t,
+    arguments: ?*pm_arguments_node_t,
+    closing_loc: pm_location_t,
+    block: ?*pm_node_t,
+};
+
+/// CallTargetNode — `recv.name` as an assignment target.
+pub const pm_call_target_node_t = extern struct {
+    base: pm_node_t,
+    receiver: *pm_node_t,
+    call_operator_loc: pm_location_t,
+    name: pm_constant_id_t,
+    message_loc: pm_location_t,
+};
+
+/// LocalVariableOrWriteNode / LocalVariableAndWriteNode — `x ||= v`, `x &&= v`.
+pub const pm_local_variable_or_write_node_t = extern struct {
+    base: pm_node_t,
+    name_loc: pm_location_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
+    name: pm_constant_id_t,
+    depth: u32,
+};
+pub const pm_local_variable_and_write_node_t = pm_local_variable_or_write_node_t;
+
+/// The `||=` / `&&=` nodes for instance and global variables.
+pub const pm_variable_or_write_node_t = extern struct {
+    base: pm_node_t,
+    name: pm_constant_id_t,
+    name_loc: pm_location_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+
+/// IndexOperatorWriteNode — `recv[args] op= value`. The `||=`/`&&=` forms
+/// (`pm_index_or_write_node_t`) have `operator_loc` in place of the two
+/// `binary_operator` fields.
+pub const pm_index_operator_write_node_t = extern struct {
+    base: pm_node_t,
+    receiver: ?*pm_node_t,
+    call_operator_loc: pm_location_t,
+    opening_loc: pm_location_t,
+    arguments: ?*pm_arguments_node_t,
+    closing_loc: pm_location_t,
+    block: ?*pm_node_t,
+    binary_operator: pm_constant_id_t,
+    binary_operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+pub const pm_index_or_write_node_t = extern struct {
+    base: pm_node_t,
+    receiver: ?*pm_node_t,
+    call_operator_loc: pm_location_t,
+    opening_loc: pm_location_t,
+    arguments: ?*pm_arguments_node_t,
+    closing_loc: pm_location_t,
+    block: ?*pm_node_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+
+/// CallOperatorWriteNode — `recv.name op= value`; the `||=`/`&&=` forms
+/// (`pm_call_or_write_node_t`) have `operator_loc` in place of the two
+/// `binary_operator` fields.
+pub const pm_call_operator_write_node_t = extern struct {
+    base: pm_node_t,
+    receiver: ?*pm_node_t,
+    call_operator_loc: pm_location_t,
+    message_loc: pm_location_t,
+    read_name: pm_constant_id_t,
+    write_name: pm_constant_id_t,
+    binary_operator: pm_constant_id_t,
+    binary_operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+pub const pm_call_or_write_node_t = extern struct {
+    base: pm_node_t,
+    receiver: ?*pm_node_t,
+    call_operator_loc: pm_location_t,
+    message_loc: pm_location_t,
+    read_name: pm_constant_id_t,
+    write_name: pm_constant_id_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+
 /// CaseNode — a `case ... when ... end` expression.
 pub const pm_case_node_t = extern struct {
     base: pm_node_t,
@@ -648,6 +857,46 @@ pub const pm_hash_pattern_node_t = extern struct {
     rest: ?*pm_node_t,
     opening_loc: pm_location_t,
     closing_loc: pm_location_t,
+};
+
+/// AssocSplatNode — `**rest` in a hash pattern (`value` is null for `**`).
+pub const pm_assoc_splat_node_t = extern struct {
+    base: pm_node_t,
+    value: ?*pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// CapturePatternNode — `pattern => name` inside a pattern.
+pub const pm_capture_pattern_node_t = extern struct {
+    base: pm_node_t,
+    value: *pm_node_t,
+    target: *pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// MatchPredicateNode (`value in pattern`) and MatchRequiredNode
+/// (`value => pattern`) share this layout.
+pub const pm_match_node_t = extern struct {
+    base: pm_node_t,
+    value: *pm_node_t,
+    pattern: *pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// PinnedVariableNode — `^x`, `^@x`, `^$x` in a pattern.
+pub const pm_pinned_variable_node_t = extern struct {
+    base: pm_node_t,
+    variable: *pm_node_t,
+    operator_loc: pm_location_t,
+};
+
+/// PinnedExpressionNode — `^(expression)` in a pattern.
+pub const pm_pinned_expression_node_t = extern struct {
+    base: pm_node_t,
+    expression: *pm_node_t,
+    operator_loc: pm_location_t,
+    lparen_loc: pm_location_t,
+    rparen_loc: pm_location_t,
 };
 
 pub const pm_implicit_node_t = extern struct {
@@ -795,6 +1044,15 @@ pub extern fn pm_options_new() *pm_options_t;
 
 /// Free an options struct.
 pub extern fn pm_options_free(options: *pm_options_t) void;
+
+/// Allocate `scopes_count` scopes of already-defined local variables on
+/// `options` (the outermost first).
+pub extern fn pm_options_scopes_init(options: *pm_options_t, scopes_count: usize) bool;
+pub extern fn pm_options_scope_mut(options: *pm_options_t, index: usize) *pm_options_scope_t;
+pub extern fn pm_options_scope_init(scope: *pm_options_scope_t, locals_count: usize) void;
+pub extern fn pm_options_scope_local_mut(scope: *pm_options_scope_t, index: usize) *pm_string_t;
+/// Point `string` at `length` bytes of `source`, which it doesn't own.
+pub extern fn pm_string_constant_init(string: *pm_string_t, source: [*]const u8, length: usize) void;
 
 //------------------------------------------------------------------------------
 // Parser
@@ -1012,7 +1270,29 @@ pub fn parseChecked(
     source: []const u8,
     allocator: std.mem.Allocator,
 ) std.mem.Allocator.Error!ParseReport {
-    const parser = pm_parser_new(arena, source.ptr, source.len, null);
+    return parseCheckedWithLocals(arena, source, allocator, &.{});
+}
+
+/// `parseChecked` with `locals` already defined variables in scope, so a
+/// bare `name` that is one of them parses as a variable read rather than a
+/// method call (a REPL input, `eval`). The names must outlive the arena.
+pub fn parseCheckedWithLocals(
+    arena: *pm_arena_t,
+    source: []const u8,
+    allocator: std.mem.Allocator,
+    locals: []const []const u8,
+) std.mem.Allocator.Error!ParseReport {
+    var options: ?*pm_options_t = null;
+    defer if (options) |o| pm_options_free(o);
+    if (locals.len > 0) {
+        const o = pm_options_new();
+        options = o;
+        if (!pm_options_scopes_init(o, 1)) return error.OutOfMemory;
+        const scope = pm_options_scope_mut(o, 0);
+        pm_options_scope_init(scope, locals.len);
+        for (locals, 0..) |name, i| pm_string_constant_init(pm_options_scope_local_mut(scope, i), name.ptr, name.len);
+    }
+    const parser = pm_parser_new(arena, source.ptr, source.len, options);
     defer pm_parser_free(parser);
 
     const root = pm_parse(parser);

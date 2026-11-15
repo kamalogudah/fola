@@ -149,8 +149,10 @@ the additional fields per type.
 | `InstanceVariableReadNode` | `name: []const u8` | Read `@name` |
 | `InstanceVariableWriteNode` | `name, value: Node` | Write to `@name` |
 | `ClassVariableReadNode` | `name: []const u8` | Read `@@name` |
+| `ClassVariableWriteNode` | `name, value: Node` | Write to `@@name` (`@@n += 1` becomes `@@n = @@n + 1`) |
 | `GlobalVariableReadNode` | `name: []const u8` | Read `$name` |
-| `ConstantReadNode` | `name: []const u8` | Read a constant (`Foo`) |
+| `ConstantReadNode` | `name: []const u8` | Read a constant (`Foo`); `Foo::Bar` is a `CallNode` with `constant_path` set |
+| `ConstantWriteNode` | `name, value: Node` | Define a constant (`MAX = 10`) |
 | `SelfNode` | — | The `self` keyword |
 
 ### Expressions

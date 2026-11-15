@@ -302,12 +302,21 @@ pub fn build(b: *std.Build) void {
     spec_cli_tests.addArtifactArg(exe);
     test_spec.dependOn(&spec_cli_tests.step);
 
+    // Every program in tests/parity runs on the tree-walker and on the
+    // bytecode VM, which must agree on its output and exit status.
+    const parity_tests = b.addSystemCommand(&.{"python3"});
+    parity_tests.addFileArg(b.path("tests/engine_parity.py"));
+    parity_tests.addArtifactArg(exe);
+    const test_parity = b.step("test-parity", "Run the programs in tests/parity on both engines and compare");
+    test_parity.dependOn(&parity_tests.step);
+
     // Fast, focused regression run for the interpreter's concurrency APIs.
+    const thread_test_filters: []const []const u8 = &.{ "e2e: Thread", "e2e: thread", "e2e: Mutex", "e2e: mutex", "e2e: compound assignment", "e2e: Queue", "e2e: ConditionVariable", "e2e: Fiber" };
     const thread_tests = b.addTest(.{
         .root_module = mod,
-        .filters = &.{ "e2e: Thread", "e2e: thread", "e2e: Mutex", "e2e: mutex", "e2e: compound assignment", "e2e: Queue", "e2e: ConditionVariable", "e2e: Fiber" },
+        .filters = thread_test_filters,
     });
-    const test_thread_step = b.step("test-thread", "Run concurrency integration tests");
+    const test_thread_step = b.step("test-thread", "Run concurrency integration tests on the tree-walker and the bytecode VM");
     test_thread_step.dependOn(&b.addRunArtifact(thread_tests).step);
 
     // Exposes the compiled `fola` executable's path to its own tests (as
@@ -758,6 +767,17 @@ pub fn build(b: *std.Build) void {
     native_step.dependOn(&native_cli_tests.step);
     const vm_tests = b.addTest(.{ .root_module = vm_test_mod });
     const run_vm_tests = b.addRunArtifact(vm_tests);
+    const vm_step = b.step("test-vm", "Run the bytecode VM's unit and end-to-end tests, and the built-ins it shares with the tree-walker");
+    vm_step.dependOn(&run_vm_tests.step);
+    // The same tests with the VM's heap collecting on every allocation, so
+    // a value the collector can't see gets freed while still in use.
+    const run_vm_stress_tests = b.addRunArtifact(vm_tests);
+    run_vm_stress_tests.setEnvironmentVariable("FOLA_GC_STRESS", "1");
+    const vm_stress_step = b.step("test-vm-gc-stress", "Run the VM tests with a garbage collection on every allocation");
+    vm_stress_step.dependOn(&run_vm_stress_tests.step);
+    // The same concurrency tests on the bytecode VM.
+    const vm_thread_tests = b.addTest(.{ .root_module = vm_test_mod, .filters = thread_test_filters });
+    test_thread_step.dependOn(&b.addRunArtifact(vm_thread_tests).step);
     const ffi_tests = b.addTest(.{ .root_module = vm_test_mod, .filters = &.{"FFI"} });
     const ffi_step = b.step("test-ffi", "Run C FFI calls, structs, callbacks, and memory tests");
     ffi_step.dependOn(&b.addRunArtifact(ffi_tests).step);
@@ -858,6 +878,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&native_cli_tests.step);
     test_step.dependOn(&spec_cli_tests.step);
+    test_step.dependOn(&parity_tests.step);
     test_step.dependOn(&run_doc_tests.step);
     test_step.dependOn(&run_generator_tests.step);
     test_step.dependOn(&b.addRunArtifact(folagem_tests).step);

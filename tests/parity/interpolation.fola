@@ -1,0 +1,18 @@
+class Pt
+  def initialize(x); @x = x; end
+  def to_s; "Pt(#{@x})"; end
+  def show; "x is #@x"; end
+end
+n = 5
+name = "fola"
+puts "hello #{name}!"
+puts "#{n} + #{n} = #{n + n}"
+puts "#{name}"
+puts "pt: #{Pt.new(3)} and #{Pt.new(4).show}"
+puts "nil: [#{nil}] sym: #{:a} float: #{1.5} arr: #{[1, "b"]} hash: #{{a: 1}}"
+puts "nested #{"inner #{n}"} done"
+puts "empty #{} end"
+puts "a" "b#{n}"
+h = {k: "v"}
+puts "val=#{h[:k]}"
+puts "up: #{name.upcase}"

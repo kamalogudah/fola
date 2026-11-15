@@ -30,6 +30,7 @@
 const std = @import("std");
 const value = @import("value");
 const env_mod = @import("env.zig");
+const gc_heap = @import("gc_heap.zig");
 const Value = value.Value;
 const Environment = env_mod.Environment;
 
@@ -86,7 +87,7 @@ pub const quantum = 2000;
 /// Each spawned thread's stack: the evaluator recurses once per nested
 /// node, so this matches the main thread's usual 8 MiB with room to spare.
 /// Only the pages a thread touches are committed.
-const stack_size = 32 * 1024 * 1024;
+pub const stack_size = 32 * 1024 * 1024;
 
 /// The thread running on this OS thread, while it belongs to a scheduler.
 /// `null` on an OS thread that never used `Thread`/`Mutex`, which makes
@@ -103,7 +104,18 @@ pub fn current() ?*Thread {
 /// `quantum` ticks or when it blocks.
 pub const Scheduler = struct {
     allocator: std.mem.Allocator,
-    root: *Environment,
+    /// The tree-walker's root scope, whose per-execution state each thread
+    /// saves and restores around its turns. `null` for the bytecode VM,
+    /// which does that through `hooks`.
+    root: ?*Environment,
+    /// What a thread saves and restores around its turns when the
+    /// interpreter keeps its per-thread state somewhere other than `root`
+    /// (see `attach`).
+    hooks: ?Hooks = null,
+    /// The collected heap the threads share, whose collector must scan the
+    /// stacks of the threads that are waiting for their turn. `null` for the
+    /// tree-walker, which turns collection off instead (see `attach`).
+    heap: ?*gc_heap.Heap = null,
     lock: c.pthread_mutex_t = .{},
     changed: c.pthread_cond_t = .{},
     /// The thread holding the GIL, and the threads waiting for it, first
@@ -128,7 +140,7 @@ pub const Scheduler = struct {
 
     /// Start scheduling on the calling OS thread, which becomes the main
     /// thread (represented by `main_object`) and holds the GIL.
-    pub fn create(allocator: std.mem.Allocator, root: *Environment, main_object: *value.Object) error{OutOfMemory}!*Scheduler {
+    pub fn create(allocator: std.mem.Allocator, root: ?*Environment, main_object: *value.Object) error{OutOfMemory}!*Scheduler {
         const scheduler = try allocator.create(Scheduler);
         errdefer allocator.destroy(scheduler);
         const main = try allocator.create(Thread);
@@ -139,6 +151,19 @@ pub const Scheduler = struct {
         scheduler.holder = main;
         current_thread = main;
         return scheduler;
+    }
+
+    /// Switch this scheduler to the bytecode VM's way of working: `hooks`
+    /// save and restore the VM's per-thread state, and the collector of
+    /// `heap` scans each waiting thread's stack (see `gc_heap.ForeignStack`).
+    /// Called by the main thread, right after `create`.
+    pub fn attach(self: *Scheduler, heap: *gc_heap.Heap, hooks: Hooks) error{OutOfMemory}!void {
+        self.hooks = hooks;
+        self.heap = heap;
+        if (comptime supported) {
+            self.main.stack.high = heap.stack_base;
+            try heap.addForeignStack(&self.main.stack);
+        }
     }
 
     /// Kill every thread but the main one and wait for them to finish, then
@@ -157,9 +182,11 @@ pub const Scheduler = struct {
         for (self.threads.items) |t| {
             if (t == main) continue;
             t.joinOs();
+            if (comptime supported) if (self.heap) |heap| heap.removeForeignStack(&t.stack);
             t.deinit(self.allocator);
             self.allocator.destroy(t);
         }
+        if (comptime supported) if (self.heap) |heap| heap.removeForeignStack(&main.stack);
         for (self.mutexes.items) |m| self.allocator.destroy(m);
         for (self.fibers.items) |fiber| self.allocator.destroy(fiber);
         self.threads.deinit(self.allocator);
@@ -199,12 +226,39 @@ pub const Scheduler = struct {
         self.unlockState();
         self.ticks = 0;
         current_thread = t;
-        t.restore(self.root);
+        if (comptime supported) if (self.heap) |heap| {
+            // `t` runs now: the collector scans its stack as the running one.
+            @atomicStore(bool, &t.stack.parked, false, .release);
+            heap.stack_base = t.stack.high;
+        };
+        if (self.root) |root| t.restore(root);
+        if (self.hooks) |hooks| hooks.restore(hooks.context, t);
+    }
+
+    /// Record where `t`'s live stack lies, with its registers, for the
+    /// collector that runs while `t` waits (see `gc_heap.ForeignStack`).
+    /// Inline, so the registers are spilled into the frame of the function
+    /// that goes on to wait, which stays live until `t` runs again.
+    inline fn park(self: *Scheduler, t: *Thread) void {
+        if (comptime !supported) return;
+        if (self.heap == null) return;
+        var spill: gc_heap.RegisterSpill align(16) = undefined;
+        gc_heap.spillRegisters(&spill);
+        t.stack.low = @intFromPtr(&spill);
+        @atomicStore(bool, &t.stack.parked, true, .release);
+    }
+
+    /// Hand the GIL on, as `handOff`, after parking `t` for the collector.
+    /// Inline: see `park`.
+    inline fn release(self: *Scheduler, t: *Thread) void {
+        self.park(t);
+        self.handOff(t);
     }
 
     /// Hand the GIL to the first thread waiting for it, if any; `t` holds it.
-    fn release(self: *Scheduler, t: *Thread) void {
-        t.save(self.root);
+    fn handOff(self: *Scheduler, t: *Thread) void {
+        if (self.root) |root| t.save(root);
+        if (self.hooks) |hooks| hooks.save(hooks.context, t);
         _ = self.lockState();
         defer self.unlockState();
         const next = self.queue_head orelse {
@@ -282,6 +336,10 @@ pub const Scheduler = struct {
     pub fn spawn(self: *Scheduler, t: *Thread, comptime run: fn (*Thread) void) error{ OutOfMemory, SpawnFailed }!void {
         try self.threads.ensureUnusedCapacity(self.allocator, 1);
         _ = self.lockState();
+        if (comptime supported) if (self.heap) |heap| heap.addForeignStack(&t.stack) catch {
+            self.unlockState();
+            return error.OutOfMemory;
+        };
         self.threads.appendAssumeCapacity(t);
         if (self.shutting_down) t.kill_requested = true;
         self.unlockState();
@@ -289,6 +347,7 @@ pub const Scheduler = struct {
             _ = self.lockState();
             _ = self.threads.pop();
             self.unlockState();
+            if (comptime supported) if (self.heap) |heap| heap.removeForeignStack(&t.stack);
         }
         if (!supported) return error.SpawnFailed;
         t.os_thread = std.Thread.spawn(.{ .stack_size = stack_size }, entry, .{ t, run }) catch |err| switch (err) {
@@ -299,6 +358,10 @@ pub const Scheduler = struct {
 
     fn entry(t: *Thread, comptime run: fn (*Thread) void) void {
         const self = t.scheduler;
+        if (comptime supported) if (self.heap != null) {
+            t.stack.high = gc_heap.threadStackBase() orelse @frameAddress() + 4096;
+        };
+        self.park(t);
         self.acquire(t);
         run(t);
         t.dying = true;
@@ -310,7 +373,8 @@ pub const Scheduler = struct {
         t.finished = true;
         self.unlockState();
         _ = c.pthread_cond_broadcast(&self.changed);
-        self.release(t);
+        // Its stack holds nothing the program can still reach.
+        self.handOff(t);
         current_thread = null;
     }
 
@@ -511,6 +575,10 @@ pub const Thread = struct {
     /// The mutexes the thread holds, released if it dies holding them.
     held: std.ArrayList(*Mutex) = .empty,
     saved: Saved = .{},
+    /// The bytecode VM's per-thread state (see `Scheduler.attach`).
+    vm_state: ?*anyopaque = null,
+    /// Where this OS thread's stack is while it waits for its turn.
+    stack: gc_heap.ForeignStack = .{},
     /// Signalled when the thread gets the GIL, and the next thread waiting
     /// for it after this one.
     turn: c.pthread_cond_t = .{},
@@ -565,6 +633,15 @@ pub const Thread = struct {
     pub fn alive(self: *const Thread) bool {
         return !self.finished;
     }
+};
+
+/// How the bytecode VM swaps per-thread state when the GIL changes hands:
+/// `save` runs on the thread giving the GIL up, `restore` on the thread
+/// that has just taken it.
+pub const Hooks = struct {
+    context: *anyopaque,
+    save: *const fn (context: *anyopaque, thread: *Thread) void,
+    restore: *const fn (context: *anyopaque, thread: *Thread) void,
 };
 
 /// A `Mutex`.

@@ -1,0 +1,41 @@
+class AppError < StandardError
+  def initialize(msg = "app failed"); super; end
+end
+def risky(n)
+  raise AppError if n == 1
+  raise ArgumentError, "bad " + n.to_s if n == 2
+  Integer("zz") if n == 3
+  1 / 0 if n == 4
+  nil.upcase if n == 5
+  n
+end
+(0..5).each do |i|
+  begin
+    puts risky(i)
+  rescue AppError => e
+    puts "app: " + e.message
+  rescue ArgumentError, ZeroDivisionError => e
+    puts e.class.name + ": " + e.message
+  rescue => e
+    puts "other: " + e.class.name
+  ensure
+    puts "done " + i.to_s
+  end
+end
+def retrying
+  attempts = 0
+  begin
+    attempts += 1
+    raise "flaky" if attempts < 3
+    puts "ok after " + attempts.to_s
+  rescue
+    retry
+  end
+end
+retrying
+begin
+  raise TypeError, "tt"
+rescue => e
+  puts e.message, e.backtrace.class
+end
+raise "final failure"

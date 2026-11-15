@@ -2,8 +2,7 @@
 //!
 //! `Value` is the tagged union every expression evaluates to. `Object`/`Class`
 //! are intentionally minimal placeholders until `object.zig` exists — they
-//! carry just enough (`class`, `ivars`, and, on `Object`, `marked` for
-//! `gc.zig`) for `typeName()` to work.
+//! carry just enough (`class`, `ivars`) for `typeName()` to work.
 
 const std = @import("std");
 const ast = @import("ast");
@@ -33,6 +32,17 @@ pub const Class = struct {
     methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,
     singleton_methods: std.StringHashMapUnmanaged(*UserFunction) = .empty,
     ivars: std.StringHashMapUnmanaged(Value) = .empty,
+    /// Constants defined in this class or module's body (`MAX = 10`, and
+    /// nested `class`/`module` statements). Top-level constants live with
+    /// the engine instead (the root scope, or the VM's `named_constants`).
+    constants: std.StringHashMapUnmanaged(Value) = .empty,
+    /// Class variables (`@@count`), keyed by name including the `@@`.
+    class_variables: std.StringHashMapUnmanaged(Value) = .empty,
+    /// The class or module whose body this one was first defined in
+    /// (`M` for `module M; class C; end; end`), or `null` at the top
+    /// level. Constant lookup walks this chain before the ancestors (see
+    /// `lookupConstant`).
+    lexical_parent: ?*Class = null,
     /// Owned byte buffers backing synthesized `attr_*` accessors: ivar keys
     /// (e.g. `@x`) and setter method names (e.g. `x=`). Allocated by the
     /// evaluator, freed wholesale in `deinit()`.
@@ -48,6 +58,27 @@ pub const Class = struct {
     /// Owned by the root scope's `classes` list like any other runtime
     /// class, so it's freed by `Environment.deinit()`, not by `Class.deinit`.
     singleton_class: ?*Class = null,
+    /// Methods replaced by a later definition of the same name (a reopened
+    /// class, or a repeated `attr_*`). Kept alive, not freed on the spot,
+    /// because the old method may still be running; freed in `deinit()`.
+    retired_methods: std.ArrayListUnmanaged(*UserFunction) = .empty,
+
+    /// Put `func` into `table` (`methods` or `singleton_methods`) under
+    /// `name`, retiring any method it replaces (see `retired_methods`).
+    /// Use this for any class that owns its methods, rather than
+    /// `table.put`, which would leak the replaced one.
+    pub fn installMethod(
+        self: *Class,
+        allocator: std.mem.Allocator,
+        table: *std.StringHashMapUnmanaged(*UserFunction),
+        name: []const u8,
+        func: *UserFunction,
+    ) !void {
+        try self.retired_methods.ensureUnusedCapacity(allocator, 1);
+        const gop = try table.getOrPut(allocator, name);
+        if (gop.found_existing and gop.value_ptr.* != func) self.retired_methods.appendAssumeCapacity(gop.value_ptr.*);
+        gop.value_ptr.* = func;
+    }
 
     /// Free the accessor support allocations, then the method table,
     /// including every `*UserFunction` it owns.
@@ -71,7 +102,72 @@ pub const Class = struct {
         var singleton_it = self.singleton_methods.valueIterator();
         while (singleton_it.next()) |f| allocator.destroy(f.*);
         self.singleton_methods.deinit(allocator);
+        for (self.retired_methods.items) |f| allocator.destroy(f);
+        self.retired_methods.deinit(allocator);
         self.ivars.deinit(allocator);
+        self.constants.deinit(allocator);
+        self.class_variables.deinit(allocator);
+    }
+
+    /// Ruby's lookup of a bare constant `name` written inside `self`'s body
+    /// (or in a method of it): first the lexical scopes, innermost out (each
+    /// class's own constants, following `lexical_parent`), then `self`'s
+    /// ancestors. `null` if none has it; the engine then tries the top
+    /// level. Shared by the tree-walker and the VM.
+    pub fn lookupConstant(self: *Class, name: []const u8) ?Value {
+        var scope: ?*Class = self;
+        while (scope) |c| : (scope = c.lexical_parent) {
+            if (c.constants.get(name)) |v| return v;
+        }
+        return self.scopedConstant(name);
+    }
+
+    /// `Foo::name`: the constant in `self` or one of its ancestors (its
+    /// included modules, then its superclass and theirs), but not the top
+    /// level, as in Ruby.
+    pub fn scopedConstant(self: *Class, name: []const u8) ?Value {
+        var cls: ?*Class = self;
+        while (cls) |c| : (cls = c.superclass) {
+            if (c.constants.get(name)) |v| return v;
+            if (includedConstant(c, name)) |v| return v;
+        }
+        return null;
+    }
+
+    /// A constant of a module `self` includes (directly or through another
+    /// included module), the last included first.
+    fn includedConstant(self: *Class, name: []const u8) ?Value {
+        var i = self.included_modules.items.len;
+        while (i > 0) {
+            i -= 1;
+            const module = self.included_modules.items[i];
+            if (module.constants.get(name)) |v| return v;
+            if (includedConstant(module, name)) |v| return v;
+        }
+        return null;
+    }
+
+    /// The class holding class variable `name` as seen from `self`: `self`
+    /// or the nearest ancestor (included module or superclass) that has
+    /// it. `null` if none does; a write then defines it on `self`.
+    pub fn classVariableOwner(self: *Class, name: []const u8) ?*Class {
+        var cls: ?*Class = self;
+        while (cls) |c| : (cls = c.superclass) {
+            if (c.class_variables.contains(name)) return c;
+            if (includedClassVariableOwner(c, name)) |owner| return owner;
+        }
+        return null;
+    }
+
+    fn includedClassVariableOwner(self: *Class, name: []const u8) ?*Class {
+        var i = self.included_modules.items.len;
+        while (i > 0) {
+            i -= 1;
+            const module = self.included_modules.items[i];
+            if (module.class_variables.contains(name)) return module;
+            if (includedClassVariableOwner(module, name)) |owner| return owner;
+        }
+        return null;
     }
 };
 
@@ -100,10 +196,6 @@ pub const Object = struct {
     native_sync_deinit: ?*const fn (*anyopaque, std.mem.Allocator) void = null,
     /// Fiber storage is owned by the scheduler, like native_thread.
     native_fiber: ?*anyopaque = null,
-    /// Set by `gc.GC`'s mark phase while an object is reachable from a
-    /// root; cleared again by the sweep phase once it's used (see
-    /// `gc.zig`). Always `false` outside of a collection in progress.
-    marked: bool = false,
     /// Lazily created by `Object#singleton_class` (introspection only, see
     /// `Class.singleton_class`). Owned by the root scope's `classes` list;
     /// freed by `Environment.deinit()`, not by `Object.deinit`.
@@ -197,6 +289,13 @@ pub const UserFunction = struct {
     /// `Chunk`'s code buffer where `call` should jump. `null` for
     /// tree-walker functions, whose `body` is interpreted directly instead.
     bytecode_start: ?usize = null,
+    /// A private method (a top-level `def`, on the VM): only a call without
+    /// an explicit receiver, or on `self`, reaches it.
+    private: bool = false,
+    /// What an `attr_reader`/`attr_writer`/`attr_accessor` method does on
+    /// the VM, with no code behind it: read or write `accessor_ivar`.
+    accessor: enum { none, getter, setter } = .none,
+    accessor_ivar: []const u8 = "",
 };
 
 /// A block/closure passed to a method call (e.g. `foo { |x| x * 2 }`).

@@ -12,9 +12,10 @@ and WebAssembly.
 > **Status: pre-release (`0.0.1`, unreleased).** Fola runs real programs.
 > `fola run` parses with Prism, translates to the Fola AST, type-checks, and
 > evaluates on a tree-walking interpreter with a conservative mark-and-sweep
-> garbage collector. A bytecode compiler and VM are being built alongside it
-> but only cover a subset of the language. Some Ruby syntax isn't supported
-> yet and fails with `unsupported syntax`. See [Current status](#current-status).
+> garbage collector, or, by default, on a bytecode compiler and VM (falling
+> back to the tree walker for what the compiler can't handle yet). Some Ruby
+> syntax isn't supported yet and fails with `unsupported syntax`. See
+> [Current status](#current-status).
 
 ---
 
@@ -383,10 +384,10 @@ Translator ──► Fola AST (arena-allocated tagged unions)
 Type checker (gradual; annotated code only)
     │  src/compiler/type_checker.zig, type_inference.zig
     ▼
-Tree-walking evaluator + conservative mark-and-sweep GC   ◄── used by `fola run` and the REPL
+Tree-walking evaluator + conservative mark-and-sweep GC   ◄── used by the REPL, `--profile`, and as the fallback
        src/vm/eval.zig, env.zig, gc_heap.zig, src/vm/*.zig (stdlib)
 
-Fola AST ──► Bytecode compiler ──► Bytecode VM             ◄── in progress, subset only
+Fola AST ──► Bytecode compiler ──► Bytecode VM             ◄── used by `fola run` (falls back to the tree walker)
              src/compiler/compiler.zig   src/vm/vm.zig, instructions.zig
 ```
 
@@ -422,14 +423,32 @@ More detail is in [docs/architecture.md](docs/architecture.md),
 
 **In progress or limited:**
 
-- **Bytecode VM.** It compiles and runs literals, operators, locals,
-  `if`/`unless`/`while`, and simple method calls. `def`, classes, ivars,
-  globals, and blocks aren't compiled yet. `zig build bench` compares it with
-  the tree walker.
+- **Bytecode VM.** `fola run` runs a program on the bytecode VM, falling
+  back to the tree walker for what the compiler can't handle yet and for
+  `--profile`. `--vm` runs on the VM only and reports such a program as an
+  error, `--tree-walker` forces the evaluator, and `FOLA_ENGINE` (`vm`,
+  `auto`, `tree_walker`) sets the default. The compiler handles
+  literals, string interpolation, indexing, operators, locals, globals,
+  every control-flow form (including `break`, `next` and `return` in blocks,
+  `case`/`when`, `case`/`in`, `for`, `loop do`), method calls, blocks with
+  `yield`, `def` with every parameter kind, classes and modules
+  (inheritance, `include`, `attr_*`, `super`), constants, class variables,
+  `raise` with `begin`/`rescue`/`else`/`ensure`/`retry`, and threads,
+  fibers and ractors. Integer, Float, Symbol and `nil`/`true`/`false`
+  methods and `puts`/`print`/`p` come from a standard library both engines
+  share (`src/vm/builtins/`); the methods of Array, Hash, String, Range and
+  Object, `Math`, `Time`, `File`, `JSON`, `ENV`, `ARGV`, `DATA` and the
+  rest run through the tree walker's own implementations, which call back
+  into the VM for blocks and your methods (`src/vm/vm_bridge.zig`). The
+  sandbox options work; `--profile` still uses the tree walker, and
+  `redo` and `when *list` don't compile. `zig build test-parity` runs the
+  programs in `tests/parity` on both engines and compares them. On
+  `bench/*.fola` the VM is about 2x faster than the tree walker; the larger
+  figures in `docs/benchmarks.md` compare against the tree walker on a
+  slower allocator than `fola run` uses.
 - **Translator coverage.** Some Ruby syntax is rejected with
-  `unsupported syntax`. Notably, string interpolation (`"#{x}"`) isn't
-  supported yet, so use `+` or `format`. Some `case`/`in` pattern forms are
-  also missing.
+  `unsupported syntax`, notably `lambda`/`->`, `defined?`, `class << self`,
+  `&blk` parameters other than `&:symbol`, and the `rescue` modifier.
 - **Type annotations.** The checker exists, but the source frontend for
   annotation syntax doesn't yet.
 - **Ractor** runs only on the tree walker.
@@ -571,7 +590,7 @@ in [`fola_plan.md`](fola_plan.md), and progress is on the
 | **Q4** | Ecosystem & Production | Web Framework & Networking, Production Readiness, Ecosystem Launch |
 
 Every quarter's work has at least a first implementation. The main open
-items are finishing the bytecode VM (and moving `fola run` onto it), the
+items are finishing the bytecode VM (`fola run` already uses it by default), the
 type-annotation frontend, and wider Ruby syntax coverage in the translator.
 
 ---

@@ -38,15 +38,31 @@ fn compileAndDisassemble(gpa: std.mem.Allocator, source: [:0]const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-test "e2e: arithmetic \"1 + 2\" disassembles to push_const, push_const, add" {
+test "e2e: arithmetic on locals disassembles to push_local, push_const, add" {
+    const gpa = testing.allocator;
+    const text = try compileAndDisassemble(gpa, "x = 1\nx + 2\n");
+    defer gpa.free(text);
+
+    try testing.expectEqualStrings(
+        \\0000    1 push_nil
+        \\0001    | push_const 0 ; 1
+        \\0006    | dup
+        \\0007    | set_local 0
+        \\0010    | pop
+        \\0011    2 push_local 0
+        \\0014    | push_const 1 ; 2
+        \\0019    | add
+        \\
+    , text);
+}
+
+test "e2e: Integer-literal arithmetic is folded at compile time" {
     const gpa = testing.allocator;
     const text = try compileAndDisassemble(gpa, "1 + 2\n");
     defer gpa.free(text);
 
     try testing.expectEqualStrings(
-        \\0000 push_const 0 ; 1
-        \\0003 push_const 1 ; 2
-        \\0006 add
+        \\0000    1 push_const 0 ; 3
         \\
     , text);
 }
@@ -57,10 +73,12 @@ test "e2e: variable assignment and access \"x = 9\\nx\" disassembles correctly" 
     defer gpa.free(text);
 
     try testing.expectEqualStrings(
-        \\0000 push_const 0 ; 9
-        \\0003 dup
-        \\0004 set_local 0
-        \\0007 push_local 0
+        \\0000    1 push_nil
+        \\0001    | push_const 0 ; 9
+        \\0006    | dup
+        \\0007    | set_local 0
+        \\0010    | pop
+        \\0011    2 push_local 0
         \\
     , text);
 }
@@ -71,9 +89,39 @@ test "e2e: method call \"puts 5\" disassembles to implicit push_self and call_me
     defer gpa.free(text);
 
     try testing.expectEqualStrings(
-        \\0000 push_self
-        \\0001 push_const 0 ; 5
-        \\0004 call_method 1 ; :puts 1
+        \\0000    1 push_self
+        \\0001    | push_const 0 ; 5
+        \\0006    | call_method 1 ; :puts 1 self
+        \\
+    , text);
+}
+
+test "e2e: each instruction shows its source line; a def body its own lines" {
+    const gpa = testing.allocator;
+    const text = try compileAndDisassemble(gpa,
+        \\def f(x)
+        \\  x +
+        \\    1
+        \\end
+        \\f(2)
+        \\
+    );
+    defer gpa.free(text);
+
+    // `x + 1` is one expression on line 2, though `1` is on line 3: its
+    // `add` is the binary node's, back on line 2.
+    try testing.expectEqualStrings(
+        \\0000    1 jump 15
+        \\0005    2 push_local 0
+        \\0008    3 push_const 1 ; 1
+        \\0013    2 add
+        \\0014    1 return_op
+        \\0015    | define_method 0 ; <def f> 0
+        \\0021    | push_const 2 ; :f
+        \\0026    | pop
+        \\0027    5 push_self
+        \\0028    | push_const 3 ; 2
+        \\0033    | call_method 2 ; :f 1 self
         \\
     , text);
 }

@@ -101,6 +101,21 @@ pub fn collectionBlocked() bool {
     return collection_blocked;
 }
 
+/// The stack of another OS thread that runs code on a heap, one thread at a
+/// time (the interpreter's global lock). While that thread is parked, waiting
+/// for its turn, it records where its live stack lies, with the registers
+/// spilled into it, and a collection by the running thread scans that range
+/// too. A thread that isn't parked is the running one, whose stack
+/// `collect` scans anyway.
+pub const ForeignStack = struct {
+    /// The lowest address that may hold a live value, and one past the
+    /// highest address of the stack. Only `[low, high)` is read, and only
+    /// while `parked`.
+    low: usize = 0,
+    high: usize = 0,
+    parked: bool = false,
+};
+
 const Chunk = struct {
     base: usize,
     class: u8,
@@ -226,6 +241,9 @@ pub const Heap = struct {
     enabled: bool = supported,
     /// Extra ranges scanned as roots (see `addRoot`).
     roots: std.ArrayList([]const u8) = .empty,
+    /// The stacks of other OS threads that run code on this heap, one at a
+    /// time (see `ForeignStack`).
+    foreign_stacks: std.ArrayList(*ForeignStack) = .empty,
     /// Called after each sweep, so weak references can drop freed blocks.
     after_sweep: ?struct { context: *anyopaque, func: *const fn (context: *anyopaque, heap: *Heap) void } = null,
     mark_stack: std.ArrayList([]const u8) = .empty,
@@ -263,6 +281,7 @@ pub const Heap = struct {
         }
         self.large.deinit(self.backing);
         self.roots.deinit(self.backing);
+        self.foreign_stacks.deinit(self.backing);
         self.mark_stack.deinit(self.backing);
         self.* = undefined;
     }
@@ -276,6 +295,23 @@ pub const Heap = struct {
     /// heap and stack that may hold the only reference to a heap block.
     pub fn addRoot(self: *Heap, range: []const u8) !void {
         try self.roots.append(self.backing, range);
+    }
+
+    /// Scan `stack` on every collection while it's parked (see
+    /// `ForeignStack`). The caller keeps `stack` alive until
+    /// `removeForeignStack`.
+    pub fn addForeignStack(self: *Heap, stack: *ForeignStack) !void {
+        try self.foreign_stacks.append(self.backing, stack);
+    }
+
+    /// Stop scanning `stack`, e.g. once its thread has finished.
+    pub fn removeForeignStack(self: *Heap, stack: *ForeignStack) void {
+        for (self.foreign_stacks.items, 0..) |entry, i| {
+            if (entry == stack) {
+                _ = self.foreign_stacks.swapRemove(i);
+                return;
+            }
+        }
     }
 
     /// Whether `ptr` is inside a block that is currently allocated.
@@ -453,6 +489,9 @@ pub const Heap = struct {
         _ = std.c.clock_gettime(.MONOTONIC, &start);
 
         self.scanRange(stack_top, self.stack_base);
+        for (self.foreign_stacks.items) |stack| {
+            if (@atomicLoad(bool, &stack.parked, .acquire) and stack.low < stack.high) self.scanRange(stack.low, stack.high);
+        }
         for (self.roots.items) |root| self.scanRange(@intFromPtr(root.ptr), @intFromPtr(root.ptr) + root.len);
         while (self.mark_stack.pop()) |block| self.scanRange(@intFromPtr(block.ptr), @intFromPtr(block.ptr) + block.len);
 
@@ -575,7 +614,7 @@ inline fn zeroWords(block: [*]u8, from: usize, to: usize) void {
 }
 
 /// Room for a `ucontext_t` on every supported target.
-const RegisterSpill = [2048]u8;
+pub const RegisterSpill = [2048]u8;
 
 extern "c" fn getcontext(context: *align(16) RegisterSpill) c_int;
 
@@ -586,7 +625,7 @@ extern "c" fn getcontext(context: *align(16) RegisterSpill) c_int;
 ///
 /// musl has no `getcontext`, so on musl the callee-saved registers are
 /// stored directly (those are the only ones a caller can't have spilled).
-fn spillRegisters(spill: *align(16) RegisterSpill) void {
+pub fn spillRegisters(spill: *align(16) RegisterSpill) void {
     if (comptime builtin.abi.isMusl()) {
         const words: *[16]usize = @ptrCast(spill);
         switch (builtin.cpu.arch) {
@@ -624,7 +663,7 @@ extern "c" fn pthread_get_stackaddr_np(thread: std.c.pthread_t) ?*anyopaque;
 
 /// The highest address of the calling thread's stack, where the thread
 /// library reports it.
-fn threadStackBase() ?usize {
+pub fn threadStackBase() ?usize {
     if (!builtin.link_libc) return null;
     switch (builtin.os.tag) {
         .linux => {

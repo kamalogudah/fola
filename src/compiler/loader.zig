@@ -38,6 +38,13 @@ pub fn install(environment: *env_mod.Environment) void {
 /// `SyntaxError` message (`path:line: message`) rather than skipped, so a
 /// library never loads half-translated.
 pub fn parseSource(allocator: std.mem.Allocator, path: []const u8, source: []const u8) error{OutOfMemory}!env_mod.ParseResult {
+    return parseWithLocals(allocator, path, source, &.{});
+}
+
+/// `parseSource` for code that runs in a scope that already has `locals`
+/// (a REPL input, `eval`): a bare name among them is a variable read.
+/// The names must outlive the result.
+pub fn parseWithLocals(allocator: std.mem.Allocator, path: []const u8, source: []const u8, locals: []const []const u8) error{OutOfMemory}!env_mod.ParseResult {
     const unit = try allocator.create(Unit);
     unit.* = .{
         .allocator = allocator,
@@ -48,7 +55,7 @@ pub fn parseSource(allocator: std.mem.Allocator, path: []const u8, source: []con
     var keep = false;
     defer if (!keep) Unit.release(unit);
 
-    const report = try prism.parseChecked(unit.prism_arena, unit.source, allocator);
+    const report = try prism.parseCheckedWithLocals(unit.prism_arena, unit.source, allocator, locals);
     defer prism.freeDiagnostics(allocator, report.errors);
     defer prism.freeDiagnostics(allocator, report.warnings);
     if (report.errors.len > 0) {

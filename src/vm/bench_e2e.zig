@@ -19,6 +19,7 @@ const compiler = @import("../compiler/compiler.zig");
 const vm_mod = @import("vm.zig");
 const eval_mod = @import("eval.zig");
 const env_mod = @import("env.zig");
+const gc_heap = @import("gc_heap.zig");
 
 const Value = value.Value;
 const VM = vm_mod.VM;
@@ -75,7 +76,7 @@ fn timeVm(gpa: std.mem.Allocator, node: ast.Node) !TimedResult {
     defer out.deinit();
 
     const start = nowNs();
-    var machine = VM.init(gpa, &c.chunk, &out.writer);
+    var machine = try VM.init(gpa, &c.chunk, &out.writer);
     defer machine.deinit();
     const result = try machine.run();
     const ns = nowNs() - start;
@@ -145,11 +146,10 @@ test "benchmark: fibonacci(35)" {
 }
 
 test "benchmark: recursive function call (count_down(30) x50_000)" {
-    // A proxy for "recursive method call": the VM's compiler doesn't
-    // support `class_def` yet (compiler.zig's compileNode switch has no
-    // case for it), so real receiver.method() dispatch can only run on the
-    // tree-walker. This isolates call/return overhead with minimal
-    // arithmetic, distinct from factorial/fibonacci above. See
+    // Call/return overhead through the direct `call` path for top-level
+    // functions, with minimal arithmetic. The method-call benchmark below
+    // runs the same recursion through `call_method` on an object, so the
+    // two together show what name-based dispatch costs. See
     // docs/benchmarks.md.
     const source =
         \\def count_down(n)
@@ -168,4 +168,169 @@ test "benchmark: recursive function call (count_down(30) x50_000)" {
         \\result
     ;
     try runBenchmark(testing.allocator, "recursive function call x50_000", source, 2.0);
+}
+
+test "benchmark: recursive method call (counter.count_down(30) x50_000)" {
+    // The same recursion as count_down above, but as an instance method:
+    // the outer `counter.count_down(30)` and the inner bare
+    // `count_down(n - 1)` both dispatch through `call_method` (class
+    // lookup plus the per-call-site inline cache), and the method reads an
+    // ivar on every call.
+    const source =
+        \\class Counter
+        \\  def initialize(floor)
+        \\    @floor = floor
+        \\  end
+        \\  def count_down(n)
+        \\    if n <= @floor
+        \\      @floor
+        \\    else
+        \\      count_down(n - 1)
+        \\    end
+        \\  end
+        \\end
+        \\counter = Counter.new(0)
+        \\i = 0
+        \\result = 0
+        \\while i < 50000
+        \\  result = counter.count_down(30)
+        \\  i = i + 1
+        \\end
+        \\result
+    ;
+    try runBenchmark(testing.allocator, "recursive method call x50_000", source, 2.0);
+}
+
+test "benchmark: method calls on objects (Point#add x200_000)" {
+    // Receiver-qualified calls with arguments across two classes at one
+    // call site, so the inline cache sees more than one receiver class.
+    const source =
+        \\class Point
+        \\  def initialize(x, y)
+        \\    @x = x
+        \\    @y = y
+        \\  end
+        \\  def x
+        \\    @x
+        \\  end
+        \\  def y
+        \\    @y
+        \\  end
+        \\  def add(other)
+        \\    Point.new(@x + other.x, @y + other.y)
+        \\  end
+        \\end
+        \\p = Point.new(0, 0)
+        \\one = Point.new(1, 2)
+        \\i = 0
+        \\while i < 200000
+        \\  p = p.add(one)
+        \\  i = i + 1
+        \\end
+        \\p.x + p.y
+    ;
+    try runBenchmark(testing.allocator, "method calls on objects x200_000", source, 1.0);
+}
+
+test "benchmark: blocks (map/select/reduce over 1_000 x200)" {
+    const source =
+        \\data = []
+        \\i = 0
+        \\while i < 1000
+        \\  data << i
+        \\  i = i + 1
+        \\end
+        \\total = 0
+        \\n = 0
+        \\while n < 200
+        \\  total = total + data.map { |x| x * 2 }.select { |x| x % 3 == 0 }.reduce(0) { |a, b| a + b }
+        \\  n = n + 1
+        \\end
+        \\total
+    ;
+    try runBenchmark(testing.allocator, "blocks x200", source, 1.0);
+}
+
+test "benchmark: string and array building (x20_000)" {
+    const source =
+        \\words = []
+        \\i = 0
+        \\while i < 20000
+        \\  words << "w" + i.to_s
+        \\  i = i + 1
+        \\end
+        \\total = 0
+        \\words.each { |w| total = total + w.length }
+        \\total
+    ;
+    try runBenchmark(testing.allocator, "string and array building x20_000", source, 1.0);
+}
+
+/// Runs `source` on the VM, returning its heap's counters.
+fn vmHeapStats(gpa: std.mem.Allocator, source: [:0]const u8) !gc_heap.Stats {
+    var fola_ast = ast.Ast.init(gpa);
+    defer fola_ast.deinit();
+    const node = try parseAndTranslate(gpa, &fola_ast, source);
+    var c = compiler.Compiler.init(gpa);
+    defer c.deinit();
+    try c.compileProgram(node);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var machine = try VM.init(gpa, &c.chunk, &out.writer);
+    defer machine.deinit();
+    const start = nowNs();
+    _ = try machine.run();
+    const ns = nowNs() - start;
+    const stats = machine.heap.stats;
+    std.debug.print(
+        "  {d}ms, {d} collections, {d:.1} MiB allocated, {d:.1} MiB peak\n",
+        .{ @divTrunc(ns, std.time.ns_per_ms), stats.collections, mib(stats.bytes_freed + stats.bytes_live), mib(stats.peak_bytes) },
+    );
+    return stats;
+}
+
+fn mib(bytes: usize) f64 {
+    return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0);
+}
+
+/// A loop that makes an object, an array, a hash and a string every
+/// iteration and keeps none of them.
+fn allocatingLoop(comptime iterations: []const u8) [:0]const u8 {
+    return 
+    \\class Box
+    \\  def initialize(v)
+    \\    @v = v
+    \\    @items = [v, v + 1]
+    \\  end
+    \\  def v
+    \\    @v
+    \\  end
+    \\end
+    \\i = 0
+    \\sum = 0
+    \\while i < 
+    ++ iterations ++
+        \\
+        \\  h = {box: Box.new(i), list: [i, "item " + i.to_s]}
+        \\  sum += h[:box].v
+        \\  i += 1
+        \\end
+        \\sum
+    ;
+}
+
+test "benchmark: memory of a long-running loop that allocates (issue #223)" {
+    // The VM's heap must stay bounded however long the loop runs: 4x the
+    // iterations allocates about 4x the bytes, but the peak stays near the
+    // collection threshold. (Where the heap can't collect, it's a plain
+    // allocator and there's nothing to measure.)
+    if (!gc_heap.supported) return error.SkipZigTest;
+    gc_heap.unblockCollectionForTesting();
+    std.debug.print("\n[benchmark] allocating loop x100_000:\n", .{});
+    const short = try vmHeapStats(testing.allocator, allocatingLoop("100000"));
+    std.debug.print("[benchmark] allocating loop x400_000:\n", .{});
+    const long = try vmHeapStats(testing.allocator, allocatingLoop("400000"));
+    try testing.expect(long.collections > short.collections);
+    try testing.expect(long.bytes_freed > 3 * short.bytes_freed);
+    try testing.expect(long.peak_bytes < 2 * short.peak_bytes);
 }

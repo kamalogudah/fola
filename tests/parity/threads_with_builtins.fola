@@ -1,0 +1,14 @@
+m = Mutex.new
+total = 0
+workers = (1..4).map do |w|
+  Thread.new do
+    [1, 2, 3].each { |i| m.synchronize { total += i * w } }
+    [w, w * 2].map { |v| v + 1 }.sum
+  end
+end
+puts workers.map { |t| t.value }.inspect
+puts total
+q = Queue.new
+t = Thread.new { 3.times.map { q.pop }.sum }
+[10, 20, 30].each { |v| q << v }
+puts t.value

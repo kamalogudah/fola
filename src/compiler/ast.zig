@@ -19,21 +19,21 @@
 //!
 //! **Expressions** — nodes that produce a value:
 //!   `BinaryNode`, `UnaryNode`, `CallNode`, `BlockNode`,
-//!   `AssignmentNode`, `IndexNode`, `RangeNode`,
+//!   `AssignmentNode`, `IndexNode`, `RangeNode`, `SplatNode`,
 //!   `LocalVariableReadNode`, `InstanceVariableReadNode`,
-//!   `ClassVariableReadNode`, `GlobalVariableReadNode`,
-//!   `ConstantReadNode`, `SelfNode`, `AndNode`, `OrNode`,
-//!   `YieldNode`
+//!   `ClassVariableReadNode`, `ClassVariableWriteNode`,
+//!   `GlobalVariableReadNode`, `ConstantReadNode`, `ConstantWriteNode`,
+//!   `SelfNode`, `AndNode`, `OrNode`, `YieldNode`, `OpAssignNode`
 //!
 //! **Statements** — nodes representing control flow or declarations:
 //!   `IfNode`, `WhileNode`, `ForNode`, `ReturnNode`,
 //!   `DefNode`, `ClassDefNode`, `ModuleDefNode`,
 //!   `CaseNode`, `WhenNode`, `UnlessNode`,
 //!   `BeginNode`, `RescueNode`, `EnsureNode`,
-//!   `NoOpNode`
+//!   `BreakNode`, `NextNode`, `RedoNode`, `NoOpNode`
 //!
 //! **Assignment targets**:
-//!   `LocalVariableWriteNode`, `InstanceVariableWriteNode`
+//!   `LocalVariableWriteNode`, `InstanceVariableWriteNode`, `MultiWriteNode`
 //!
 //! ## Helper types
 //!
@@ -213,9 +213,11 @@ pub const Node = union(enum) {
     instance_variable_read: *InstanceVariableReadNode,
     instance_variable_write: *InstanceVariableWriteNode,
     class_variable_read: *ClassVariableReadNode,
+    class_variable_write: *ClassVariableWriteNode,
     global_variable_read: *GlobalVariableReadNode,
     global_variable_write: *GlobalVariableWriteNode,
     constant_read: *ConstantReadNode,
+    constant_write: *ConstantWriteNode,
     self: *SelfNode,
 
     // --- Expressions ---
@@ -223,6 +225,7 @@ pub const Node = union(enum) {
     unary: *UnaryNode,
     index: *IndexNode,
     range: *RangeNode,
+    splat: *SplatNode,
 
     // --- Methods & Calls ---
     def: *DefNode,
@@ -244,6 +247,9 @@ pub const Node = union(enum) {
     case_match_node: *CaseMatchNode,
     and_node: *AndNode,
     or_node: *OrNode,
+    break_node: *BreakNode,
+    next_node: *NextNode,
+    redo_node: *RedoNode,
 
     // --- Rescue / Ensure ---
     begin: *BeginNode,
@@ -253,6 +259,8 @@ pub const Node = union(enum) {
 
     // --- Assignment ---
     assignment: *AssignmentNode,
+    multi_write: *MultiWriteNode,
+    op_assign: *OpAssignNode,
 
     // --- Other ---
     no_op: *NoOpNode,
@@ -361,6 +369,13 @@ pub const RangeNode = struct {
     inclusive: bool,
 };
 
+/// A splat (`*value`) inside an array literal: `[*a, b]` spreads `a`'s
+/// elements into the new array.
+pub const SplatNode = struct {
+    loc: Location,
+    value: Node,
+};
+
 /// Read the value of a local variable by name.
 pub const LocalVariableReadNode = struct {
     loc: Location,
@@ -395,6 +410,13 @@ pub const ClassVariableReadNode = struct {
     name: []const u8,
 };
 
+/// Write to a class variable (e.g. `@@count = 0`).
+pub const ClassVariableWriteNode = struct {
+    loc: Location,
+    name: []const u8,
+    value: Node,
+};
+
 /// Read a global variable (e.g. `$stdout`).
 pub const GlobalVariableReadNode = struct {
     loc: Location,
@@ -408,10 +430,19 @@ pub const GlobalVariableWriteNode = struct {
     value: Node,
 };
 
-/// Read a constant (e.g. `Math::PI`).
+/// Read a bare constant (e.g. `MAX`). A scoped one (`Math::PI`) is a
+/// `CallNode` with `constant_path` set.
 pub const ConstantReadNode = struct {
     loc: Location,
     name: []const u8,
+};
+
+/// Assign a constant in the current class/module body, or at the top level
+/// (e.g. `MAX = 10`).
+pub const ConstantWriteNode = struct {
+    loc: Location,
+    name: []const u8,
+    value: Node,
 };
 
 /// The `self` keyword.
@@ -471,6 +502,10 @@ pub const CallNode = struct {
     method: []const u8,
     args: []Node,
     block: ?Node,
+    /// Set for a scoped constant `receiver::Name` (no arguments, no block),
+    /// which reads `Name` from the class/module `receiver` rather than
+    /// calling a method.
+    constant_path: bool = false,
 };
 
 /// A block / closure (e.g. `{ |params| body }` or `do |params| body end`).
@@ -525,14 +560,19 @@ pub const UnlessNode = struct {
     else_branch: ?Node,
 };
 
-/// A while loop.
+/// A while loop. `until` arrives as a `while` with a negated condition.
 pub const WhileNode = struct {
     loc: Location,
     condition: Node,
     body: Node,
+    /// `begin ... end while cond`: the body runs once before the condition
+    /// is first checked.
+    do_while: bool = false,
 };
 
-/// A for-in loop.
+/// A `for vars in iterable ... end` loop. The loop variables belong to the
+/// enclosing scope; several (`for k, v in hash`) destructure each element.
+/// The loop evaluates to `iterable`'s value (or a `break`'s).
 pub const ForNode = struct {
     loc: Location,
     vars: []LocalVariableReadNode,
@@ -540,7 +580,26 @@ pub const ForNode = struct {
     body: Node,
 };
 
-/// A case/when expression (pattern matching).
+/// `break [value]`: leaves the innermost `while`/`until`/`for` loop, which
+/// evaluates to `value` (or `nil`). In a block, it ends the call the block
+/// was passed to instead.
+pub const BreakNode = struct {
+    loc: Location,
+    value: ?Node,
+};
+
+/// `next [value]`: starts the innermost loop's next iteration, or, in a
+/// block, ends this run of the block with `value` (or `nil`).
+pub const NextNode = struct {
+    loc: Location,
+    value: ?Node,
+};
+
+/// `redo`: restarts the innermost loop's body without checking its
+/// condition again.
+pub const RedoNode = struct { loc: Location };
+
+/// A `case`/`when` expression.
 pub const CaseNode = struct {
     loc: Location,
     expression: ?Node,
@@ -548,7 +607,8 @@ pub const CaseNode = struct {
     else_branch: ?Node,
 };
 
-/// A single when clause within a CaseNode.
+/// A single when clause within a CaseNode. A condition may be a `splat`
+/// (`when *list`), which matches if any element of `list` does.
 pub const WhenNode = struct {
     loc: Location,
     conditions: []Node,
@@ -558,24 +618,60 @@ pub const WhenNode = struct {
 /// Patterns are kept separate from expressions so bindings cannot be
 /// evaluated as ordinary variable reads.
 pub const Pattern = union(enum) {
-    literal: Node,
+    /// Matches when `expr === subject`: a literal (`1`, `"s"`, `nil`), a
+    /// range (`1..5`), a constant (`Integer`, `Foo::Bar`), or a pinned
+    /// expression (`^x`, `^@ivar`, `^(a + 1)`).
+    value: Node,
+    /// `name`: matches anything and binds it.
     binding: []const u8,
+    /// `_`: matches anything.
     wildcard,
-    array: struct { requireds: []Pattern, has_rest: bool, rest: ?[]const u8, posts: []Pattern },
-    hash: []HashPatternEntry,
-    find: struct { requireds: []Pattern, left: ?[]const u8, right: ?[]const u8 },
+    /// `pattern => name`: matches `pattern`, then binds the subject.
+    capture: struct { pattern: *Pattern, name: []const u8 },
+    /// `[a, *rest, b]` / `Const[a, b]` / `Const(a, b)`: matches an Array,
+    /// or an object whose `deconstruct` returns one. With a `constant`,
+    /// the subject must also be `constant === subject`.
+    array: struct { constant: ?Node = null, requireds: []Pattern, has_rest: bool, rest: ?[]const u8, posts: []Pattern },
+    /// `{x:, y: 1, **rest}` / `Const(x:)`: matches a Hash, or an object
+    /// whose `deconstruct_keys` returns one, that has every key.
+    hash: struct { constant: ?Node = null, entries: []HashPatternEntry, rest: HashPatternRest = .none },
+    /// `[*, x, *post]`: matches an Array with a run of elements matching
+    /// `requireds` somewhere in it (the first such run).
+    find: struct { constant: ?Node = null, requireds: []Pattern, left: ?[]const u8, right: ?[]const u8 },
+    /// `left | right`.
     alternative: struct { left: *Pattern, right: *Pattern },
     unsupported,
 };
 
 pub const HashPatternEntry = struct { key: Node, pattern: Pattern };
 
+/// What a hash pattern says about the keys it doesn't name.
+pub const HashPatternRest = union(enum) {
+    /// No `**`: other keys are allowed (but `{}` alone matches only an
+    /// empty Hash).
+    none,
+    /// `**_`: other keys are allowed and ignored.
+    any,
+    /// `**name`: binds a Hash of the other keys.
+    binding: []const u8,
+    /// `**nil`: no other keys are allowed.
+    forbidden,
+};
+
+/// One `in pattern [if|unless guard] then body` clause.
 pub const InClause = struct {
     pattern: Pattern,
     guard: ?Node,
+    /// The guard is `unless`: the clause runs when it's falsy.
+    guard_unless: bool = false,
     body: Node,
 };
 
+/// `case subject in ... end` (pattern matching). One-line matches
+/// translate to it too: `subject in pattern` is a single clause whose body
+/// is `true`, with an `else` of `false`; `subject => pattern` a single
+/// clause whose body is `nil`, with no `else`, so a mismatch raises
+/// `NoMatchingPatternError`.
 pub const CaseMatchNode = struct {
     loc: Location,
     expression: Node,
@@ -629,6 +725,53 @@ pub const AssignmentNode = struct {
     value: Node,
 };
 
+/// Multiple assignment, `a, (b, c), *rest, d = value`. Each target is a
+/// `local_variable_read`, `instance_variable_read`, `global_variable_read`,
+/// `class_variable_read`, a `call` (`recv.name` or `recv[args]`, assigned
+/// through `name=` / `[]=`), or a nested `multi_write` with no `value`.
+/// `value` is converted to an Array (an Array as itself, anything else as
+/// `[value]`), whose elements go to `lefts`, then `rights` from the end,
+/// with whatever is between collected into `rest`. The expression's value
+/// is `value`'s.
+pub const MultiWriteNode = struct {
+    loc: Location,
+    lefts: []Node,
+    /// Whether there's a splat target. Its target is `rest`, or none for a
+    /// bare `*`.
+    has_rest: bool,
+    rest: ?Node,
+    rights: []Node,
+    /// The right-hand side; `null` for a nested target list.
+    value: ?Node,
+};
+
+/// The operator of an `OpAssignNode`.
+pub const OpAssignOp = union(enum) {
+    /// `||=`: assigns only when the current value is falsy.
+    or_,
+    /// `&&=`: assigns only when the current value is truthy.
+    and_,
+    /// `+=`, `<<=`, ...: assigns `current op value`.
+    binary: BinOp,
+    /// An operator that isn't a `BinOp` (e.g. `&&` has none), called as a
+    /// method on the current value.
+    method: []const u8,
+};
+
+/// A compound assignment that can't be desugared into a plain write: any
+/// `||=`/`&&=` (which may skip the write), and any `op=` on a `call`
+/// target (`recv[i] += 1`, `obj.count += 1`), whose receiver and index
+/// must be evaluated only once. `target` is a `local_variable_read`,
+/// `instance_variable_read`, `global_variable_read`, or a `call` read
+/// (`recv[args]` / `recv.name`) written back through `[]=` / `name=`. The
+/// expression's value is the target's final value.
+pub const OpAssignNode = struct {
+    loc: Location,
+    target: Node,
+    op: OpAssignOp,
+    value: Node,
+};
+
 /// A no-op placeholder for unsupported or empty nodes.
 pub const NoOpNode = struct {
     loc: Location,
@@ -661,14 +804,17 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         InstanceVariableReadNode => return .{ .instance_variable_read = ptr },
         InstanceVariableWriteNode => return .{ .instance_variable_write = ptr },
         ClassVariableReadNode => return .{ .class_variable_read = ptr },
+        ClassVariableWriteNode => return .{ .class_variable_write = ptr },
         GlobalVariableReadNode => return .{ .global_variable_read = ptr },
         GlobalVariableWriteNode => return .{ .global_variable_write = ptr },
         ConstantReadNode => return .{ .constant_read = ptr },
+        ConstantWriteNode => return .{ .constant_write = ptr },
         SelfNode => return .{ .self = ptr },
         BinaryNode => return .{ .binary = ptr },
         UnaryNode => return .{ .unary = ptr },
         IndexNode => return .{ .index = ptr },
         RangeNode => return .{ .range = ptr },
+        SplatNode => return .{ .splat = ptr },
         DefNode => return .{ .def = ptr },
         ClassDefNode => return .{ .class_def = ptr },
         ModuleDefNode => return .{ .module_def = ptr },
@@ -691,6 +837,11 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         EnsureNode => return .{ .ensure = ptr },
         RetryNode => return .{ .retry = ptr },
         AssignmentNode => return .{ .assignment = ptr },
+        BreakNode => return .{ .break_node = ptr },
+        NextNode => return .{ .next_node = ptr },
+        RedoNode => return .{ .redo_node = ptr },
+        MultiWriteNode => return .{ .multi_write = ptr },
+        OpAssignNode => return .{ .op_assign = ptr },
         NoOpNode => return .{ .no_op = ptr },
         else => @compileError("Unsupported AST node type: " ++ @typeName(T)),
     }
@@ -770,6 +921,11 @@ pub fn makeIndex(arena: AstArena, object: Node, index: Node) Node {
     return makeNode(arena, IndexNode{ .loc = Location.none(), .object = object, .index = index });
 }
 
+/// Build a SplatNode (`*value`) and wrap it as a Node.
+pub fn makeSplat(arena: AstArena, val: Node) Node {
+    return makeNode(arena, SplatNode{ .loc = Location.none(), .value = val });
+}
+
 /// Build a RangeNode and wrap it as a Node.
 pub fn makeRange(arena: AstArena, start: Node, end: Node, inclusive: bool) Node {
     return makeNode(arena, RangeNode{ .loc = Location.none(), .start = start, .end = end, .inclusive = inclusive });
@@ -803,6 +959,11 @@ pub fn makeClassVarRead(arena: AstArena, name: []const u8) Node {
 /// Build a GlobalVariableReadNode and wrap it as a Node.
 pub fn makeGlobalVarRead(arena: AstArena, name: []const u8) Node {
     return makeNode(arena, GlobalVariableReadNode{ .loc = Location.none(), .name = name });
+}
+
+/// Build a GlobalVariableWriteNode and wrap it as a Node.
+pub fn makeGlobalVarWrite(arena: AstArena, name: []const u8, value: Node) Node {
+    return makeNode(arena, GlobalVariableWriteNode{ .loc = Location.none(), .name = name, .value = value });
 }
 
 /// Build a ConstantReadNode and wrap it as a Node.
@@ -972,12 +1133,20 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
             try print(n.value, writer, indent + 1);
         },
         .class_variable_read => |n| try writer.print("CVarRead({s})\n", .{n.name}),
+        .class_variable_write => |n| {
+            try writer.print("CVarWrite({s})\n", .{n.name});
+            try print(n.value, writer, indent + 1);
+        },
         .global_variable_read => |n| try writer.print("GVarRead({s})\n", .{n.name}),
         .global_variable_write => |n| {
             try writer.print("GVarWrite({s})\n", .{n.name});
             try print(n.value, writer, indent + 1);
         },
         .constant_read => |n| try writer.print("ConstRead({s})\n", .{n.name}),
+        .constant_write => |n| {
+            try writer.print("ConstWrite({s})\n", .{n.name});
+            try print(n.value, writer, indent + 1);
+        },
         .self => try writer.print("self\n", .{}),
         .binary => |n| {
             try writer.print("Binary({s})\n", .{@tagName(n.op)});
@@ -998,6 +1167,10 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
             try writer.print("Range({s})\n", .{delim});
             try print(n.start, writer, indent + 1);
             try print(n.end, writer, indent + 1);
+        },
+        .splat => |n| {
+            try writer.print("Splat\n", .{});
+            try print(n.value, writer, indent + 1);
         },
         .def => |n| {
             try writer.print("Def({s})\n", .{n.name});
@@ -1107,6 +1280,27 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
         .retry => try writer.print("Retry\n", .{}),
         .assignment => |n| {
             try writer.print("Assign\n", .{});
+            try print(n.target, writer, indent + 1);
+            try print(n.value, writer, indent + 1);
+        },
+        .break_node => |n| {
+            try writer.print("Break\n", .{});
+            if (n.value) |v| try print(v, writer, indent + 1);
+        },
+        .next_node => |n| {
+            try writer.print("Next\n", .{});
+            if (n.value) |v| try print(v, writer, indent + 1);
+        },
+        .redo_node => try writer.print("Redo\n", .{}),
+        .multi_write => |n| {
+            try writer.print("MultiWrite\n", .{});
+            for (n.lefts) |t| try print(t, writer, indent + 1);
+            if (n.rest) |r| try print(r, writer, indent + 1);
+            for (n.rights) |t| try print(t, writer, indent + 1);
+            if (n.value) |v| try print(v, writer, indent + 1);
+        },
+        .op_assign => |n| {
+            try writer.print("OpAssign\n", .{});
             try print(n.target, writer, indent + 1);
             try print(n.value, writer, indent + 1);
         },

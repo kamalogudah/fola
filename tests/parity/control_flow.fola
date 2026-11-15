@@ -1,0 +1,43 @@
+def classify(x)
+  case x
+  when 0 then "zero"
+  when 1..9 then "digit"
+  when Integer then "int"
+  when String, Symbol then "text"
+  when nil then "nil"
+
+  else "other"
+  end
+end
+[0, 5, 50, "s", :s, nil, [1], 2.5].each { |v| puts classify(v) }
+i = 0
+until i >= 3
+  i += 1
+  next if i == 2
+  puts "i=" + i.to_s
+end
+for k in 1..3 do puts k * 2 end
+puts (1..3).map { |n| n.odd? ? "odd" : "even" }.join(",")
+x = if i > 2 then "big" else "small" end
+puts x
+puts (i > 2 && i < 10) ? "in" : "out"
+a, b, *rest = 1, 2, 3, 4
+puts a, b, rest.inspect
+first, (second, third) = 1, [2, 3]
+puts first + second + third
+puts [1, 2, 3].sum { |v| v * 2 }
+v = nil
+puts (v || "default")
+v ||= "set"
+puts v
+n = 10
+n -= 3 while n > 5
+puts n
+begin
+  puts "body"
+end while false
+puts 5.between?(1, 10), 5.clamp(1, 3)
+puts [3, 1, 2].sort_by { |q| -q }.inspect
+puts 10.divmod(3).inspect, -7 / 2, -7 % 3, 2**10, 10.0 / 4
+puts 255.to_s(2), "ff".to_i(16), 3.7.floor, 3.2.ceil, 3.5.round, 1234.5678.round(2)
+puts Integer === 3, (1..5) === 3, /ab/ === "cab"

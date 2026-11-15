@@ -1,0 +1,13 @@
+class P
+  attr_accessor :x, :y
+  attr_reader :z
+  attr_writer :w
+  def initialize(x); @x = x; @z = 9; end
+  def w_val; @w; end
+end
+a = P.new(1)
+a.y = 5
+a.x += 2
+a.w = 7
+puts a.x, a.y, a.z, a.w_val
+begin; a.z = 1; rescue NoMethodError => e; puts "nm"; end

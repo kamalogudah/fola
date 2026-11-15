@@ -146,6 +146,7 @@ pub const frame = @import("vm/frame.zig");
 /// VM frame stack, bp-relative local variable storage, and the bytecode
 /// execution engine that runs a compiled `Chunk` on a `Stack`.
 pub const vm = @import("vm/vm.zig");
+pub const vm_bridge = @import("vm/vm_bridge.zig");
 
 /// Basic math helper (placeholder from scaffold).
 pub fn add(a: i32, b: i32) i32 {
@@ -284,28 +285,15 @@ test "e2e: mixed types produce a TypeMismatch error" {
     try std.testing.expectError(error.TypeMismatch, eval.eval(fola_ast, &environment, gpa, &w));
 }
 
-test "e2e: calling an undefined method produces an UnknownMethod error" {
+test "e2e: calling an undefined method raises NoMethodError" {
     const gpa = std.testing.allocator;
-    const source = "undefined_var\n";
-
-    var fola_ast_obj = ast.Ast.init(gpa);
-    defer fola_ast_obj.deinit();
-
-    const prism_arena = prism.pm_arena_new();
-    defer prism.pm_arena_free(prism_arena);
-    const root = prism.parse(prism_arena, source);
-
-    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
-    defer trans.deinit();
-    const fola_ast = translator.translate(&trans, root);
-    try std.testing.expect(!trans.hasErrors());
-
-    var environment = env.Environment.init(gpa, null);
-    defer environment.deinit();
+    // Exceptions outlive `eval`: run in an arena.
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
     var buf: [128]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-
-    try std.testing.expectError(error.UnknownMethod, eval.eval(fola_ast, &environment, gpa, &w));
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "undefined_var\n", &buf, error.RaisedException);
+    defer environment.deinit();
+    try expectRaised(&environment, "NoMethodError", "undefined method 'undefined_var' for main");
 }
 
 test "e2e: acceptance — if 1 > 0 evaluates to yes" {
@@ -559,34 +547,15 @@ test "e2e: while loop inside a method sums 1..n" {
     try std.testing.expectEqualStrings("15\n", w.buffered());
 }
 
-test "e2e: calling an undefined method from within another method's body produces UnknownMethod" {
+test "e2e: calling an undefined method from within another method's body raises NoMethodError" {
     const gpa = std.testing.allocator;
-    const source =
-        \\def caller
-        \\  this_method_was_never_defined
-        \\end
-        \\caller
-        \\
-    ;
-
-    var fola_ast_obj = ast.Ast.init(gpa);
-    defer fola_ast_obj.deinit();
-
-    const prism_arena = prism.pm_arena_new();
-    defer prism.pm_arena_free(prism_arena);
-    const root = prism.parse(prism_arena, source);
-
-    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
-    defer trans.deinit();
-    const fola_ast = translator.translate(&trans, root);
-    try std.testing.expect(!trans.hasErrors());
-
-    var environment = env.Environment.init(gpa, null);
-    defer environment.deinit();
+    // Exceptions outlive `eval`: run in an arena.
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
     var buf: [128]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-
-    try std.testing.expectError(error.UnknownMethod, eval.eval(fola_ast, &environment, gpa, &w));
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "def caller\n  this_method_was_never_defined\nend\ncaller\n", &buf, error.RaisedException);
+    defer environment.deinit();
+    try expectRaised(&environment, "NoMethodError", "undefined method 'this_method_was_never_defined' for main");
 }
 
 test "e2e: acceptance — class definition with initialize and Point.new(1, 2)" {
@@ -1013,7 +982,7 @@ test "e2e: MRO selects nearest method and inherits initialize" {
 test "e2e: invalid superclass definitions report errors" {
     const gpa = std.testing.allocator;
     const cases = [_]struct { source: []const u8, expected: eval.EvalError }{
-        .{ .source = "class Child < Missing\nend\n", .expected = error.UndefinedConstant },
+        .{ .source = "class Child < Missing\nend\n", .expected = error.RaisedException },
         .{ .source = "class Child < 1\nend\n", .expected = error.TypeMismatch },
     };
 
@@ -1028,34 +997,28 @@ test "e2e: invalid superclass definitions report errors" {
         const fola_ast = translator.translate(&trans, root);
         try std.testing.expect(!trans.hasErrors());
 
-        var environment = env.Environment.init(gpa, null);
+        // A raised `NameError` outlives `eval`: run in an arena.
+        var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+        defer runtime_arena.deinit();
+        const rt = runtime_arena.allocator();
+        var environment = env.Environment.init(rt, null);
         defer environment.deinit();
         var buf: [128]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
-        try std.testing.expectError(case.expected, eval.eval(fola_ast, &environment, gpa, &w));
+        try std.testing.expectError(case.expected, eval.eval(fola_ast, &environment, rt, &w));
         try std.testing.expect(environment.getConstant("Child") == null);
     }
 }
 
-test "e2e: unknown method errors after exhausting inheritance chain" {
+test "e2e: unknown method raises NoMethodError after exhausting inheritance chain" {
     const gpa = std.testing.allocator;
-    const source = "class Parent\nend\nclass Child < Parent\nend\nChild.new.missing\n";
-
-    var fola_ast_obj = ast.Ast.init(gpa);
-    defer fola_ast_obj.deinit();
-    const prism_arena = prism.pm_arena_new();
-    defer prism.pm_arena_free(prism_arena);
-    const root = prism.parse(prism_arena, source);
-    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
-    defer trans.deinit();
-    const fola_ast = translator.translate(&trans, root);
-    try std.testing.expect(!trans.hasErrors());
-
-    var environment = env.Environment.init(gpa, null);
-    defer environment.deinit();
+    // Exceptions outlive `eval`: run in an arena.
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
     var buf: [128]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try std.testing.expectError(error.UnknownMethod, eval.eval(fola_ast, &environment, gpa, &w));
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "class Parent\nend\nclass Child < Parent\nend\nChild.new.missing\n", &buf, error.RaisedException);
+    defer environment.deinit();
+    try expectRaised(&environment, "NoMethodError", "undefined method 'missing' for an instance of Child");
 }
 
 test "e2e: super delegation, singleton methods, and class instance variables" {
@@ -1145,25 +1108,15 @@ test "e2e: super delegation, singleton methods, and class instance variables" {
     try std.testing.expectEqual(@as(i64, 7), child.ivars.get("@value").?.integer);
 }
 
-test "e2e: super without a matching ancestor method is unknown" {
+test "e2e: super without a matching ancestor method raises NoMethodError" {
     const gpa = std.testing.allocator;
-    const source = "class Parent\nend\nclass Child < Parent\n  def missing\n    super\n  end\nend\nChild.new.missing\n";
-
-    var fola_ast_obj = ast.Ast.init(gpa);
-    defer fola_ast_obj.deinit();
-    const prism_arena = prism.pm_arena_new();
-    defer prism.pm_arena_free(prism_arena);
-    const root = prism.parse(prism_arena, source);
-    var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
-    defer trans.deinit();
-    const fola_ast = translator.translate(&trans, root);
-    try std.testing.expect(!trans.hasErrors());
-
-    var environment = env.Environment.init(gpa, null);
+    // Exceptions outlive `eval`: run in an arena.
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    var buf: [128]u8 = undefined;
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "class Parent\nend\nclass Child < Parent\n  def missing\n    super\n  end\nend\nChild.new.missing\n", &buf, error.RaisedException);
     defer environment.deinit();
-    var buf: [64]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try std.testing.expectError(error.UnknownMethod, eval.eval(fola_ast, &environment, gpa, &w));
+    try expectRaised(&environment, "NoMethodError", "super: no superclass method 'missing' for an instance of Child");
 }
 
 //------------------------------------------------------------------------------
@@ -1238,6 +1191,15 @@ fn evalPrintedOnGcHeap(fola_ast: ast.Node, interval: usize, buf: []u8) ![]const 
 /// `expected` — returning the `Environment` (still owned by the caller, who
 /// must `deinit()` it) so callers can inspect `pending_exception`/
 /// `pending_throw_tag` afterward, the way the `raise`/`throw` tests do.
+/// Checks the exception `eval` left pending in `environment` is a
+/// `class_name` with `message`.
+fn expectRaised(environment: *env.Environment, class_name: []const u8, message: []const u8) !void {
+    const exc = environment.pending_exception;
+    try std.testing.expect(exc == .object);
+    try std.testing.expectEqualStrings(class_name, exc.object.class.name);
+    try std.testing.expectEqualStrings(message, exc.object.ivars.get("@message").?.string);
+}
+
 fn evalExpectError(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: []const u8, buf: []u8, expected: anyerror) !env.Environment {
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
@@ -3271,13 +3233,14 @@ test "e2e: tap/then with no block is a NoBlockGiven error" {
     defer environment.deinit();
 }
 
-test "e2e: send to an undefined method is an UnknownMethod error" {
+test "e2e: send to an undefined method raises NoMethodError naming it" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);
     defer runtime_arena.deinit();
     var buf: [16]u8 = undefined;
-    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "5.send(:bogus)\n", &buf, error.UnknownMethod);
+    var environment = try evalExpectError(gpa, runtime_arena.allocator(), "5.send(:bogus)\n", &buf, error.RaisedException);
     defer environment.deinit();
+    try expectRaised(&environment, "NoMethodError", "undefined method 'bogus' for an instance of Integer");
 }
 
 test "e2e: Object methods work in a class body, a class method, and a block without any import" {
@@ -4922,7 +4885,7 @@ test "acceptance: DATA reads the main script's text after __END__" {
     _ = try file.writeFile(io, lib_path, "puts \"lib\"\n__END__\nignored\n", false);
     _ = try file.writeFile(io, main_path, try std.fmt.allocPrint(arena, "require \"{s}\"\nputs DATA\n", .{try file.realPath(io, arena, lib_path)}), false);
     const no_data = evalScriptFile(gpa, arena, main_path, &buf);
-    try std.testing.expectError(error.UndefinedConstant, no_data);
+    try std.testing.expectError(error.RaisedException, no_data);
 }
 
 //------------------------------------------------------------------------------

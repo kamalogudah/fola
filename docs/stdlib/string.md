@@ -83,8 +83,11 @@ Equal Symbols are the same object, which makes them cheap Hash keys.
 
 | Method | Description |
 |---|---|
-| `to_s`, `to_str` | The name as a String. |
+| `to_s`, `to_str`, `name`, `id2name` | The name as a String. |
 | `to_sym`, `intern` | The Symbol itself. |
+| `inspect` | The name with its colon: `:a.inspect # => ":a"`. |
+| `length`, `size` | The number of characters in the name. |
+| `<=>` | Compares names, `nil` against a non-Symbol. |
 
 Symbols compare with `==`, and `&:name` turns a Symbol into a block that
 calls that method: `[1, 2, 3].select(&:odd?) # => [1, 3]`.

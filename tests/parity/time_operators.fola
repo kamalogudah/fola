@@ -1,0 +1,8 @@
+a = Time.at(0)
+b = a + 60
+puts b.to_i
+puts (b - a)
+puts b > a
+puts a == Time.at(0)
+puts a != b
+puts (b - 5).to_i

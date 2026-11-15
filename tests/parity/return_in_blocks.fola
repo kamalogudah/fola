@@ -1,0 +1,82 @@
+def find_first(list, want)
+  list.each { |x| return x if x == want }
+  :none
+end
+puts find_first([1, 2, 3], 2)
+puts find_first([1, 2, 3], 9)
+
+def each_pair_sum(a, b)
+  a.each do |x|
+    b.each do |y|
+      return x + y if x * y > 5
+    end
+  end
+  nil
+end
+puts each_pair_sum([1, 2, 3], [1, 2, 3])
+puts each_pair_sum([1], [1]).inspect
+
+def yielder
+  yield 1
+  yield 2
+  :yielder_done
+end
+def user_yield
+  yielder { |v| return "early " + v.to_s if v == 2 }
+  "not reached"
+end
+puts user_yield
+
+def with_ensure
+  [1, 2].each { |x| return x * 100 }
+ensure
+  puts "ensure in method"
+end
+puts with_ensure
+
+def block_ensure
+  [1, 2].each do |x|
+    begin
+      return x
+    ensure
+      puts "inner ensure"
+    end
+  end
+end
+puts block_ensure
+
+def rescue_in_block
+  [1, 2].each do |x|
+    begin
+      return "returned " + x.to_s
+    rescue => e
+      puts "wrongly rescued"
+    end
+  end
+end
+puts rescue_in_block
+
+def mixed(list)
+  list.each { |x| break if x > 2 }
+  list.each { |x| return x if x > 1 }
+  :none
+end
+puts mixed([1, 2, 3])
+
+def recursive(n)
+  return :done if n == 0
+  [1].each { |_| return recursive(n - 1) }
+end
+puts recursive(3)
+
+def with_value
+  [1, 2, 3].map { |x| return [x, :mapped] if x == 2; x }
+end
+puts with_value.inspect
+
+def plain_return(x)
+  return :neg if x < 0
+  return :zero if x == 0
+  :pos
+end
+puts plain_return(-1), plain_return(0), plain_return(1)

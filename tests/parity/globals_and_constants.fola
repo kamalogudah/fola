@@ -1,0 +1,24 @@
+$counter = 0
+def bump; $counter += 1; end
+3.times { bump }
+puts $counter
+MAX = 3
+module Config
+  LIMIT = 10
+  def self.limit; LIMIT * 2; end
+  class Inner
+    def v; LIMIT + MAX; end
+  end
+end
+puts Config.limit, Config::LIMIT, Config::Inner.new.v
+class Foo
+  X = 1
+  def self.x; X; end
+  def self.y; X + 1; end
+end
+puts Foo.x, Foo.y
+s = "abc"
+t = s
+t << "d"
+puts s
+puts 1.equal?(1)

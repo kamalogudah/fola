@@ -1,0 +1,24 @@
+def describe(v)
+  case v
+  in Integer => n if n > 100 then "big " + n.to_s
+  in Integer then "int"
+  in [] then "empty"
+  in [x] then "one " + x.to_s
+  in [x, *rest] then "many " + x.to_s + " " + rest.size.to_s
+  in {name: String => name, age:} then name + ":" + age.to_s
+  in {type: :circle, r:} then "circle " + r.to_s
+  in nil then "nil"
+  in String | Symbol then "text"
+  else "other"
+  end
+end
+[5, 500, [], [1], [1, 2, 3], {name: "ann", age: 3}, {type: :circle, r: 2}, nil, "s", 2.5].each { |v| puts describe(v) }
+config = {db: {user: "root", port: 5432}}
+case config
+in {db: {user:, port:}}
+  puts user + "@" + port.to_s
+end
+result = {status: "ok", items: [1, 2]}
+if result in {status: "ok", items: [first, *]}
+  puts first
+end

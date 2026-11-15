@@ -4,8 +4,8 @@ Week 12's milestone (`fola_plan.md`) is:
 
 > The factorial(20) benchmark runs 10x faster in bytecode VM than tree-walker.
 
-This doc covers how that's measured, what each benchmark isolates, a known
-gap, and the current results.
+This doc covers how that's measured, what each benchmark isolates, and the
+current results.
 
 ## Methodology
 
@@ -48,7 +48,7 @@ takes much longer. `bench` is a separate, opt-in step, not part of the
 default `zig build test`, for the same reason: it would make the default
 test suite unacceptably slow.
 
-## The three benchmarks
+## The benchmarks
 
 - **`factorial(20)` x100,000** -- a single `factorial(20)` call is too cheap
   to time reliably, so the Fola source loops it 100,000 times. Isolates
@@ -56,21 +56,29 @@ test suite unacceptably slow.
 - **`fibonacci(35)`** -- naive recursive fib, called once (~29.8M calls is
   plenty on its own). Isolates call volume under exponential branching
   recursion.
-- **`recursive function call` (count_down(30) x50,000)** -- a proxy for
-  "recursive method call" (see Known limitation below): a single
-  self-recursive function with minimal arithmetic (`n <= 0` check, `n - 1`),
-  looped 50,000 times. Isolates call/return overhead specifically, distinct
-  from factorial/fibonacci's arithmetic.
+- **`recursive function call` (count_down(30) x50,000)** -- a single
+  self-recursive top-level function with minimal arithmetic (`n <= 0`
+  check, `n - 1`), looped 50,000 times. Isolates call/return overhead
+  through the VM's direct `call` opcode, distinct from factorial/fibonacci's
+  arithmetic.
+- **`recursive method call` (counter.count_down(30) x50,000)** -- the same
+  recursion as an instance method on a `Counter` object. Both the outer
+  `counter.count_down(30)` and the inner bare `count_down(n - 1)` go through
+  `call_method` (class lookup plus the per-call-site inline cache), and each
+  call reads an ivar (`@floor`). Compared with the function-call benchmark,
+  this shows the cost of name-based method dispatch.
+- **Memory of an allocating loop** (x100,000 and x400,000, VM only; issue
+  #223) -- every iteration makes an object, two arrays, a hash and a string,
+  and keeps none of them. It prints time, collections, bytes allocated and
+  peak heap, and asserts that 4x the iterations frees about 4x the bytes
+  while the peak stays flat. On a Linux x86-64 laptop: 104 MiB allocated with
+  an 8 MiB peak in about 140 ms, then 432 MiB with an 8 MiB peak in about
+  560 ms. While writing this benchmark we found and fixed tombstones from
+  pruning the weak string table, which made the longer run take a minute.
 
-## Known limitation: no VM class support yet
-
-`compiler.zig`'s `compileNode` switch has no `class_def` case -- it's the
-one AST node still unimplemented there -- so the VM cannot compile or run
-real `class ... def ... end` instance methods. Only the tree-walker
-(`eval.zig`) supports OOP method dispatch today. A true
-`receiver.method()` benchmark can't run on the VM yet, so benchmark #3 above
-uses a recursive top-level *function* call instead, as the closest available
-proxy for "recursive method call" overhead.
+Until issue #209, the compiler couldn't compile `class` definitions, so
+method calls on objects only ran on the tree-walker and the
+function-call benchmark stood in for them.
 
 ## Bug found and fixed while building these benchmarks
 
@@ -102,7 +110,7 @@ full compiled pipeline:
    (string-repeat, array/string append) isn't replicated; see the doc
    comment atop `vm.zig`.
 
-Without both fixes, none of these three benchmarks -- or any Fola program
+Without both fixes, none of the first three benchmarks -- or any Fola program
 using recursion, `if`, or `while` -- could run on the VM at all.
 
 ## Results
@@ -112,10 +120,14 @@ machine (native x86_64 Linux). Absolute numbers will vary by hardware; the
 ratios are the meaningful part.
 
 ```
-[benchmark] factorial(20) x100_000: tree-walker=16640369109ns vm=336400057ns, 49.47x faster
-[benchmark] fibonacci(35): tree-walker=255133527024ns vm=5555026627ns, 45.93x faster
-[benchmark] recursive function call x50_000: tree-walker=12093153497ns vm=237137001ns, 51.00x faster
+[benchmark] factorial(20) x100_000: tree-walker=16901846334ns vm=317186857ns, 53.29x faster
+[benchmark] fibonacci(35): tree-walker=274395446748ns vm=5510598320ns, 49.79x faster
+[benchmark] recursive function call x50_000: tree-walker=13616927278ns vm=255712482ns, 53.25x faster
+[benchmark] recursive method call x50_000: tree-walker=16970244662ns vm=331571545ns, 51.18x faster
 ```
 
-**Milestone met**: factorial(20) is ~49x faster in the VM than the
-tree-walker, well past the 10x target.
+**Milestone met**: factorial(20) is ~53x faster in the VM than the
+tree-walker, well past the 10x target. Method calls on objects run about 30% slower
+than plain function calls in the VM (332ms vs. 256ms for the same
+recursion), which is the cost of `call_method`'s cached lookup and the
+ivar read.

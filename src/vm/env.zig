@@ -34,6 +34,9 @@ pub const ParseResult = union(enum) {
 /// embedder, since the evaluator sits below the parser in the build graph.
 pub const SourceParser = *const fn (allocator: std.mem.Allocator, path: []const u8, source: []const u8) error{OutOfMemory}!ParseResult;
 
+/// `SourceParser` for code run in a scope that already has `locals`.
+pub const LocalsParser = *const fn (allocator: std.mem.Allocator, path: []const u8, source: []const u8, locals: []const []const u8) error{OutOfMemory}!ParseResult;
+
 /// A live source call. The evaluator links these on the host stack and removes
 /// them as calls return; only copied location data may escape into Ruby values.
 pub const CallFrame = struct {
@@ -178,6 +181,15 @@ pub const Locals = struct {
     }
 };
 
+/// What the tree-walker calls to run code the bytecode VM compiled. The
+/// errors are the tree-walker's (`eval.EvalError`), which the VM's side
+/// maps its own onto.
+pub const VmBridge = struct {
+    context: *anyopaque,
+    call_closure: *const fn (context: *anyopaque, closure: *value.Closure, args: []const Value, self_value: ?Value) anyerror!Value,
+    call_function: *const fn (context: *anyopaque, func: *value.UserFunction, args: []const Value, block: ?*value.Closure, self_value: ?Value) anyerror!Value,
+};
+
 /// A lexical scope: its locals, plus, on the root scope, the interpreter's
 /// global state (classes, constants, globals, loaded files, sandbox and
 /// security settings, threads). Child scopes reach that state through
@@ -242,6 +254,15 @@ pub const Environment = struct {
     /// unwinds through any intermediate method calls (e.g. the method that
     /// yielded to the block) rather than stopping at the first one.
     pending_return_target: ?*Value = null,
+    /// The value a `break` or `next` carries while `error.Break` /
+    /// `error.Next` unwinds to the loop or block it ends (root scope only).
+    pending_jump_value: Value = .{ .nil = {} },
+    /// While a `break` unwinds out of a block (root scope only): the block
+    /// literal it was written in (`nodeKey` of its body, 0 while it's still
+    /// leaving a loop) and the scope that literal was evaluated in, which
+    /// together identify the call the `break` ends.
+    pending_break_block: usize = 0,
+    pending_break_env: ?*anyopaque = null,
     /// The exception object built by `raise`/`fail`, set on the root scope
     /// right before returning `error.RaisedException`. The host can inspect
     /// this after an exception propagates beyond all rescue clauses.

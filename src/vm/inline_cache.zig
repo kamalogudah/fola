@@ -33,14 +33,11 @@
 //!     further and only wastes the linear scan on lookups that were going
 //!     to fall through to the full walk anyway.
 //!
-//! Cache entries are never invalidated: the bytecode compiler has no
-//! opcode that mutates a `Class`'s method tables after it's built (no
-//! `class_def`/`def`-inside-a-running-method support yet — see
-//! `execCallMethod`'s doc comment), so a `(class, method)` pairing recorded
-//! here can never go stale during a `VM.run()`. If the compiler ever grows
-//! that ability, this cache will need a generation counter (bumped
-//! whenever any `Class.methods`/`singleton_methods` table is mutated,
-//! checked by `lookup`) to stay correct.
+//! Invalidation is coarse: the VM clears every call site's cache whenever
+//! a method table changes at runtime (`define_method`, or `include` adding
+//! a module to a class's lookup path; see `vm.zig`). Definitions happen
+//! almost entirely up front, while class bodies run, so wiping everything
+//! costs less than tracking which call sites a given change affects.
 
 const std = @import("std");
 const value = @import("value");
@@ -53,8 +50,8 @@ const UserFunction = value.UserFunction;
 pub const max_entries: usize = 4;
 
 /// How full/uniform a single call site's cache is — purely observational
-/// (see `VM.gc`-style `Stats` in `gc.zig` for the same profiling-hook
-/// pattern): `uninitialized` has recorded nothing yet, `monomorphic` has
+/// (see `gc_heap.Stats` for the same profiling-hook pattern):
+/// `uninitialized` has recorded nothing yet, `monomorphic` has
 /// seen exactly one receiver class, `polymorphic` has seen 2..max_entries,
 /// `megamorphic` overflowed past `max_entries` distinct classes.
 pub const State = enum { uninitialized, monomorphic, polymorphic, megamorphic };
@@ -74,7 +71,7 @@ pub const InlineCache = struct {
     /// from then on, but existing entries keep serving `lookup` hits.
     megamorphic: bool = false,
     /// Hit/miss counters — the allocation-profiling-style hook for this
-    /// cache (see `gc.zig`'s `Stats`), so callers can measure real hit
+    /// cache (see `gc_heap.Stats`), so callers can measure real hit
     /// rates instead of guessing.
     hits: usize = 0,
     misses: usize = 0,

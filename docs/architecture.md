@@ -52,19 +52,20 @@ how the pieces fit together.
           |
           v
 +--------------------------------------------+
-| 5. Bytecode compiler     (implemented)     |
-|    Lowers the Fola AST to a stack-based    |
-|    instruction set (43 opcodes) plus a     |
-|    constant pool, into a `Chunk`.          |
+| 5. Bytecode compiler     (partial)         |
+|    Lowers a subset of the Fola AST to a    |
+|    stack-based instruction set (67         |
+|    opcodes) plus a constant pool, into a   |
+|    `Chunk`.                                |
 +---------+----------------------------------+
           |
           v
 +--------------------------------------------+
-| 6. VM / runtime          (planned)         |
-|    Executes bytecode: mark-and-sweep GC,   |
-|    inline caches, FFI hooks, threading.    |
-|    Only a bare operand-stack primitive     |
-|    exists so far (no dispatch loop yet).   |
+| 6. VM / runtime          (partial)         |
+|    Executes a `Chunk`: switch dispatch,    |
+|    call frames, inline caches, class       |
+|    dispatch, blocks, exception handlers,   |
+|    GC. Not yet used by `fola run`.         |
 +--------------------------------------------+
 ```
 
@@ -77,9 +78,33 @@ opcode's mnemonic and operand layout is defined once in
 `src/vm/instructions.zig` and consumed both by the compiler (to emit) and by
 `src/compiler/disassembler.zig` (to print `Chunk`s back out as human-readable
 text, e.g. `0000 push_const 0 ; 1`) — there is no separate optimizer pass.
-Stage 6 (the VM that actually executes a `Chunk`) has not been built yet;
-today the pipeline's output is verified by disassembling it back to text
-(see `src/compiler/e2e_test.zig` for source-text-to-disassembly-text tests).
+Stage 6 (`src/vm/vm.zig`) executes a `Chunk` with a `switch`-dispatched
+loop over an operand stack (`stack.zig`) and call frames (`frame.zig`). It
+handles every opcode, including class-based method dispatch (superclass
+chain, included modules, singleton methods, `method_missing`,
+per-call-site inline caches), blocks and `yield`, and
+`raise`/`rescue`/`ensure`/`retry` via a handler stack. The compiler emits
+classes, modules, ivars and method calls (classes and methods are created at
+run time by `define_class`/`define_module`/`define_method`), blocks (a
+`.closure` constant passed to the call; the callee's frame records which
+frame wrote the block, and the block reaches that frame's locals with
+`push_upvalue`/`set_upvalue`), and `begin`/`rescue` (one catch-all handler
+whose body tests each clause's classes with `match_exception`). A failure
+the VM detects itself comes out of the failing instruction as a Zig error,
+which `execute` raises as the Ruby exception `exceptions.zig` names for it,
+with a specific message where the VM knew more (`VM.fail`). The compiler
+records the source line of every instruction in the chunk's line table
+(`Chunk.lines`, one entry per run of same-line code), and each call frame
+records the call that started it, so a raised exception's backtrace,
+`caller` and `caller_locations` list `file:line:in `method'` entries the
+way the tree-walker does. Each scope
+reserves its locals' stack slots when it starts, so unwinding to a handler
+never discards a local. Compiler output is checked by disassembly
+(`src/compiler/e2e_test.zig`) and by running it end to end on the VM
+(`src/vm/vm_e2e_test.zig`). `fola run` runs a program on the VM by default and
+falls back to the tree-walking evaluator (`src/vm/eval.zig`) for what the
+compiler can't handle yet and for `--profile`; `--vm` and `--tree-walker`
+pick an engine explicitly (see `src/main.zig`).
 
 ### Stage status
 
@@ -89,9 +114,9 @@ today the pipeline's output is verified by disassembling it back to text
 | 1a. FFI bindings | `src/compiler/prism.zig` | **Implemented** — parse, diagnostics, node introspection; see [prism-bindings.md](prism-bindings.md) |
 | 2. Translator | `src/compiler/translator.zig` | **Partial** — literals, variables, and control-flow structure translate; a handful of clauses (e.g. `rescue`/`ensure` details, `for` loop variables) are still simplified and fall back to `NoOp`/empty results. See [translation-pipeline.md](translation-pipeline.md) |
 | 3. Fola AST | `src/compiler/ast.zig` | **Implemented** — full node set, arena wrapper, pretty-printer |
-| 4. Type checker | `src/compiler/type_checker.zig` | Planned |
-| 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Implemented** — literals, binary/unary operators, local variables, method calls without blocks, and `if`/`unless`/`while` control flow; `def`/`class_def`/ivars/globals/blocks compile to `error.UnsupportedNode` for now |
-| 6. VM / runtime | `src/vm/stack.zig` (operand-stack primitive only) | Planned — no execution loop/dispatch yet |
+| 4. Type checker | `src/compiler/type_checker.zig` | **Partial** — checker exists; no source syntax for annotations yet |
+| 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Partial** — literals, binary/unary operators, `&&`/`\|\|`, array and hash literals, local variables, method calls, blocks with positional params (closing over enclosing locals), `yield`, `block_given?`, `if`/`unless`/`while`, `def` with every parameter kind (optionals, `*rest`, posts, keywords, `**kwrest`, `&block`; bound by `src/vm/args.zig`, shared with the tree-walker) and `return`, `class`/`module` (superclass, `include`, `def self.`), ivars, globals, `self`, constants (`MAX = 10`, `Foo::Bar`, nested in classes and modules), class variables, `Foo.new(...)` with `initialize`, `raise`, `begin`/`rescue`/`else`/`ensure`/`retry`, `case`/`when`, `case`/`in` pattern matching (and `x in pattern` / `x => pattern`), `super` (explicit, empty and implicit, in instance, class and module methods), `for`, `break`/`next`/`redo` in loops, `next` in blocks, multiple assignment, and `\|\|=`/`&&=`/`op=` on any target; `break` and `return` in a block (a `BREAK_CLASS`/`RETURN_CLASS` handler registered by the call or method, which `break_block`/`return_method` unwind to), string interpolation and `loop do` (the translator turns them into `+`/`to_s` and `while true`); `redo` and `when *list` compile to `error.UnsupportedNode` for now |
+| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc_heap.zig` (collector shared with the tree-walker), `intern.zig`, `builtins.zig` + `builtins/` (standard library shared with the tree-walker) | **Partial** — runs all opcodes; Integer, Float, Symbol, `nil`/`true`/`false` methods and `puts`/`print`/`p` come from the shared standard library, while the methods of Strings, Arrays, Hashes, Ranges and Objects, `Math`, `Time`, `File`, `JSON`, `ENV`, `ARGV` and `DATA` run through the tree-walker's implementations (`vm_bridge.zig`: the VM hands over the receiver, arguments and block, and the tree-walker calls back for the blocks and methods it meets); failures it detects itself (division by zero, a missing method, ...) raise the same Ruby exceptions as on the tree-walker (`exceptions.zig`), deep recursion raises `SystemStackError`, and exceptions carry backtraces built from the source line table; every value it creates is garbage collected (see [Garbage collection](#garbage-collection)); `fola run` runs it by default (falling back to the tree-walker for what the compiler can't handle), and `zig build test-parity` checks it against the tree-walker |
 
 ---
 
@@ -138,6 +163,74 @@ Two arenas, two lifetimes — no individual node is ever freed:
 - The **source buffer** must outlive both arenas: Prism locations are byte
   offsets into it, and the translator slices names/literals directly out of
   it without copying.
+
+### Garbage collection
+
+Both engines allocate run-time values from the same collector,
+`src/vm/gc_heap.zig`: a conservative mark-and-sweep heap behind an ordinary
+`std.mem.Allocator`. It finds what is live by scanning the machine stack
+(and spilled registers), any registered root ranges, and every heap block
+reachable from those, for words that point into an allocated block; it then
+frees every block it didn't reach. Interior pointers count, so a string
+slice into the middle of another string keeps that string alive.
+
+**The VM (issue #223).** The VM used to have its own precise collector,
+`gc.zig`, which tracked only `Object`s: strings were interned forever, and
+arrays and hashes were kept in lists until `deinit`. Two designs fixed
+that:
+
+1. Extend the precise collector to track and trace every heap value type:
+   strings, arrays, hashes, ranges, closures, classes, method objects and
+   big integers, with an exact root set. Every built-in that holds a value
+   in a Zig local while it allocates would have to register it (the VM's
+   `builtin_roots` did so for arrays), and strings are slices, so finding
+   the allocation a substring belongs to needs an address map anyway.
+2. Allocate the VM's values from the tree-walker's conservative heap.
+
+We chose **option 2**. The built-ins are shared between the engines, and
+code that works under the conservative heap on the tree-walker works on the
+VM without per-type bookkeeping or root registration. It also removes a
+class of bugs (a value held only by a Zig local and freed under it) that
+the precise design invites.
+
+How the VM uses it:
+
+- `VM.init(backing, ...)` creates a `Heap` from `backing`, and `vm.allocator`
+  is that heap. Every run-time allocation goes through it: objects,
+  strings, arrays, hashes, ranges, classes and their method and ivar
+  tables, big integers, and the VM's own operand stack, frames, handler
+  stack, globals, constants and inline caches. `deinit` destroys the heap
+  whole, so the VM keeps no ownership lists.
+- **Roots** are the machine stack, which holds Zig locals and the
+  arguments of running built-ins, plus the `VM` struct itself, which `run`
+  registers as a root range. Its fields hold the operand stack, every
+  frame (`self`, closure, function), the exception handler stack, the
+  current and in-flight exceptions, constants, globals and inline caches.
+  Everything those reach is traced: array elements, hash entries, object
+  and class-level ivars, class method tables, method objects and so on.
+- **Classes** stay in `vm.classes` for the VM's lifetime, because methods
+  in the chunk's constant pool (memory the collector doesn't scan) point
+  back at them through `owner`.
+- **Runtime strings** are still deduplicated (`vm.internString`), but the
+  table is weak: it lives in `backing`, outside the heap, so it doesn't
+  keep strings alive, and the heap's after-sweep hook drops the strings
+  each collection freed.
+- The heap only collects where it can scan the stack (Linux and macOS with
+  libc, `gc_heap.supported`), and not after anything it can't scan may
+  hold heap pointers (threads, FFI, native extensions: `blockCollection`).
+  Anywhere else it is a plain allocator that frees everything at `deinit`.
+- A word that only looks like a pointer keeps garbage alive. That costs
+  memory but never correctness. Freed blocks are zeroed when reused, so
+  stale pointers in spare `ArrayList` capacity don't pile up.
+
+**Testing.** `FOLA_GC_STRESS=N` makes a VM collect every N allocations,
+as it does for `fola run`. `zig build test-vm-gc-stress` runs every VM test
+collecting on every allocation (CI runs it), so a value the collector can't
+see would be freed while still in use and the test would fail. The two
+tests that recurse 10,000 calls deep collect every 1,000 allocations
+instead, because each collection scans a stack that deep. `zig build bench`
+includes a memory benchmark: a loop that allocates on every iteration,
+whose peak heap must stay flat as the iteration count grows.
 
 ---
 
@@ -214,14 +307,16 @@ fola/
 │       ├── compiler.zig          # AST -> bytecode (Chunk, Compiler)
 │       ├── disassembler.zig      # Chunk -> human-readable text
 │       └── e2e_test.zig          # source text -> disassembly text tests
-│   ├── vm/                       # VM core: instruction set, constants,
-│   │                             # operand stack, runtime Value (execution
-│   │                             # loop, GC, frames still planned)
+│   ├── vm/                       # bytecode VM, tree-walking evaluator,
+│   │                             # GC, and the standard library
 │   │   ├── instructions.zig      # OpCode enum + operand layout (the ISA)
 │   │   ├── constant_pool.zig     # ConstantPool (interned literals/names)
-│   │   ├── stack.zig             # operand-stack primitive (no VM loop yet)
+│   │   ├── vm.zig                # bytecode execution loop
+│   │   ├── stack.zig             # operand stack
+│   │   ├── frame.zig             # call frames
+│   │   ├── inline_cache.zig      # per-call-site method caches
 │   │   ├── value.zig             # runtime Value tagged union
-│   │   └── eval.zig              # separate tree-walking interpreter (pre-existing, unrelated to the bytecode path)
+│   │   └── eval.zig              # tree-walking interpreter used by `fola run`
 │   ├── stdlib/                   # (planned) Zig-implemented stdlib pieces
 │   ├── tools/                    # (planned) REPL, debugger, profiler
 │   └── util/                     # (planned) string interner, error reporter
@@ -231,11 +326,13 @@ fola/
     └── prism/                    # Prism parser (git submodule, pinned)
 ```
 
-### Bytecode instruction set (43 opcodes)
+### Bytecode instruction set (78 opcodes)
 
-Defined in `src/vm/instructions.zig` (`OpCode` enum, 1-byte opcode + `u8`/`u16`
+Defined in `src/vm/instructions.zig` (`OpCode` enum, 1-byte opcode + `u8`/`u16`/`u32`
 operands per instruction; see `operands()` for the per-opcode layout and
-`mnemonic()` for debug string names):
+`mnemonic()` for debug string names). Jump and handler targets and
+constant-pool indices are `u32`; local slots and collection counts are `u16`;
+`argc` and flags are `u8`:
 
 - **Stack**: `push_const`, `push_local`, `push_global`, `push_self`, `push_nil`, `push_true`, `push_false`, `pop`, `dup`, `swap`
 - **Arithmetic**: `add`, `sub`, `mul`, `div`, `mod`, `pow`, `negate`
@@ -245,6 +342,50 @@ operands per instruction; see `operands()` for the per-opcode layout and
 - **Control flow**: `jump`, `jump_if_false`, `jump_if_true`, `return_op`
 - **Variables**: `set_local`, `set_global`, `get_ivar`, `set_ivar`
 - **Calls**: `call`, `call_method`, `yield_op`, `return_block`
+- **Exceptions**: `raise`, `push_handler`, `pop_handler`, `retry_op`
+- **Classes & modules**: `define_class`, `define_module`, `exec_class_body`, `define_method`, `push_constant`
+- **Blocks & exceptions from source**: `call_method_block`, `push_upvalue`, `set_upvalue`, `block_given`, `match_exception`, `build_exception`
+- **Method parameters**: `jump_if_arg_given`, `build_array`, `build_hash`
+- **Collections**: `build_range`, `append_splat`
+- **Constants & class variables**: `set_constant`, `push_scoped_constant`, `push_class_var`, `set_class_var`
+- **Loops & assignment**: `bit_not`, `mark_stack`, `reset_stack`, `destructure`
+- **Pattern matching**: `deconstruct`, `deconstruct_keys`, `match_length`, `match_key`, `hash_except`, `slice_array`
+- **Super**: `invoke_super`
+
+Constants defined in a class or module body live in that class
+(`Class.constants`); top-level ones live with the engine. A bare constant
+is found the same way on both engines (`Class.lookupConstant` in
+`src/vm/value.zig`): the enclosing class bodies innermost out, then the
+current class's ancestors, then the top level, then the core classes and
+modules (`Integer`, `StandardError`, `Math`, ...).
+
+A `case`/`in` clause's pattern compiles to tests that each jump to the
+clause's failure label, which cuts the stack back (`reset_stack`) and
+tries the next clause. Value patterns (`1`, `Integer`, `1..5`, `^x`) are
+`===` calls, as in `case`/`when`; array and find patterns get their Array
+from `deconstruct` (an object's own `deconstruct` method, if it has one)
+and hash patterns their Hash from `deconstruct_keys`. Variables are
+assigned as they match, so a clause that fails part-way, or whose guard
+fails, may leave some assigned, as in Ruby; both engines do this.
+
+Indexing (`x[i]`, `x[i] = v`) has no opcode of its own: it compiles to
+`call_method` of `[]`/`[]=`, which the VM answers natively for Arrays,
+Hashes and Strings and dispatches normally for objects that define them.
+
+### Built-in methods shared by both engines
+
+`src/vm/builtins.zig` and `src/vm/builtins/` hold built-in methods written
+once for both the tree-walker and the VM. Each takes its receiver and
+arguments as `Value`s and an *engine context* (`WalkerContext` in
+`eval.zig`, `VMContext` in `vm.zig`) that runs blocks, owns new strings
+and containers, and raises exceptions. The method tables are generic over
+the context, so each engine compiles its own copy with its own error set.
+The VM runs a block from Zig code (`5.times { ... }`) in a nested dispatch
+loop (`VM.callBlock`); an exception whose handler is outside that loop
+leaves it as `error.Unwind` and is raised again by the loop that can reach
+the handler. Each `call_method` site caches the built-in it last called
+for its kind of receiver. `builtins/format.zig` is the shared `to_s` and
+`inspect` text behind `puts`, `print` and `p`.
 
 ---
 

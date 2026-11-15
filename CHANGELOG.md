@@ -7,6 +7,392 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- On the bytecode VM, `Time + 60`, `Time - Time`, comparisons of Times, and
+  the operators of `Date`, `Pathname` and URI objects raised `TypeError`;
+  they now go through the tree walker's operators, as `fola run` did before
+  it used the VM (#214). `tests/parity/time_operators.fola` covers it.
+
+### Changed
+- Bytecode constant-pool indices are now 32-bit (#232), so a program with
+  more than 65,536 constants no longer fails with `TooManyConstants`. Every
+  operand that names a pool slot (`push_const`, `call_method`,
+  `call_method_block`, `define_class`, `define_module`, `define_method`,
+  `exec_class_body`, `push_constant`, `set_constant`,
+  `push_scoped_constant`, `push_class_var`, `set_class_var`, `get_ivar`,
+  `set_ivar`, `push_global`, `set_global`, `scope_hint` and the class of
+  `push_handler`) takes 2 more bytes (`OperandKind.pool`); local and upvalue
+  slots stay 16-bit. `CATCH_ALL_CLASS`, `BREAK_CLASS` and `RETURN_CLASS` are
+  now the last three `u32` values, and `ConstantPool.max_constants` stops
+  short of them.
+- `docs/architecture.md` and the README now say that `fola run` runs on the
+  bytecode VM by default, falling back to the tree walker (#214).
+- Faster bytecode VM (#228): `add`, `sub`, `mul`, `<`, `>`, `<=` and `>=`
+  on two Integers run in place without calling the general operators
+  (about 20% faster on the `loop`, `fib` and `objects` benchmarks). The
+  compiler folds Integer-literal arithmetic (`60 * 60`) and no longer
+  emits code after a `return`.
+
+### Added
+- `return` in a block on the bytecode VM (#214) returns from the method the
+  block was written in, through `yield`, built-ins and `ensure`. A method
+  with such a block registers a `RETURN_CLASS` handler when it starts, and
+  the new `return_method` opcode unwinds to it.
+- `zig build test-parity` (also part of `zig build test`, and run in CI)
+  runs each program in `tests/parity` on the tree walker and on the
+  bytecode VM (`tests/engine_parity.py`) and fails if their output, exit
+  status or first error line differ (#214).
+- `break` in a block on the bytecode VM (#214): it ends the call the block
+  was given to with its value, through `yield`, built-ins, `ensure` and
+  nested blocks. New `break_block` and `break_value` opcodes; the call
+  registers a `BREAK_CLASS` handler, and the break unwinds to it as an
+  exception does. `loop do ... end` now works on both engines (it is
+  `while true`).
+- String interpolation (`"a#{x}b"`, `"a#@x"`, adjacent literals) on both
+  engines (#214): the translator turns it into `"a" + (x).to_s + "b"`, so
+  each value goes through its own `to_s`.
+- `fola run` now runs on the bytecode VM by default (#214), falling back to
+  the tree walker for a program the compiler can't handle yet (`redo`,
+  `when *list`), for `--profile`, and for a program that uses FolaSpec. `--vm` runs on the VM only and reports
+  such a program as an error, `--tree-walker` forces the evaluator, and
+  `FOLA_ENGINE` (`vm`, `auto`, `tree_walker`) sets the default. The sandbox
+  options (`--sandbox`, `--sandbox-root`, `--allow-net`, `--safe`) and
+  `$SAFE` work on the VM. On `fola run` its calls are about 2x faster than
+  the tree walker's (the larger ratios in `docs/benchmarks.md` are against
+  the tree walker on a slower allocator). The REPL still uses the tree
+  walker.
+- The VM runs the tree-walker's built-in methods (`vm_bridge.zig`): the
+  methods of Array, Hash, String, Range and Object (`class`, `inspect`,
+  `is_a?`, ...), `Math`, `Time`, `File`, `Process` and other built-in
+  classes (`Regexp.new`, `Set.new`, ...), the `Kernel` functions `format`,
+  `rand`, `warn`, `exit`, `trap`, ..., and `ENV`, `ARGV` and `DATA`. The
+  tree-walker is given the receiver, the arguments and the block, and runs
+  the blocks and methods it calls back on the VM, so an exception raised
+  inside a block passes through unchanged. The VM and the tree-walker share
+  one class per built-in name.
+- `at_exit` on the VM runs its blocks, last registered first, when the
+  program ends, after an uncaught exception (which is reported after
+  them), and before `exit` and `abort`; the tree walker has no `at_exit`
+  yet.
+- The bytecode VM supports `attr_reader`, `attr_writer` and `attr_accessor`
+  (#214), and `JSON` (`parse`, `generate`, `pretty_generate`, `#to_json`,
+  the `JSON::*Error` classes), with the tree walker's output. A user
+  `to_json` or `to_s` on an object is called while generating, through a
+  new `VM.callMethodNamed`; a method called from a built-in now returns to
+  it (`return_op` honors the nested loop's stop depth).
+- `zig build bench` gains method-call, block and string/array benchmarks.
+- The bytecode compiler compiles classes and objects (#209): `class Foo`
+  and `class Foo < Bar`, `module` with `include`, instance methods and
+  `def self.` class methods, ivar reads and writes, `self`, constant reads,
+  `Foo.new(...)` running `initialize`, and `receiver.method(args)` calls.
+  Classes are created at run time by new `define_class`, `define_module`,
+  `exec_class_body`, `define_method` and `push_constant` opcodes, so
+  reopening a class adds to it, and redefining a method clears the VM's
+  inline caches. `zig build bench` gains a recursive method-call benchmark.
+- The bytecode compiler and VM support global variables (#210): `$x`,
+  `$x = ...` and compound assignment such as `$count += 1` compile to the
+  `push_global`/`set_global` opcodes, which the VM now executes. `$0` and
+  `$PROGRAM_NAME` read the VM's new `program_name` field (`nil` when unset).
+- Compound assignment to a global (`$x += 1`, `$x -= 1`, ...) works on the
+  tree-walker too; it was previously rejected by the translator.
+- The bytecode compiler compiles blocks, `yield`, `raise` and exception
+  handling (#211). Blocks (`do ... end` / `{ ... }` with positional
+  params) can be passed to any user method, and read and assign the locals
+  around them. `yield` runs a block with the `self` of the code that wrote
+  it, a `yield` inside a block reaches the enclosing method's block, and
+  `block_given?` works. `raise` (with a message, a class, a class and
+  message, an exception object, or nothing to re-raise),
+  `begin`/`rescue` (class matching including subclasses, several classes
+  per clause, `=> e`, bare `rescue` for `StandardError`), `else`, `ensure`
+  and `retry` behave as on the tree-walker, as does `def` with `rescue`.
+  The VM gains the `call_method_block`, `push_upvalue`/`set_upvalue`,
+  `block_given`, `match_exception` and `build_exception` opcodes, the core
+  exception classes (`StandardError`, `RuntimeError`, `ArgumentError`, ...),
+  `Exception#message`, and `SomeError.new("message")`.
+- `block_given?` works on the tree-walker (it was an unknown method).
+- The bytecode compiler compiles `def` with every parameter kind (#212):
+  optional parameters (whose defaults can use earlier parameters), `*rest`
+  and required parameters after it, required and optional keywords,
+  `**opts`, and `&blk`, which can be run with `blk.call(...)`. Keyword
+  arguments, and array and hash literals in general, compile to the new
+  `build_hash`/`build_array` opcodes. `return` works anywhere in a method
+  body outside a block, running the `ensure` code of every `begin` it
+  leaves. `def self.foo` at the top level defines a top-level method. The VM
+  binds arguments in the new `src/vm/args.zig`, reports `MissingKeyword`
+  and `UnknownKeyword`, and gains the `jump_if_arg_given` opcode for
+  defaults.
+- The bytecode compiler and VM support ranges, indexing and splats (#215):
+  `a..b` and `a...b` build a Range (new `build_range` opcode) answering
+  `begin`, `end`, `exclude_end?`, `size`, `to_a`, `include?` and `to_s`;
+  `x[i]` and `x[i] = v` read and write Arrays, Hashes and Strings, and
+  still call a class's own `[]`/`[]=`; and `[*a, b]` spreads Arrays, Hashes,
+  Ranges and `nil` into an array literal (new `append_splat` opcode). The
+  VM's `puts`/`print` show arrays, hashes and ranges as the tree-walker does
+  (`[1, "a"]`, `{:a=>1}`, `1..3`), and an array or hash that contains itself
+  prints as `[...]`/`{...}`.
+- Splats in array literals (`[*a, b]`) work on the tree-walker too; the
+  translator used to reject them.
+- The VM calls built-in methods from a standard library it shares with the
+  tree-walker (#216, first part). `src/vm/builtins.zig` defines the
+  interface: each built-in takes its receiver and arguments as values plus
+  an engine context that runs blocks, so it is written once and compiled
+  for both engines. Integer, Float and Symbol methods (`5.times { }`,
+  `1.upto(3) { }`, `255.to_s(16)`, `3.7.round`, `:a.to_s`, ...), the
+  methods of `nil`, `true` and `false`, and `puts`/`print`/`p`/`pp` now
+  work on the VM with the same output as the tree-walker. The VM runs a
+  built-in's block in a nested dispatch loop, so blocks can call methods,
+  `yield`, nest, and raise exceptions that are rescued outside the
+  built-in. Each call site caches the built-in it found. `zig build
+  test-vm` runs the VM's tests.
+- `Integer#between?`, `#clamp` and `#inspect`, the same on Float,
+  `Symbol#inspect`, `#length`, `#size`, `#name`, `#id2name` and `#<=>`, and
+  `nil.to_s`, `nil.inspect`, `nil.to_a`, `nil.to_h`, `nil.to_i`, `nil.to_f`,
+  `true.to_s`/`false.to_s` and `&`, `|`, `^` on `nil`, `true` and `false`.
+- `respond_to?` knows the built-in methods of Integers, Floats, Symbols,
+  `nil`, `true` and `false`.
+- Constants and class variables (#217, #231), on both the tree-walker and the
+  bytecode VM. `MAX = 10` defines a constant in the enclosing class or
+  module body, or at the top level; `class`/`module` statements nested in
+  a module define their constant there, so `Outer::Inner` and
+  `Outer::LIMIT` work. Constants outlive the class body that defined
+  them: a method sees its class's nested classes, `A::B.new` resolves by
+  path, and reopening `A` then `B` adds to the existing `A::B`. A bare constant is found as in Ruby: through the
+  enclosing class bodies, then the current class's superclasses and
+  included modules, then the top level (`::MAX`). `@@count`, `@@count =`
+  and `@@count += 1` share a class variable between a class, its instances
+  and its subclasses; reading one that isn't set raises `NameError`, and
+  using one at the top level raises `RuntimeError`. The VM gains the
+  `set_constant`, `push_scoped_constant`, `push_class_var` and
+  `set_class_var` opcodes, and knows the core classes and modules as
+  constants (`Object`, `Integer`, `Float`, `String`, `Array`, `Hash`,
+  `Math` with `Math::PI` and `Math::E`, `Float::INFINITY`, and the
+  exception classes).
+- `Math` is a module constant on the tree-walker (it was only usable as a
+  method receiver).
+- The remaining control flow (#218), on both the tree-walker and the
+  bytecode VM: `break`, `next` and `redo` in `while`/`until` loops (with a
+  value, from inside an expression, and through `ensure`), `next` in a
+  block, `begin ... end while` (the body runs once first), `for x in ...`
+  and `for k, v in hash` loops, `case`/`when` (several conditions, `when`
+  without a subject, `else`), multiple assignment and destructuring
+  (`a, b = b, a`, `first, *rest = list`, nested `(b, c)`, into locals,
+  ivars, globals, class variables, `obj.attr` and `list[i]`), `||=` and
+  `&&=` on locals, ivars, globals, indexes and attributes, and `op=` on
+  indexes and attributes (`counts[key] += 1`, `obj.total += n`, with the
+  receiver and index evaluated once). `return a, b` returns `[a, b]`.
+  The bytecode compiler also compiles `&&`/`||`/`and`/`or` (short-circuit)
+  and `~`. The VM gains the `bit_not`, `mark_stack`, `reset_stack` and
+  `destructure` opcodes, `===` for classes and modules (matching their
+  instances) and plain values, and `size`/`length`/`to_a` on Arrays and
+  Hashes. Not yet on the VM: `break` and `redo` in a block, and
+  `when *list`.
+- `pattern === value` works on the tree-walker for classes, Regexps and
+  plain values (it was an unknown method except on Ranges), and calls a
+  user-defined `===`. `break` in a block ends the method call the block
+  was passed to.
+- `case`/`in` pattern matching on the bytecode VM (#219), matching the
+  tree-walker: value patterns (literals, ranges, classes, constants),
+  array, find (`[*, x, *]`) and hash patterns with `*rest`, `**rest` and
+  `**nil`, `Const(...)`/`Const[...]`, bindings, captures (`Integer => n`),
+  pins (`^x`, `^@x`, `^(expr)`), alternatives (`|`), `if` and `unless`
+  guards, `deconstruct`/`deconstruct_keys` on your own classes, and the
+  one-line `value in pattern` (true or false) and `value => pattern`.
+  When nothing matches and there's no `else`, `NoMatchingPatternError`
+  is raised. The VM gains the `deconstruct`, `deconstruct_keys`,
+  `match_length`, `match_key`, `hash_except` and `slice_array` opcodes.
+- `super` on the bytecode VM (#220): `super(args)`, `super()`, and bare
+  `super`, which passes on the method's arguments (the current values of
+  its parameters, with `*rest` spread out and keywords passed as
+  keywords). Lookup continues after the class or module that defined the
+  running method, through included modules and the superclass chain, and
+  `super` in a class method calls the superclass's class method. `super`
+  passes on the method's block unless it has a block of its own, and
+  works inside a block in the method. The VM gains the `invoke_super`
+  opcode.
+- On the tree-walker too: pins, captures, `unless` guards, `Const(...)`
+  patterns, `deconstruct`/`deconstruct_keys`, `**rest`/`**nil`, and
+  `value in pattern` / `value => pattern` (all previously rejected).
+- Runtime failures are Ruby exceptions that `rescue` catches, on both
+  engines (#221): dividing by zero raises `ZeroDivisionError` ("divided by
+  0"), a missing method `NoMethodError` ("undefined method 'foo' for nil",
+  "... for an instance of Foo", "... for class Foo", "... for main"), a
+  wrong argument count `ArgumentError` ("wrong number of arguments (given
+  2, expected 1)"), an operand of the wrong type `TypeError`, an undefined
+  constant `NameError` ("uninitialized constant Foo"), `yield` without a
+  block `LocalJumpError`, and `super` with no method above it
+  `NoMethodError` ("super: no superclass method 'go' ..."). The two engines
+  share the class and message for each (`src/vm/exceptions.zig`).
+- Runaway recursion raises `SystemStackError` ("stack level too deep") on
+  both engines instead of crashing: the VM allows 10,000 nested calls, and
+  both stop before the native stack runs out.
+- `Exception#full_message` returns the report `fola run` prints for an
+  uncaught exception, on both engines.
+- The bytecode compiler records which source line each instruction came
+  from (#222), in a compact line table on the `Chunk` (one entry per run of
+  instructions on the same line, looked up with `Chunk.lineAt`), along with
+  the chunk's file name (`Chunk.file`). The disassembler shows each
+  instruction's line.
+- On the VM, a raised exception has a backtrace, `caller` and
+  `caller_locations` (with `Thread::Backtrace::Location`'s `path`,
+  `lineno`, `label` and `to_s`) list the enclosing call sites, and an
+  uncaught exception's report lists them, all as on the tree-walker:
+  `script.rb:3:in `fetch'`. A runtime failure such as `1 / 0` also gets a
+  backtrace on the VM, starting at the failing operator (`in `/'`). An
+  exception's backtrace is set the first time it's raised, so re-raising
+  it keeps where it came from, and one that was never raised has none.
+- `VM.writeUncaught` reports an exception the VM didn't rescue the way
+  `fola run` reports one for the tree-walker. `call_method`'s argc operand
+  carries an `IMPLICIT_SELF` flag for receiver-less calls, so a call has at
+  most 127 arguments.
+- The bytecode VM has a top-level `main` object and loads other files
+  (#225). The top-level `self` is `main` (`puts self` prints `main`), and a
+  top-level `def` is a private method of `Object`: classes and their
+  instances, class bodies and values such as `5` all reach it by an
+  ordinary lookup, while `5.helper` or `widget.helper` raises
+  `NoMethodError` ("private method 'helper' called for ...") and
+  `self.helper` works. A `def` redefined later (or by a required file)
+  takes over at every call. A class without a superclass now inherits from
+  `Object`.
+- `require`, `require_relative` and `load` run on the VM (set
+  `VM.parser`, e.g. to `loader.parseSource`, and `VM.lib_paths` for `-I`,
+  `$FOLALIB` and folagem package directories). They follow the
+  tree-walker's rules, now shared in `vm/loading.zig`: `require` searches
+  `$LOAD_PATH` (or takes an absolute, `./`, `../` or `~` path), trying
+  `.fola` then `.rb`; builtin libraries such as `json` are only recorded;
+  each file loads once, by its real path, recorded in `$LOADED_FEATURES`
+  before it runs (so cycles end) and dropped again if it raises; `load`
+  runs the file each time. `require_relative` looks next to the file the
+  call is in. A missing file raises `LoadError`, a file that doesn't parse
+  `SyntaxError`. A loaded file runs at the top level with locals of its
+  own, and is compiled onto the end of the VM's chunk (`Compiler.compileOnto`)
+  so inline caches and offsets stay valid. Backtraces name each frame's own
+  file (`Chunk.files`/`Chunk.fileAt`). `VM.init` now takes a mutable
+  `*Chunk`, which must be allocated from the VM's allocator.
+- `Thread`, `Mutex`, `Queue`, `SizedQueue`, `ConditionVariable`, `Fiber`
+  and `Ractor` run on the bytecode VM (#226), with the tree-walker's
+  methods and error messages, along with `Kernel#sleep` and `Thread::Mutex`.
+  Each Ruby thread runs on its own OS thread, and the threads take turns
+  holding an interpreter lock (the scheduler in `vm/thread.zig`, shared
+  with the tree-walker), so a built-in such as `Integer#times` can be
+  switched away from in the middle of its block, which is what lets a
+  `Fiber` yield from one. What each thread has of its own (instruction
+  pointer, operand stack, call frames, exception handlers) is a
+  `ThreadState`, saved and restored whenever the lock changes hands; the
+  constants, globals, classes and heap stay shared. A busy thread is
+  preempted every few thousand instructions, `Thread#kill` takes effect at
+  the next instruction (without running `ensure` clauses), and threads
+  still running when the main program ends are stopped. A block given to
+  `Thread.new`, `Fiber.new` or `Ractor.new` reads and writes the locals
+  around it (also in a method or block that has returned by the time the
+  thread runs them: they move to the heap when their frame returns). A
+  `Ractor` is a thread with no global variables, no class definitions, no
+  access to the locals around its block, and copies for messages, as on the
+  tree-walker; it shares the VM's heap and classes rather than having a VM
+  of its own. The collector scans the stack and `ThreadState` of every
+  waiting thread (`gc_heap.ForeignStack`), so the VM, unlike the
+  tree-walker, keeps collecting once a program has started a thread.
+  `zig build test-thread` now runs the concurrency tests on the VM as well,
+  and the VM's GC stress run covers them.
+- The bytecode VM runs sessions and evaluates code at run time (part of
+  #227). `VM.startSession`/`VM.runInput` run one input after another in a
+  single top-level frame, so the locals, methods, classes and constants an
+  input defines are there for the next (the basis of a VM REPL); an
+  uncaught exception or a syntax error ends only its input. `eval(string)`,
+  `local_variables` and `instance_eval`/`class_eval`/`module_eval` of a
+  string compile the code at run time as a block written where the call is,
+  so it reads and writes the caller's locals (a new `scope_hint` opcode
+  tells each such call which variables are in scope); a method of the same
+  name defined by the program wins. Parsing takes the scope's locals
+  (`loader.parseWithLocals`), so a bare `x` is a variable read. Still
+  missing: `binding`/`Binding#eval`, the REPL front end, and the profiler,
+  sandbox, native/WASM and FFI-callback work the issue lists.
+
+### Changed
+- The bytecode compiler no longer resolves a bare call to an earlier
+  top-level `def` at compile time (`push_const` + `call`); every such call
+  is a `call_method` with an inline cache, so a method redefined by a later
+  `def` or a required file is the one that runs.
+- Bytecode jump and exception-handler targets are now 32-bit absolute
+  offsets (#224), so a program no longer fails with `JumpTooFar` once it
+  compiles to more than 64 KB of bytecode. `jump`, `jump_if_false`,
+  `jump_if_true`, `jump_if_arg_given` and `push_handler` each take 2 more
+  operand bytes; the disassembler prints them as before. (Constant-pool
+  indices were widened too in #232.)
+- An uncaught exception's report names its class, as in Ruby:
+  `script.rb: bad input (ArgumentError)`. A runtime failure nobody rescued
+  (such as `1 / 0`) is reported the same way and exits with status 1,
+  rather than printing a Zig error trace.
+- `case`/`in` value patterns test with `===`, as in Ruby, so `in Integer`,
+  `in 1..5` and a class's own `===` work (they were compared with `==`).
+  A pattern's variables are assigned as it matches, as in Ruby, so a
+  clause that fails part-way (or whose guard fails) may leave some of them
+  assigned, and `in {}` matches only an empty Hash (it matched any Hash).
+  `NoMatchingPatternError` is a `StandardError`, so `rescue => e` catches
+  it.
+
+### Fixed
+- The bytecode VM garbage-collects every value it creates, not just
+  objects (#223). It now allocates from the conservative heap the
+  tree-walker uses (`gc_heap.zig`), which replaces the VM's own collector
+  (`gc.zig`). Strings, arrays, hashes, ranges, classes and big integers that
+  are no longer reachable are freed, so a long-running loop no longer
+  leaks. Values stored in object fields, globals and constants stay alive.
+  Runtime strings are still interned, but the table no longer keeps them
+  alive. `VM.init` now returns an error union.
+  `zig build test-vm-gc-stress` runs every VM test with a collection on
+  every allocation, and `zig build bench` gains a memory benchmark for an
+  allocating loop.
+- On the tree-walker, `p` and `puts` print an array or hash that contains
+  itself as `[...]` or `{...}`, as the VM already did, instead of
+  overflowing the stack. The VM's `puts` prints a big Integer's digits
+  instead of `#<Integer>`.
+- The VM's garbage collector no longer recurses forever on an array or hash
+  that contains itself (`a << a`, `h[:k] = h`), and walks each one once per
+  collection.
+- The bytecode VM's binary operators now match the tree-walker (#213):
+  `"ab" * 3` repeats a string (a negative count is an `ArgumentError`),
+  `array << x` appends in place and returns the array, and `"a" << "b"`
+  concatenates. These used to fail with `TypeMismatch`. Strings built at
+  run time by `+`, `*` and `<<` are now owned by the VM, so they are no
+  longer leaked.
+- The tree-walker binds `*rest`, keyword, `**opts` and `&blk` parameters
+  as Ruby does. It used to bind every parameter by position, so
+  `def f(*args)` rejected `f(1, 2)`, a keyword parameter received the whole
+  keyword hash, and any method with `&blk` rejected calls with a block. A
+  missing or unknown keyword raises `ArgumentError`.
+- On the VM, a block is lenient about arity as in Ruby (missing arguments
+  are `nil`, extra ones dropped) instead of failing with `ArityMismatch`,
+  and runs with the `self` of the code that wrote it rather than the method
+  that yields to it.
+- Compiled locals no longer pile up on the VM's stack when assigned inside
+  a loop, and assigning a local inside an `if` branch no longer leaves it
+  at the wrong stack slot: each scope now reserves its locals' slots when
+  it starts.
+- Reading a global variable that was never assigned returns `nil`, as in
+  Ruby, instead of failing with an unsupported-node error.
+- Reopening a class or module (`class Foo ... end` a second time) now adds to
+  the existing one instead of replacing it with a new, empty class, so
+  existing instances see methods added or redefined later. Reopening with a
+  different superclass raises `TypeError: superclass mismatch for class Foo`,
+  and reopening a module as a class (or the other way round) raises
+  `TypeError: Foo is not a class` / `is not a module`.
+- `class ... end` and `module ... end` evaluate to their body's last value,
+  as in Ruby, instead of to the class.
+- A class defined inside a block is bound in the enclosing class or top
+  level, and a class nested in another class's body is no longer freed when
+  that body finishes.
+- Redefining a method, or repeating an `attr_*` declaration, no longer leaks
+  the method it replaces.
+- `zig build test` no longer shows a passing test step under a "failed
+  command" heading: the inline-cache benchmark only prints its timings in
+  optimized builds.
+
+## [0.0.1] - 2026-11-12
+
+First tagged release: the Fola interpreter, bytecode VM, standard library,
+REPL, `folagem` package manager and registry, WASM/WASI backend, and
+tooling.
+
 ### Added
 - Enumerable methods for Array (#206): `min`, `max`, `min(n)`, `max(n)`,
   `minmax`, `min_by`, `max_by`, `sort_by`, `partition`, `tally`,
@@ -753,11 +1139,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that scope, so `=~`, `match`, and `format:` validations rejected it
   elsewhere with a type mismatch.
 
-## [0.0.1] - 2024-09-27
-
-## Added for new features.
-## Changed for changes in existing functionality.
-## Deprecated for soon-to-be removed features.
-## Removed for now removed features.
-## Fixed for any bug fixes.
-## Security in case of vulnerabilities.
+[Unreleased]: https://github.com/kamalogudah/fola/compare/0.0.1...HEAD
+[0.0.1]: https://github.com/kamalogudah/fola/releases/tag/0.0.1

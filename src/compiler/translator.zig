@@ -131,6 +131,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
             return if (parens.body) |body| translateNode(ctx, body) else ast.makeNil(ctx.arena);
         },
         prism.PM_STRING_NODE => return translateStringNode(ctx, node),
+        prism.PM_INTERPOLATED_STRING_NODE => return translateInterpolatedString(ctx, node),
         prism.PM_REGULAR_EXPRESSION_NODE => return translateRegexpNode(ctx, node),
         prism.PM_MATCH_WRITE_NODE => {
             const match = @as(*prism.pm_match_write_node_t, @ptrCast(@alignCast(node)));
@@ -152,8 +153,12 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_LOCAL_VARIABLE_OPERATOR_WRITE_NODE => return translateLocalVariableOperatorWrite(ctx, node),
         prism.PM_INSTANCE_VARIABLE_OPERATOR_WRITE_NODE => return translateInstanceVariableOperatorWrite(ctx, node),
         prism.PM_CLASS_VARIABLE_READ_NODE => return translateClassVariableRead(ctx, node),
+        prism.PM_CLASS_VARIABLE_WRITE_NODE => return translateClassVariableWrite(ctx, node),
+        prism.PM_CLASS_VARIABLE_OPERATOR_WRITE_NODE => return translateClassVariableOperatorWrite(ctx, node),
+        prism.PM_CONSTANT_WRITE_NODE => return translateConstantWrite(ctx, node),
         prism.PM_GLOBAL_VARIABLE_READ_NODE => return translateGlobalVariableRead(ctx, node),
         prism.PM_GLOBAL_VARIABLE_WRITE_NODE => return translateGlobalVariableWrite(ctx, node),
+        prism.PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE => return translateGlobalVariableOperatorWrite(ctx, node),
         prism.PM_CONSTANT_READ_NODE => return translateConstantRead(ctx, node),
         prism.PM_CONSTANT_PATH_NODE => return translateConstantPath(ctx, node),
         prism.PM_SELF_NODE => return translateSelfNode(ctx, node),
@@ -177,9 +182,39 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_FOR_NODE => return translateForNode(ctx, node),
         prism.PM_CASE_NODE => return translateCaseNode(ctx, node),
         prism.PM_CASE_MATCH_NODE => return translateCaseMatchNode(ctx, node),
+        prism.PM_MATCH_PREDICATE_NODE, prism.PM_MATCH_REQUIRED_NODE => return translateOneLineMatch(ctx, node),
         prism.PM_WHEN_NODE => return translateWhenNode(ctx, node),
         prism.PM_AND_NODE => return translateAndNode(ctx, node),
         prism.PM_OR_NODE => return translateOrNode(ctx, node),
+        prism.PM_BREAK_NODE => {
+            const jump = @as(*prism.pm_break_node_t, @ptrCast(@alignCast(node)));
+            return ast.makeNode(ctx.arena, ast.BreakNode{ .loc = locationFromPrism(ctx.source, node.location), .value = translateJumpValue(ctx, jump.arguments) });
+        },
+        prism.PM_NEXT_NODE => {
+            const jump = @as(*prism.pm_next_node_t, @ptrCast(@alignCast(node)));
+            return ast.makeNode(ctx.arena, ast.NextNode{ .loc = locationFromPrism(ctx.source, node.location), .value = translateJumpValue(ctx, jump.arguments) });
+        },
+        prism.PM_REDO_NODE => return ast.makeNode(ctx.arena, ast.RedoNode{ .loc = locationFromPrism(ctx.source, node.location) }),
+
+        // Multiple and compound assignment
+        prism.PM_MULTI_WRITE_NODE => return translateMultiWrite(ctx, node),
+        prism.PM_LOCAL_VARIABLE_OR_WRITE_NODE, prism.PM_LOCAL_VARIABLE_AND_WRITE_NODE => {
+            const write = @as(*prism.pm_local_variable_or_write_node_t, @ptrCast(@alignCast(node)));
+            const target = ast.makeNode(ctx.arena, ast.LocalVariableReadNode{ .loc = locationFromPrism(ctx.source, write.name_loc), .name = prism.slice(ctx.source, write.name_loc) });
+            return makeLogicalOpAssign(ctx, node, target, write.value);
+        },
+        prism.PM_INSTANCE_VARIABLE_OR_WRITE_NODE, prism.PM_INSTANCE_VARIABLE_AND_WRITE_NODE => {
+            const write = @as(*prism.pm_variable_or_write_node_t, @ptrCast(@alignCast(node)));
+            const target = ast.makeNode(ctx.arena, ast.InstanceVariableReadNode{ .loc = locationFromPrism(ctx.source, write.name_loc), .name = prism.slice(ctx.source, write.name_loc) });
+            return makeLogicalOpAssign(ctx, node, target, write.value);
+        },
+        prism.PM_GLOBAL_VARIABLE_OR_WRITE_NODE, prism.PM_GLOBAL_VARIABLE_AND_WRITE_NODE => {
+            const write = @as(*prism.pm_variable_or_write_node_t, @ptrCast(@alignCast(node)));
+            const target = ast.makeNode(ctx.arena, ast.GlobalVariableReadNode{ .loc = locationFromPrism(ctx.source, write.name_loc), .name = prism.slice(ctx.source, write.name_loc) });
+            return makeLogicalOpAssign(ctx, node, target, write.value);
+        },
+        prism.PM_INDEX_OPERATOR_WRITE_NODE, prism.PM_INDEX_OR_WRITE_NODE, prism.PM_INDEX_AND_WRITE_NODE => return translateIndexOpAssign(ctx, node),
+        prism.PM_CALL_OPERATOR_WRITE_NODE, prism.PM_CALL_OR_WRITE_NODE, prism.PM_CALL_AND_WRITE_NODE => return translateCallOpAssign(ctx, node),
 
         // Begin / Rescue / Ensure
         prism.PM_BEGIN_NODE => return translateBeginNode(ctx, node),
@@ -304,6 +339,44 @@ fn translateStringNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     });
 }
 
+/// `"a#{x}b"` (and `"a#@x"`): the parts joined with `+`, each interpolated
+/// value through its `to_s`, as Ruby builds the string: `"a" + (x).to_s + "b"`.
+fn translateInterpolatedString(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const interpolated = @as(*prism.pm_interpolated_string_node_t, @ptrCast(@alignCast(node)));
+    var result: ?ast.Node = null;
+    var i: usize = 0;
+    while (i < interpolated.parts.size) : (i += 1) {
+        const part = interpolated.parts.nodes.?[i];
+        const piece: ast.Node = switch (part.type) {
+            prism.PM_STRING_NODE => translateStringNode(ctx, part),
+            // Adjacent literals: `"a" "b#{c}"`.
+            prism.PM_INTERPOLATED_STRING_NODE => translateInterpolatedString(ctx, part),
+            prism.PM_EMBEDDED_STATEMENTS_NODE => blk: {
+                const embedded = @as(*prism.pm_embedded_statements_node_t, @ptrCast(@alignCast(part)));
+                const inner = translateOptionalStatements(ctx, embedded.statements, locationFromPrism(ctx.source, part.location));
+                break :blk interpolatedToS(ctx, inner, locationFromPrism(ctx.source, part.location));
+            },
+            prism.PM_EMBEDDED_VARIABLE_NODE => blk: {
+                const embedded = @as(*prism.pm_embedded_variable_node_t, @ptrCast(@alignCast(part)));
+                break :blk interpolatedToS(ctx, translateNode(ctx, embedded.variable), locationFromPrism(ctx.source, part.location));
+            },
+            else => {
+                ctx.reportError(.UnsupportedNode, locationFromPrism(ctx.source, part.location), "unsupported Ruby syntax: {s} in a string", .{prism.nodeTypeName(part)});
+                return ast.makeNil(ctx.arena);
+            },
+        };
+        result = if (result) |left| ast.makeNode(ctx.arena, ast.BinaryNode{ .loc = loc, .op = .add, .left = left, .right = piece }) else piece;
+    }
+    return result orelse ast.makeNode(ctx.arena, ast.StringLiteralNode{ .loc = loc, .value = "" });
+}
+
+/// `value.to_s`, or `value` itself for a String literal.
+fn interpolatedToS(ctx: *Translator, value: ast.Node, loc: ast.Location) ast.Node {
+    if (value == .string_literal) return value;
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = loc, .receiver = value, .method = "to_s", .args = &.{}, .block = null });
+}
+
 fn translateRegexpNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const regex = @as(*prism.pm_regular_expression_node_t, @ptrCast(@alignCast(node)));
     const args = ctx.arena.alloc(ast.Node, 1);
@@ -331,12 +404,26 @@ fn translateArrayNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const elements = ctx.arena.alloc(ast.Node, body.size);
     var i: usize = 0;
     while (i < body.size) : (i += 1) {
-        elements[i] = translateNode(ctx, body.nodes.?[i]);
+        elements[i] = translateArrayElement(ctx, body.nodes.?[i]);
     }
     return ast.makeNode(ctx.arena, ast.ArrayLiteralNode{
         .loc = locationFromPrism(ctx.source, node.location),
         .elements = elements,
     });
+}
+
+/// An array literal element: `*value` becomes a `SplatNode`; anything else
+/// translates as usual. An anonymous `*` (only valid when forwarding a
+/// method's rest parameter) is unsupported.
+fn translateArrayElement(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    if (node.type != prism.PM_SPLAT_NODE) return translateNode(ctx, node);
+    const loc = locationFromPrism(ctx.source, node.location);
+    const splat = @as(*prism.pm_splat_node_t, @ptrCast(@alignCast(node)));
+    const expression = splat.expression orelse {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: anonymous splat", .{});
+        return ast.makeNode(ctx.arena, ast.NoOpNode{ .loc = loc });
+    };
+    return ast.makeNode(ctx.arena, ast.SplatNode{ .loc = loc, .value = translateNode(ctx, expression) });
 }
 
 fn translateHashNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
@@ -484,6 +571,27 @@ fn translateClassVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node
     });
 }
 
+fn translateClassVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const write_node = @as(*prism.pm_class_variable_write_node_t, @ptrCast(@alignCast(node)));
+    return ast.makeNode(ctx.arena, ast.ClassVariableWriteNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .name = prism.slice(ctx.source, write_node.name_loc),
+        .value = translateNode(ctx, write_node.value),
+    });
+}
+
+fn translateClassVariableOperatorWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const write_node = @as(*prism.pm_class_variable_operator_write_node_t, @ptrCast(@alignCast(node)));
+    const name = prism.slice(ctx.source, write_node.name_loc);
+    const read = ast.makeNode(ctx.arena, ast.ClassVariableReadNode{ .loc = locationFromPrism(ctx.source, write_node.name_loc), .name = name });
+    return ast.makeNode(ctx.arena, ast.ClassVariableWriteNode{
+        .loc = loc,
+        .name = name,
+        .value = translateCompoundValue(ctx, loc, read, write_node.binary_operator_loc, write_node.value),
+    });
+}
+
 fn translateGlobalVariableRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(ctx.source, node.location);
     const name = ctx.source[loc.offset..][0..loc.length];
@@ -503,6 +611,18 @@ fn translateGlobalVariableWrite(ctx: *Translator, node: *prism.pm_node_t) ast.No
     });
 }
 
+fn translateGlobalVariableOperatorWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const write_node = @as(*prism.pm_global_variable_operator_write_node_t, @ptrCast(@alignCast(node)));
+    const name = prism.slice(ctx.source, write_node.name_loc);
+    const read = ast.makeNode(ctx.arena, ast.GlobalVariableReadNode{ .loc = locationFromPrism(ctx.source, write_node.name_loc), .name = name });
+    return ast.makeNode(ctx.arena, ast.GlobalVariableWriteNode{
+        .loc = loc,
+        .name = name,
+        .value = translateCompoundValue(ctx, loc, read, write_node.binary_operator_loc, write_node.value),
+    });
+}
+
 fn translateConstantRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(ctx.source, node.location);
     const name = ctx.source[loc.offset..][0..loc.length];
@@ -512,12 +632,25 @@ fn translateConstantRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     });
 }
 
+fn translateConstantWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const write_node = @as(*prism.pm_constant_write_node_t, @ptrCast(@alignCast(node)));
+    return ast.makeNode(ctx.arena, ast.ConstantWriteNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .name = prism.slice(ctx.source, write_node.name_loc),
+        .value = translateNode(ctx, write_node.value),
+    });
+}
+
+/// `Parent::Name` becomes a call of `Name` on `Parent` marked
+/// `constant_path` (`::Name` on `Object`), so code that resolves built-in
+/// namespaces by method (`Float::INFINITY`, `Fola::Web::Request`) keeps
+/// working while user-defined constants resolve as constants.
 fn translateConstantPath(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const path = @as(*prism.pm_constant_path_node_t, @ptrCast(@alignCast(node)));
     const name_loc = locationFromPrism(ctx.source, path.name_loc);
     const name = ctx.source[name_loc.offset..][0..name_loc.length];
     const receiver = if (path.parent) |parent| translateNode(ctx, parent) else ast.makeNode(ctx.arena, ast.ConstantReadNode{ .loc = name_loc, .name = "Object" });
-    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = locationFromPrism(ctx.source, node.location), .receiver = receiver, .method = name, .args = &.{}, .block = null });
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = locationFromPrism(ctx.source, node.location), .receiver = receiver, .method = name, .args = &.{}, .block = null, .constant_path = true });
 }
 
 fn translateSelfNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
@@ -811,6 +944,19 @@ fn translateCallNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         }
     }
 
+    // `loop do ... end` (no receiver, no arguments, a literal block without
+    // parameters) is `while true ... end`: `break value` ends it with the
+    // value, and `next` starts the next round.
+    if (call.receiver == null and args.len == 0 and std.mem.eql(u8, message, "loop")) if (call.block) |block_ptr| {
+        if (block_ptr.type == prism.PM_BLOCK_NODE) {
+            const block = @as(*prism.pm_block_node_t, @ptrCast(@alignCast(block_ptr)));
+            if (block.parameters == null) {
+                const body = if (block.body) |b| translateNode(ctx, b) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc });
+                return ast.makeWhile(ctx.arena, ast.makeTrue(ctx.arena), body);
+            }
+        }
+    };
+
     return ast.makeNode(ctx.arena, ast.CallNode{
         .loc = loc,
         .receiver = if (call.receiver) |r| translateNode(ctx, r) else null,
@@ -875,16 +1021,189 @@ fn translateBlockNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 fn translateReturnNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const loc = locationFromPrism(ctx.source, node.location);
     const return_node = @as(*prism.pm_return_node_t, @ptrCast(@alignCast(node)));
-    // `return a, b` wraps multiple values in `arguments`; Fola's ReturnNode
-    // only holds a single value, so only the first is translated for now.
-    var value: ?ast.Node = null;
-    if (return_node.arguments) |arguments_node| {
-        const body = arguments_node.arguments;
-        if (body.size > 0) value = translateNode(ctx, body.nodes.?[0]);
-    }
     return ast.makeNode(ctx.arena, ast.ReturnNode{
         .loc = loc,
+        .value = translateJumpValue(ctx, return_node.arguments),
+    });
+}
+
+/// The value of a `return`, `break` or `next`: none, the one argument, or
+/// an Array of several (`return a, b` returns `[a, b]`).
+fn translateJumpValue(ctx: *Translator, arguments: ?*prism.pm_arguments_node_t) ?ast.Node {
+    const list = (arguments orelse return null).arguments;
+    if (list.size == 0) return null;
+    if (list.size == 1 and list.nodes.?[0].type != prism.PM_SPLAT_NODE) return translateNode(ctx, list.nodes.?[0]);
+    const elements = ctx.arena.alloc(ast.Node, list.size);
+    for (elements, 0..) |*element, i| element.* = translateArrayElement(ctx, list.nodes.?[i]);
+    return ast.makeNode(ctx.arena, ast.ArrayLiteralNode{ .loc = locationFromPrism(ctx.source, arguments.?.base.location), .elements = elements });
+}
+
+/// `for x in ...` binds one local; `for a, b in ...` several, which
+/// destructure each element. Other targets are rejected.
+fn translateForVars(ctx: *Translator, index: *prism.pm_node_t) []ast.LocalVariableReadNode {
+    if (index.type == prism.PM_LOCAL_VARIABLE_TARGET_NODE) {
+        const vars = ctx.arena.alloc(ast.LocalVariableReadNode, 1);
+        vars[0] = .{ .loc = locationFromPrism(ctx.source, index.location), .name = prism.slice(ctx.source, index.location) };
+        return vars;
+    }
+    if (index.type == prism.PM_MULTI_TARGET_NODE) {
+        const multi = @as(*prism.pm_multi_target_node_t, @ptrCast(@alignCast(index)));
+        const lefts = multi.lefts;
+        const simple = multi.rest == null and multi.rights.size == 0 and for (0..lefts.size) |i| {
+            if (lefts.nodes.?[i].type != prism.PM_LOCAL_VARIABLE_TARGET_NODE) break false;
+        } else true;
+        if (simple) {
+            const vars = ctx.arena.alloc(ast.LocalVariableReadNode, lefts.size);
+            for (vars, 0..) |*v, i| {
+                const target = lefts.nodes.?[i];
+                v.* = .{ .loc = locationFromPrism(ctx.source, target.location), .name = prism.slice(ctx.source, target.location) };
+            }
+            return vars;
+        }
+    }
+    ctx.reportError(.UnsupportedNode, locationFromPrism(ctx.source, index.location), "unsupported Ruby syntax: `for` variable other than local variables", .{});
+    return &.{};
+}
+
+/// `a, b = value` (and nested target lists, whose `value` is null).
+fn translateMultiWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const write = @as(*prism.pm_multi_write_node_t, @ptrCast(@alignCast(node)));
+    return translateTargetList(ctx, node, write.lefts, write.rest, write.rights, translateNode(ctx, write.value));
+}
+
+fn translateTargetList(ctx: *Translator, node: *prism.pm_node_t, lefts: prism.pm_node_list_t, rest: ?*prism.pm_node_t, rights: prism.pm_node_list_t, value: ?ast.Node) ast.Node {
+    const left_targets = ctx.arena.alloc(ast.Node, lefts.size);
+    for (left_targets, 0..) |*t, i| t.* = translateTarget(ctx, lefts.nodes.?[i]);
+    const right_targets = ctx.arena.alloc(ast.Node, rights.size);
+    for (right_targets, 0..) |*t, i| t.* = translateTarget(ctx, rights.nodes.?[i]);
+    var rest_target: ?ast.Node = null;
+    if (rest) |r| {
+        // `a, = list` (an implicit rest) and a bare `*` discard the rest.
+        if (r.type == prism.PM_SPLAT_NODE) {
+            const splat = @as(*prism.pm_splat_node_t, @ptrCast(@alignCast(r)));
+            if (splat.expression) |e| rest_target = translateTarget(ctx, e);
+        }
+    }
+    return ast.makeNode(ctx.arena, ast.MultiWriteNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .lefts = left_targets,
+        .has_rest = rest != null,
+        .rest = rest_target,
+        .rights = right_targets,
         .value = value,
+    });
+}
+
+/// One target of a multiple assignment (see `ast.MultiWriteNode`).
+fn translateTarget(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const name = prism.slice(ctx.source, node.location);
+    switch (node.type) {
+        prism.PM_LOCAL_VARIABLE_TARGET_NODE => return ast.makeNode(ctx.arena, ast.LocalVariableReadNode{ .loc = loc, .name = name }),
+        prism.PM_INSTANCE_VARIABLE_TARGET_NODE => return ast.makeNode(ctx.arena, ast.InstanceVariableReadNode{ .loc = loc, .name = name }),
+        prism.PM_GLOBAL_VARIABLE_TARGET_NODE => return ast.makeNode(ctx.arena, ast.GlobalVariableReadNode{ .loc = loc, .name = name }),
+        prism.PM_CLASS_VARIABLE_TARGET_NODE => return ast.makeNode(ctx.arena, ast.ClassVariableReadNode{ .loc = loc, .name = name }),
+        prism.PM_INDEX_TARGET_NODE => {
+            const target = @as(*prism.pm_index_target_node_t, @ptrCast(@alignCast(node)));
+            if (target.block == null) return makeCallTarget(ctx, loc, target.receiver, "[]", target.arguments);
+        },
+        prism.PM_CALL_TARGET_NODE => {
+            const target = @as(*prism.pm_call_target_node_t, @ptrCast(@alignCast(node)));
+            if (!isSafeNavigation(ctx, target.call_operator_loc)) {
+                return makeCallTarget(ctx, loc, target.receiver, prism.slice(ctx.source, target.message_loc), null);
+            }
+        },
+        prism.PM_MULTI_TARGET_NODE => {
+            const multi = @as(*prism.pm_multi_target_node_t, @ptrCast(@alignCast(node)));
+            return translateTargetList(ctx, node, multi.lefts, multi.rest, multi.rights, null);
+        },
+        else => {},
+    }
+    ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: assignment target {s}", .{prism.nodeTypeName(node)});
+    return ast.makeNoOp(ctx.arena);
+}
+
+fn isSafeNavigation(ctx: *Translator, call_operator_loc: prism.pm_location_t) bool {
+    return std.mem.eql(u8, prism.slice(ctx.source, call_operator_loc), "&.");
+}
+
+/// A `recv.name` / `recv[args]` read, as the target of a multiple or
+/// compound assignment.
+fn makeCallTarget(ctx: *Translator, loc: ast.Location, receiver: *prism.pm_node_t, method: []const u8, arguments: ?*prism.pm_arguments_node_t) ast.Node {
+    var args: []ast.Node = &.{};
+    if (arguments) |a| {
+        args = ctx.arena.alloc(ast.Node, a.arguments.size);
+        for (args, 0..) |*arg, i| arg.* = translateNode(ctx, a.arguments.nodes.?[i]);
+    }
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = loc, .receiver = translateNode(ctx, receiver), .method = method, .args = args, .block = null });
+}
+
+/// `target ||= value` or `target &&= value`, by `node`'s type.
+fn makeLogicalOpAssign(ctx: *Translator, node: *prism.pm_node_t, target: ast.Node, value: *prism.pm_node_t) ast.Node {
+    const is_or = switch (node.type) {
+        prism.PM_LOCAL_VARIABLE_OR_WRITE_NODE, prism.PM_INSTANCE_VARIABLE_OR_WRITE_NODE, prism.PM_GLOBAL_VARIABLE_OR_WRITE_NODE, prism.PM_INDEX_OR_WRITE_NODE, prism.PM_CALL_OR_WRITE_NODE => true,
+        else => false,
+    };
+    return ast.makeNode(ctx.arena, ast.OpAssignNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .target = target,
+        .op = if (is_or) .or_ else .and_,
+        .value = translateNode(ctx, value),
+    });
+}
+
+/// The operator of `op=` (`operator_loc` spans `op=`).
+fn opAssignOperator(ctx: *Translator, operator_loc: prism.pm_location_t) ast.OpAssignOp {
+    const text = prism.slice(ctx.source, operator_loc);
+    const operator = text[0 .. text.len - 1];
+    return if (binOpFromText(operator)) |op| .{ .binary = op } else .{ .method = operator };
+}
+
+/// `recv[args] op= value`, `||=` and `&&=`.
+fn translateIndexOpAssign(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    // The three node kinds share their layout up to `block`.
+    const write = @as(*prism.pm_index_or_write_node_t, @ptrCast(@alignCast(node)));
+    const receiver = write.receiver orelse {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: index assignment without a receiver", .{});
+        return ast.makeNoOp(ctx.arena);
+    };
+    if (write.block != null or isSafeNavigation(ctx, write.call_operator_loc)) {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: {s}", .{prism.nodeTypeName(node)});
+        return ast.makeNoOp(ctx.arena);
+    }
+    const target = makeCallTarget(ctx, loc, receiver, "[]", write.arguments);
+    if (node.type != prism.PM_INDEX_OPERATOR_WRITE_NODE) return makeLogicalOpAssign(ctx, node, target, write.value);
+    const op_write = @as(*prism.pm_index_operator_write_node_t, @ptrCast(@alignCast(node)));
+    return ast.makeNode(ctx.arena, ast.OpAssignNode{
+        .loc = loc,
+        .target = target,
+        .op = opAssignOperator(ctx, op_write.binary_operator_loc),
+        .value = translateNode(ctx, op_write.value),
+    });
+}
+
+/// `recv.name op= value`, `||=` and `&&=`.
+fn translateCallOpAssign(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    // The three node kinds share their layout up to `write_name`.
+    const write = @as(*prism.pm_call_or_write_node_t, @ptrCast(@alignCast(node)));
+    const receiver = write.receiver orelse {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: attribute assignment without a receiver", .{});
+        return ast.makeNoOp(ctx.arena);
+    };
+    if (isSafeNavigation(ctx, write.call_operator_loc)) {
+        ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: {s} with `&.`", .{prism.nodeTypeName(node)});
+        return ast.makeNoOp(ctx.arena);
+    }
+    const target = makeCallTarget(ctx, loc, receiver, prism.slice(ctx.source, write.message_loc), null);
+    if (node.type != prism.PM_CALL_OPERATOR_WRITE_NODE) return makeLogicalOpAssign(ctx, node, target, write.value);
+    const op_write = @as(*prism.pm_call_operator_write_node_t, @ptrCast(@alignCast(node)));
+    return ast.makeNode(ctx.arena, ast.OpAssignNode{
+        .loc = loc,
+        .target = target,
+        .op = opAssignOperator(ctx, op_write.binary_operator_loc),
+        .value = translateNode(ctx, op_write.value),
     });
 }
 
@@ -967,6 +1286,7 @@ fn translateWhileNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .loc = loc,
         .condition = translateNode(ctx, while_node.predicate),
         .body = translateOptionalStatements(ctx, while_node.statements, loc),
+        .do_while = node.flags & prism.PM_LOOP_FLAGS_BEGIN_MODIFIER != 0,
     });
 }
 
@@ -977,6 +1297,7 @@ fn translateUntilNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .loc = loc,
         .condition = ast.makeUnary(ctx.arena, .not, translateNode(ctx, until_node.predicate)),
         .body = translateOptionalStatements(ctx, until_node.statements, loc),
+        .do_while = node.flags & prism.PM_LOOP_FLAGS_BEGIN_MODIFIER != 0,
     });
 }
 
@@ -985,9 +1306,7 @@ fn translateForNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const for_node = @as(*prism.pm_for_node_t, @ptrCast(@alignCast(node)));
     return ast.makeNode(ctx.arena, ast.ForNode{
         .loc = loc,
-        // Simplified: `index` (the loop variable target, e.g. a
-        // PM_LOCAL_VARIABLE_TARGET_NODE) is not yet translated into `vars`.
-        .vars = &.{},
+        .vars = translateForVars(ctx, for_node.index),
         .iterable = translateNode(ctx, for_node.collection),
         .body = translateOptionalStatements(ctx, for_node.statements, loc),
     });
@@ -1020,6 +1339,9 @@ fn translateCaseMatchNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         const in_node = @as(*prism.pm_in_node_t, @ptrCast(@alignCast(match.conditions.nodes.?[i])));
         var pattern = in_node.pattern;
         var guard: ?ast.Node = null;
+        var guard_unless = false;
+        // `in pattern if guard` / `in pattern unless guard` reach us as a
+        // modifier `if`/`unless` whose body is the pattern.
         if (pattern.type == prism.PM_IF_NODE) {
             const guarded = @as(*prism.pm_if_node_t, @ptrCast(@alignCast(pattern)));
             if (guarded.statements) |statements| {
@@ -1028,10 +1350,20 @@ fn translateCaseMatchNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
                     guard = translateNode(ctx, guarded.predicate);
                 }
             }
+        } else if (pattern.type == prism.PM_UNLESS_NODE) {
+            const guarded = @as(*prism.pm_unless_node_t, @ptrCast(@alignCast(pattern)));
+            if (guarded.statements) |statements| {
+                if (statements.body.size == 1) {
+                    pattern = statements.body.nodes.?[0];
+                    guard = translateNode(ctx, guarded.predicate);
+                    guard_unless = true;
+                }
+            }
         }
         clause.* = .{
             .pattern = translatePattern(ctx, pattern),
             .guard = guard,
+            .guard_unless = guard_unless,
             .body = translateOptionalStatements(ctx, in_node.statements, locationFromPrism(ctx.source, in_node.base.location)),
         };
     }
@@ -1040,6 +1372,26 @@ fn translateCaseMatchNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .expression = if (match.predicate) |p| translateNode(ctx, p) else ast.makeNil(ctx.arena),
         .clauses = clauses,
         .else_branch = if (match.else_clause) |e| translateOptionalStatements(ctx, e.statements, locationFromPrism(ctx.source, e.base.location)) else null,
+    });
+}
+
+/// `value in pattern` (true or false) and `value => pattern` (nil, or
+/// `NoMatchingPatternError`), as one-clause `case`/`in`s (see
+/// `ast.CaseMatchNode`).
+fn translateOneLineMatch(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const match = @as(*prism.pm_match_node_t, @ptrCast(@alignCast(node)));
+    const predicate = node.type == prism.PM_MATCH_PREDICATE_NODE;
+    const clauses = ctx.arena.alloc(ast.InClause, 1);
+    clauses[0] = .{
+        .pattern = translatePattern(ctx, match.pattern),
+        .guard = null,
+        .body = if (predicate) ast.makeTrue(ctx.arena) else ast.makeNil(ctx.arena),
+    };
+    return ast.makeNode(ctx.arena, ast.CaseMatchNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .expression = translateNode(ctx, match.value),
+        .clauses = clauses,
+        .else_branch = if (predicate) ast.makeFalse(ctx.arena) else null,
     });
 }
 
@@ -1052,16 +1404,20 @@ fn translatePattern(ctx: *Translator, node: *prism.pm_node_t) ast.Pattern {
         },
         prism.PM_ARRAY_PATTERN_NODE => {
             const array_pattern = @as(*prism.pm_array_pattern_node_t, @ptrCast(@alignCast(node)));
-            if (array_pattern.constant != null) return .unsupported;
             const elements = ctx.arena.alloc(ast.Pattern, array_pattern.requireds.size);
             for (elements, 0..) |*element, i| element.* = translatePattern(ctx, array_pattern.requireds.nodes.?[i]);
             const posts = ctx.arena.alloc(ast.Pattern, array_pattern.posts.size);
             for (posts, 0..) |*element, i| element.* = translatePattern(ctx, array_pattern.posts.nodes.?[i]);
-            return .{ .array = .{ .requireds = elements, .has_rest = array_pattern.rest != null, .rest = if (array_pattern.rest) |rest| patternRestName(ctx, rest) else null, .posts = posts } };
+            return .{ .array = .{
+                .constant = if (array_pattern.constant) |c| translateNode(ctx, c) else null,
+                .requireds = elements,
+                .has_rest = array_pattern.rest != null,
+                .rest = if (array_pattern.rest) |rest| patternRestName(ctx, rest) else null,
+                .posts = posts,
+            } };
         },
         prism.PM_HASH_PATTERN_NODE => {
             const hash_pattern = @as(*prism.pm_hash_pattern_node_t, @ptrCast(@alignCast(node)));
-            if (hash_pattern.constant != null or hash_pattern.rest != null) return .unsupported;
             const entries = ctx.arena.alloc(ast.HashPatternEntry, hash_pattern.elements.size);
             for (entries, 0..) |*entry, i| {
                 const item = hash_pattern.elements.nodes.?[i];
@@ -1069,14 +1425,36 @@ fn translatePattern(ctx: *Translator, node: *prism.pm_node_t) ast.Pattern {
                 const assoc = @as(*prism.pm_assoc_node_t, @ptrCast(@alignCast(item)));
                 entry.* = .{ .key = translateNode(ctx, assoc.key), .pattern = if (assoc.value) |v| translatePattern(ctx, v) else .unsupported };
             }
-            return .{ .hash = entries };
+            var rest: ast.HashPatternRest = .none;
+            if (hash_pattern.rest) |r| switch (r.type) {
+                prism.PM_NO_KEYWORDS_PARAMETER_NODE => rest = .forbidden,
+                prism.PM_ASSOC_SPLAT_NODE => {
+                    const splat = @as(*prism.pm_assoc_splat_node_t, @ptrCast(@alignCast(r)));
+                    rest = .any;
+                    if (splat.value) |target| {
+                        if (target.type != prism.PM_LOCAL_VARIABLE_TARGET_NODE) return .unsupported;
+                        const name = prism.slice(ctx.source, target.location);
+                        if (!std.mem.eql(u8, name, "_")) rest = .{ .binding = name };
+                    }
+                },
+                else => return .unsupported,
+            };
+            return .{ .hash = .{
+                .constant = if (hash_pattern.constant) |c| translateNode(ctx, c) else null,
+                .entries = entries,
+                .rest = rest,
+            } };
         },
         prism.PM_FIND_PATTERN_NODE => {
             const find = @as(*prism.pm_find_pattern_node_t, @ptrCast(@alignCast(node)));
-            if (find.constant != null) return .unsupported;
             const requireds = ctx.arena.alloc(ast.Pattern, find.requireds.size);
             for (requireds, 0..) |*element, i| element.* = translatePattern(ctx, find.requireds.nodes.?[i]);
-            return .{ .find = .{ .requireds = requireds, .left = patternRestName(ctx, &find.left.base), .right = patternRestName(ctx, &find.right.base) } };
+            return .{ .find = .{
+                .constant = if (find.constant) |c| translateNode(ctx, c) else null,
+                .requireds = requireds,
+                .left = patternRestName(ctx, &find.left.base),
+                .right = patternRestName(ctx, &find.right.base),
+            } };
         },
         prism.PM_ALTERNATION_PATTERN_NODE => {
             const alt = @as(*prism.pm_alternation_pattern_node_t, @ptrCast(@alignCast(node)));
@@ -1086,7 +1464,26 @@ fn translatePattern(ctx: *Translator, node: *prism.pm_node_t) ast.Pattern {
             right.* = translatePattern(ctx, alt.right);
             return .{ .alternative = .{ .left = left, .right = right } };
         },
-        prism.PM_INTEGER_NODE, prism.PM_FLOAT_NODE, prism.PM_STRING_NODE, prism.PM_SYMBOL_NODE, prism.PM_TRUE_NODE, prism.PM_FALSE_NODE, prism.PM_NIL_NODE, prism.PM_CONSTANT_READ_NODE => return .{ .literal = translateNode(ctx, node) },
+        prism.PM_CAPTURE_PATTERN_NODE => {
+            const capture = @as(*prism.pm_capture_pattern_node_t, @ptrCast(@alignCast(node)));
+            const inner = ctx.arena.create(ast.Pattern);
+            inner.* = translatePattern(ctx, capture.value);
+            return .{ .capture = .{ .pattern = inner, .name = prism.slice(ctx.source, capture.target.location) } };
+        },
+        prism.PM_PINNED_VARIABLE_NODE => return .{ .value = translateNode(ctx, @as(*prism.pm_pinned_variable_node_t, @ptrCast(@alignCast(node))).variable) },
+        prism.PM_PINNED_EXPRESSION_NODE => return .{ .value = translateNode(ctx, @as(*prism.pm_pinned_expression_node_t, @ptrCast(@alignCast(node))).expression) },
+        prism.PM_INTEGER_NODE,
+        prism.PM_FLOAT_NODE,
+        prism.PM_STRING_NODE,
+        prism.PM_SYMBOL_NODE,
+        prism.PM_TRUE_NODE,
+        prism.PM_FALSE_NODE,
+        prism.PM_NIL_NODE,
+        prism.PM_CONSTANT_READ_NODE,
+        prism.PM_CONSTANT_PATH_NODE,
+        prism.PM_RANGE_NODE,
+        prism.PM_REGULAR_EXPRESSION_NODE,
+        => return .{ .value = translateNode(ctx, node) },
         else => return .unsupported,
     }
 }
@@ -1108,7 +1505,8 @@ fn translateWhenNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const conditions = ctx.arena.alloc(ast.Node, body.size);
     var i: usize = 0;
     while (i < body.size) : (i += 1) {
-        conditions[i] = translateNode(ctx, body.nodes.?[i]);
+        // `when *list` keeps its splat (see `ast.CaseNode`).
+        conditions[i] = translateArrayElement(ctx, body.nodes.?[i]);
     }
 
     return ast.makeNode(ctx.arena, ast.WhenNode{
@@ -2225,9 +2623,8 @@ test "translate instance variable read" {
 }
 
 test "translate class variable read" {
-    // Class variable assignment (PM_CLASS_VARIABLE_WRITE_NODE) has no
-    // translator support yet, so isolate the read by reaching directly into
-    // the parsed tree, matching the local-variable-read test's approach.
+    // Isolate the read by reaching directly into the parsed tree, matching
+    // the local-variable-read test's approach.
     const gpa = std.testing.allocator;
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
@@ -2302,9 +2699,66 @@ test "translate global variable read" {
     try std.testing.expect(!translator.hasErrors());
 }
 
+test "translate global variable compound assignment" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "$count += 2";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+    const program = @as(*prism.pm_program_node_t, @ptrCast(@alignCast(root)));
+    const statements = program.statements orelse return error.TestUnexpectedResult;
+    const write_node = statements.body.nodes.?[0];
+    try std.testing.expectEqual(prism.PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE, write_node.type);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const fola_node = translateNode(&translator, write_node);
+
+    // `$count += 2` becomes `$count = $count + 2`.
+    try std.testing.expect(std.meta.activeTag(fola_node) == .global_variable_write);
+    try std.testing.expectEqualStrings("$count", fola_node.global_variable_write.name);
+    const sum = fola_node.global_variable_write.value.binary;
+    try std.testing.expectEqual(ast.BinOp.add, sum.op);
+    try std.testing.expectEqualStrings("$count", sum.left.global_variable_read.name);
+    try std.testing.expectEqual(@as(i64, 2), sum.right.integer_literal.value);
+    try std.testing.expect(!translator.hasErrors());
+}
+
+test "translate constant and class variable writes, and a constant path" {
+    const gpa = std.testing.allocator;
+    var fola_ast_obj = ast.Ast.init(gpa);
+    defer fola_ast_obj.deinit();
+
+    const source = "MAX = 10; @@n = 1; @@n += 2; M::X; ::Y";
+    const prism_arena = prism.pm_arena_new();
+    defer prism.pm_arena_free(prism_arena);
+    const root = prism.parse(prism_arena, source);
+
+    var translator = Translator.init(gpa, &fola_ast_obj, source);
+    defer translator.deinit();
+    const stmts = translate(&translator, root).program.statements;
+    try std.testing.expect(!translator.hasErrors());
+
+    try std.testing.expectEqualStrings("MAX", stmts[0].constant_write.name);
+    try std.testing.expectEqual(@as(i64, 10), stmts[0].constant_write.value.integer_literal.value);
+    try std.testing.expectEqualStrings("@@n", stmts[1].class_variable_write.name);
+    // `@@n += 2` becomes `@@n = @@n + 2`.
+    const sum = stmts[2].class_variable_write.value.binary;
+    try std.testing.expectEqual(ast.BinOp.add, sum.op);
+    try std.testing.expectEqualStrings("@@n", sum.left.class_variable_read.name);
+    // `M::X` reads `X` from `M`; `::Y` reads `Y` from `Object`.
+    try std.testing.expect(stmts[3].call.constant_path);
+    try std.testing.expectEqualStrings("X", stmts[3].call.method);
+    try std.testing.expectEqualStrings("M", stmts[3].call.receiver.?.constant_read.name);
+    try std.testing.expect(stmts[4].call.constant_path);
+    try std.testing.expectEqualStrings("Object", stmts[4].call.receiver.?.constant_read.name);
+}
+
 test "translate constant read" {
-    // Constant assignment (PM_CONSTANT_WRITE_NODE) has no translator
-    // support yet, so isolate the read as above.
+    // Isolate the read as above.
     const gpa = std.testing.allocator;
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
@@ -2621,8 +3075,8 @@ test "translate for loop" {
 
     const stmt = fola_ast.program.statements[0];
     try std.testing.expect(std.meta.activeTag(stmt) == .for_node);
-    // Simplified: the loop variable target is not yet translated into `vars`.
-    try std.testing.expectEqual(@as(usize, 0), stmt.for_node.vars.len);
+    try std.testing.expectEqual(@as(usize, 1), stmt.for_node.vars.len);
+    try std.testing.expectEqualStrings("x", stmt.for_node.vars[0].name);
     try std.testing.expect(std.meta.activeTag(stmt.for_node.iterable) == .array_literal);
     try std.testing.expectEqual(@as(usize, 2), stmt.for_node.iterable.array_literal.elements.len);
     try std.testing.expect(!translator.hasErrors());

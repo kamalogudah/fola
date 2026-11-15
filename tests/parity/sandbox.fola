@@ -1,0 +1,21 @@
+# options: --sandbox --safe=1 --allow-net=localhost:8080
+require 'socket'
+p $SAFE, Fola::Sandbox.enabled?, Fola::Sandbox.network
+begin
+  File.delete("/tmp/fola-parity-never-exists")
+rescue SecurityError => e
+  puts e.message
+end
+begin
+  TCPSocket.new("127.0.0.1", 9)
+rescue SecurityError => e
+  puts e.message
+end
+begin
+  File.write("/tmp/fola-parity-never-written", "x")
+rescue SecurityError => e
+  puts e.message
+end
+puts File.exist?("/tmp/fola-parity-never-written")
+puts "still running"
+File.unlink("/tmp/fola-parity-never-exists")

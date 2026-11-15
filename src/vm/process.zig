@@ -225,6 +225,11 @@ pub fn setDisposition(sig: u8, disposition: Disposition) Error!void {
     if (disposition != .handle) clearPending(sig);
 }
 
+/// Whether a trapped signal has arrived that `takePending` hasn't taken.
+pub fn anyPending() bool {
+    return supported and pending.load(.monotonic) != 0;
+}
+
 /// The signals that have arrived since the last call, lowest first, as a
 /// bit set, clearing them.
 pub fn takePending() u64 {
