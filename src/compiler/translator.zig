@@ -173,6 +173,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_BLOCK_NODE => return translateBlockNode(ctx, node),
         prism.PM_RETURN_NODE => return translateReturnNode(ctx, node),
         prism.PM_YIELD_NODE => return translateYieldNode(ctx, node),
+        prism.PM_LAMBDA_NODE => return translateLambdaNode(ctx, node),
 
         // Control flow
         prism.PM_IF_NODE => return translateIfNode(ctx, node),
@@ -957,12 +958,21 @@ fn translateCallNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         }
     };
 
+    var block_arg: ?ast.Node = null;
+    if (call.block) |b| if (b.type == prism.PM_BLOCK_ARGUMENT_NODE) {
+        const block_argument = @as(*prism.pm_block_argument_node_t, @ptrCast(@alignCast(b)));
+        if (block_argument.expression) |expression| if (expression.type != prism.PM_SYMBOL_NODE) {
+            block_arg = translateNode(ctx, expression);
+        };
+    };
+
     return ast.makeNode(ctx.arena, ast.CallNode{
         .loc = loc,
         .receiver = if (call.receiver) |r| translateNode(ctx, r) else null,
         .method = message,
         .args = args,
-        .block = if (call.block) |b| translateCallBlock(ctx, b) else null,
+        .block = if (block_arg != null) null else if (call.block) |b| translateCallBlock(ctx, b) else null,
+        .block_arg = block_arg,
     });
 }
 
@@ -995,6 +1005,25 @@ fn translateCallBlock(ctx: *Translator, node: *prism.pm_node_t) ?ast.Node {
         .block = null,
     });
     return ast.makeNode(ctx.arena, ast.BlockNode{ .loc = loc, .params = params, .body = body });
+}
+
+/// `->(params) { body }` is `lambda { |params| body }`.
+fn translateLambdaNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const lambda = @as(*prism.pm_lambda_node_t, @ptrCast(@alignCast(node)));
+    var params: []ast.ParameterNode = &.{};
+    if (lambda.parameters) |params_ptr| {
+        if (params_ptr.type == prism.PM_BLOCK_PARAMETERS_NODE) {
+            const bp = @as(*prism.pm_block_parameters_node_t, @ptrCast(@alignCast(params_ptr)));
+            params = translateParameters(ctx, bp.parameters);
+        }
+    }
+    const block = ast.makeNode(ctx.arena, ast.BlockNode{
+        .loc = loc,
+        .params = params,
+        .body = if (lambda.body) |b| translateNode(ctx, b) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
+    });
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = loc, .receiver = null, .method = "lambda", .args = &.{}, .block = block });
 }
 
 fn translateBlockNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {

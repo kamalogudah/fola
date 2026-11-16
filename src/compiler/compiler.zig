@@ -1127,6 +1127,10 @@ pub const Compiler = struct {
     }
 
     fn compileCall(self: *Compiler, n: *ast.CallNode) CompileError!void {
+        // `&proc` pass-through runs on the tree walker.
+        if (n.block_arg != null) return error.UnsupportedNode;
+        // `lambda { }`, `proc { }` and `-> { }` run on the tree walker.
+        if (n.receiver == null and n.block != null and (std.mem.eql(u8, n.method, "lambda") or std.mem.eql(u8, n.method, "proc"))) return error.UnsupportedNode;
         // `Parent::Name` (`::Name` has `Object` as its parent).
         if (n.constant_path) {
             try self.compileNode(n.receiver.?);

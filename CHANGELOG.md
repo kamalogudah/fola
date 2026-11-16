@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- ruby/spec support: `vendor/ruby-spec` and `vendor/mspec` are submodules
+  (`git submodule update --init`), `fola spec --mspec FILE|DIRECTORY` runs
+  ruby/spec files against a small MSpec shim (`src/mspec/shim.rb`), and
+  `scripts/rubyspec.py` runs a whole tree and reports how many files load and
+  how many examples pass, with the most common causes of failure. See
+  `docs/ruby-spec.md`.
+- `&expr` block arguments other than a Symbol (`each(&block)`,
+  `instance_eval(&block)`) on the tree walker; the bytecode VM leaves such
+  calls to the tree walker.
+- `instance_eval { ... }` and `instance_exec(*args) { ... }` with a block run
+  it with `self` set to the receiver (tree walker).
+- `lambda { }`, `proc { }` and the `->(x) { }` literal create a Proc (tree
+  walker).
+- `require_relative` on the tree walker.
+
+### Fixed
+- A `&block` parameter kept a pointer to the caller's stack for the block;
+  storing the block (`@blocks << block`) and calling it later read freed
+  memory. The block, and the scope it closes over, are now kept alive.
+
 ## [0.0.2] - 2026-11-15
 
 ### Fixed

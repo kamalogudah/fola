@@ -1220,6 +1220,17 @@ fn evalSuper(n: *ast.SuperNode, env: *Environment, allocator: std.mem.Allocator,
     return invokeFunctionValues(parent_func, args, block, self_value, env, allocator, writer);
 }
 
+/// The closure a call's `&expr` block argument evaluates to, or null when
+/// the call has none (or it evaluated to `nil`).
+fn blockArgClosure(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?*value.Closure {
+    const node = n.block_arg orelse return null;
+    return switch (try eval(node, env, allocator, writer)) {
+        .closure => |c| c,
+        .nil => null,
+        else => error.TypeMismatch,
+    };
+}
+
 fn evalCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     return evalCallInner(n, env, allocator, writer) catch |err| {
         // A `break` in this call's block literal ends the call with its value.
@@ -1289,7 +1300,7 @@ fn evalCallInner(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocat
     // A user-defined top-level function registered with `def name ... end`.
     if (env.getFunction(n.method)) |func| {
         var closure: value.Closure = undefined;
-        var block: ?*value.Closure = null;
+        var block: ?*value.Closure = try blockArgClosure(n, env, allocator, writer);
         if (n.block) |block_node| {
             closure = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
             block = &closure;
@@ -1364,6 +1375,14 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
         return captured;
     }
     if (std.mem.eql(u8, m, "require")) return try evalRequire(n, env, allocator, writer);
+    if ((std.mem.eql(u8, m, "lambda") or std.mem.eql(u8, m, "proc")) and n.args.len == 0 and n.receiver == null and !definesMethod(env, m)) if (n.block) |block_node| if (block_node == .block) {
+        // A block made into a Proc.
+        const closure = allocator.create(value.Closure) catch return error.OutOfMemory;
+        env.markEscaped();
+        closure.* = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
+        return .{ .closure = closure };
+    };
+    if (std.mem.eql(u8, m, "require_relative") and !definesMethod(env, m)) return try evalRequireRelative(n, env, allocator, writer);
     // A method named `load` is common, so a user-defined one wins.
     if (std.mem.eql(u8, m, "load") and !definesMethod(env, m)) return try evalLoad(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "trap")) return try evalTrap(n, env, allocator, writer);
@@ -8533,6 +8552,39 @@ fn evalRequire(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
     try expectArity(args, 1, 1);
     try checkTainted(env, allocator, args, "require");
     const feature = try filePathArg(args[0], env);
+    return requireFeature(env, allocator, writer, feature);
+}
+
+/// `require_relative "feature"`: `require` of a path taken from the
+/// directory of the file being loaded. Under the ruby/spec runner, the
+/// `spec_helper` of ruby/spec is provided by the runner itself.
+fn evalRequireRelative(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 1, 1);
+    const feature = try filePathArg(args[0], env);
+    if (@import("spec.zig").passthrough and std.mem.endsWith(u8, feature, "spec_helper")) return .{ .boolean = false };
+    const base = env.root().active_path orelse "";
+    const dir = std.fs.path.dirname(base) orelse ".";
+    const joined = std.fs.path.join(allocator, &.{ dir, feature }) catch return error.OutOfMemory;
+    const absolute = if (file.isAbsolute(joined) or std.mem.startsWith(u8, joined, "./") or std.mem.startsWith(u8, joined, "../")) joined else std.fmt.allocPrint(allocator, "./{s}", .{joined}) catch return error.OutOfMemory;
+    if (!@import("spec.zig").passthrough) return requireFeature(env, allocator, writer, absolute);
+    return requireFeature(env, allocator, writer, absolute) catch |err| switch (err) {
+        error.RaisedException => {
+            // The spec file goes on without the fixture; the examples that
+            // need it fail on their own.
+            const exception = env.root().current_exception;
+            const message = if (exception == .object) (if (exception.object.ivars.get("@message")) |m| (if (m == .string) m.string else "") else "") else "";
+            const class_name = if (exception == .object) exception.object.class.name else "error";
+            const note = std.fmt.allocPrint(std.heap.page_allocator, "{s} :: {s}: {s}", .{ feature, class_name, message }) catch return error.OutOfMemory;
+            @import("spec.zig").load_warnings.append(std.heap.page_allocator, note) catch return error.OutOfMemory;
+            return .{ .boolean = false };
+        },
+        else => err,
+    };
+}
+
+fn requireFeature(env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer, feature: []const u8) EvalError!Value {
     const features = try loadedFeatures(env, allocator);
 
     const path = try findFeature(env, allocator, feature) orelse {
@@ -8899,6 +8951,7 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
 pub fn evalReceiverCallWithBlock(receiver: Value, n: *ast.CallNode, given_block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     var closure: value.Closure = undefined;
     var block: ?*value.Closure = given_block;
+    if (n.block_arg != null) block = try blockArgClosure(n, env, allocator, writer);
     if (n.block) |block_node| {
         closure = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
         block = &closure;
@@ -11147,6 +11200,7 @@ const object_method_names: []const []const u8 = &.{
     "frozen?",            "methods",         "singleton_methods",
     "instance_variables", "send",            "__send__",
     "public_send",        "respond_to?",     "method",
+    "instance_eval",      "instance_exec",
 };
 
 fn isObjectMethodName(name: []const u8) bool {
@@ -11161,6 +11215,20 @@ fn isObjectMethodName(name: []const u8) bool {
 /// `error.UnknownMethod`.
 fn evalObjectBuiltin(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const m = n.method;
+    // The ruby/spec runner's `should`/`should_not` stand in for MSpec's
+    // `Object#should`, which can't be defined on built-in values: they call
+    // the shim's `mspec_should(receiver, matcher = nil)`.
+    if (@import("spec.zig").passthrough and (std.mem.eql(u8, m, "should") or std.mem.eql(u8, m, "should_not"))) {
+        if (env.getFunction(if (m.len == 6) "mspec_should" else "mspec_should_not")) |func| {
+            const args = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(args);
+            const full = allocator.alloc(Value, args.len + 1) catch return error.OutOfMemory;
+            defer allocator.free(full);
+            full[0] = receiver;
+            @memcpy(full[1..], args);
+            return try invokeFunctionValues(func, full, null, null, env, allocator, writer);
+        }
+    }
     if (receiver == .object and std.mem.eql(u8, receiver.object.class.name, "Thread::Backtrace::Location")) {
         if (n.args.len != 0) return error.ArgumentError;
         const key: ?[]const u8 = if (std.mem.eql(u8, m, "path") or std.mem.eql(u8, m, "absolute_path")) "@path" else if (std.mem.eql(u8, m, "lineno")) "@lineno" else if (std.mem.eql(u8, m, "label") or std.mem.eql(u8, m, "base_label")) "@label" else if (std.mem.eql(u8, m, "to_s")) "@to_s" else null;
@@ -11197,6 +11265,7 @@ fn evalObjectBuiltin(receiver: Value, n: *ast.CallNode, env: *Environment, alloc
     if (std.mem.eql(u8, m, "is_a?") or std.mem.eql(u8, m, "kind_of?")) return try evalIsA(receiver, n, env, allocator, writer);
     if (std.mem.eql(u8, m, "instance_of?")) return try evalInstanceOf(receiver, n, env, allocator, writer);
     if (std.mem.eql(u8, m, "tap")) return try evalTap(receiver, n, env, allocator, writer);
+    if ((std.mem.eql(u8, m, "instance_eval") or std.mem.eql(u8, m, "instance_exec")) and (n.block != null or n.block_arg != null)) return try evalInstanceExec(receiver, n, env, allocator, writer);
     if (std.mem.eql(u8, m, "then") or std.mem.eql(u8, m, "yield_self")) return try evalThen(receiver, n, env, allocator, writer);
     if (std.mem.eql(u8, m, "dup")) return try evalDup(receiver, env, allocator, false);
     if (std.mem.eql(u8, m, "clone")) return try evalDup(receiver, env, allocator, true);
@@ -11719,6 +11788,22 @@ fn evalTap(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.
     var closure = value.Closure{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
     _ = try invokeClosureValues(&closure, &.{receiver}, allocator, writer);
     return receiver;
+}
+
+/// `instance_eval { |obj| ... }` / `instance_exec(*args) { ... }`: runs the
+/// block with `self` set to the receiver.
+fn evalInstanceExec(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    var local: value.Closure = undefined;
+    var closure: *value.Closure = undefined;
+    if (n.block) |block_node| {
+        if (block_node != .block) return error.UnsupportedNode;
+        local = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
+        closure = &local;
+    } else closure = (try blockArgClosure(n, env, allocator, writer)) orelse return error.NoBlockGiven;
+    if (std.mem.eql(u8, n.method, "instance_eval")) return try invokeClosureScoped(closure, &.{receiver}, receiver, null, allocator, writer);
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    return try invokeClosureScoped(closure, args, receiver, null, allocator, writer);
 }
 
 /// `Object#then`/`#yield_self`: yields the receiver to the (required) block
@@ -14473,7 +14558,18 @@ fn bindParams(params: []const ast.ParameterNode, args: []const Value, block: ?*v
     };
     // Anonymous `*`, `**` and `&` parameters bind nothing.
     for (params, bound) |param, v| {
-        if (param.name.len > 0) call_env.set(param.name, v) catch return error.OutOfMemory;
+        if (param.name.len == 0) continue;
+        // A `&block` parameter keeps the block past the call (`@blocks <<
+        // block`, `define_method`): the caller's closure lives on its stack,
+        // so keep a copy, and the scope it closes over.
+        if (param.kind == .block and v == .closure and v.closure.bytecode_start == null) {
+            const kept = allocator.create(value.Closure) catch return error.OutOfMemory;
+            kept.* = v.closure.*;
+            @as(*Environment, @ptrCast(@alignCast(kept.env))).markEscaped();
+            call_env.set(param.name, .{ .closure = kept }) catch return error.OutOfMemory;
+            continue;
+        }
+        call_env.set(param.name, v) catch return error.OutOfMemory;
     }
     for (params, 0..) |param, i| {
         const default = param.default_value orelse continue;

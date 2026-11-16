@@ -1,3 +1,9 @@
 [submodule "vendor/prism"]
 	path = vendor/prism
 	url = https://github.com/ruby/prism.git
+[submodule "vendor/ruby-spec"]
+	path = vendor/ruby-spec
+	url = https://github.com/ruby/spec.git
+[submodule "vendor/mspec"]
+	path = vendor/mspec
+	url = https://github.com/ruby/mspec.git

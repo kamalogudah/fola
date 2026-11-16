@@ -118,6 +118,7 @@ Run `zig-out/bin/fola` with no arguments for the interactive shell.
 | `fola run [options] FILE [args]` | Run a program. Options: `-I DIR`, `--profile[=PATH]`, `--sandbox`, `--sandbox-root=DIR`, `--sandbox-writable`, `--allow-net=HOSTS`, `--safe=N` |
 | `fola parse FILE` | Print the Fola AST |
 | `fola spec [FILES/DIRS]` | Run FolaSpec tests (default `spec/**/*_spec.fola`) |
+| `fola spec --mspec [FILES/DIRS]` | Run ruby/spec files (`*_spec.rb`) with the MSpec shim |
 | `fola doc [options] FILES` | Generate HTML or Markdown API documentation |
 | `fola build [options] FILE` | Compile to WebAssembly (`wasm32-wasi` or `web`) or other `folac` targets |
 | `fola extension build SRC.zig -o LIB.so` | Build a native extension |
@@ -164,6 +165,36 @@ end
 `fola spec` supports nested `describe`/`context`, `before`/`after` hooks, lazy
 `let`, `subject`, matchers, mocking, and coverage. See
 [docs/folaspec.md](docs/folaspec.md).
+
+### Running ruby/spec
+
+The [ruby/spec](https://github.com/ruby/spec) suite is vendored as a git
+submodule (with [ruby/mspec](https://github.com/ruby/mspec) beside it) and
+measures how closely fola matches MRI. `fola spec --mspec` runs its files
+against a small MSpec shim (`src/mspec/shim.rb`):
+
+```bash
+git submodule update --init vendor/ruby-spec vendor/mspec   # once
+zig build
+
+fola spec --mspec vendor/ruby-spec/core/array/first_spec.rb  # one file
+fola spec --mspec vendor/ruby-spec/core/array                # a directory
+
+scripts/rubyspec.py                                          # core + language
+scripts/rubyspec.py -j 4 vendor/ruby-spec/core/string        # a subtree, 4 jobs
+scripts/rubyspec.py --markdown report.md --json results.json
+```
+
+Each file prints one `MSPEC-RESULT file passed=N failed=N errored=N` line
+followed by a line per failing example. `scripts/rubyspec.py` runs one process
+per file, so a crash or hang costs one file, and reports files by outcome
+(`pass`, `partial`, `loaderror`, `timeout`, `crash`), examples passed, and the
+most common causes of failure. Running everything starts hundreds of
+processes; lower `-j` on a small machine.
+
+Current results and what is still pending are in
+[ruby_spec_status.md](ruby_spec_status.md); how the runner works is in
+[docs/ruby-spec.md](docs/ruby-spec.md).
 
 ### Packages (Folagems)
 

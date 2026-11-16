@@ -135,6 +135,7 @@ pub const PM_CLASS_NODE: pm_node_type_t = 26;
 pub const PM_MODULE_NODE: pm_node_type_t = 104;
 pub const PM_CALL_NODE: pm_node_type_t = 19;
 pub const PM_BLOCK_NODE: pm_node_type_t = 14;
+pub const PM_LAMBDA_NODE: pm_node_type_t = 93;
 pub const PM_RETURN_NODE: pm_node_type_t = 133;
 pub const PM_SUPER_NODE: pm_node_type_t = 143;
 pub const PM_YIELD_NODE: pm_node_type_t = 152;
@@ -568,6 +569,17 @@ pub const pm_block_node_t = extern struct {
     body: ?*pm_node_t,
     opening_loc: pm_location_t,
     closing_loc: pm_location_t,
+};
+
+/// LambdaNode — a `->(params) { body }` literal.
+pub const pm_lambda_node_t = extern struct {
+    base: pm_node_t,
+    locals: pm_constant_id_list_t,
+    operator_loc: pm_location_t,
+    opening_loc: pm_location_t,
+    closing_loc: pm_location_t,
+    parameters: ?*pm_node_t,
+    body: ?*pm_node_t,
 };
 
 /// BlockParametersNode — the `|...|` parameter list of a block.

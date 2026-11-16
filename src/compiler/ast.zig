@@ -502,6 +502,9 @@ pub const CallNode = struct {
     method: []const u8,
     args: []Node,
     block: ?Node,
+    /// `&expr` where `expr` is not a Symbol literal: evaluates to a Proc (or
+    /// `nil`) that is passed on as the call's block unchanged.
+    block_arg: ?Node = null,
     /// Set for a scoped constant `receiver::Name` (no arguments, no block),
     /// which reads `Name` from the class/module `receiver` rather than
     /// calling a method.

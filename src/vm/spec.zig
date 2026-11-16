@@ -7,6 +7,14 @@ const evaluator = @import("eval.zig");
 const Value = value.Value;
 const Error = evaluator.EvalError;
 
+/// Set by the ruby/spec runner (`fola spec --mspec`): `describe`, `it` and
+/// the other spec calls are ordinary methods, defined by the MSpec shim,
+/// instead of FolaSpec's DSL.
+pub var passthrough = false;
+/// Under `passthrough`, `require_relative` of a file that fails to load
+/// doesn't abort the spec file; the problem lands here instead.
+pub var load_warnings: std.ArrayList([]const u8) = .empty;
+
 /// A `describe`/`context` block: its description, the class or value it
 /// describes, its parent group, and its examples, hooks and `let`s.
 pub const Group = struct {
@@ -70,6 +78,7 @@ fn capture(n: *ast.CallNode, env: *Environment) Error!value.Closure {
 /// `let`, `expect`, matchers, ...). Returns null when `n` isn't a spec call,
 /// so the evaluator dispatches it normally.
 pub fn call(n: *ast.CallNode, env: *Environment, a: std.mem.Allocator, w: *std.Io.Writer) Error!?Value {
+    if (passthrough) return null;
     const m = n.method;
     const group_call = std.mem.eql(u8, m, "describe") or std.mem.eql(u8, m, "context");
     if (!group_call and env.root().spec_state == null) return null;
