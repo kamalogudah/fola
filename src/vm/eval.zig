@@ -109,7 +109,9 @@ fn evalVmBlock(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
     const closure: *value.Closure = @ptrFromInt(@as(usize, @intCast(args[0].integer)));
-    return bridge.call_closure(bridge.context, closure, args[1..], null) catch |err| return @errorCast(err);
+    // `env` is the scope the built-in made for the block: its own `self` is set
+    // only when the built-in runs the block with another one (`Router.new { get ... }`).
+    return bridge.call_closure(bridge.context, closure, args[1..], env.current_self) catch |err| return @errorCast(err);
 }
 
 /// How code the bytecode VM compiled is run, while the VM has the
@@ -18820,7 +18822,8 @@ const WebVerb = enum { get, post, put, patch, delete, head, options };
 fn webKeepBlock(b: *value.Closure, allocator: std.mem.Allocator) EvalError!*value.Closure {
     const closure = allocator.create(value.Closure) catch return error.OutOfMemory;
     closure.* = b.*;
-    @as(*Environment, @ptrCast(@alignCast(b.env))).markEscaped();
+    // A block the bytecode VM compiled has no tree-walker scope to keep alive.
+    if (b.bytecode_start == null) @as(*Environment, @ptrCast(@alignCast(b.env))).markEscaped();
     return closure;
 }
 
