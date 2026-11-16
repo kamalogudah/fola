@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-11-15
+
 ### Fixed
 - On the bytecode VM, `Time + 60`, `Time - Time`, comparisons of Times, and
   the operators of `Date`, `Pathname` and URI objects raised `TypeError`;
@@ -1139,5 +1141,6 @@ tooling.
   that scope, so `=~`, `match`, and `format:` validations rejected it
   elsewhere with a type mismatch.
 
-[Unreleased]: https://github.com/kamalogudah/fola/compare/0.0.1...HEAD
+[Unreleased]: https://github.com/kamalogudah/fola/compare/0.0.2...HEAD
+[0.0.2]: https://github.com/kamalogudah/fola/compare/0.0.1...0.0.2
 [0.0.1]: https://github.com/kamalogudah/fola/releases/tag/0.0.1
