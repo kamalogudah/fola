@@ -348,7 +348,10 @@ fn runOnVm(
     stderr: *std.Io.Writer,
     strict: bool,
 ) !VmOutcome {
-    var c = fola.compiler.Compiler.init(gpa);
+    // The VM grows this chunk when `require` compiles another file onto it
+    // (`Compiler.compileOnto`), with its own allocator. The buffers must come
+    // from that same allocator, not from `gpa`, which is an arena.
+    var c = fola.compiler.Compiler.init(std.heap.smp_allocator);
     defer c.deinit();
     c.compileProgram(root) catch |err| {
         if (!strict) return .unsupported;
