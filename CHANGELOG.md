@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Array#+`, `#-`, `#*` (repeat or join) and `#concat`; `Array#[]` with a
+  range or `(start, length)`; `String#[]` with a range or a substring, on both
+  engines (issue #241).
 - `Class.new(superclass = Object) { ... }` builds an anonymous class whose
   block runs with the class as `self`; a constant assignment (`K = Class.new`)
   names it. `Class#to_s`/`#inspect` print the name, or `#<Class:0x...>` while

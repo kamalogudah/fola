@@ -49,6 +49,10 @@ const hash = @import("hash.zig");
 pub const numeric = @import("builtins/numeric.zig");
 /// Symbol.
 pub const symbol = @import("builtins/symbol.zig");
+/// String.
+pub const string = @import("builtins/string.zig");
+/// Array and Hash.
+pub const collections = @import("builtins/collections.zig");
 /// `to_s` and `inspect` text, for `puts`, `print` and `p`.
 pub const format = @import("builtins/format.zig");
 /// `puts`, `print`, `p`, and the methods of `nil`, `true` and `false`.
@@ -75,7 +79,7 @@ pub fn Method(comptime Cx: type) type {
 
 /// The kinds of receiver with built-in methods. An inline cache keys on
 /// this: two receivers of the same kind always find the same built-in.
-pub const Kind = enum { integer, float, symbol, nil, boolean };
+pub const Kind = enum { integer, float, symbol, nil, boolean, string, array, hash };
 
 /// The `Kind` of `recv`, or `null` for receivers without built-ins here.
 pub fn kindOf(recv: Value) ?Kind {
@@ -85,6 +89,9 @@ pub fn kindOf(recv: Value) ?Kind {
         .symbol => .symbol,
         .nil => .nil,
         .boolean => .boolean,
+        .string => .string,
+        .array => .array,
+        .hash => .hash,
         else => null,
     };
 }
@@ -99,6 +106,9 @@ pub fn find(comptime Cx: type, kind: Kind, name: []const u8) ?Method(Cx) {
         .symbol => symbol.Symbol(Cx).table.get(name),
         .nil => kernel.Nil(Cx).table.get(name),
         .boolean => kernel.Boolean(Cx).table.get(name),
+        .string => string.String(Cx).table.get(name),
+        .array => collections.Array(Cx).table.get(name),
+        .hash => collections.Hash(Cx).table.get(name),
     };
 }
 
@@ -191,6 +201,8 @@ pub fn arrayOf(cx: anytype, items: []const Value) !Value {
 test {
     _ = numeric;
     _ = symbol;
+    _ = string;
+    _ = collections;
     _ = format;
     _ = kernel;
 }

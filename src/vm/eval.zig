@@ -416,6 +416,37 @@ inline fn floatBinary(op: ast.BinOp, a: f64, b: f64) ?Value {
     };
 }
 
+/// `array + other`, `array - other`, `array * count_or_separator`; `null`
+/// for any other operator.
+fn arrayBinary(op: ast.BinOp, left: *value.Array, right: Value, allocator: std.mem.Allocator) EvalError!?Value {
+    switch (op) {
+        .add => {
+            if (right != .array) return error.TypeMismatch;
+            const out = array.copy(allocator, left.items) catch return error.OutOfMemory;
+            out.appendSlice(allocator, right.array.items) catch return error.OutOfMemory;
+            return .{ .array = out };
+        },
+        .sub => {
+            if (right != .array) return error.TypeMismatch;
+            const out = array.create(allocator) catch return error.OutOfMemory;
+            for (left.items) |item| {
+                if (!array.includes(right.array.items, item)) out.append(allocator, item) catch return error.OutOfMemory;
+            }
+            return .{ .array = out };
+        },
+        .mul => {
+            if (right == .string) return array.join(allocator, left.items, right.string) catch return error.OutOfMemory;
+            if (right != .integer) return error.TypeMismatch;
+            if (right.integer < 0) return error.ArgumentError;
+            const out = array.create(allocator) catch return error.OutOfMemory;
+            var i: i64 = 0;
+            while (i < right.integer) : (i += 1) out.appendSlice(allocator, left.items) catch return error.OutOfMemory;
+            return .{ .array = out };
+        },
+        else => return null,
+    }
+}
+
 noinline fn evalBinaryValues(n: *ast.BinaryNode, left: Value, right: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     if (left == .object and isBuiltinClass(env, left.object.class, "Pathname")) {
         if (try evalPathnameBinary(n.op, left.object, right, env, allocator)) |result| return result;
@@ -445,6 +476,8 @@ noinline fn evalBinaryValues(n: *ast.BinaryNode, left: Value, right: Value, env:
         left.object.ivars.get("rows").?.array.append(allocator, right) catch return error.OutOfMemory;
         return left;
     }
+
+    if (left == .array) if (try arrayBinary(n.op, left.array, right, allocator)) |result| return result;
 
     return switch (n.op) {
         .add => left.add(right, allocator) catch |err| mapOpError(err),
@@ -12070,7 +12103,7 @@ const array_method_surface_names: []const []const u8 = &.{
     "find_index",   "sort",     "sort!",   "reverse",  "reverse!",  "clear",   "uniq",        "join",        "split",
     "first",        "last",     "compact", "compact!", "reduce",    "inject",  "flatten",     "flatten!",    "uniq!",
     "intersection", "union",    "&",       "|",        "zip",       "product", "permutation", "combination", "sample",
-    "shuffle",      "shuffle!", "rotate",  "rotate!",  "transpose", "sum",     "pack",        "filter",      "find_all",
+    "shuffle",      "shuffle!", "rotate",  "rotate!",  "transpose", "sum",     "pack", "concat",      "filter",      "find_all",
     "collect",      "detect",
 };
 const hash_method_surface_names: []const []const u8 = &.{
@@ -12308,10 +12341,12 @@ const ArrayMethod = enum {
     transpose,
     sum,
     pack,
+    concat,
 };
 
 fn arrayMethod(name: []const u8) ?ArrayMethod {
     const map = .{
+        .{ "concat", ArrayMethod.concat },
         .{ "[]", ArrayMethod.index_read },
         .{ "at", ArrayMethod.at },
         .{ "fetch", ArrayMethod.fetch },
@@ -12389,6 +12424,29 @@ fn evalInt(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writ
     };
 }
 
+/// A Range value's start and length once applied to a sequence of `len`
+/// elements (`a[1..-2]`): `null` when the start is out of bounds.
+fn rangeSlice(r: value.Range, len: usize) ?struct { start: usize, count: usize } {
+    const n: i64 = @intCast(len);
+    var from = r.start;
+    if (from < 0) from += n;
+    if (from < 0 or from > n) return null;
+    var stop = r.end orelse -1;
+    const inclusive = r.end == null or r.inclusive;
+    if (stop < 0) stop += n;
+    var count = stop - from + @as(i64, if (inclusive) 1 else 0);
+    if (count < 0) count = 0;
+    count = @min(count, n - from);
+    return .{ .start = @intCast(from), .count = @intCast(count) };
+}
+
+fn nativeRangeOf(v: Value) ?value.Range {
+    return switch (v) {
+        .object => |o| o.native_range,
+        else => null,
+    };
+}
+
 fn evalArrayList(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!*value.Array {
     return switch (try eval(node, env, allocator, writer)) {
         .array => |a| a,
@@ -12416,8 +12474,27 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
     };
     switch (method) {
         .index_read => {
+            if (n.args.len == 2) {
+                const start = try evalInt(n.args[0], env, allocator, writer);
+                const count = try evalInt(n.args[1], env, allocator, writer);
+                if (count < 0) return .{ .nil = {} };
+                const len: i64 = @intCast(list.items.len);
+                const from = if (start < 0) start + len else start;
+                if (from < 0 or from > len) return .{ .nil = {} };
+                const kept: usize = @intCast(@min(count, len - from));
+                return .{ .array = array.copy(allocator, list.items[@intCast(from)..][0..kept]) catch return error.OutOfMemory };
+            }
             if (n.args.len != 1) return error.ArgumentError;
-            return array.at(list.items, try evalInt(n.args[0], env, allocator, writer));
+            const arg = try eval(n.args[0], env, allocator, writer);
+            if (nativeRangeOf(arg)) |r| {
+                const bounds = rangeSlice(r, list.items.len) orelse return .{ .nil = {} };
+                return .{ .array = array.copy(allocator, list.items[bounds.start..][0..bounds.count]) catch return error.OutOfMemory };
+            }
+            return array.at(list.items, switch (arg) {
+                .integer => |i| i,
+                .float => |f| @intFromFloat(f),
+                else => return error.TypeMismatch,
+            });
         },
         .at => {
             if (n.args.len != 1) return error.ArgumentError;
@@ -12444,6 +12521,15 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             const args = try evalArguments(n.args, env, allocator, writer);
             defer allocator.free(args);
             for (args) |arg| list.append(allocator, arg) catch return error.OutOfMemory;
+            return .{ .array = list };
+        },
+        .concat => {
+            // Evaluate every argument first: `a.concat(a, a)` appends the
+            // original contents twice.
+            const others = try evalArrayLists(n.args, env, allocator, writer);
+            var snapshot = array.copy(allocator, &.{}) catch return error.OutOfMemory;
+            for (others) |o| snapshot.appendSlice(allocator, o.items) catch return error.OutOfMemory;
+            list.appendSlice(allocator, snapshot.items) catch return error.OutOfMemory;
             return .{ .array = list };
         },
         .pop => {
@@ -14219,7 +14305,17 @@ fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: 
     switch (method) {
         .index_read => {
             if (n.args.len == 1) {
-                const index = try evalInt(n.args[0], env, allocator, writer);
+                const arg = try eval(n.args[0], env, allocator, writer);
+                if (nativeRangeOf(arg)) |r| {
+                    const chars = string.length(s);
+                    const bounds = rangeSlice(r, chars) orelse return .{ .nil = {} };
+                    return .{ .string = string.slice(s, @intCast(bounds.start), @intCast(bounds.count)) orelse return .{ .nil = {} } };
+                }
+                if (arg == .string) return if (std.mem.indexOf(u8, s, arg.string) != null) arg else .{ .nil = {} };
+                const index = switch (arg) {
+                    .integer => |i| i,
+                    else => return error.TypeMismatch,
+                };
                 const ch = string.charAt(s, index) orelse return .{ .nil = {} };
                 return .{ .string = ch };
             }
@@ -28750,6 +28846,7 @@ fn i18nNormalizeError(env: *Environment, allocator: std.mem.Allocator, err: icu.
 /// to (`Time + 5`, `Date - Date`, `Pathname / "x"`, a URI, ...), for the
 /// bytecode VM's operator instructions. `null` if `left` isn't one of those.
 pub fn bridgeBinary(op: ast.BinOp, left: Value, right: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
+    if (left == .array) return arrayBinary(op, left.array, right, allocator);
     if (left != .object) return null;
     if (isBuiltinClass(env, left.object.class, "Pathname")) return evalPathnameBinary(op, left.object, right, env, allocator);
     if (uriKindOf(left.object) != null) return evalUriBinary(op, left.object, right, env, allocator);

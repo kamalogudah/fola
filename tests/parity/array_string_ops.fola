@@ -1,0 +1,20 @@
+# Array#+ / - / * / concat, Array#[] and String#[] with ranges (issue #241).
+a = [1, 2, 2, 3]
+puts (a + [4]).inspect
+puts (a - [2]).inspect
+puts (a * 2).inspect
+puts (a * ",")
+b = [1]
+b.concat([2], [3])
+puts b.inspect
+b.concat(b, b)
+puts b.inspect
+puts a[1..2].inspect
+puts a[1...-1].inspect
+puts a[1, 2].inspect
+puts a[10, 2].inspect.to_s
+puts "hello"[1..2]
+puts "hello"[1...-1]
+puts "hello"[-3..-1]
+puts "hello"["ell"]
+puts "hello"["xyz"].inspect

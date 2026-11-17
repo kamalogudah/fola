@@ -458,7 +458,7 @@ fn translateHashElements(ctx: *Translator, node: *prism.pm_node_t, body: prism.p
     while (i < body.size) : (i += 1) {
         if (body.nodes.?[i].type == prism.PM_ASSOC_SPLAT_NODE) has_splat = true;
     }
-    if (!has_splat) return translateHashPairs(ctx, loc, body.nodes.?[0..body.size]);
+    if (!has_splat) return translateHashPairs(ctx, loc, if (body.size == 0) &.{} else body.nodes.?[0..body.size]);
 
     // `{a: 1, **opts, b: 2}` merges each `**opts` into the pairs before it:
     // `{a: 1}.merge(opts).merge({b: 2})`.

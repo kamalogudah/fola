@@ -2057,6 +2057,12 @@ pub const VM = struct {
                 return true;
             }
         }
+        // Ranges, strings and floats as indexes (`a[1..2]`, `s["x"]`) and
+        // `a[start, len]` on an Array are the tree-walker's.
+        if (is_read and (receiver == .array or receiver == .string)) {
+            for (args) |arg| if (arg != .integer) return false;
+            if (receiver == .array and args.len == 2) return false;
+        }
         const result: Value = switch (receiver) {
             .array => |list| if (is_read) blk: {
                 if (args.len != 1) return error.ArgumentError;
@@ -2696,6 +2702,7 @@ pub const VM = struct {
     fn execMul(self: *VM) Error!void {
         const b = try self.stack.pop();
         const a = try self.stack.pop();
+        if (a == .array) if (try vm_bridge.binary(self, .mul, a, b)) |r| return self.stack.push(self.allocator, if (r == .string) try self.ownString(r.string) else r);
         const result: Value = if (a == .string) blk: {
             if (b != .integer) return error.TypeMismatch;
             const buf = string.repeat(self.allocator, a.string, b.integer) catch |err| return mapStringError(err);
