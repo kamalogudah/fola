@@ -441,14 +441,50 @@ fn translateKeywordHashNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 }
 
 fn translateHashElements(ctx: *Translator, node: *prism.pm_node_t, body: prism.pm_node_list_t) ast.Node {
-    const elements = ctx.arena.alloc(ast.HashPair, body.size);
+    const loc = locationFromPrism(ctx.source, node.location);
+    var has_splat = false;
     var i: usize = 0;
     while (i < body.size) : (i += 1) {
-        // Hash elements in Prism are typically AssocNode with key and value.
-        // For now we treat them as pairs of nodes (AssocSplatNode `**foo`
-        // entries are not yet supported and fall through to translateNode's
-        // UnsupportedNode diagnostic).
-        const assoc_node = body.nodes.?[i];
+        if (body.nodes.?[i].type == prism.PM_ASSOC_SPLAT_NODE) has_splat = true;
+    }
+    if (!has_splat) return translateHashPairs(ctx, loc, body.nodes.?[0..body.size]);
+
+    // `{a: 1, **opts, b: 2}` merges each `**opts` into the pairs before it:
+    // `{a: 1}.merge(opts).merge({b: 2})`.
+    var result: ?ast.Node = null;
+    var run_start: usize = 0;
+    i = 0;
+    while (i <= body.size) : (i += 1) {
+        const at_splat = i < body.size and body.nodes.?[i].type == prism.PM_ASSOC_SPLAT_NODE;
+        if (i < body.size and !at_splat) continue;
+        if (i > run_start) {
+            const run = translateHashPairs(ctx, loc, body.nodes.?[run_start..i]);
+            result = if (result) |r| mergeCall(ctx, loc, r, run) else run;
+        }
+        if (at_splat) {
+            const splat = @as(*prism.pm_assoc_splat_node_t, @ptrCast(@alignCast(body.nodes.?[i])));
+            const value_node = splat.value orelse {
+                ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: anonymous keyword splat", .{});
+                return ast.makeNode(ctx.arena, ast.NoOpNode{ .loc = loc });
+            };
+            const base = result orelse translateHashPairs(ctx, loc, &.{});
+            result = mergeCall(ctx, loc, base, translateNode(ctx, value_node));
+        }
+        run_start = i + 1;
+    }
+    return result.?;
+}
+
+/// `base.merge(other)`.
+fn mergeCall(ctx: *Translator, loc: ast.Location, base: ast.Node, other: ast.Node) ast.Node {
+    const args = ctx.arena.alloc(ast.Node, 1);
+    args[0] = other;
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = loc, .receiver = base, .method = "merge", .args = args, .block = null });
+}
+
+fn translateHashPairs(ctx: *Translator, loc: ast.Location, nodes: []const *prism.pm_node_t) ast.Node {
+    const elements = ctx.arena.alloc(ast.HashPair, nodes.len);
+    for (nodes, 0..) |assoc_node, i| {
         const assoc = @as(*prism.pm_assoc_node_t, @ptrCast(@alignCast(assoc_node)));
         const value_loc = locationFromPrism(ctx.source, assoc_node.location);
         elements[i] = .{
@@ -458,10 +494,7 @@ fn translateHashElements(ctx: *Translator, node: *prism.pm_node_t, body: prism.p
             .value = if (assoc.value) |v| translateNode(ctx, v) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = value_loc }),
         };
     }
-    return ast.makeNode(ctx.arena, ast.HashLiteralNode{
-        .loc = locationFromPrism(ctx.source, node.location),
-        .elements = elements,
-    });
+    return ast.makeNode(ctx.arena, ast.HashLiteralNode{ .loc = loc, .elements = elements });
 }
 
 fn translateTrueNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
@@ -941,7 +974,7 @@ fn translateCallNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         args = ctx.arena.alloc(ast.Node, body.size);
         var i: usize = 0;
         while (i < body.size) : (i += 1) {
-            args[i] = translateNode(ctx, body.nodes.?[i]);
+            args[i] = translateArrayElement(ctx, body.nodes.?[i]);
         }
     }
 

@@ -440,6 +440,14 @@ pub const OpCode = enum(u8) {
     /// written in (`return` in a block): it raises a `ReturnSignal` that
     /// the method's `push_handler RETURN_CLASS` catches (no operand).
     return_method,
+
+    // -- Splat in call arguments (issue #238) --
+
+    /// Pop an Array of the call's arguments and push its elements, so the
+    /// `call_method`/`call_method_block` right after it takes its argument
+    /// count from the Array instead of its operand (no operand). A block
+    /// closure, if any, is pushed after this.
+    spread_args,
 };
 
 /// `invoke_super` flag: a block literal is on top of the stack.
@@ -563,6 +571,7 @@ pub fn operands(op: OpCode) []const OperandKind {
         .block_given,
         .match_exception,
         .append_splat,
+        .spread_args,
         .bit_not,
         .deconstruct,
         .deconstruct_keys,

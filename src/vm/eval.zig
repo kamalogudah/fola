@@ -14489,7 +14489,7 @@ fn invokeFunction(func: *value.UserFunction, arg_nodes: []ast.Node, block: ?*val
     // Most calls pass a few arguments: evaluate them into a stack buffer
     // instead of allocating. `args` only has to outlive this call either way.
     var buffer: [8]Value = undefined;
-    if (arg_nodes.len <= buffer.len) {
+    if (arg_nodes.len <= buffer.len and !hasSplatArg(arg_nodes)) {
         const args = buffer[0..arg_nodes.len];
         for (arg_nodes, 0..) |arg, i| args[i] = try eval(arg, env, allocator, writer);
         return invokeFunctionValues(func, args, block, self_value, env, allocator, writer);
@@ -14501,10 +14501,31 @@ fn invokeFunction(func: *value.UserFunction, arg_nodes: []ast.Node, block: ?*val
 
 /// Evaluate call arguments left to right into a new caller-owned slice.
 pub fn evalArguments(arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]Value {
+    if (hasSplatArg(arg_nodes)) return evalSplatArguments(arg_nodes, env, allocator, writer);
     const args = allocator.alloc(Value, arg_nodes.len) catch return error.OutOfMemory;
     errdefer allocator.free(args);
     for (arg_nodes, 0..) |arg, i| args[i] = try eval(arg, env, allocator, writer);
     return args;
+}
+
+fn hasSplatArg(arg_nodes: []const ast.Node) bool {
+    for (arg_nodes) |arg| if (arg == .splat) return true;
+    return false;
+}
+
+/// `evalArguments` for a call with `*splat` arguments: each splat spreads
+/// like it does in an array literal.
+fn evalSplatArguments(arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]Value {
+    var list: value.Array = .empty;
+    errdefer list.deinit(allocator);
+    for (arg_nodes) |arg| {
+        if (arg == .splat) {
+            try appendSplat(&list, try eval(arg.splat.value, env, allocator, writer), env, allocator);
+        } else {
+            list.append(allocator, try eval(arg, env, allocator, writer)) catch return error.OutOfMemory;
+        }
+    }
+    return list.toOwnedSlice(allocator) catch return error.OutOfMemory;
 }
 
 fn invokeFunctionValues(func: *value.UserFunction, args: []const Value, block: ?*value.Closure, self_value: ?Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -14602,7 +14623,7 @@ fn bindParams(params: []const ast.ParameterNode, args: []const Value, block: ?*v
 /// and delegate to `invokeClosureValues`.
 fn invokeClosure(closure: *value.Closure, arg_nodes: []ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     var buffer: [8]Value = undefined;
-    if (arg_nodes.len <= buffer.len) {
+    if (arg_nodes.len <= buffer.len and !hasSplatArg(arg_nodes)) {
         const args = buffer[0..arg_nodes.len];
         for (arg_nodes, 0..) |arg, i| args[i] = try eval(arg, env, allocator, writer);
         return invokeClosureValues(closure, args, allocator, writer);

@@ -339,6 +339,9 @@ pub const VM = struct {
     /// preceded (the one starting at `scope_hint_ip`), for `eval`.
     scope_hint: []const u8 = "",
     scope_hint_ip: usize = std.math.maxInt(usize),
+    /// The argument count `spread_args` pushed, which the call right after
+    /// it uses instead of its operand.
+    spread_argc: ?usize = null,
     /// The `self` the next block started should take instead of its
     /// enclosing frame's: for code `instance_eval` and `class_eval` run.
     eval_self: ?Value = null,
@@ -866,7 +869,11 @@ pub const VM = struct {
         if (self.bridge != null) try vm_bridge.runPendingTraps(self);
         const name_idx = self.readPool();
         const argc_operand = self.readByte();
-        const argc: usize = argc_operand & ~instructions.IMPLICIT_SELF;
+        var argc: usize = argc_operand & ~instructions.IMPLICIT_SELF;
+        if (self.spread_argc) |spread| {
+            argc = spread;
+            self.spread_argc = null;
+        }
         const implicit = argc_operand & instructions.IMPLICIT_SELF != 0;
         const method_name = self.chunk.constants.get(name_idx).symbol;
 
@@ -3747,6 +3754,14 @@ pub const VM = struct {
                 .build_hash => try self.execBuildHash(),
                 .build_range => try self.execBuildRange(),
                 .append_splat => try self.execAppendSplat(),
+                .spread_args => {
+                    const list = switch (try self.stack.pop()) {
+                        .array => |l| l,
+                        else => return error.TypeMismatch,
+                    };
+                    for (list.items) |item| try self.stack.push(self.allocator, item);
+                    self.spread_argc = list.items.len;
+                },
                 .bit_not => {
                     const a = try self.stack.pop();
                     if (a != .integer) return error.TypeMismatch;

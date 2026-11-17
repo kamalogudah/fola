@@ -2210,6 +2210,26 @@ test "e2e VM: a splat copies, so changing the result leaves the source alone (is
     );
 }
 
+test "e2e VM: splat in call arguments (issue #238)" {
+    try expectSameValue(
+        \\def add(a, b, c = 0) = a + b + c
+        \\def rest(*r) = r
+        \\def kw(a, b: 1, c: 2) = [a, b, c]
+        \\args = [1, 2]
+        \\o = {b: 5}
+        \\[add(*args), add(*args, 10), add(10, *[1], 2), rest(*[], 1, *[2, 3]), rest(*nil), kw(0, **o), kw(0, c: 9, **o), [1].push(*[2, 3])]
+        \\
+    );
+}
+
+test "e2e VM: splat in call arguments with a block (issue #238)" {
+    try expectSameValue(
+        \\def go(*x, &b) = b.call(x)
+        \\go(*[1, 2], 3) { |v| v.sum }
+        \\
+    );
+}
+
 test "e2e VM: indexing and assigning arrays, hashes and strings (issue #215)" {
     try expectSameValue(
         \\a = [10, 20, 30]

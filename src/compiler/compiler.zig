@@ -1150,6 +1150,10 @@ pub const Compiler = struct {
                 return;
             }
         }
+        var spread = false;
+        for (n.args) |arg| if (arg == .splat) {
+            spread = true;
+        };
         if (n.args.len > std.math.maxInt(u8)) return error.UnsupportedNode;
         const block: ?*ast.BlockNode = if (n.block) |b| switch (b) {
             .block => |blk| blk,
@@ -1170,7 +1174,11 @@ pub const Compiler = struct {
             // Bare calls are implicit-self method calls in Ruby.
             try self.emitOp(.push_self);
         }
-        for (n.args) |arg| try self.compileNode(arg);
+        if (spread) {
+            // `f(*a, b)`: gather the arguments into an Array, then spread it.
+            try self.compileArrayLiteral(n.args);
+            try self.emitOp(.spread_args);
+        } else for (n.args) |arg| try self.compileNode(arg);
         if (block) |blk| {
             self.pending_break = break_handler != null;
             try self.compileBlock(blk);
@@ -1181,7 +1189,7 @@ pub const Compiler = struct {
         try self.emitOp(if (block != null) .call_method_block else .call_method);
         try self.emitPool(name_idx);
         const implicit: u8 = if (n.receiver == null) instructions.IMPLICIT_SELF else 0;
-        try self.emitByte(@as(u8, @intCast(n.args.len)) | implicit);
+        try self.emitByte((if (spread) 0 else @as(u8, @intCast(n.args.len))) | implicit);
 
         if (break_handler) |handler| {
             // ```

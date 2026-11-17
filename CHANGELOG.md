@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Splat in call arguments: `foo(*args)`, `foo(a, *rest, b)` and `foo(**opts)`
+  (also mixed with plain keywords, `foo(a: 1, **opts)`) on both the bytecode VM
+  and the tree walker (issue #238). A `**opts` in a Hash literal merges too.
 - `Range` is a top-level constant on the tree walker, so `Range`,
   `x.is_a?(Range)` and `class R < Range` resolve (ruby/spec fixtures failed to
   load without it), and `Range.new(first, last, exclude_end = false)` builds
