@@ -12951,3 +12951,98 @@ test "e2e: Integer shifts promote, saturate and accept negative counts" {
         \\
     , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }
+
+test "e2e: Class.new builds anonymous classes that a constant names" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\K = Class.new do
+        \\  def hi = "hi"
+        \\end
+        \\B = Class.new(K) { def yo = "yo" }
+        \\puts K.new.hi, B.new.hi, B.new.yo, B.superclass, K.to_s, K.inspect, K.name
+        \\a = Class.new
+        \\puts a.name.inspect
+        \\puts a.to_s.start_with?("#<Class:0x")
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\hi
+        \\hi
+        \\yo
+        \\K
+        \\K
+        \\K
+        \\K
+        \\nil
+        \\true
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: Proc#lambda?, respond_to_missing? and 64-bit integer literals" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\puts proc { }.lambda?, lambda { }.lambda?, (-> { }).lambda?
+        \\class Ghost
+        \\  def method_missing(name, *args) = "mm:#{name}"
+        \\  def respond_to_missing?(name, include_private = false) = name.to_s.start_with?("x")
+        \\end
+        \\puts Ghost.new.zap, Ghost.new.respond_to?(:xa), Ghost.new.respond_to?(:ya)
+        \\puts 9223372036854775807, 9223372036854775807 + 1
+        \\
+    ;
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\false
+        \\true
+        \\true
+        \\mm:zap
+        \\true
+        \\false
+        \\9223372036854775807
+        \\9223372036854775808
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: defined? describes an expression without running it" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\p defined?(x)
+        \\x = 1
+        \\p defined?(x), defined?(puts), defined?(String), defined?(Nope)
+        \\p defined?(1 + 1), defined?("s".upcase), defined?("s".nope), defined?(nil), defined?(self)
+        \\p defined?(y = 2), defined?($nope), defined?(yield)
+        \\p defined?(File::SEPARATOR)
+        \\def m = defined?(yield)
+        \\p m, m { }
+        \\
+    ;
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        \\nil
+        \\"local-variable"
+        \\"method"
+        \\"constant"
+        \\nil
+        \\"method"
+        \\"method"
+        \\nil
+        \\"expression"
+        \\"self"
+        \\"assignment"
+        \\nil
+        \\nil
+        \\"constant"
+        \\nil
+        \\"yield"
+        \\
+    , try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}

@@ -97,6 +97,11 @@ pub fn writeNested(w: *std.Io.Writer, allocator: std.mem.Allocator, val: Value, 
             if (try hooks.writeObject(w, allocator, o, mode)) return;
             try w.print("#<{s}>", .{val.typeName()});
         },
+        .class => |c| if (c.name.len > 0)
+            try w.writeAll(c.name)
+        else
+            // An anonymous class (`Class.new`) until a constant names it.
+            try w.print("#<{s}:0x{x:0>16}>", .{ if (c.is_module) "Module" else "Class", @intFromPtr(c) }),
         else => try w.print("#<{s}>", .{val.typeName()}),
     }
 }

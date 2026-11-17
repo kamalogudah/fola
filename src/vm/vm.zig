@@ -1468,6 +1468,8 @@ pub const VM = struct {
     fn execSetConstant(self: *VM) Error!void {
         const name = self.chunk.constants.get(self.readPool()).symbol;
         const v = try self.stack.pop();
+        // `K = Class.new` names the anonymous class after its first constant.
+        if (v == .class and v.class.name.len == 0) v.class.name = name;
         const table = if (self.lexicalClass()) |cref| &cref.constants else &self.named_constants;
         table.put(self.allocator, name, v) catch return error.OutOfMemory;
     }

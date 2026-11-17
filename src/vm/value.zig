@@ -313,6 +313,9 @@ pub const Closure = struct {
     /// tree-walker closures, whose `body`/`env` are interpreted directly
     /// instead. Mirrors `UserFunction.bytecode_start`.
     bytecode_start: ?usize = null,
+    /// Made by `lambda { }` / `-> { }` rather than `proc { }` or a block
+    /// (`Proc#lambda?`).
+    is_lambda: bool = false,
 };
 
 /// A host function callable from Fola with already-evaluated arguments.

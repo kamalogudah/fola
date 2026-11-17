@@ -156,6 +156,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_CLASS_VARIABLE_WRITE_NODE => return translateClassVariableWrite(ctx, node),
         prism.PM_CLASS_VARIABLE_OPERATOR_WRITE_NODE => return translateClassVariableOperatorWrite(ctx, node),
         prism.PM_CONSTANT_WRITE_NODE => return translateConstantWrite(ctx, node),
+        prism.PM_DEFINED_NODE => return translateDefined(ctx, node),
         prism.PM_GLOBAL_VARIABLE_READ_NODE => return translateGlobalVariableRead(ctx, node),
         prism.PM_GLOBAL_VARIABLE_WRITE_NODE => return translateGlobalVariableWrite(ctx, node),
         prism.PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE => return translateGlobalVariableOperatorWrite(ctx, node),
@@ -293,12 +294,22 @@ fn translateIntegerNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const int_node = @as(*prism.pm_integer_node_t, @ptrCast(@alignCast(node)));
     const integer = int_node.value;
 
+    // Prism keeps a literal above 32 bits as little-endian 32-bit words.
     var value: i64 = 0;
-    if (integer.length != 0) {
+    var magnitude: u128 = integer.value;
+    var fits = integer.length <= 4;
+    if (integer.length != 0 and fits) {
+        magnitude = 0;
+        for (0..integer.length) |i| magnitude |= @as(u128, integer.values.?[i]) << @intCast(32 * i);
+    }
+    if (fits) {
+        const limit: u128 = if (integer.negative) @as(u128, 1) << 63 else std.math.maxInt(i64);
+        fits = magnitude <= limit;
+    }
+    if (!fits) {
         ctx.reportError(.InvalidStructure, loc, "integer literal too large to represent", .{});
     } else {
-        value = @as(i64, integer.value);
-        if (integer.negative) value = -value;
+        value = if (integer.negative) @intCast(-@as(i128, @intCast(magnitude))) else @intCast(magnitude);
     }
 
     return ast.makeNode(ctx.arena, ast.IntegerLiteralNode{
@@ -664,6 +675,15 @@ fn translateConstantRead(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .loc = loc,
         .name = name,
     });
+}
+
+/// `defined?(expr)` is a call of `defined?` whose single argument the
+/// evaluator inspects without running it.
+fn translateDefined(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const defined = @as(*prism.pm_defined_node_t, @ptrCast(@alignCast(node)));
+    const args = ctx.arena.alloc(ast.Node, 1);
+    args[0] = translateNode(ctx, defined.value);
+    return ast.makeNode(ctx.arena, ast.CallNode{ .loc = locationFromPrism(ctx.source, node.location), .receiver = null, .method = "defined?", .args = args, .block = null });
 }
 
 fn translateConstantWrite(ctx: *Translator, node: *prism.pm_node_t) ast.Node {

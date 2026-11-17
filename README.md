@@ -478,7 +478,7 @@ More detail is in [docs/architecture.md](docs/architecture.md),
   figures in `docs/benchmarks.md` compare against the tree walker on a
   slower allocator than `fola run` uses.
 - **Translator coverage.** Some Ruby syntax is rejected with
-  `unsupported syntax`, notably `lambda`/`->`, `defined?`, `class << self`,
+  `unsupported syntax`, notably `class << self`,
   `&blk` parameters other than `&:symbol`, and the `rescue` modifier.
 - **Type annotations.** The checker exists, but the source frontend for
   annotation syntax doesn't yet.

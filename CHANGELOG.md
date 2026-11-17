@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Class.new(superclass = Object) { ... }` builds an anonymous class whose
+  block runs with the class as `self`; a constant assignment (`K = Class.new`)
+  names it. `Class#to_s`/`#inspect` print the name, or `#<Class:0x...>` while
+  anonymous, and `name` is `nil` then. `defined?(expr)` reports
+  `"local-variable"`, `"method"`, `"constant"`, `"expression"`,
+  `"assignment"`, `"yield"`, `"super"` and the like, or `nil`, without running
+  the expression (tree walker; the VM falls back to it). `Proc#lambda?`.
+  `respond_to?` consults a user-defined `respond_to_missing?`. Integer
+  literals up to 64 bits (`9223372036854775807`) parse (issue #240).
 - Reopening built-in classes: methods defined in `class Object`, `module
   Kernel`, `class Array`, `class Integer` (and `Float`, `String`, `Symbol`,
   `Hash`, `NilClass`, `Numeric`, `Range`, `Proc`) are now visible on built-in

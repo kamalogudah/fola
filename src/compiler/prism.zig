@@ -130,6 +130,7 @@ pub const PM_CONSTANT_READ_NODE: pm_node_type_t = 42;
 pub const PM_CONSTANT_PATH_NODE: pm_node_type_t = 37;
 pub const PM_SELF_NODE: pm_node_type_t = 134;
 pub const PM_DEF_NODE: pm_node_type_t = 45;
+pub const PM_DEFINED_NODE: pm_node_type_t = 46;
 pub const PM_FORWARDING_SUPER_NODE: pm_node_type_t = 59;
 pub const PM_CLASS_NODE: pm_node_type_t = 26;
 pub const PM_MODULE_NODE: pm_node_type_t = 104;
@@ -569,6 +570,15 @@ pub const pm_block_node_t = extern struct {
     body: ?*pm_node_t,
     opening_loc: pm_location_t,
     closing_loc: pm_location_t,
+};
+
+/// DefinedNode — `defined?(expression)`.
+pub const pm_defined_node_t = extern struct {
+    base: pm_node_t,
+    lparen_loc: pm_location_t,
+    value: *pm_node_t,
+    rparen_loc: pm_location_t,
+    keyword_loc: pm_location_t,
 };
 
 /// LambdaNode — a `->(params) { body }` literal.

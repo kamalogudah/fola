@@ -1130,6 +1130,8 @@ pub const Compiler = struct {
         // `&proc` pass-through runs on the tree walker.
         if (n.block_arg != null) return error.UnsupportedNode;
         // `lambda { }`, `proc { }` and `-> { }` run on the tree walker.
+        // `defined?(expr)` inspects its operand instead of running it.
+        if (n.receiver == null and std.mem.eql(u8, n.method, "defined?")) return error.UnsupportedNode;
         if (n.receiver == null and n.block != null and (std.mem.eql(u8, n.method, "lambda") or std.mem.eql(u8, n.method, "proc"))) return error.UnsupportedNode;
         // `Parent::Name` (`::Name` has `Object` as its parent).
         if (n.constant_path) {

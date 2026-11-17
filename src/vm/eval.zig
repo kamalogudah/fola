@@ -989,6 +989,103 @@ fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allo
     return evalClassBody(class_obj, n.body, env, allocator, writer);
 }
 
+/// Kernel functions callable without a receiver, for `defined?(puts)`.
+const kernel_function_names = [_][]const u8{
+    "puts",   "print",  "p",       "pp",      "require", "require_relative", "raise",   "format", "sprintf", "lambda",
+    "proc",   "rand",   "sleep",   "loop",    "gets",    "catch",           "throw",   "binding", "exit",   "abort",
+    "warn",   "srand",  "printf",  "putc",    "load",    "at_exit",         "caller",  "fail",    "block_given?",
+};
+
+/// `defined?(expression)`: a description of what `expression` is, without
+/// running it, or `nil` when it isn't defined.
+fn evalDefined(expr: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const text: ?[]const u8 = switch (expr) {
+        .local_variable_read => |v| if (env.get(v.name) != null) "local-variable" else null,
+        .instance_variable_read => |v| blk: {
+            const self_value = env.findSelf() orelse break :blk null;
+            const present = switch (self_value) {
+                .object => |o| o.ivars.contains(v.name),
+                .class => |c| c.ivars.contains(v.name),
+                else => false,
+            };
+            break :blk if (present) "instance-variable" else null;
+        },
+        .global_variable_read => |v| if (env.root().globals.contains(v.name) or std.mem.eql(u8, v.name, "$stdout") or std.mem.eql(u8, v.name, "$stderr") or std.mem.eql(u8, v.name, "$0") or std.mem.eql(u8, v.name, "$PROGRAM_NAME")) "global-variable" else null,
+        .class_variable_read => |v| blk: {
+            const cref = classVariableScope(env, allocator) catch break :blk null;
+            break :blk if (cref.classVariableOwner(v.name) != null) "class variable" else null;
+        },
+        .constant_read => |v| if (lexicalConstant(env, v.name) != null or env.getConstant(v.name) != null or (try builtinConstant(env, allocator, v.name)) != null) "constant" else null,
+        .self => "self",
+        .nil_literal => "expression",
+        .true_literal => "expression",
+        .false_literal => "expression",
+        .yield_node => if (env.getBlock() != null) "yield" else null,
+        .super_node => blk: {
+            const func = env.findCurrentFunction() orelse break :blk null;
+            const owner = func.owner orelse break :blk null;
+            const parent = owner.superclass orelse break :blk null;
+            break :blk if (findMethod(parent, func.name) != null) "super" else null;
+        },
+        .local_variable_write, .instance_variable_write, .class_variable_write, .global_variable_write, .constant_write, .assignment, .multi_write, .op_assign => "assignment",
+        .binary, .unary, .index => "method",
+        .call => |c| try definedCall(c, env, allocator, writer),
+        else => "expression",
+    };
+    return if (text) |t| .{ .string = t } else .{ .nil = {} };
+}
+
+/// `defined?(receiver.method)` / `defined?(method)`: `"method"` when the
+/// receiver (evaluated, with errors meaning undefined) responds to it.
+fn definedCall(c: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?[]const u8 {
+    if (c.constant_path) {
+        const receiver = eval(c.receiver.?, env, allocator, writer) catch return null;
+        if (try scopedConstant(receiver, c.method, env, allocator) != null) return "constant";
+        // Built-in namespaces (`File::SEPARATOR`) resolve as methods.
+        return if (try respondsTo(receiver, c.method, false, env, allocator, writer)) "constant" else null;
+    }
+    const receiver_node = c.receiver orelse {
+        if (definesMethod(env, c.method)) return "method";
+        for (kernel_function_names) |name| if (std.mem.eql(u8, name, c.method)) return "method";
+        if (isObjectMethodName(c.method)) return "method";
+        const self_value = env.findSelf() orelse return null;
+        return if (try respondsTo(self_value, c.method, true, env, allocator, writer)) "method" else null;
+    };
+    const receiver = eval(receiver_node, env, allocator, writer) catch return null;
+    return if (try respondsTo(receiver, c.method, false, env, allocator, writer)) "method" else null;
+}
+
+/// `Class.new(superclass = Object) { body }`: an anonymous class whose block
+/// body runs with the class as `self` (so `def` defines its methods), and
+/// that a constant assignment names afterwards.
+fn evalClassNew(n: *ast.CallNode, env: *Environment, block: ?*value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    if (n.args.len > 1) return error.ArgumentError;
+    const object = try getBuiltinClass(env.root(), allocator, "Object");
+    var superclass: *value.Class = object;
+    if (n.args.len == 1) {
+        superclass = switch (try eval(n.args[0], env, allocator, writer)) {
+            .class => |sc| if (!sc.is_module) sc else return raiseNamed(env, allocator, "TypeError", "superclass must be an instance of Class (given an instance of Module)", null),
+            else => return raiseNamed(env, allocator, "TypeError", "superclass must be an instance of Class", null),
+        };
+    }
+    const created = allocator.create(value.Class) catch return error.OutOfMemory;
+    created.* = .{ .name = "", .superclass = superclass, .methods = .empty };
+    env.root().classes.append(allocator, created) catch return error.OutOfMemory;
+    created.lexical_parent = constantScope(env).current_class;
+    if (block) |closure| {
+        const captured_env: *Environment = @ptrCast(@alignCast(closure.env));
+        const body_env = Environment.create(allocator, captured_env) catch return error.OutOfMemory;
+        defer body_env.release();
+        body_env.call_frame = captured_env.call_frame;
+        body_env.is_block = true;
+        body_env.current_class = created;
+        body_env.current_self = .{ .class = created };
+        if (closure.params.len > 0) body_env.set(closure.params[0].name, .{ .class = created }) catch return error.OutOfMemory;
+        _ = try eval(closure.body, body_env, allocator, writer);
+    }
+    return .{ .class = created };
+}
+
 fn evalModuleDef(n: *ast.ModuleDefNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const module_obj = if (try reopenableClass(env, allocator, n.name, true)) |existing| existing else blk: {
         const created = allocator.create(value.Class) catch return error.OutOfMemory;
@@ -1059,6 +1156,8 @@ fn defineConstant(env: *Environment, allocator: std.mem.Allocator, name: []const
 /// `NAME = value`. Evaluates to the value, as in Ruby.
 fn evalConstantWrite(n: *ast.ConstantWriteNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const val = try eval(n.value, env, allocator, writer);
+    // `K = Class.new` names the anonymous class after its first constant.
+    if (val == .class and val.class.name.len == 0) val.class.name = n.name;
     try defineConstant(env, allocator, n.name, val);
     return val;
 }
@@ -1373,6 +1472,7 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
     if (std.mem.eql(u8, m, "p") or std.mem.eql(u8, m, "pp")) return try evalP(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "sprintf") or std.mem.eql(u8, m, "format")) return try evalSprintf(n, env, allocator, writer);
     if (std.mem.eql(u8, m, "raise") or std.mem.eql(u8, m, "fail")) return try evalRaise(n, env, allocator, writer);
+    if (std.mem.eql(u8, m, "defined?") and n.args.len == 1 and n.receiver == null and !definesMethod(env, m)) return try evalDefined(n.args[0], env, allocator, writer);
     if (std.mem.eql(u8, m, "block_given?")) {
         if (n.args.len != 0) return error.ArgumentError;
         return .{ .boolean = env.getBlock() != null };
@@ -1403,7 +1503,7 @@ fn evalKernelBuiltin(n: *ast.CallNode, env: *Environment, allocator: std.mem.All
         // A block made into a Proc.
         const closure = allocator.create(value.Closure) catch return error.OutOfMemory;
         env.markEscaped();
-        closure.* = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
+        closure.* = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env, .is_lambda = m[0] == 'l' };
         return .{ .closure = closure };
     };
     if (std.mem.eql(u8, m, "require_relative") and !definesMethod(env, m)) return try evalRequireRelative(n, env, allocator, writer);
@@ -9139,6 +9239,7 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
             }
             if (std.mem.eql(u8, n.method, "new")) {
                 if (class_obj.is_module) return error.UnknownMethod;
+                if (isBuiltinClass(env, class_obj, "Class")) return evalClassNew(n, env, block, allocator, writer);
                 return evalNew(class_obj, n, env, block, allocator, writer);
             }
             if (try evalClassIntrospection(class_obj, n, env, allocator, writer)) |result| return result;
@@ -9219,6 +9320,10 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
             // `Signal.trap`'s previous handler): `call`, `()`, `yield`, `[]`.
             if (std.mem.eql(u8, n.method, "call") or std.mem.eql(u8, n.method, "()") or std.mem.eql(u8, n.method, "yield") or std.mem.eql(u8, n.method, "[]")) {
                 return invokeClosure(c, n.args, env, allocator, writer);
+            }
+            if (std.mem.eql(u8, n.method, "lambda?")) {
+                if (n.args.len != 0) return error.ArgumentError;
+                return .{ .boolean = c.is_lambda };
             }
             if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
             return error.UnknownMethod;
@@ -11117,7 +11222,13 @@ fn evalClassIntrospection(class_obj: *value.Class, n: *ast.CallNode, env: *Envir
     const m = n.method;
     if (std.mem.eql(u8, m, "name")) {
         if (n.args.len != 0) return error.ArgumentError;
-        return .{ .string = class_obj.name };
+        return if (class_obj.name.len == 0) .{ .nil = {} } else .{ .string = class_obj.name };
+    }
+    if (std.mem.eql(u8, m, "to_s") or std.mem.eql(u8, m, "inspect")) {
+        if (n.args.len != 0) return error.ArgumentError;
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        writeValue(&out.writer, .{ .class = class_obj }, allocator) catch return error.OutOfMemory;
+        return .{ .string = out.toOwnedSlice() catch return error.OutOfMemory };
     }
     if (std.mem.eql(u8, m, "allocate")) {
         return .{ .object = try allocateInstance(class_obj, env, allocator) };
@@ -12094,14 +12205,20 @@ fn evalSend(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std
 /// Array/Hash/String method, a user-defined instance/singleton method, or
 /// one of `Class`'s special forms (`new`/`include`/`attr_*`).
 fn evalRespondTo(receiver: Value, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    if (n.args.len != 1) return error.ArgumentError;
+    if (n.args.len < 1 or n.args.len > 2) return error.ArgumentError;
     const name = switch (try eval(n.args[0], env, allocator, writer)) {
         .string => |s| s,
         .symbol => |s| s,
         else => return error.TypeMismatch,
     };
-    if (isObjectMethodName(name)) return .{ .boolean = true };
-    if (builtins.lookup(WalkerContext, receiver, name) != null) return .{ .boolean = true };
+    return .{ .boolean = try respondsTo(receiver, name, n.args.len > 1, env, allocator, writer) };
+}
+
+/// Whether `receiver` has a method `name`: a user-defined or built-in one,
+/// or one its `respond_to_missing?` claims.
+fn respondsTo(receiver: Value, name: []const u8, include_private: bool, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!bool {
+    if (isObjectMethodName(name)) return true;
+    if (builtins.lookup(WalkerContext, receiver, name) != null) return true;
     const known = switch (receiver) {
         .object => |o| findMethod(o.class, name) != null,
         .class => |c| findSingletonMethod(c, name) != null or
@@ -12121,8 +12238,14 @@ fn evalRespondTo(receiver: Value, n: *ast.CallNode, env: *Environment, allocator
         .string => stringMethod(name) != null,
         else => false,
     };
-    if (!known and try builtinValueMethod(receiver, name, env, allocator) != null) return .{ .boolean = true };
-    return .{ .boolean = known };
+    if (!known and try builtinValueMethod(receiver, name, env, allocator) != null) return true;
+    if (!known and receiver == .object) if (findMethod(receiver.object.class, "respond_to_missing?")) |hook| {
+        // `respond_to_missing?(name, include_private)`, the companion of `method_missing`.
+        const hook_args = [_]Value{ .{ .symbol = name }, .{ .boolean = include_private } };
+        const answer = try invokeFunctionValues(hook, &hook_args, null, receiver, env, allocator, writer);
+        return answer.isTruthy();
+    };
+    return known;
 }
 
 //------------------------------------------------------------------------------
