@@ -1,0 +1,59 @@
+# Reopening built-in classes: what the body defines is visible on built-in
+# values (issue #239).
+class Object
+  def object_hello
+    "object hello"
+  end
+end
+
+module Kernel
+  def kernel_hello
+    "kernel hello"
+  end
+end
+
+class Array
+  def second
+    self[1]
+  end
+end
+
+class Integer
+  def double
+    self * 2
+  end
+
+  def add(n)
+    self + n
+  end
+end
+
+class String
+  def shout
+    upcase + "!"
+  end
+end
+
+puts 1.object_hello
+puts [1, 2].object_hello
+puts nil.object_hello
+puts :sym.object_hello
+puts({ a: 1 }.object_hello)
+puts 3.kernel_hello
+puts "s".kernel_hello
+puts [10, 20, 30].second
+puts 4.double
+puts 4.add(3)
+puts "hi".shout
+puts [1, 2, 3].map { |x| x.double }.inspect
+puts 5.send(:double)
+puts 5.respond_to?(:double)
+puts 5.respond_to?(:nope)
+puts [1].class.equal?(Array)
+puts 7.is_a?(Kernel)
+
+begin
+  1.nope
+rescue NoMethodError => e
+  puts e.message
+end

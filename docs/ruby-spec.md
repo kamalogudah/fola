@@ -71,7 +71,7 @@ shim, not in fola.
 
 Running the shim needed `&block` pass-through, `instance_eval`/`instance_exec`
 with a block, `lambda`/`proc`/`->`, `require_relative` on the tree walker, and
-a copy of the block kept for `&block` parameters. `should` can't be defined on
-built-in values by reopening `Object` (built-in classes don't take new methods
-yet), so under `--mspec` the evaluator sends `should`/`should_not` to the
-shim's `mspec_should`/`mspec_should_not`.
+a copy of the block kept for `&block` parameters. Under `--mspec` the
+evaluator still sends `should`/`should_not` on built-in values to the shim's
+`mspec_should`/`mspec_should_not`, from before reopening `Object` worked on
+built-in values.

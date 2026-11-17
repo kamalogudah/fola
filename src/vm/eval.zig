@@ -995,6 +995,12 @@ fn evalModuleDef(n: *ast.ModuleDefNode, env: *Environment, allocator: std.mem.Al
         created.* = .{ .name = n.name, .is_module = true, .lexical_parent = constantScope(env).current_class };
         env.root().classes.append(allocator, created) catch return error.OutOfMemory;
         try defineConstant(env, allocator, n.name, .{ .class = created });
+        // `module Kernel` at the top level is mixed into `Object`, so what
+        // it defines reaches every value.
+        if (std.mem.eql(u8, n.name, "Kernel") and constantScope(env).current_class == null) {
+            const object = try getBuiltinClass(env.root(), allocator, "Object");
+            object.included_modules.append(allocator, created) catch return error.OutOfMemory;
+        }
         break :blk created;
     };
     return evalClassBody(module_obj, n.body, env, allocator, writer);
@@ -1008,7 +1014,14 @@ fn evalModuleDef(n: *ast.ModuleDefNode, env: *Environment, allocator: std.mem.Al
 fn reopenableClass(env: *Environment, allocator: std.mem.Allocator, name: []const u8, want_module: bool) EvalError!?*value.Class {
     const scope = constantScope(env);
     const table = if (scope.current_class) |c| &c.constants else &scope.constants;
-    const existing = table.get(name) orelse return null;
+    const existing = table.get(name) orelse blk: {
+        // `class Array`, `class Integer`, ... at the top level reopen the
+        // built-in class its values belong to, so what the body defines is
+        // visible on built-in values (see `userMethodOnBuiltin`).
+        if (scope.current_class == null and !want_module and isReopenableCore(name))
+            if (try builtinConstant(env, allocator, name)) |core| break :blk core;
+        return null;
+    };
     const cls: ?*value.Class = switch (existing) {
         .class => |c| c,
         else => null,
@@ -1018,6 +1031,17 @@ fn reopenableClass(env: *Environment, allocator: std.mem.Allocator, name: []cons
         return raiseNamed(env, allocator, "TypeError", msg, null);
     }
     return cls;
+}
+
+/// The built-in classes whose values aren't `Object`s with a class of their
+/// own (or are, like `Range`), which a `class` statement reopens instead of
+/// defining a new class of the same name.
+fn isReopenableCore(name: []const u8) bool {
+    const names: []const []const u8 = &.{ "Object", "Numeric", "Integer", "Float", "String", "Symbol", "NilClass", "Array", "Hash", "Proc", "Range", "Class", "Module" };
+    for (names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
 }
 
 /// Bind constant `name` where the current code defines constants: the
@@ -8967,6 +8991,41 @@ pub fn evalReceiverCall(receiver: Value, n: *ast.CallNode, env: *Environment, al
 /// `evalReceiverCall`, passing `given_block` (a block already made, such
 /// as one the bytecode VM compiled) as the call's block.
 pub fn evalReceiverCallWithBlock(receiver: Value, n: *ast.CallNode, given_block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    return evalBuiltinReceiverCall(receiver, n, given_block, env, allocator, writer) catch |err| {
+        if (err == error.UnknownMethod) if (try userMethodOnBuiltin(receiver, n, given_block, env, allocator, writer)) |result| return result;
+        return err;
+    };
+}
+
+/// A method that reopening a built-in class (`class Integer`, `class
+/// Array`, `class Object`, `module Kernel`, ...) defined, called on a
+/// built-in value (an Integer, Array, String, `nil`, a class, ...) that has
+/// no built-in method of that name. `null` if there's no such method.
+fn userMethodOnBuiltin(receiver: Value, n: *ast.CallNode, given_block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const func = try builtinValueMethod(receiver, n.method, env, allocator) orelse return null;
+    var closure: value.Closure = undefined;
+    var block: ?*value.Closure = given_block;
+    if (n.block_arg != null) block = try blockArgClosure(n, env, allocator, writer);
+    if (n.block) |block_node| {
+        closure = .{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
+        block = &closure;
+    }
+    return try invokeFunction(func, n.args, block, receiver, env, allocator, writer);
+}
+
+/// The method `name` that reopening a built-in class defined for `receiver`,
+/// if it's a built-in value rather than an object (see `userMethodOnBuiltin`).
+fn builtinValueMethod(receiver: Value, name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!?*value.UserFunction {
+    const class_name: []const u8 = switch (receiver) {
+        .object => return null,
+        .class => |c| if (c.is_module) "Module" else "Class",
+        .boolean => |b| if (b) "TrueClass" else "FalseClass",
+        else => receiver.typeName(),
+    };
+    return findMethod(try getBuiltinClass(env.root(), allocator, class_name), name);
+}
+
+fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     var closure: value.Closure = undefined;
     var block: ?*value.Closure = given_block;
     if (n.block_arg != null) block = try blockArgClosure(n, env, allocator, writer);
@@ -12062,6 +12121,7 @@ fn evalRespondTo(receiver: Value, n: *ast.CallNode, env: *Environment, allocator
         .string => stringMethod(name) != null,
         else => false,
     };
+    if (!known and try builtinValueMethod(receiver, name, env, allocator) != null) return .{ .boolean = true };
     return .{ .boolean = known };
 }
 

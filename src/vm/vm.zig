@@ -1059,9 +1059,11 @@ pub const VM = struct {
                 if (!implicit or receiver != .nil) {
                     if (try vm_bridge.call(self, receiver, method_name, receiver_idx, argc, block)) return;
                 }
-                // Every value is an `Object`, so it reaches the top-level
-                // `def`s.
-                const func = self.objectMethod(method_name) orelse return self.noMethod(method_name, receiver, implicit);
+                // A method defined in the value's built-in class (a reopened
+                // `Integer`, `Array`, ...) or in `Object`/`Kernel`, which
+                // every value is an instance of; that includes the
+                // top-level `def`s.
+                const func = self.builtinValueMethod(receiver, method_name, implicit) orelse return self.noMethod(method_name, receiver, implicit);
                 try self.checkVisible(func, receiver, implicit);
                 try self.invokeBytecodeMethod(func, argc, receiver_idx, receiver, block);
                 return;
@@ -2224,6 +2226,9 @@ pub const VM = struct {
     /// (`eval.zig`'s `getBuiltinClass`).
     const builtin_classes = [_]BuiltinClass{
         .{ .name = "Object", .superclass = null },
+        // Mixed into `Object` (see `builtinClass`), so a method defined in
+        // `module Kernel` reaches every value.
+        .{ .name = "Kernel", .superclass = null, .is_module = true },
         .{ .name = "Module" },
         .{ .name = "Class" },
         .{ .name = "Numeric" },
@@ -2349,6 +2354,10 @@ pub const VM = struct {
         else
             &.{};
         for (own) |c| cls.constants.put(self.allocator, c[0], .{ .float = c[1] }) catch return error.OutOfMemory;
+        if (std.mem.eql(u8, entry.name, "Object")) {
+            const kernel = try self.builtinClass("Kernel");
+            cls.included_modules.append(self.allocator, kernel) catch return error.OutOfMemory;
+        }
         // `Thread::Mutex`, `Thread::Queue`, ...
         if (std.mem.eql(u8, entry.name, "Thread")) {
             for ([_][]const u8{ "Mutex", "Queue", "SizedQueue", "ConditionVariable" }) |nested| {
@@ -2752,6 +2761,20 @@ pub const VM = struct {
     pub fn objectMethod(self: *VM, name: []const u8) ?*value.UserFunction {
         const object = self.named_constants.get("Object") orelse return null;
         return findInstanceMethod(object.class, name);
+    }
+
+    /// The user-defined method `name` for a value that isn't an object or a
+    /// class: one of its built-in class (`Integer`, `Array`, ...), that
+    /// class's ancestors, or `Object`. A bare call (`implicit`) on main,
+    /// which is `nil` here, sees only `Object`'s.
+    fn builtinValueMethod(self: *VM, receiver: Value, name: []const u8, implicit: bool) ?*value.UserFunction {
+        if (!(implicit and receiver == .nil)) {
+            if (self.named_constants.get(receiver.typeName())) |constant| switch (constant) {
+                .class => |class_obj| return findInstanceMethod(class_obj, name),
+                else => {},
+            };
+        }
+        return self.objectMethod(name);
     }
 
     /// Raise `NoMethodError` if `func` is private and the call names a

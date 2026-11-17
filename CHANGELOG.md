@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Reopening built-in classes: methods defined in `class Object`, `module
+  Kernel`, `class Array`, `class Integer` (and `Float`, `String`, `Symbol`,
+  `Hash`, `NilClass`, `Numeric`, `Range`, `Proc`) are now visible on built-in
+  values, on both the bytecode VM and the tree walker (issue #239). `send` and
+  `respond_to?` see them too, and `Kernel` is mixed into `Object`. On the
+  tree walker `class Array` used to define a second class of that name. A
+  method the built-in class already has is not replaced yet.
 - Splat in call arguments: `foo(*args)`, `foo(a, *rest, b)` and `foo(**opts)`
   (also mixed with plain keywords, `foo(a: 1, **opts)`) on both the bytecode VM
   and the tree walker (issue #238). A `**opts` in a Hash literal merges too.
