@@ -2,7 +2,7 @@
 
 How much of [ruby/spec](https://github.com/ruby/spec) fola runs through its MSpec shim.
 
-> **Snapshot.** Core/language rerun and first library run on 2026-11-17, each with 2 jobs. Raw per-file data was saved under `/tmp/rubyspec-core-language.json` and `/tmp/rubyspec-library.json`.
+> **Snapshot.** Core/language and library rerun on 2026-11-17, each with 2 jobs. Raw per-file data was saved under `/tmp/rubyspec-core-language-rerun.json` and `/tmp/rubyspec-library-rerun.json`.
 
 ## Summary
 
@@ -10,7 +10,7 @@ How much of [ruby/spec](https://github.com/ruby/spec) fola runs through its MSpe
 
 
 Files: 2237  pass=81  partial=1572  loaderror=518  timeout=8  crash=58
-Examples (files that loaded): 12303  passed=1481 (12.0%)  failed=990  errored=9832
+Examples (files that loaded): 12325  passed=1489 (12.1%)  failed=990  errored=9846
 Files that load: 1653/2237 (73.9%)  fully passing: 81
 
 ### Why files don't load
@@ -43,17 +43,17 @@ Files that load: 1653/2237 (73.9%)  fully passing: 81
 
 ### Why examples fail
 
--  2534  NameError: uninitialized constant _
+-  2535  NameError: uninitialized constant _
 -  1095  NoMethodError: undefined method '_' for an instance of String
 -   613  NoMethodError: undefined method '_' for nil
 -   593  mspec helper missing: tmp
--   498  TypeError: type mismatch
--   479  mspec helper missing: mock
+-   501  TypeError: type mismatch
+-   487  mspec helper missing: mock
 -   413  mspec helper missing: rm_r
 -   303  mspec helper missing: pack_format
 -   271  ArgumentError: wrong number of arguments
 -   227  mspec helper missing: Integer
--   201  NoMethodError: undefined method '_' for an instance of Array
+-   202  NoMethodError: undefined method '_' for an instance of Array
 -   150  NoMethodError: undefined method '_' for module ArraySpecs
 -   139  NoMethodError: undefined method '_' for an instance of Hash
 -   136  NoMethodError: undefined method '_' for an instance of Object
@@ -74,14 +74,14 @@ Files that load: 1653/2237 (73.9%)  fully passing: 81
 | area | files | loaded | passing files | examples |
 |---|---:|---:|---:|---:|
 | core/argf | 35 | 7 | 0 | 0/8 |
-| core/array | 132 | 100 | 4 | 218/1372 |
+| core/array | 132 | 101 | 4 | 227/1396 |
 | core/basicobject | 14 | 7 | 0 | 0/25 |
 | core/binding | 12 | 8 | 1 | 27/48 |
 | core/builtin_constants | 1 | 1 | 0 | 0/27 |
 | core/class | 8 | 1 | 0 | 0/3 |
 | core/comparable | 7 | 6 | 0 | 1/28 |
 | core/complex | 43 | 37 | 0 | 2/124 |
-| core/conditionvariable | 4 | 3 | 1 | 2/4 |
+| core/conditionvariable | 4 | 2 | 1 | 1/2 |
 | core/data | 13 | 9 | 0 | 0/43 |
 | core/dir | 34 | 25 | 1 | 87/384 |
 | core/encoding | 45 | 43 | 0 | 0/635 |
