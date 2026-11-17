@@ -1939,6 +1939,24 @@ fn regexpObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment, 
     return null;
 }
 
+/// `Range.new(first, last, exclude_end = false)` for Integer bounds (or an
+/// Infinity end), the same Ranges a `..`/`...` literal builds.
+fn rangeClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!isBuiltinClass(env, class_obj, "Range") or !std.mem.eql(u8, n.method, "new")) return null;
+    if (n.args.len < 2 or n.args.len > 3) return error.ArgumentError;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    if (args[0] != .integer) return error.TypeMismatch;
+    const end: ?i64 = switch (args[1]) {
+        .integer => |v| v,
+        .float => |v| if (std.math.isInf(v) and v > 0) null else return error.TypeMismatch,
+        else => return error.TypeMismatch,
+    };
+    const object = try specialObject(env.root(), allocator, "Range");
+    object.native_range = .{ .start = args[0].integer, .end = end, .inclusive = !(args.len == 3 and args[2].isTruthy()) };
+    return .{ .object = object };
+}
+
 fn regexpClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     if (!isBuiltinClass(env, class_obj, "Regexp") or !std.mem.eql(u8, n.method, "new")) return null;
     if (n.args.len != 1) return error.ArgumentError;
@@ -9038,6 +9056,7 @@ pub fn evalReceiverCallWithBlock(receiver: Value, n: *ast.CallNode, given_block:
             if (try evalActorClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalSyncClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try regexpClassCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try rangeClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
             }
@@ -11694,7 +11713,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "LoadError",        "EOFError",           "SystemCallError", "ScriptError",   "SyntaxError",      "NotImplementedError", "SystemExit",
         "NoMemoryError",    "SignalException",    "StopIteration",   "SecurityError", "SystemStackError", "EncodingError",       "FrozenError",
         "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",           "WASI",             "JS",                  "Profile",
-        "Fola",             "I18n",               "Math",
+        "Fola",             "I18n",               "Math",             "Range",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;

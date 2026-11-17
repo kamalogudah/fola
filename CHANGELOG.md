@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Range` is a top-level constant on the tree walker, so `Range`,
+  `x.is_a?(Range)` and `class R < Range` resolve (ruby/spec fixtures failed to
+  load without it), and `Range.new(first, last, exclude_end = false)` builds
+  an Integer Range like a `..`/`...` literal.
 - ruby/spec support: `vendor/ruby-spec` and `vendor/mspec` are submodules
   (`git submodule update --init`), `fola spec --mspec FILE|DIRECTORY` runs
   ruby/spec files against a small MSpec shim (`src/mspec/shim.rb`), and
