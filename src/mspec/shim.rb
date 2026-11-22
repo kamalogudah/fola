@@ -525,6 +525,253 @@ end
 # ---------------------------------------------------------------- groups
 
 class MSpecContext
+  def mock(name = nil, options = {})
+    MSpecMockObject.new(name, options)
+  end
+
+  def mock_numeric(name = nil, options = {})
+    MSpecNumericMockObject.new(name, options)
+  end
+end
+
+# Small MSpec doubles used by ruby/spec. Keep these separate from the
+# FolaSpec expectation objects: the MSpec runner evaluates examples through
+# MSpecContext and does not enter FolaSpec's per-example execution path.
+class MSpecMockProxy
+  def initialize(target, method)
+    @target = target
+    @method = method
+    @returns = []
+    @expected_args = nil
+    @expected_count = 1
+    @calls = 0
+    @raising = nil
+    @target.mspec_mock_returns[@method] = self
+    $mspec_mock_proxies << self if $mspec_mock_proxies
+  end
+
+  def and_return(*values)
+    @returns = values
+    @target.mspec_mock_returns[@method] = self
+    self
+  end
+
+  def with(*args)
+    @expected_args = args
+    self
+  end
+
+  def any_number_of_times
+    @expected_count = :any
+    self
+  end
+
+  def at_least(count)
+    @expected_count = [:at_least, count]
+    self
+  end
+
+  def exactly(count)
+    @expected_count = count
+    self
+  end
+
+  def once
+    exactly(1)
+  end
+
+  def twice
+    exactly(2)
+  end
+
+  def times
+    self
+  end
+
+  def and_raise(exception = RuntimeError)
+    @raising = exception
+    self
+  end
+
+  def call(args)
+    if !@expected_args.nil? && @expected_args != args
+      raise "mock #{@method} called with unexpected arguments"
+    end
+    @calls += 1
+    if @raising
+      raise(@raising.is_a?(String) ? @raising : @raising)
+    end
+    return nil if @returns.empty?
+    @returns.size == 1 ? @returns[0] : @returns.shift
+  end
+
+  def verify
+    ok = if @expected_count == :any
+      true
+    elsif @expected_count.is_a?(Array)
+      @calls >= @expected_count[1]
+    else
+      @calls == @expected_count
+    end
+    raise "expected #{@method} #{@expected_count} times, received #{@calls}" unless ok
+  end
+end
+
+class MSpecMockObject
+  def initialize(name = nil, options = {})
+    @name = name
+    @mspec_mock_returns = {}
+    @mspec_mock_null = options[:null_object]
+  end
+
+  def should_receive(method)
+    MSpecMockProxy.new(self, method.to_sym)
+  end
+
+  def mspec_mock_returns
+    @mspec_mock_returns
+  end
+
+  def method_missing(method, *args, &block)
+    proxy = @mspec_mock_returns[method.to_sym]
+    return proxy.call(args) unless proxy.nil?
+    return self if @mspec_mock_null
+    super
+  end
+
+  def respond_to_missing?(method, include_private = false)
+    @mspec_mock_returns.key?(method.to_sym) || @mspec_mock_null || super
+  end
+end
+
+def mock(name = nil, options = {})
+  MSpecMockObject.new(name, options)
+end
+
+def mock_numeric(name = nil, options = {})
+  MSpecNumericMockObject.new(name, options)
+end
+
+class MSpecNumericMockObject < Numeric
+  def initialize(name = nil, options = {})
+    @name = name
+    @mspec_mock_returns = {}
+    @mspec_mock_null = options[:null_object]
+  end
+
+  def should_receive(method)
+    MSpecMockProxy.new(self, method.to_sym)
+  end
+
+  def mspec_mock_returns
+    @mspec_mock_returns
+  end
+
+  def method_missing(method, *args, &block)
+    returns = @mspec_mock_returns[method.to_sym]
+    return returns.shift unless returns.nil? || returns.empty?
+    return self if @mspec_mock_null
+    super
+  end
+
+  def mspec_dispatch(method, *args)
+    proxy = @mspec_mock_returns[method]
+    return proxy.call(args) unless proxy.nil?
+    return self if @mspec_mock_null
+    method_missing(method, *args)
+  end
+
+  def to_f
+    mspec_dispatch(:to_f)
+  end
+
+  def finite?
+    returns = @mspec_mock_returns[:finite?]
+    return returns.shift unless returns.nil? || returns.empty?
+    true
+  end
+
+  def arg
+    proxy = @mspec_mock_returns[:arg]
+    return proxy.call([]) unless proxy.nil?
+    self < 0 ? Math::PI : 0
+  end
+
+  def <(other)
+    mspec_dispatch(:<, other)
+  end
+
+  def >(other)
+    mspec_dispatch(:>, other)
+  end
+
+  def ==(other)
+    mspec_dispatch(:==, other)
+  end
+
+  def -(other)
+    mspec_dispatch(:-, other)
+  end
+
+  def *(other)
+    mspec_dispatch(:*, other)
+  end
+
+  def /(other)
+    mspec_dispatch(:/, other)
+  end
+
+  def ceil(*args)
+    mspec_dispatch(:ceil, *args)
+  end
+
+  def floor(*args)
+    mspec_dispatch(:floor, *args)
+  end
+
+  def round(*args)
+    mspec_dispatch(:round, *args)
+  end
+
+  def truncate(*args)
+    mspec_dispatch(:truncate, *args)
+  end
+
+  def to_i
+    mspec_dispatch(:to_i)
+  end
+
+  def to_int
+    mspec_dispatch(:to_int)
+  end
+
+  def to_r
+    mspec_dispatch(:to_r)
+  end
+
+  def numerator
+    mspec_dispatch(:numerator)
+  end
+
+  def coerce(other)
+    mspec_dispatch(:coerce, other)
+  end
+
+  def zero?
+    mspec_dispatch(:zero?)
+  end
+
+  def negative?
+    mspec_dispatch(:negative?)
+  end
+
+  def positive?
+    mspec_dispatch(:positive?)
+  end
+
+  def respond_to_missing?(method, include_private = false)
+    @mspec_mock_returns.key?(method.to_sym) || @mspec_mock_null || super
+  end
 end
 
 class MSpecGroup
@@ -814,6 +1061,7 @@ class MSpecRunner
   end
 
   def self.run_example(group, chain, desc, block)
+    $mspec_mock_proxies = []
     ctx = MSpecContext.new
     meth = nil
     obj = nil
@@ -831,6 +1079,7 @@ class MSpecRunner
         g.befores.each { |b| ctx.instance_eval(&b) }
       end
       ctx.instance_eval(&block)
+      $mspec_mock_proxies.each { |proxy| proxy.verify }
       @passed += 1
     rescue ExpectationNotMetError => e
       @failed += 1
@@ -849,5 +1098,6 @@ class MSpecRunner
         end
       end
     end
+    $mspec_mock_proxies = nil
   end
 end
