@@ -28,6 +28,34 @@ $mspec_stack = []
 
 # ---------------------------------------------------------------- matchers
 
+# `send` doesn't dispatch operator symbols yet, so binary operators are
+# routed by hand.
+def mspec_send(receiver, name, args)
+  arg = args[0]
+  if args.length == 1
+    n = name.to_s
+    return receiver + arg if n == "+"
+    return receiver - arg if n == "-"
+    return receiver * arg if n == "*"
+    return receiver / arg if n == "/"
+    return receiver % arg if n == "%"
+    return receiver ** arg if n == "**"
+    return receiver & arg if n == "&"
+    return receiver | arg if n == "|"
+    return receiver ^ arg if n == "^"
+    return receiver << arg if n == "<<"
+    return receiver >> arg if n == ">>"
+    return receiver <=> arg if n == "<=>"
+    return receiver == arg if n == "=="
+    return receiver < arg if n == "<"
+    return receiver <= arg if n == "<="
+    return receiver > arg if n == ">"
+    return receiver >= arg if n == ">="
+    return receiver[arg] if n == "[]"
+  end
+  receiver.send(name, *args)
+end
+
 class MSpecMatcher
   def initialize(kind, expected = nil, extra = nil)
     @kind = kind
@@ -73,10 +101,28 @@ class MSpecMatcher
     elsif k == :raise_error
       matches_raise?(@actual)
     elsif k == :be_computed_by
-      true
+      matches_computed?
     else
       raise "unsupported matcher #{k}"
     end
+  end
+
+  def matches_computed?
+    @actual.each do |row|
+      line = row.dup
+      @receiver = line.shift
+      @value = line.pop
+      @arguments = line + @extra
+      @computed = mspec_send(@receiver, @expected, @arguments)
+      return false unless @computed == @value
+    end
+    true
+  end
+
+  def computed_call
+    call = "#{@receiver.inspect}.#{@expected}"
+    call = "#{call} from #{@arguments.map { |a| a.inspect }.join(", ")}" unless @arguments.empty?
+    call
   end
 
   def matches_raise?(block)
@@ -104,6 +150,8 @@ class MSpecMatcher
       else
         "Expected #{mspec_str(@expected)} but got #{mspec_str(@raised.class)}: #{@raised.message}"
       end
+    elsif @kind == :be_computed_by
+      "Expected #{@value.inspect} to be computed by #{computed_call} (computed #{@computed.inspect} instead)"
     else
       "Expected #{mspec_str(@actual)} to #{@kind} #{mspec_str(@expected)}"
     end
@@ -454,6 +502,10 @@ def be_close(expected, tolerance)
   MSpecMatcher.new(:be_close, expected, tolerance)
 end
 
+def be_computed_by(sym, *args)
+  MSpecMatcher.new(:be_computed_by, sym, args)
+end
+
 def be_ancestor_of(klass)
   MSpecMatcher.new(:be_ancestor_of, klass)
 end
@@ -782,6 +834,9 @@ class MSpecGroup
     @children = []
     @befores = []
     @afters = []
+    @before_all = []
+    @after_all = []
+    @all_ran = false
     @ivars = {}
     @errors = []
   end
@@ -812,6 +867,30 @@ class MSpecGroup
 
   def afters
     @afters
+  end
+
+  def before_all
+    @before_all
+  end
+
+  def after_all
+    @after_all
+  end
+
+  def all_ran
+    @all_ran
+  end
+
+  def all_ran=(value)
+    @all_ran = value
+  end
+
+  def shared_ctx
+    @shared_ctx
+  end
+
+  def shared_ctx=(value)
+    @shared_ctx = value
   end
 
   def ivars
@@ -853,11 +932,19 @@ class MSpecGroup
   end
 
   def before(kind = :each, &block)
-    @befores << block if kind == :each
+    if kind == :all
+      @before_all << block
+    else
+      @befores << block
+    end
   end
 
   def after(kind = :each, &block)
-    @afters << block if kind == :each
+    if kind == :all
+      @after_all << block
+    else
+      @afters << block
+    end
   end
 
   def it_is_skipped(*args)
@@ -1024,6 +1111,117 @@ def rm_r(*paths)
   end
 end
 
+# ---------------------------------------------------------------- Kernel#Integer
+
+def mspec_integer_error(exception, klass, message)
+  return nil if exception == false
+  raise klass, message
+end
+
+def mspec_digit_value(ch)
+  code = ch.ord
+  if code >= 48 && code <= 57
+    code - 48
+  elsif code >= 97 && code <= 122
+    code - 87
+  elsif code >= 65 && code <= 90
+    code - 55
+  else
+    99
+  end
+end
+
+def mspec_parse_integer(str, base)
+  s = str.strip
+  invalid = "invalid value for Integer(): #{str.inspect}"
+  return [nil, "string contains null byte"] if str.include?("\0")
+  return [nil, invalid] if s.empty?
+  negative = false
+  if s[0] == "-"
+    negative = true
+    s = s[1, s.length]
+  elsif s[0] == "+"
+    s = s[1, s.length]
+  end
+  prefix = s.length > 1 && s[0] == "0" ? s[1].downcase : nil
+  if prefix == "x" && (base.nil? || base == 16)
+    base = 16
+    s = s[2, s.length]
+  elsif prefix == "b" && (base.nil? || base == 2)
+    base = 2
+    s = s[2, s.length]
+  elsif prefix == "o" && (base.nil? || base == 8)
+    base = 8
+    s = s[2, s.length]
+  elsif prefix == "d" && (base.nil? || base == 10)
+    base = 10
+    s = s[2, s.length]
+  elsif s.length > 1 && s[0] == "0" && base.nil?
+    base = 8
+    s = s[1, s.length]
+  end
+  base = 10 if base.nil?
+  return [nil, "invalid radix #{base}"] if base < 2 || base > 36
+  return [nil, invalid] if s.empty?
+  result = 0
+  previous_underscore = true
+  i = 0
+  while i < s.length
+    ch = s[i]
+    i += 1
+    if ch == "_"
+      return [nil, invalid] if previous_underscore
+      previous_underscore = true
+    else
+      digit = mspec_digit_value(ch)
+      return [nil, invalid] if digit >= base
+      result = result * base + digit
+      previous_underscore = false
+    end
+  end
+  return [nil, invalid] if previous_underscore
+  [negative ? -result : result, nil]
+end
+
+def Integer(value, base = nil, options = nil)
+  if base.is_a?(Hash)
+    options = base
+    base = nil
+  end
+  exception = options.nil? ? true : options[:exception]
+  if value.is_a?(String)
+    parsed = mspec_parse_integer(value, base)
+    return mspec_integer_error(exception, ArgumentError, parsed[1]) if parsed[0].nil?
+    return parsed[0]
+  end
+  unless base.nil?
+    return mspec_integer_error(exception, ArgumentError, "base specified for non string value")
+  end
+  if value.is_a?(Integer)
+    value
+  elsif value.is_a?(Float)
+    if value.nan? || value.infinite?
+      mspec_integer_error(exception, FloatDomainError, value.to_s)
+    else
+      value.to_i
+    end
+  elsif value.nil?
+    mspec_integer_error(exception, TypeError, "can't convert nil into Integer")
+  elsif value.respond_to?(:to_int)
+    value.to_int
+  elsif value.respond_to?(:to_i)
+    value.to_i
+  else
+    mspec_integer_error(exception, TypeError, "can't convert #{value.class} into Integer")
+  end
+end
+
+module Kernel
+  def self.Integer(value, base = nil, options = nil)
+    Integer(value, base, options)
+  end
+end
+
 # ---------------------------------------------------------------- runner
 
 class MSpecRunner
@@ -1058,11 +1256,37 @@ class MSpecRunner
       run_example(group, chain, entry[0], entry[1])
     end
     group.children.each { |c| run_group(c) }
+    run_after_all(group, chain)
+  end
+
+  # before(:all)/after(:all) state lives in one context shared by every
+  # example under the outermost group that declares either hook.
+  def self.shared_context(chain)
+    chain.each do |g|
+      next if g.before_all.empty? && g.after_all.empty?
+      g.shared_ctx = MSpecContext.new if g.shared_ctx.nil?
+      return g.shared_ctx
+    end
+    nil
+  end
+
+  def self.run_after_all(group, chain)
+    return if group.after_all.empty? || !group.all_ran
+    ctx = shared_context(chain)
+    group.after_all.each do |a|
+      begin
+        ctx.instance_eval(&a)
+      rescue Exception => e
+        @errored += 1
+        @lines << "MSPEC-ERROR #{group.full_name} (after :all) :: #{mspec_str(e.class)}: #{e.message}"
+      end
+    end
   end
 
   def self.run_example(group, chain, desc, block)
     $mspec_mock_proxies = []
-    ctx = MSpecContext.new
+    ctx = shared_context(chain)
+    ctx = MSpecContext.new if ctx.nil?
     meth = nil
     obj = nil
     chain.each do |g|
@@ -1075,6 +1299,11 @@ class MSpecRunner
     end
     name = "#{group.full_name} #{mspec_str(desc)}"
     begin
+      chain.each do |g|
+        next if g.all_ran
+        g.all_ran = true
+        g.before_all.each { |b| ctx.instance_eval(&b) }
+      end
       chain.each do |g|
         g.befores.each { |b| ctx.instance_eval(&b) }
       end

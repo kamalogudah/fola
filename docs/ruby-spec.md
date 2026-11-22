@@ -53,17 +53,17 @@ hang costs one file), aggregates, and prints:
 
 ## What the shim covers
 
-`describe`/`context`/`it`, `before`/`after` (`:each`), shared examples
+`describe`/`context`/`it`, `before`/`after` (`:each` and `:all`), shared examples
 (`describe :name, shared: true`, `it_behaves_like`), `x.should == y` and the
 other operators, predicate forms (`x.should.equal?(y)`, `.should_not.include?(z)`),
 `.should.raise(Error)`, the `equal`, `eql`, `be_nil`, `be_true`, `be_false`,
 `be_kind_of`, `be_an_instance_of`, `be_empty`, `be_close`, `be_nan`,
-`raise_error` matchers, `ScratchPad`, `bignum_value`, and the version and
+`raise_error`, `be_computed_by` matchers, `Integer()`, `ScratchPad`, `bignum_value`, and the version and
 platform guards (`ruby_version_is`, `platform_is`, ...; every version is
 treated as matching, every guarded block runs).
 
-Not yet: mocks (`mock`, `should_receive`), `before(:all)`, `complain`/`output`
-matchers, `ruby_exe`, tmp-file helpers, `be_computed_by`. Specs that use them
+Not yet: `complain`/`output` matchers and `ruby_exe` (fola has no `$stdout`/`$stderr`
+objects to capture and no subprocess primitive such as `system`/`IO.popen`). Specs that use them
 show up as errored with `mspec helper missing: <name>`; those are gaps in the
 shim, not in fola.
 

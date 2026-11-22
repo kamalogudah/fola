@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- ruby/spec shim: `Integer()`/`Kernel.Integer` (prefixes, bases, underscores,
+  `exception: false`), the `be_computed_by` matcher, and `before(:all)` /
+  `after(:all)` (state shared across a group's examples).
 - `Array#+`, `#-`, `#*` (repeat or join) and `#concat`; `Array#[]` with a
   range or `(start, length)`; `String#[]` with a range or a substring, on both
   engines (issue #241).
