@@ -724,6 +724,59 @@ def without_feature(*args, &block)
   nil
 end
 
+# ---------------------------------------------------------------- filesystem helpers
+
+SPEC_TEMP_DIR = File.join(Dir.pwd, "rubyspec_temp", Process.pid.to_s)
+SPEC_TEMP_UNIQUIFIER = [0]
+
+def mkdir_p(path)
+  expanded = File.expand_path(path)
+  return if File.directory?(expanded)
+
+  parent = File.dirname(expanded)
+  mkdir_p(parent) unless parent == expanded
+  raise ArgumentError, "path component of #{path} is a file" if File.file?(expanded)
+  Dir.mkdir(expanded)
+end
+
+def tmp(name, uniquify = true)
+  mkdir_p SPEC_TEMP_DIR unless Dir.exist?(SPEC_TEMP_DIR)
+  if uniquify && !name.empty?
+    slash = name.rindex("/")
+    index = slash ? slash + 1 : 0
+    SPEC_TEMP_UNIQUIFIER[0] += 1
+    name = name[0, index] + "#{SPEC_TEMP_UNIQUIFIER[0]}-" + name[index, name.length]
+  end
+  File.join(SPEC_TEMP_DIR, name)
+end
+
+def touch(name, mode = "w")
+  mkdir_p File.dirname(name)
+  File.open(name, mode) do |file|
+    yield file if block_given?
+  end
+end
+
+def rm_r(*paths)
+  paths.each do |path|
+    path = File.expand_path(path)
+    prefix = SPEC_TEMP_DIR
+    unless path[0, prefix.size] == prefix
+      raise ArgumentError, "#{path} is not prefixed by #{prefix}"
+    end
+    if File.symlink?(path)
+      File.unlink(path)
+    elsif File.directory?(path)
+      Dir.entries(path).each do |entry|
+        rm_r(File.join(path, entry)) unless entry == "." || entry == ".."
+      end
+      Dir.rmdir(path)
+    elsif File.exist?(path)
+      File.delete(path)
+    end
+  end
+end
+
 # ---------------------------------------------------------------- runner
 
 class MSpecRunner
