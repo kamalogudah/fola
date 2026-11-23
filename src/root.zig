@@ -3149,6 +3149,26 @@ test "e2e: methods/singleton_methods/instance_variables reflect a user-defined c
     );
 }
 
+test "e2e: def obj.name defines singleton methods on objects, classes and modules" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Foo; def hi; "hi"; end; end
+        \\a = Foo.new
+        \\b = Foo.new
+        \\def a.hi; "single"; end
+        \\module M; end
+        \\def M.util; "util"; end
+        \\puts a.hi
+        \\puts b.hi
+        \\puts M.util
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("single\nhi\nutil\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
 test "e2e: singleton_class is lazily created and cached per receiver" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);

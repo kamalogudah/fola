@@ -458,6 +458,8 @@ pub const DefNode = struct {
     body: Node,
     kind: MethodKind = .instance,
     return_type: ?*TypeExpr = null,
+    /// `def obj.name`: the receiver expression when it is not `self`.
+    receiver: ?Node = null,
 };
 
 pub const MethodKind = enum { instance, singleton };

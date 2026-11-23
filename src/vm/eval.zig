@@ -197,7 +197,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .multi_write => |n| evalMultiWrite(n, env, allocator, writer),
         .op_assign => |n| evalOpAssign(n, env, allocator, writer),
         .unary => |n| evalUnary(n, env, allocator, writer),
-        .def => |n| evalDef(n, env, allocator),
+        .def => |n| if (n.receiver != null) evalDefOn(n, env, allocator, writer) else evalDef(n, env, allocator),
         .class_def => |n| if (env.insideActor()) actorError(env, allocator, "actors cannot define or reopen classes") else evalClassDef(n, env, allocator, writer),
         .module_def => |n| if (env.insideActor()) actorError(env, allocator, "actors cannot define or reopen modules") else evalModuleDef(n, env, allocator, writer),
         .return_node => |n| evalReturn(n, env, allocator, writer),
@@ -957,6 +957,29 @@ fn mapOpError(err: Value.OpError) EvalError {
         error.DivisionByZero => error.DivisionByZero,
         error.OutOfMemory => error.OutOfMemory,
     };
+}
+
+/// `def obj.name`: evaluate the receiver and install the method as its
+/// singleton method: a class method on a class or module, or a method of a
+/// per-object singleton class on an object.
+fn evalDefOn(n: *ast.DefNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const target = try eval(n.receiver.?, env, allocator, writer);
+    const func = allocator.create(value.UserFunction) catch return error.OutOfMemory;
+    func.* = .{ .name = n.name, .params = n.params, .body = n.body, .kind = .singleton };
+    switch (target) {
+        .class => |c| {
+            func.owner = c;
+            c.installMethod(allocator, &c.singleton_methods, n.name, func) catch return error.OutOfMemory;
+        },
+        .object => {
+            const sc = (try evalSingletonClass(target, env, allocator)).class;
+            func.kind = .instance;
+            func.owner = sc;
+            sc.installMethod(allocator, &sc.methods, n.name, func) catch return error.OutOfMemory;
+        },
+        else => return error.TypeMismatch,
+    }
+    return .{ .symbol = n.name };
 }
 
 /// Store a method definition. Inside a class body the method is registered on
@@ -9299,7 +9322,9 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
     // apply to them, so dispatch straight to the user's method (or `new`)
     // instead of testing every builtin type first.
     switch (receiver) {
-        .object => |obj| if (obj.singleton_class == null and !hasNativePayload(obj) and isPlainUserClass(env, obj.class)) {
+        .object => |obj| if (obj.singleton_class) |sc| {
+            if (sc.methods.get(n.method)) |func| return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
+        } else if (!hasNativePayload(obj) and isPlainUserClass(env, obj.class)) {
             if (findMethod(obj.class, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
             }

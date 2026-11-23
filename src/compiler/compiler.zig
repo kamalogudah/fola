@@ -1603,6 +1603,16 @@ pub const Compiler = struct {
 
         const func_idx = try self.compileFunctionBody(n.name, n.params, n.body, true);
 
+        if (n.receiver) |recv| {
+            // `def obj.name`: the receiver is evaluated, then the method is
+            // installed on it.
+            try self.compileNode(recv);
+            try self.emitOp(.define_singleton_on);
+            try self.emitPool(func_idx);
+            try self.emitConstant(.{ .symbol = n.name });
+            return;
+        }
+
         try self.emitOp(.define_method);
         try self.emitPool(func_idx);
         try self.emitByte(@intFromBool(n.kind == .singleton));

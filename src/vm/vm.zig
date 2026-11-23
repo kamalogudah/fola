@@ -1047,7 +1047,7 @@ pub const VM = struct {
         }
 
         const class_obj: *value.Class = switch (receiver) {
-            .object => |obj| obj.class,
+            .object => |obj| if (obj.singleton_class) |sc| (if (sc.methods.count() > 0) sc else obj.class) else obj.class,
             .class => |cls| cls,
             else => {
                 // The tree-walker's built-ins: the methods of Array, Hash,
@@ -1394,6 +1394,39 @@ pub const VM = struct {
             else => return error.TypeMismatch,
         };
         table.put(self.allocator, func.name, func) catch return error.OutOfMemory;
+        self.inline_caches.clearRetainingCapacity();
+    }
+
+    /// Execute `define_singleton_on func_idx`: pop the receiver of a
+    /// `def obj.name` and install the method as its singleton method.
+    fn execDefineSingletonOn(self: *VM) Error!void {
+        if (self.scheduler != null and vm_threads.isolated(self)) return vm_threads.isolation(self, "Ractors cannot change shared classes");
+        const func = switch (self.chunk.constants.get(self.readPool())) {
+            .function => |f| f,
+            else => return error.TypeMismatch,
+        };
+        const target = try self.stack.pop();
+        switch (target) {
+            .class => |c| {
+                func.kind = .singleton;
+                func.owner = c;
+                c.singleton_methods.put(self.allocator, func.name, func) catch return error.OutOfMemory;
+            },
+            .object => |o| {
+                const sc = o.singleton_class orelse blk: {
+                    self.classes.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+                    const sc = self.allocator.create(value.Class) catch return error.OutOfMemory;
+                    sc.* = .{ .name = o.class.name, .superclass = o.class };
+                    self.classes.appendAssumeCapacity(sc);
+                    o.singleton_class = sc;
+                    break :blk sc;
+                };
+                func.kind = .instance;
+                func.owner = sc;
+                sc.methods.put(self.allocator, func.name, func) catch return error.OutOfMemory;
+            },
+            else => return error.TypeMismatch,
+        }
         self.inline_caches.clearRetainingCapacity();
     }
 
@@ -3770,6 +3803,7 @@ pub const VM = struct {
                 .define_module => try self.execDefineClass(true),
                 .exec_class_body => try self.execClassBody(),
                 .define_method => try self.execDefineMethod(),
+                .define_singleton_on => try self.execDefineSingletonOn(),
                 .push_constant => try self.execPushConstant(),
                 .set_constant => try self.execSetConstant(),
                 .push_scoped_constant => try self.execPushScopedConstant(),

@@ -744,12 +744,10 @@ fn translateMethodDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const name = prism.slice(ctx.source, def.name_loc);
 
     var kind: ast.MethodKind = .instance;
+    var recv: ?ast.Node = null;
     if (def.receiver) |receiver| {
-        if (receiver.type != prism.PM_SELF_NODE) {
-            ctx.reportError(.UnsupportedNode, locationFromPrism(ctx.source, receiver.location), "singleton method receiver must be self", .{});
-            return ast.makeNoOp(ctx.arena);
-        }
         kind = .singleton;
+        if (receiver.type != prism.PM_SELF_NODE) recv = translateNode(ctx, receiver);
     }
 
     return ast.makeNode(ctx.arena, ast.DefNode{
@@ -758,6 +756,7 @@ fn translateMethodDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .params = translateParameters(ctx, def.parameters),
         .body = if (def.body) |b| translateNode(ctx, b) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
         .kind = kind,
+        .receiver = recv,
     });
 }
 

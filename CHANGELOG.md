@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `def obj.name` for any receiver (a local, constant or expression): a class
+  or module gets a class method, an object a per-object singleton method, in
+  both the VM and the tree walker.
 - `__FILE__` (the script path, also inside `require_relative`d files) and
   `__LINE__` (the source line) in both the VM and the tree walker.
 - Tree walker: an object's `method_missing` receives calls no method answers;
