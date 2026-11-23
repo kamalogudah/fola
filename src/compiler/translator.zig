@@ -180,6 +180,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_FORWARDING_SUPER_NODE => return translateForwardingSuperNode(ctx, node),
         prism.PM_SUPER_NODE => return translateSuperNode(ctx, node),
         prism.PM_CLASS_NODE => return translateClassDef(ctx, node),
+        prism.PM_SINGLETON_CLASS_NODE => return translateSingletonClass(ctx, node),
         prism.PM_MODULE_NODE => return translateModuleDef(ctx, node),
         prism.PM_CALL_NODE => return translateCallNode(ctx, node),
         prism.PM_BLOCK_NODE => return translateBlockNode(ctx, node),
@@ -922,6 +923,79 @@ fn translateClassDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .superclass = if (class.superclass) |s| translateNode(ctx, s) else null,
         .body = if (class.body) |b| translateNode(ctx, b) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
     });
+}
+
+/// `class << expr ... end` is desugared: every `def` directly in the body
+/// becomes `def expr.name` (`def self.name` for `class << self`), `attr_*`
+/// macros become singleton getter/setter defs, and bare `private`/`public`/
+/// `protected` are dropped.
+fn translateSingletonClass(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const sc = @as(*prism.pm_singleton_class_node_t, @ptrCast(@alignCast(node)));
+    const is_self = sc.expression.type == prism.PM_SELF_NODE;
+    const recv: ?ast.Node = if (is_self) null else translateNode(ctx, sc.expression);
+    const body = if (sc.body) |b| translateNode(ctx, b) else return ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc });
+    var out: std.ArrayList(ast.Node) = .empty;
+    switch (body) {
+        .statements => |st| for (st.statements) |stmt| retargetSingleton(ctx, stmt, recv, &out),
+        else => retargetSingleton(ctx, body, recv, &out),
+    }
+    return ast.makeNode(ctx.arena, ast.StatementsNode{ .loc = loc, .statements = out.toOwnedSlice(ctx.arena.allocator) catch @panic("OOM") });
+}
+
+fn retargetSingleton(ctx: *Translator, stmt: ast.Node, recv: ?ast.Node, out: *std.ArrayList(ast.Node)) void {
+    const a = ctx.arena.allocator;
+    switch (stmt) {
+        .def => |d| {
+            d.kind = .singleton;
+            d.receiver = recv;
+            out.append(a, stmt) catch @panic("OOM");
+        },
+        .call => |c| {
+            if (c.receiver == null) {
+                const m = c.method;
+                if (c.args.len == 0 and (std.mem.eql(u8, m, "private") or std.mem.eql(u8, m, "public") or std.mem.eql(u8, m, "protected"))) return;
+                const reader = std.mem.eql(u8, m, "attr_reader") or std.mem.eql(u8, m, "attr_accessor");
+                const writer = std.mem.eql(u8, m, "attr_writer") or std.mem.eql(u8, m, "attr_accessor");
+                if (reader or writer) {
+                    for (c.args) |arg| {
+                        const name = switch (arg) {
+                            .symbol_literal => |sy| sy.value,
+                            else => continue,
+                        };
+                        const ivar = std.fmt.allocPrint(a, "@{s}", .{name}) catch @panic("OOM");
+                        if (reader) out.append(a, ast.makeNode(ctx.arena, ast.DefNode{
+                            .loc = c.loc,
+                            .name = name,
+                            .params = &.{},
+                            .body = ast.makeNode(ctx.arena, ast.InstanceVariableReadNode{ .loc = c.loc, .name = ivar }),
+                            .kind = .singleton,
+                            .receiver = recv,
+                        })) catch @panic("OOM");
+                        if (writer) {
+                            const params = ctx.arena.alloc(ast.ParameterNode, 1);
+                            params[0] = .{ .loc = c.loc, .name = "value", .default_value = null, .kind = .positional };
+                            out.append(a, ast.makeNode(ctx.arena, ast.DefNode{
+                                .loc = c.loc,
+                                .name = std.fmt.allocPrint(a, "{s}=", .{name}) catch @panic("OOM"),
+                                .params = params,
+                                .body = ast.makeNode(ctx.arena, ast.InstanceVariableWriteNode{
+                                    .loc = c.loc,
+                                    .name = ivar,
+                                    .value = ast.makeNode(ctx.arena, ast.LocalVariableReadNode{ .loc = c.loc, .name = "value" }),
+                                }),
+                                .kind = .singleton,
+                                .receiver = recv,
+                            })) catch @panic("OOM");
+                        }
+                    }
+                    return;
+                }
+            }
+            out.append(a, stmt) catch @panic("OOM");
+        },
+        else => out.append(a, stmt) catch @panic("OOM"),
+    }
 }
 
 fn translateModuleDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {

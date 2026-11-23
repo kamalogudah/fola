@@ -3169,6 +3169,31 @@ test "e2e: def obj.name defines singleton methods on objects, classes and module
     try std.testing.expectEqualStrings("single\nhi\nutil\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }
 
+test "e2e: class << self and class << obj define singleton methods" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Foo
+        \\  class << self
+        \\    attr_accessor :count
+        \\    def make; new; end
+        \\  end
+        \\end
+        \\Foo.count = 3
+        \\puts Foo.count
+        \\puts Foo.make.class
+        \\o = Object.new
+        \\class << o
+        \\  def hi; "hi"; end
+        \\end
+        \\puts o.hi
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("3\nFoo\nhi\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
 test "e2e: singleton_class is lazily created and cached per receiver" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);

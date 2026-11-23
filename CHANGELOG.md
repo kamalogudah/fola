@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `class << self` / `class << obj` (singleton class bodies): `def`s and
+  `attr_*` in the body become singleton methods, in both the VM and the tree
+  walker.
 - `def obj.name` for any receiver (a local, constant or expression): a class
   or module gets a class method, an object a per-object singleton method, in
   both the VM and the tree walker.

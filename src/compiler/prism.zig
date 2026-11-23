@@ -136,6 +136,7 @@ pub const PM_DEF_NODE: pm_node_type_t = 45;
 pub const PM_DEFINED_NODE: pm_node_type_t = 46;
 pub const PM_FORWARDING_SUPER_NODE: pm_node_type_t = 59;
 pub const PM_CLASS_NODE: pm_node_type_t = 26;
+pub const PM_SINGLETON_CLASS_NODE: pm_node_type_t = 136;
 pub const PM_MODULE_NODE: pm_node_type_t = 104;
 pub const PM_CALL_NODE: pm_node_type_t = 19;
 pub const PM_BLOCK_NODE: pm_node_type_t = 14;
@@ -662,6 +663,17 @@ pub const pm_class_node_t = extern struct {
     body: ?*pm_node_t,
     end_keyword_loc: pm_location_t,
     name: pm_constant_id_t,
+};
+
+/// SingletonClassNode — `class << expression ... end`.
+pub const pm_singleton_class_node_t = extern struct {
+    base: pm_node_t,
+    locals: pm_constant_id_list_t,
+    class_keyword_loc: pm_location_t,
+    operator_loc: pm_location_t,
+    expression: *pm_node_t,
+    body: ?*pm_node_t,
+    end_keyword_loc: pm_location_t,
 };
 
 /// ModuleNode — a `module Name ... end` definition.

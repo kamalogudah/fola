@@ -65,7 +65,7 @@ how the pieces fit together.
 |    Executes a `Chunk`: switch dispatch,    |
 |    call frames, inline caches, class       |
 |    dispatch, blocks, exception handlers,   |
-|    GC. Not yet used by `fola run`.         |
+|    GC. Default engine for `fola run`.      |
 +--------------------------------------------+
 ```
 

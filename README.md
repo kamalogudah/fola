@@ -13,7 +13,10 @@ and WebAssembly.
 > `fola run` parses with Prism, translates to the Fola AST, type-checks, and
 > evaluates on a tree-walking interpreter with a conservative mark-and-sweep
 > garbage collector, or, by default, on a bytecode compiler and VM (falling
-> back to the tree walker for what the compiler can't handle yet). Some Ruby
+> back to the tree walker for what the compiler can't handle yet). The VM
+> avoids repeated AST interpretation for compiled code and can speed up
+> compute-heavy programs, though bridged standard-library methods still run
+> through the tree walker. Some Ruby
 > syntax isn't supported yet and fails with `unsupported syntax`. See
 > [Current status](#current-status).
 
@@ -418,7 +421,7 @@ Type checker (gradual; annotated code only)
 Tree-walking evaluator + conservative mark-and-sweep GC   ◄── used by the REPL, `--profile`, and as the fallback
        src/vm/eval.zig, env.zig, gc_heap.zig, src/vm/*.zig (stdlib)
 
-Fola AST ──► Bytecode compiler ──► Bytecode VM             ◄── used by `fola run` (falls back to the tree walker)
+Fola AST ──► Bytecode compiler ──► Bytecode VM             ◄── default for `fola run`; unsupported code falls back
              src/compiler/compiler.zig   src/vm/vm.zig, instructions.zig
 ```
 
@@ -473,10 +476,20 @@ More detail is in [docs/architecture.md](docs/architecture.md),
   into the VM for blocks and your methods (`src/vm/vm_bridge.zig`). The
   sandbox options work; `--profile` still uses the tree walker, and
   `redo` and `when *list` don't compile. `zig build test-parity` runs the
-  programs in `tests/parity` on both engines and compares them. On
-  `bench/*.fola` the VM is about 2x faster than the tree walker; the larger
-  figures in `docs/benchmarks.md` compare against the tree walker on a
-  slower allocator than `fola run` uses.
+  programs in `tests/parity` on both engines and compares them.
+
+  **VM benefits and limits.** Compiled code executes bytecode on a VM stack,
+  avoiding the tree walker's repeated AST-node evaluation. This is most
+  useful for compute-heavy code with loops, arithmetic and recursive calls.
+  In isolated VM-versus-evaluator benchmarks, those workloads have measured
+  around 50x faster; this measures execution only, excluding parsing,
+  translation and compilation. The separate `bench/*.fola` command-line suite
+  compares Fola with Ruby, so its results do not measure the VM's speedup over
+  the tree walker. Many common
+  methods—especially Array, Hash, String, Range and Object methods—still use
+  tree-walker implementations through a VM bridge, so choosing `--vm` alone
+  does not make those operations VM-native. See
+  [docs/benchmarks.md](docs/benchmarks.md) for what each comparison measures.
 - **Translator coverage.** Some Ruby syntax is rejected with
   `unsupported syntax`, notably `class << self`,
   `&blk` parameters other than `&:symbol`, and the `rescue` modifier.
