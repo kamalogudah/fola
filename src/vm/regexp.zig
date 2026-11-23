@@ -1,6 +1,7 @@
 //! Regular expressions with ordered backtracking and capture positions.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 /// A compiled-on-demand regular expression, the backing for Fola's `Regexp`.
@@ -41,6 +42,36 @@ pub const Regexp = struct {
     /// when matching exceeds the backtracking budget at every start position.
     pub fn matchFrom(self: Regexp, input: []const u8, offset: usize) ?MatchData {
         if (offset > input.len) return null;
+        // `walk` recurses about once per input byte (`.*` over a long string),
+        // which overflows the native stack on a large input; match such an
+        // input on a thread with a stack big enough for it.
+        if (can_spawn and input.len - offset > deep_input_bytes) {
+            var job = DeepMatch{ .regexp = self, .input = input, .offset = offset };
+            if (std.Thread.spawn(.{ .stack_size = deep_stack_size }, DeepMatch.run, .{&job})) |thread| {
+                thread.join();
+                return job.result;
+            } else |_| {}
+        }
+        return self.matchFromHere(input, offset);
+    }
+
+    /// The input length from which `matchFrom` matches on a larger stack.
+    const can_spawn = !builtin.single_threaded and builtin.os.tag != .wasi;
+    const deep_input_bytes = 1024;
+    const deep_stack_size = 1024 * 1024 * 1024;
+
+    const DeepMatch = struct {
+        regexp: Regexp,
+        input: []const u8,
+        offset: usize,
+        result: ?MatchData = null,
+
+        fn run(job: *DeepMatch) void {
+            job.result = job.regexp.matchFromHere(job.input, job.offset);
+        }
+    };
+
+    fn matchFromHere(self: Regexp, input: []const u8, offset: usize) ?MatchData {
         // Most patterns and inputs fit in this buffer, which saves a pair of
         // mmap/munmap syscalls per match.
         var fallback = std.heap.stackFallback(32 * 1024, std.heap.page_allocator);

@@ -4737,6 +4737,53 @@ test "e2e: ConditionVariable on the VM: wait, signal, and broadcast" {
     , "2\ntrue\ntrue\ntrue\n");
 }
 
+test "e2e: ConditionVariable on the VM: waiters wake in order and a waiter never takes its own signal" {
+    try expectThreads(
+        \\m = Mutex.new
+        \\cv = ConditionVariable.new
+        \\go = Queue.new
+        \\order = []
+        \\ws = Array.new(3) do |i|
+        \\  Thread.new do
+        \\    m.synchronize do
+        \\      go << i
+        \\      cv.wait(m)
+        \\      order << i
+        \\    end
+        \\  end
+        \\end
+        \\3.times { go.pop }
+        \\Thread.pass until ws.all? { |t| t.stop? }
+        \\3.times do |n|
+        \\  m.synchronize { cv.signal }
+        \\  Thread.pass until order.size == n + 1
+        \\end
+        \\ws.each { |t| t.join }
+        \\p order
+        \\ping = Thread.new do
+        \\  m.synchronize do
+        \\    go << :in
+        \\    5.times { cv.wait(m); cv.signal }
+        \\  end
+        \\end
+        \\go.pop
+        \\Thread.pass until ping.stop?
+        \\pong = Thread.new do
+        \\  m.synchronize { 5.times { cv.signal; cv.wait(m) } }
+        \\end
+        \\ping.join
+        \\pong.join
+        \\p m.locked?
+        \\sleeper = Thread.new { m.synchronize { go << :in; cv.wait(m) }; :woken }
+        \\go.pop
+        \\Thread.pass until sleeper.stop?
+        \\sleeper.wakeup
+        \\p sleeper.value
+        \\
+        \\
+    , "[0, 1, 2]\nfalse\n:woken\n");
+}
+
 test "e2e: Fiber on the VM: resume and yield pass values in both directions" {
     try expectThreads(
         \\fiber = Fiber.new do |a, b|

@@ -59,6 +59,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `require_relative` on the tree walker.
 
 ### Fixed
+- ruby/spec timeouts (issue #247): `queue << item` on the tree walker (it
+  failed outside a thread and hung inside one), `Array.new(size)`,
+  `Array.new(size, value)`, `Array.new(size) { |i| ... }` and `Array.new(array)`
+  (they returned an empty object), `ConditionVariable` waiters wake first-in
+  first-out, no longer take a signal meant for another thread (two threads
+  passing control back and forth deadlocked), and end on `Thread#run` /
+  `Thread#wakeup` (both engines), `File.join` with a recursive array raises
+  `ArgumentError` instead of overflowing the stack, `Array#product` raises
+  `RangeError` for an unreasonably large result, and a regexp match over a
+  long string (`ENV.inspect =~ /.*/`) no longer overflows the native stack.
 - Interpreter crashes found by ruby/spec (issue #246): bigint `/` and `%`
   (they asserted on a zero divisor and returned the wrong operand), `Array#sort`
   with an inconsistent block, `Hash#each` and the other Hash iterators when

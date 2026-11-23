@@ -513,6 +513,10 @@ noinline fn evalBinaryValues(n: *ast.BinaryNode, left: Value, right: Value, env:
                 try fileWrite(left.object, try valueToS(right, allocator), env, allocator);
                 break :blk left;
             }
+            // `queue << item` pushes.
+            if (left == .object and left.object.native_sync != null) {
+                if (try syncObjectInvoke(left.object, "push", &.{right}, env, allocator)) |result| break :blk result;
+            }
             // `heap << item`, `set << item`, and `trie << word` add in place.
             if (left == .object and left.object.native_collection != null) {
                 if (try collectionCall(left.object, "<<", &.{right}, null, env, allocator, writer)) |result| break :blk result;
@@ -2671,11 +2675,54 @@ fn fileWriteAppends(options: Value, allocator: std.mem.Allocator) EvalError!bool
     return parsed.append;
 }
 
+/// `Array.new`, `Array.new(array)`, `Array.new(size, value)` and
+/// `Array.new(size) { |index| ... }`; `null` for any other class or method.
+fn arrayClassNew(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!std.mem.eql(u8, n.method, "new") or !isBuiltinClass(env, class_obj, "Array")) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 0, 2);
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    if (args.len == 0) return .{ .array = list };
+    if (args.len == 1 and args[0] == .array) {
+        list.appendSlice(allocator, args[0].array.items) catch return error.OutOfMemory;
+        return .{ .array = list };
+    }
+    const size = switch (args[0]) {
+        .integer => |v| v,
+        else => return error.TypeMismatch,
+    };
+    if (size < 0) return raiseNamed(env, allocator, "ArgumentError", "negative array size", null);
+    if (size > max_product_size) return raiseNamed(env, allocator, "ArgumentError", "array size too big", null);
+    var i: i64 = 0;
+    while (i < size) : (i += 1) {
+        const item: Value = if (block) |b|
+            try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer)
+        else if (args.len == 2) args[1] else .{ .nil = {} };
+        list.append(allocator, item) catch return error.OutOfMemory;
+    }
+    return .{ .array = list };
+}
+
+/// The most elements `Array#product` will build.
+const max_product_size: u64 = 1 << 31;
+
 /// Collect `File.join`'s arguments, flattening nested arrays.
 fn collectJoinParts(parts: *std.ArrayList([]const u8), val: Value, allocator: std.mem.Allocator) EvalError!void {
+    return collectJoinPartsDepth(parts, val, allocator, 0);
+}
+
+/// An array that contains itself would recurse forever; past this depth it is
+/// reported as recursive, as Ruby's `File.join` does.
+const max_join_depth = 256;
+
+fn collectJoinPartsDepth(parts: *std.ArrayList([]const u8), val: Value, allocator: std.mem.Allocator, depth: usize) EvalError!void {
     switch (val) {
         .string => |s| parts.append(allocator, s) catch return error.OutOfMemory,
-        .array => |list| for (list.items) |item| try collectJoinParts(parts, item, allocator),
+        .array => |list| {
+            if (depth >= max_join_depth) return error.ArgumentError;
+            for (list.items) |item| try collectJoinPartsDepth(parts, item, allocator, depth + 1);
+        },
         else => return error.TypeMismatch,
     }
 }
@@ -9281,6 +9328,7 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
             if (try evalSyncClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try regexpClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try rangeClassCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try arrayClassNew(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
             }
@@ -10027,11 +10075,32 @@ const SyncQueue = struct {
     }
 };
 
+/// The threads waiting on a `ConditionVariable`, in the order they began to
+/// wait: each takes a ticket and `signal` releases the oldest ticket still
+/// waiting, so the waiters wake first-in first-out and a thread can't take a
+/// signal meant for another.
 const SyncCondition = struct {
-    waiters: usize = 0,
-    tokens: usize = 0,
+    next_ticket: u64 = 0,
+    waiting: std.ArrayList(u64) = .empty,
     fn deinit(ptr: *anyopaque, allocator: std.mem.Allocator) void {
-        allocator.destroy(@as(*SyncCondition, @ptrCast(@alignCast(ptr))));
+        const self: *SyncCondition = @ptrCast(@alignCast(ptr));
+        self.waiting.deinit(allocator);
+        allocator.destroy(self);
+    }
+    /// Take the next ticket. Called under the scheduler's lock.
+    fn enter(self: *SyncCondition, allocator: std.mem.Allocator) error{OutOfMemory}!u64 {
+        const ticket = self.next_ticket;
+        try self.waiting.append(allocator, ticket);
+        self.next_ticket += 1;
+        return ticket;
+    }
+    /// Stop waiting with `ticket`, signaled or not. Called under the lock.
+    fn leave(self: *SyncCondition, ticket: u64) void {
+        if (std.mem.indexOfScalar(u64, self.waiting.items, ticket)) |i| _ = self.waiting.orderedRemove(i);
+    }
+    /// Release the oldest waiter (`signal`) or all of them (`broadcast`).
+    fn release(self: *SyncCondition, all: bool) void {
+        if (all) self.waiting.clearRetainingCapacity() else if (self.waiting.items.len > 0) _ = self.waiting.orderedRemove(0);
     }
 };
 
@@ -10045,9 +10114,13 @@ const QueueReady = struct {
 
 const ConditionReady = struct {
     condition: *SyncCondition,
+    ticket: u64,
+    thread: *threads.Thread,
     pub fn ready(self: ConditionReady) bool {
-        if (self.condition.tokens == 0) return false;
-        self.condition.tokens -= 1;
+        if (std.mem.indexOfScalar(u64, self.condition.waiting.items, self.ticket) == null) return true;
+        // `Thread#run` and `Thread#wakeup` end the wait early.
+        if (!self.thread.wakeup_pending) return false;
+        self.thread.wakeup_pending = false;
         return true;
     }
 };
@@ -10157,43 +10230,51 @@ fn evalSyncObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment
         if (fiber.state == .dead) return try threadOutcome(env, fiber.thread);
         return fiber.value;
     }
+    if (object.native_sync == null) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    return syncObjectInvoke(object, n.method, args, env, allocator);
+}
+
+/// A call on a `Queue`, `SizedQueue` or `ConditionVariable` with evaluated
+/// arguments (also the target of the `queue << item` operator).
+fn syncObjectInvoke(object: *value.Object, method: []const u8, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
     const ptr = object.native_sync orelse return null;
     const scheduler = try schedulerOf(env, allocator);
     const self = try currentThread(env, allocator);
-    const args = try evalArguments(n.args, env, allocator, writer);
-    defer allocator.free(args);
     if (isBuiltinClass(env, object.class, "ConditionVariable")) {
         const condition: *SyncCondition = @ptrCast(@alignCast(ptr));
-        if (std.mem.eql(u8, n.method, "signal") or std.mem.eql(u8, n.method, "broadcast")) {
+        if (std.mem.eql(u8, method, "signal") or std.mem.eql(u8, method, "broadcast")) {
             try expectArity(args, 0, 0);
             _ = scheduler.lockState();
-            const available = condition.waiters -| condition.tokens;
-            condition.tokens += if (std.mem.eql(u8, n.method, "signal")) @min(available, 1) else available;
+            condition.release(std.mem.eql(u8, method, "broadcast"));
             scheduler.unlockState();
             scheduler.notify();
             return .{ .object = object };
         }
-        if (!std.mem.eql(u8, n.method, "wait")) return null;
+        if (!std.mem.eql(u8, method, "wait")) return null;
         try expectArity(args, 1, 2);
         if (args[0] != .object) return error.TypeMismatch;
         const mutex = mutexOf(args[0].object) orelse return error.TypeMismatch;
         if (scheduler.ownerOf(mutex) != self) return threadError(env, allocator, "mutex not owned");
         const seconds = if (args.len == 2) try secondsArg(env, allocator, args[1]) else null;
         _ = scheduler.lockState();
-        condition.waiters += 1;
+        const ticket = condition.enter(allocator) catch {
+            scheduler.unlockState();
+            return error.OutOfMemory;
+        };
         scheduler.unlockState();
         scheduler.unlockMutex(self, mutex);
-        const wake = scheduler.block(self, ConditionReady{ .condition = condition }, if (seconds) |s| threads.deadlineAfter(s) else null, .interruptible);
+        const wake = scheduler.block(self, ConditionReady{ .condition = condition, .ticket = ticket, .thread = self }, if (seconds) |s| threads.deadlineAfter(s) else null, .interruptible);
         _ = scheduler.lockState();
-        condition.waiters -= 1;
-        condition.tokens = @min(condition.tokens, condition.waiters);
+        condition.leave(ticket);
         scheduler.unlockState();
         try mutexLock(scheduler, self, mutex, env, allocator);
         if (wake == .killed) return error.ThreadKilled;
         return .{ .object = object };
     }
     const queue: *SyncQueue = @ptrCast(@alignCast(ptr));
-    if (std.mem.eql(u8, n.method, "push") or std.mem.eql(u8, n.method, "enq")) {
+    if (std.mem.eql(u8, method, "push") or std.mem.eql(u8, method, "enq") or std.mem.eql(u8, method, "<<")) {
         try expectArity(args, 1, 2);
         const nonblock = args.len == 2 and args[1] != .nil and !(args[1] == .boolean and !args[1].boolean);
         if (queue.capacity != null) while (queue.items.items.len >= queue.capacity.?) {
@@ -10207,7 +10288,7 @@ fn evalSyncObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment
         scheduler.notify();
         return .{ .object = object };
     }
-    if (std.mem.eql(u8, n.method, "pop") or std.mem.eql(u8, n.method, "deq") or std.mem.eql(u8, n.method, "shift")) {
+    if (std.mem.eql(u8, method, "pop") or std.mem.eql(u8, method, "deq") or std.mem.eql(u8, method, "shift")) {
         try expectArity(args, 0, 1);
         const nonblock = args.len == 1 and args[0] != .nil and !(args[0] == .boolean and !args[0].boolean);
         while (queue.items.items.len == 0) {
@@ -10220,15 +10301,15 @@ fn evalSyncObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment
         scheduler.notify();
         return item;
     }
-    if (std.mem.eql(u8, n.method, "size") or std.mem.eql(u8, n.method, "length")) {
+    if (std.mem.eql(u8, method, "size") or std.mem.eql(u8, method, "length")) {
         try expectArity(args, 0, 0);
         return .{ .integer = @intCast(queue.items.items.len) };
     }
-    if (std.mem.eql(u8, n.method, "empty?")) {
+    if (std.mem.eql(u8, method, "empty?")) {
         try expectArity(args, 0, 0);
         return .{ .boolean = queue.items.items.len == 0 };
     }
-    if (std.mem.eql(u8, n.method, "max") and queue.capacity != null) {
+    if (std.mem.eql(u8, method, "max") and queue.capacity != null) {
         try expectArity(args, 0, 0);
         return .{ .integer = @intCast(queue.capacity.?) };
     }
@@ -12923,6 +13004,12 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             const all = allocator.alloc(*value.Array, others.len + 1) catch return error.OutOfMemory;
             all[0] = list;
             @memcpy(all[1..], others);
+            // Refuse a product too large to build (Ruby's "too big to product").
+            var total: u64 = 1;
+            for (all) |source| {
+                total = std.math.mul(u64, total, source.items.len) catch return raiseNamed(env, allocator, "RangeError", "too big to product", null);
+                if (total > max_product_size) return raiseNamed(env, allocator, "RangeError", "too big to product", null);
+            }
             const result = array.product(allocator, all) catch return error.OutOfMemory;
             return .{ .array = result };
         },
