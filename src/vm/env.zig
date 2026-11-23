@@ -46,6 +46,12 @@ pub const CallFrame = struct {
     label: []const u8,
 };
 
+/// A running `catch` block and its tag.
+pub const CatchFrame = struct {
+    previous: ?*const CatchFrame,
+    tag: value.Value,
+};
+
 /// A scope's local variables, in definition order.
 ///
 /// Most scopes (method calls and blocks) hold a handful of locals, so they're

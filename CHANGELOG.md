@@ -59,6 +59,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `require_relative` on the tree walker.
 
 ### Fixed
+- Interpreter crashes found by ruby/spec (issue #246): bigint `/` and `%`
+  (they asserted on a zero divisor and returned the wrong operand), `Array#sort`
+  with an inconsistent block, `Hash#each` and the other Hash iterators when
+  the block mutates the hash, `Array#each` and friends when the block grows
+  the array, `String#tr` with a reversed range, a Thread body reading dead
+  call frames (`Mutex#synchronize` raising in a thread), and `IO#dup` sharing
+  one file descriptor between two objects.
+- `throw` without a matching `catch` raises `UncaughtThrowError` (also across
+  a Thread), `catch` without a tag and `catch { |tag| }` work, `return` and
+  `break` in a lambda return from the lambda, `Array#combination` with a
+  negative size is empty, and `Array#transpose` raises `IndexError` or
+  `TypeError` instead of failing with an out-of-memory error.
 - A `&block` parameter kept a pointer to the caller's stack for the block;
   storing the block (`@blocks << block`) and calling it later read freed
   memory. The block, and the scope it closes over, are now kept alive.

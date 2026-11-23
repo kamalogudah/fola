@@ -357,9 +357,10 @@ fn combinationsRec(allocator: std.mem.Allocator, result: *List, items: []const V
 /// `Array#combination(choose).to_a`: every `choose`-element subset, in index
 /// order. Choosing 0 gives one empty tuple; more than the length gives none.
 pub fn combination(allocator: std.mem.Allocator, items: []const Value, choose: i64) Error!*List {
-    if (choose < 0) return error.ArgumentError;
-    const k: usize = @intCast(choose);
     const result = try create(allocator);
+    // A negative size has no combinations.
+    if (choose < 0) return result;
+    const k: usize = @intCast(choose);
     if (k == 0) { const empty = [_]Value{}; try appendTuple(allocator, result, &empty); return result; }
     if (k <= items.len) { const tuple = try create(allocator); try combinationsRec(allocator, result, items, k, 0, tuple); }
     return result;

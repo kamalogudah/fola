@@ -1848,16 +1848,30 @@ fn evalWarn(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, w
 /// `catch` unchanged, for an outer one (or the top level) to handle.
 /// Ruby's tag-less `catch { ... }` form (a fresh unique tag per call) isn't
 /// supported yet — `tag` is required.
+/// The `catch` blocks running on this OS thread, innermost first (frames live
+/// on the host stack). `throw` consults it to raise UncaughtThrowError; it is
+/// per thread because a `throw` can't unwind across a Thread boundary.
+threadlocal var catch_frames_top: ?*const env_mod.CatchFrame = null;
+
 fn evalCatch(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
-    if (n.args.len != 1) return error.ArgumentError;
-    const tag = try eval(n.args[0], env, allocator, writer);
+    if (n.args.len > 1) return error.ArgumentError;
+    // `catch { |tag| ... }` without a tag uses a fresh object as the tag.
+    const tag: Value = if (n.args.len == 1) try eval(n.args[0], env, allocator, writer) else blk: {
+        const fresh = allocator.create(value.Object) catch return error.OutOfMemory;
+        fresh.* = .{ .class = try getBuiltinClass(env.root(), allocator, "Object"), .ivars = .empty };
+        env.root().registerObject(fresh) catch return error.OutOfMemory;
+        break :blk .{ .object = fresh };
+    };
     const block_node = n.block orelse return error.NoBlockGiven;
     if (block_node != .block) return error.UnsupportedNode;
     var closure = value.Closure{ .params = block_node.block.params, .body = block_node.block.body, .env = env };
 
-    return invokeClosureValues(&closure, &.{}, allocator, writer) catch |err| {
+    const root = env.root();
+    const frame = env_mod.CatchFrame{ .previous = catch_frames_top, .tag = tag };
+    catch_frames_top = &frame;
+    defer catch_frames_top = frame.previous;
+    return invokeClosureValues(&closure, &.{tag}, allocator, writer) catch |err| {
         if (err == error.Thrown) {
-            const root = env.root();
             if (root.pending_throw_tag) |thrown_tag| {
                 if (thrown_tag.equals(tag)) {
                     const val = root.pending_throw_value;
@@ -1879,6 +1893,18 @@ fn evalThrow(n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, 
     const tag = try eval(n.args[0], env, allocator, writer);
     const val = if (n.args.len == 2) try eval(n.args[1], env, allocator, writer) else Value{ .nil = {} };
     const root = env.root();
+    // Without a matching `catch` running, `throw` raises right here (so it
+    // can be rescued) instead of unwinding to the top level.
+    var active = catch_frames_top;
+    const caught = while (active) |frame| : (active = frame.previous) {
+        if (frame.tag.equals(tag)) break true;
+    } else false;
+    if (!caught) {
+        var buf: std.Io.Writer.Allocating = .init(allocator);
+        buf.writer.writeAll("uncaught throw ") catch return error.OutOfMemory;
+        writeInspectValue(&buf.writer, tag, allocator) catch return error.OutOfMemory;
+        return raiseNamed(env, allocator, "UncaughtThrowError", buf.written(), null);
+    }
     root.pending_throw_tag = tag;
     root.pending_throw_value = val;
     return error.Thrown;
@@ -9694,7 +9720,7 @@ fn runThread(t: *threads.Thread) void {
     const allocator = t.scheduler.allocator;
     const root = t.scheduler.root.?;
     var returned: Value = .{ .nil = {} };
-    if (invokeClosureScoped(&t.block, t.args, null, &returned, allocator, t.writer)) |result| {
+    if (invokeClosureFrame(&t.block, t.args, null, &returned, false, allocator, t.writer)) |result| {
         t.result = result;
     } else |err| switch (err) {
         error.ThreadKilled => t.killed = true,
@@ -12067,6 +12093,14 @@ fn evalDup(receiver: Value, env: *Environment, allocator: std.mem.Allocator, pre
             new_obj.* = .{ .class = o.class, .ivars = .empty };
             var it = o.ivars.iterator();
             while (it.next()) |entry| new_obj.ivars.put(allocator, entry.key_ptr.*, entry.value_ptr.*) catch return error.OutOfMemory;
+            // An open IO/File owns its descriptor: the copy gets its own, or
+            // closing one object would close the other's file.
+            if (builtin.os.tag == .linux and !(new_obj.ivars.get("closed") orelse Value{ .boolean = true }).boolean) {
+                if (new_obj.ivars.get("fd")) |fd_value| if (fd_value == .integer) {
+                    const dup_result = std.os.linux.dup(@intCast(fd_value.integer));
+                    if (std.os.linux.errno(dup_result) == .SUCCESS) new_obj.ivars.put(allocator, "fd", .{ .integer = @intCast(dup_result) }) catch return error.OutOfMemory;
+                };
+            }
             root.registerObject(new_obj) catch return error.OutOfMemory;
             break :blk .{ .object = new_obj };
         },
@@ -12572,7 +12606,9 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         },
         .each => {
             const b = block orelse return error.NoBlockGiven;
-            for (list.items) |item| {
+            var ii: usize = 0;
+            while (ii < list.items.len) : (ii += 1) {
+                const item = list.items[ii];
                 _ = try yieldItem(b, item, allocator, writer);
             }
             return .{ .array = list };
@@ -12580,7 +12616,9 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .map => {
             const b = block orelse return error.NoBlockGiven;
             const result = array.create(allocator) catch return error.OutOfMemory;
-            for (list.items) |item| {
+            var ii: usize = 0;
+            while (ii < list.items.len) : (ii += 1) {
+                const item = list.items[ii];
                 const mapped = try yieldItem(b, item, allocator, writer);
                 result.append(allocator, mapped) catch return error.OutOfMemory;
             }
@@ -12589,7 +12627,9 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .select => {
             const b = block orelse return error.NoBlockGiven;
             const result = array.create(allocator) catch return error.OutOfMemory;
-            for (list.items) |item| {
+            var ii: usize = 0;
+            while (ii < list.items.len) : (ii += 1) {
+                const item = list.items[ii];
                 const keep = try yieldItem(b, item, allocator, writer);
                 if (keep.isTruthy()) result.append(allocator, item) catch return error.OutOfMemory;
             }
@@ -12598,7 +12638,9 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         .reject => {
             const b = block orelse return error.NoBlockGiven;
             const result = array.create(allocator) catch return error.OutOfMemory;
-            for (list.items) |item| {
+            var ii: usize = 0;
+            while (ii < list.items.len) : (ii += 1) {
+                const item = list.items[ii];
                 const drop = try yieldItem(b, item, allocator, writer);
                 if (!drop.isTruthy()) result.append(allocator, item) catch return error.OutOfMemory;
             }
@@ -12606,7 +12648,9 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         },
         .find => {
             const b = block orelse return error.NoBlockGiven;
-            for (list.items) |item| {
+            var ii: usize = 0;
+            while (ii < list.items.len) : (ii += 1) {
+                const item = list.items[ii];
                 const found = try yieldItem(b, item, allocator, writer);
                 if (found.isTruthy()) return item;
             }
@@ -12682,7 +12726,9 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
                 // With a block, deduplicate by the block's return value.
                 const result = array.create(allocator) catch return error.OutOfMemory;
                 const keys = array.create(allocator) catch return error.OutOfMemory;
-                for (list.items) |item| {
+                var ii: usize = 0;
+                while (ii < list.items.len) : (ii += 1) {
+                    const item = list.items[ii];
                     const key = try yieldItem(b, item, allocator, writer);
                     if (!array.includes(keys.items, key)) {
                         keys.append(allocator, key) catch return error.OutOfMemory;
@@ -12780,11 +12826,15 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             if (n.args.len != 0) return error.ArgumentError;
             var matches: usize = 0;
             if (block) |b| {
-                for (list.items) |item| {
+                var ii: usize = 0;
+                while (ii < list.items.len) : (ii += 1) {
+                    const item = list.items[ii];
                     if ((try yieldItem(b, item, allocator, writer)).isTruthy()) matches += 1;
                 }
             } else {
-                for (list.items) |item| {
+                var ii: usize = 0;
+                while (ii < list.items.len) : (ii += 1) {
+                    const item = list.items[ii];
                     if (item.isTruthy()) matches += 1;
                 }
             }
@@ -12794,7 +12844,9 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             if (n.args.len > 1) return error.ArgumentError;
             if (block) |b| {
                 var matches: i64 = 0;
-                for (list.items) |item| {
+                var ii: usize = 0;
+                while (ii < list.items.len) : (ii += 1) {
+                    const item = list.items[ii];
                     if ((try yieldItem(b, item, allocator, writer)).isTruthy()) matches += 1;
                 }
                 return .{ .integer = matches };
@@ -12802,7 +12854,9 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             if (n.args.len == 0) return .{ .integer = @intCast(list.items.len) };
             const needle = try eval(n.args[0], env, allocator, writer);
             var matches: i64 = 0;
-            for (list.items) |item| {
+            var ii: usize = 0;
+            while (ii < list.items.len) : (ii += 1) {
+                const item = list.items[ii];
                 if (item.equals(needle)) matches += 1;
             }
             return .{ .integer = matches };
@@ -12811,7 +12865,9 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             const b = block orelse return error.NoBlockGiven;
             if (n.args.len != 0) return error.ArgumentError;
             const result = hash.create(allocator) catch return error.OutOfMemory;
-            for (list.items) |item| {
+            var ii: usize = 0;
+            while (ii < list.items.len) : (ii += 1) {
+                const item = list.items[ii];
                 const key = try yieldItem(b, item, allocator, writer);
                 if (hash.get(result, allocator, key) catch |err| return mapHashError(err)) |existing| {
                     existing.array.append(allocator, item) catch return error.OutOfMemory;
@@ -12915,7 +12971,11 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
         },
         .transpose => {
             if (n.args.len != 0) return error.ArgumentError;
-            return .{ .array = array.transpose(allocator, list.items) catch |err| return if (err == error.ArgumentError) error.ArgumentError else error.OutOfMemory };
+            return .{ .array = array.transpose(allocator, list.items) catch |err| switch (err) {
+                error.ArgumentError => return raiseNamed(env, allocator, "IndexError", "element size differs", null),
+                error.TypeMismatch => return raiseNamed(env, allocator, "TypeError", "no implicit conversion into Array", null),
+                else => return error.OutOfMemory,
+            } };
         },
         .sum => {
             if (n.args.len > 1) return error.ArgumentError;
@@ -13004,8 +13064,40 @@ fn sortWithBlock(items: []Value, closure: *value.Closure, allocator: std.mem.All
         }
     };
     var ctx: Context = .{ .closure = closure, .allocator = allocator, .writer = writer };
-    std.sort.block(Value, items, &ctx, Context.lessThan);
+    // A user block can be an inconsistent comparator; std.sort.block asserts
+    // on that, so use a merge sort that tolerates any ordering.
+    const tmp = allocator.alloc(Value, items.len) catch return error.OutOfMemory;
+    defer allocator.free(tmp);
+    mergeSortValues(items, tmp, &ctx, Context.lessThan);
     if (ctx.failure) |err| return err;
+}
+
+fn mergeSortValues(items: []Value, tmp: []Value, ctx: anytype, comptime lessThan: anytype) void {
+    if (items.len < 2) return;
+    const mid = items.len / 2;
+    mergeSortValues(items[0..mid], tmp[0..mid], ctx, lessThan);
+    mergeSortValues(items[mid..], tmp[mid..], ctx, lessThan);
+    var i: usize = 0;
+    var j: usize = mid;
+    var k: usize = 0;
+    while (i < mid and j < items.len) : (k += 1) {
+        if (lessThan(ctx, items[j], items[i])) {
+            tmp[k] = items[j];
+            j += 1;
+        } else {
+            tmp[k] = items[i];
+            i += 1;
+        }
+    }
+    while (i < mid) : (k += 1) {
+        tmp[k] = items[i];
+        i += 1;
+    }
+    while (j < items.len) : (k += 1) {
+        tmp[k] = items[j];
+        j += 1;
+    }
+    @memcpy(items, tmp[0..items.len]);
 }
 
 //------------------------------------------------------------------------------
@@ -13140,21 +13232,28 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
         },
         .each => {
             const b = block orelse return error.NoBlockGiven;
-            for (table.entries.keys(), table.entries.values()) |encoded, val| {
+            var hi: usize = 0;
+            while (hi < table.entries.count()) : (hi += 1) {
+                const encoded = table.entries.keys()[hi];
+                const val = table.entries.values()[hi];
                 _ = try yieldPair(b, hash.decodeKey(encoded), val, allocator, writer);
             }
             return .{ .hash = table };
         },
         .each_key => {
             const b = block orelse return error.NoBlockGiven;
-            for (table.entries.keys()) |encoded| {
+            var hi: usize = 0;
+            while (hi < table.entries.count()) : (hi += 1) {
+                const encoded = table.entries.keys()[hi];
                 _ = try invokeClosureValues(b, &.{hash.decodeKey(encoded)}, allocator, writer);
             }
             return .{ .hash = table };
         },
         .each_value => {
             const b = block orelse return error.NoBlockGiven;
-            for (table.entries.values()) |val| {
+            var hi: usize = 0;
+            while (hi < table.entries.count()) : (hi += 1) {
+                const val = table.entries.values()[hi];
                 _ = try invokeClosureValues(b, &.{val}, allocator, writer);
             }
             return .{ .hash = table };
@@ -13229,7 +13328,10 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
             const b = block orelse return error.NoBlockGiven;
             if (n.args.len != 0) return error.ArgumentError;
             const result = hash.create(allocator) catch return error.OutOfMemory;
-            for (table.entries.keys(), table.entries.values()) |encoded, val| {
+            var hi: usize = 0;
+            while (hi < table.entries.count()) : (hi += 1) {
+                const encoded = table.entries.keys()[hi];
+                const val = table.entries.values()[hi];
                 const key = hash.decodeKey(encoded);
                 if ((try yieldPair(b, key, val, allocator, writer)).isTruthy() == (method == .select)) {
                     _ = hash.set(result, allocator, key, val) catch |err| return mapHashError(err);
@@ -13264,7 +13366,10 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
             const excluded = try evalArguments(n.args, env, allocator, writer);
             defer allocator.free(excluded);
             const result = hash.create(allocator) catch return error.OutOfMemory;
-            for (table.entries.keys(), table.entries.values()) |encoded, val| {
+            var hi: usize = 0;
+            while (hi < table.entries.count()) : (hi += 1) {
+                const encoded = table.entries.keys()[hi];
+                const val = table.entries.values()[hi];
                 const key = hash.decodeKey(encoded);
                 var skip = false;
                 for (excluded) |candidate| if (key.equals(candidate)) {
@@ -13279,7 +13384,10 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
             if (n.args.len != 0) return error.ArgumentError;
             if (block) |b| {
                 var matches: usize = 0;
-                for (table.entries.keys(), table.entries.values()) |encoded, val| {
+                var hi: usize = 0;
+                while (hi < table.entries.count()) : (hi += 1) {
+                    const encoded = table.entries.keys()[hi];
+                    const val = table.entries.values()[hi];
                     if ((try yieldPair(b, hash.decodeKey(encoded), val, allocator, writer)).isTruthy()) matches += 1;
                 }
                 return .{ .boolean = switch (method) {
@@ -13302,7 +13410,10 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
             if (n.args.len != 0) return error.ArgumentError;
             if (block) |b| {
                 var matches: i64 = 0;
-                for (table.entries.keys(), table.entries.values()) |encoded, val| {
+                var hi: usize = 0;
+                while (hi < table.entries.count()) : (hi += 1) {
+                    const encoded = table.entries.keys()[hi];
+                    const val = table.entries.values()[hi];
                     if ((try yieldPair(b, hash.decodeKey(encoded), val, allocator, writer)).isTruthy()) matches += 1;
                 }
                 return .{ .integer = matches };
@@ -13313,7 +13424,10 @@ fn evalHashCall(table: *value.Hash, n: *ast.CallNode, block: ?*value.Closure, en
             const b = block orelse return error.NoBlockGiven;
             if (n.args.len != 0) return error.ArgumentError;
             const result = hash.create(allocator) catch return error.OutOfMemory;
-            for (table.entries.keys(), table.entries.values()) |encoded, val| {
+            var hi: usize = 0;
+            while (hi < table.entries.count()) : (hi += 1) {
+                const encoded = table.entries.keys()[hi];
+                const val = table.entries.values()[hi];
                 const key = try yieldPair(b, hash.decodeKey(encoded), val, allocator, writer);
                 if (hash.get(result, allocator, key) catch |err| return mapHashError(err)) |existing| {
                     existing.array.append(allocator, .{ .array = try array.copy(allocator, &.{ hash.decodeKey(encoded), val }) }) catch return error.OutOfMemory;
@@ -14943,6 +15057,13 @@ pub fn invokeClosureValues(closure: *value.Closure, args: []const Value, allocat
 /// from the block instead of the enclosing method's, and `self_value` (if
 /// any) as `self` in the block, like `instance_exec`.
 fn invokeClosureScoped(closure: *value.Closure, args: []const Value, self_value: ?Value, return_slot: ?*Value, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    return invokeClosureFrame(closure, args, self_value, return_slot, true, allocator, writer);
+}
+
+/// `invokeClosureScoped`; with `inherit_frame` false the block starts with no
+/// call stack, for a Thread or Fiber body, whose creator's frames (pointers
+/// into that thread's stack) are gone by the time it runs.
+fn invokeClosureFrame(closure: *value.Closure, args: []const Value, self_value: ?Value, return_slot: ?*Value, inherit_frame: bool, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     // A block the bytecode VM compiled runs there.
     if (closure.bytecode_start != null) {
         const bridge = vm_bridge orelse return error.UnsupportedNode;
@@ -14953,9 +15074,11 @@ fn invokeClosureScoped(closure: *value.Closure, args: []const Value, self_value:
     defer profiler.exit(profile_token);
     const block_env = Environment.create(allocator, captured_env) catch return error.OutOfMemory;
     defer block_env.release();
-    block_env.call_frame = captured_env.call_frame;
+    block_env.call_frame = if (inherit_frame) captured_env.call_frame else null;
     block_env.is_block = true;
-    block_env.return_slot = return_slot;
+    // `return` in a lambda returns from the lambda itself.
+    var lambda_return: Value = .{ .nil = {} };
+    block_env.return_slot = if (return_slot == null and closure.is_lambda) &lambda_return else return_slot;
     if (self_value) |self_v| block_env.current_self = self_v;
 
     for (closure.params, 0..) |param, i| {
@@ -14974,9 +15097,15 @@ fn invokeClosureScoped(closure: *value.Closure, args: []const Value, self_value:
             // `next` ends this run of the block; `redo` starts it over.
             error.Next => takeJumpValue(captured_env),
             error.Redo => continue,
+            error.Return => if (closure.is_lambda and return_slot == null and captured_env.root().pending_return_target == &lambda_return) blk: {
+                captured_env.root().pending_return_target = null;
+                break :blk lambda_return;
+            } else err,
             // A `break` leaving the block ends the call it was passed to
             // (see `evalCall`); mark which one.
             error.Break => {
+                // In a lambda, `break` just returns from the lambda.
+                if (closure.is_lambda) return takeJumpValue(captured_env);
                 const root = captured_env.root();
                 if (root.pending_break_block == 0) {
                     root.pending_break_block = nodeKey(closure.body);

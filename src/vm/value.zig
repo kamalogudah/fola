@@ -611,6 +611,51 @@ pub const Value = union(enum) {
         }
     }
 
+    const DivOperand = union(enum) { small: i64, big: *const std.math.big.int.Managed };
+
+    /// Big-integer quotient (`rem` false, truncated) or modulo (`rem` true,
+    /// floored like Ruby's `%`) of two operands, either of which may be a
+    /// machine integer. The divisor must be non-zero.
+    fn bigDivision(allocator: std.mem.Allocator, a: DivOperand, b: DivOperand, rem: bool) OpError!Value {
+        var a_tmp: std.math.big.int.Managed = undefined;
+        var b_tmp: std.math.big.int.Managed = undefined;
+        var a_owned = false;
+        var b_owned = false;
+        defer if (a_owned) a_tmp.deinit();
+        defer if (b_owned) b_tmp.deinit();
+        const a_ptr: *const std.math.big.int.Managed = switch (a) {
+            .small => |v| blk: {
+                a_tmp = std.math.big.int.Managed.initSet(allocator, v) catch return error.OutOfMemory;
+                a_owned = true;
+                break :blk &a_tmp;
+            },
+            .big => |p| p,
+        };
+        const b_ptr: *const std.math.big.int.Managed = switch (b) {
+            .small => |v| blk: {
+                b_tmp = std.math.big.int.Managed.initSet(allocator, v) catch return error.OutOfMemory;
+                b_owned = true;
+                break :blk &b_tmp;
+            },
+            .big => |p| p,
+        };
+        if (b_ptr.toConst().eqlZero()) return error.DivisionByZero;
+        const quotient = try createBigIntEmpty(allocator);
+        errdefer allocator.destroy(quotient);
+        const remainder = try createBigIntEmpty(allocator);
+        errdefer allocator.destroy(remainder);
+        if (rem) {
+            quotient.managed.divFloor(&remainder.managed, a_ptr, b_ptr) catch return error.OutOfMemory;
+            quotient.managed.deinit();
+            allocator.destroy(quotient);
+            return .{ .big_integer = remainder };
+        }
+        quotient.managed.divTrunc(&remainder.managed, a_ptr, b_ptr) catch return error.OutOfMemory;
+        remainder.managed.deinit();
+        allocator.destroy(remainder);
+        return .{ .big_integer = quotient };
+    }
+
     /// Numeric division, with int->float promotion. Division by zero is a
     /// `DivisionByZero` error for both integer and float operands, rather
     /// than silently producing an IEEE infinity/NaN. Integer overflow
@@ -621,20 +666,12 @@ pub const Value = union(enum) {
                 .integer => |b| {
                     if (b == 0) return error.DivisionByZero;
                     if (a == std.math.minInt(i64) and b == -1) {
-                        const big_a = try createBigInt(allocator, a);
-                        var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
-                        defer temp.deinit();
-                        try big_a.managed.divTrunc(&big_a.managed, &temp, &big_a.managed);
-                        return .{ .big_integer = big_a };
+                        return bigDivision(allocator, .{ .small = a }, .{ .small = b }, false);
                     }
                     return .{ .integer = @divTrunc(a, b) };
                 },
                 .big_integer => |b| {
-                    const result = try createBigIntEmpty(allocator);
-                    var temp = std.math.big.int.Managed.initSet(allocator, a) catch return error.OutOfMemory;
-                    defer temp.deinit();
-                    try result.managed.divTrunc(&temp, &b.managed, &result.managed);
-                    return .{ .big_integer = result };
+                    return bigDivision(allocator, .{ .small = a }, .{ .big = &b.managed }, false);
                 },
                 .float => |b| {
                     if (b == 0) return error.DivisionByZero;
@@ -645,16 +682,10 @@ pub const Value = union(enum) {
             .big_integer => |a| switch (other) {
                 .integer => |b| {
                     if (b == 0) return error.DivisionByZero;
-                    const result = try createBigIntEmpty(allocator);
-                    var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
-                    defer temp.deinit();
-                    try result.managed.divTrunc(&a.managed, &temp, &result.managed);
-                    return .{ .big_integer = result };
+                    return bigDivision(allocator, .{ .big = &a.managed }, .{ .small = b }, false);
                 },
                 .big_integer => |b| {
-                    const result = try createBigIntEmpty(allocator);
-                    try result.managed.divTrunc(&a.managed, &b.managed, &result.managed);
-                    return .{ .big_integer = result };
+                    return bigDivision(allocator, .{ .big = &a.managed }, .{ .big = &b.managed }, false);
                 },
                 .float => |b| {
                     if (b == 0) return error.DivisionByZero;
@@ -692,24 +723,12 @@ pub const Value = union(enum) {
                 .integer => |b| {
                     if (b == 0) return error.DivisionByZero;
                     if (a == std.math.minInt(i64) and b == -1) {
-                        const big_a = try createBigInt(allocator, a);
-                        var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
-                        defer temp.deinit();
-                        var quotient = try std.math.big.int.Managed.init(allocator);
-                        defer quotient.deinit();
-                        try big_a.managed.divTrunc(&quotient, &temp, &big_a.managed);
-                        return .{ .big_integer = big_a };
+                        return bigDivision(allocator, .{ .small = a }, .{ .small = b }, true);
                     }
                     return .{ .integer = @mod(a, b) };
                 },
                 .big_integer => |b| {
-                    const result = try createBigIntEmpty(allocator);
-                    var temp = std.math.big.int.Managed.initSet(allocator, a) catch return error.OutOfMemory;
-                    defer temp.deinit();
-                    var quotient = try std.math.big.int.Managed.init(allocator);
-                    defer quotient.deinit();
-                    try result.managed.divTrunc(&quotient, &temp, &b.managed);
-                    return .{ .big_integer = result };
+                    return bigDivision(allocator, .{ .small = a }, .{ .big = &b.managed }, true);
                 },
                 .float => |b| {
                     if (b == 0) return error.DivisionByZero;
@@ -720,20 +739,10 @@ pub const Value = union(enum) {
             .big_integer => |a| switch (other) {
                 .integer => |b| {
                     if (b == 0) return error.DivisionByZero;
-                    const result = try createBigIntEmpty(allocator);
-                    var temp = std.math.big.int.Managed.initSet(allocator, b) catch return error.OutOfMemory;
-                    defer temp.deinit();
-                    var quotient = try std.math.big.int.Managed.init(allocator);
-                    defer quotient.deinit();
-                    try result.managed.divTrunc(&quotient, &a.managed, &temp);
-                    return .{ .big_integer = result };
+                    return bigDivision(allocator, .{ .big = &a.managed }, .{ .small = b }, true);
                 },
                 .big_integer => |b| {
-                    const result = try createBigIntEmpty(allocator);
-                    var quotient = try std.math.big.int.Managed.init(allocator);
-                    defer quotient.deinit();
-                    try result.managed.divTrunc(&quotient, &a.managed, &b.managed);
-                    return .{ .big_integer = result };
+                    return bigDivision(allocator, .{ .big = &a.managed }, .{ .big = &b.managed }, true);
                 },
                 .float => |b| {
                     if (b == 0) return error.DivisionByZero;
