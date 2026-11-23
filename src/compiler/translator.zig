@@ -44,6 +44,8 @@ pub const Translator = struct {
     arena: ast.AstArena,
     source: []const u8,
     errors: std.ArrayList(Diagnostic),
+    /// What `__FILE__` evaluates to; callers set it to the script path.
+    file_path: []const u8 = "main.fola",
 
     /// Create a new translator backed by a Fola AST arena.
     ///
@@ -164,6 +166,14 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_CONSTANT_READ_NODE => return translateConstantRead(ctx, node),
         prism.PM_CONSTANT_PATH_NODE => return translateConstantPath(ctx, node),
         prism.PM_SELF_NODE => return translateSelfNode(ctx, node),
+        prism.PM_SOURCE_FILE_NODE => return ast.makeNode(ctx.arena, ast.StringLiteralNode{
+            .loc = locationFromPrism(ctx.source, node.location),
+            .value = ctx.arena.allocator.dupe(u8, ctx.file_path) catch ctx.file_path,
+        }),
+        prism.PM_SOURCE_LINE_NODE => {
+            const loc = locationFromPrism(ctx.source, node.location);
+            return ast.makeNode(ctx.arena, ast.IntegerLiteralNode{ .loc = loc, .value = loc.line });
+        },
 
         // Methods
         prism.PM_DEF_NODE => return translateMethodDef(ctx, node),

@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `__FILE__` (the script path, also inside `require_relative`d files) and
+  `__LINE__` (the source line) in both the VM and the tree walker.
 - Tree walker: an object's `method_missing` receives calls no method answers;
   an implicit Integer argument (`Array#at`, `MatchData#end`) converts through
   `to_int`; `File.basename`/`dirname`/`extname`/`split` convert through

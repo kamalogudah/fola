@@ -63,6 +63,19 @@ fn runTreeWalkerWithParser(gpa: std.mem.Allocator, source: [:0]const u8) !struct
     return .{ .value = result, .output = try gpa.dupe(u8, out.written()) };
 }
 
+test "__FILE__ and __LINE__ evaluate to the script path and source line" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalkerWithParser(arena.allocator(),
+        \\x = __LINE__
+        \\[x, __LINE__, __FILE__.class]
+    );
+    const items = result.value.array.items;
+    try testing.expectEqual(@as(i64, 1), items[0].integer);
+    try testing.expectEqual(@as(i64, 2), items[1].integer);
+    try testing.expectEqualStrings("String", items[2].class.name);
+}
+
 test "Kernel#eval runs code in the caller's scope, or in a binding's" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -146,6 +146,7 @@ fn evaluateSource(allocator: std.mem.Allocator, tree: *ast.Ast, env: *Environmen
 
     var trans = translator.Translator.init(allocator, tree, owned_source);
     defer trans.deinit();
+    trans.file_path = "(repl)";
     const root = translator.translate(&trans, report.root);
     if (trans.hasErrors()) {
         for (trans.errors.items) |diag| try stderr.print("(repl):{d}:{d}: {s}\n", .{ diag.line, diag.column, diag.message });
