@@ -574,6 +574,79 @@ def mspec_version_ok?(spec)
   true
 end
 
+# What fola reports to guards. Mirrors the Ruby it aims to be compatible with.
+MSPEC_RUBY_VERSION = "3.4.0"
+MSPEC_PLATFORM = "x86_64-linux"
+MSPEC_OS = "linux"
+
+# "3.4" / "3.4.0" / "" -> [3, 4, 0]; shorter versions are padded with zeros.
+def mspec_version_parts(v)
+  parts = v.to_s.split(".").map { |x| x.to_i }
+  parts << 0 while parts.size < 3
+  parts
+end
+
+# -1, 0 or 1, like <=> on versions.
+def mspec_version_cmp(a, b)
+  x = mspec_version_parts(a)
+  y = mspec_version_parts(b)
+  i = 0
+  while i < 3
+    return -1 if x[i] < y[i]
+    return 1 if x[i] > y[i]
+    i += 1
+  end
+  0
+end
+
+# A guard requirement is a version String (>= it) or a Range of Strings.
+def mspec_requirement_met?(req)
+  if req.is_a?(String)
+    return mspec_version_cmp(MSPEC_RUBY_VERSION, req) >= 0
+  end
+  lo = req.begin
+  hi = req.end
+  excl = req.exclude_end?
+  return false if lo && mspec_version_cmp(MSPEC_RUBY_VERSION, lo) < 0
+  if hi
+    c = mspec_version_cmp(MSPEC_RUBY_VERSION, hi)
+    return false if c > 0 || (c == 0 && excl)
+  end
+  true
+end
+
+# ruby_version_is takes the requirement last; ruby_bug takes a bug id first.
+def mspec_version_guard(args)
+  mspec_requirement_met?(args.last)
+end
+
+def mspec_os_match?(name)
+  name = name.to_s
+  return false if name == "windows"
+  MSPEC_PLATFORM.include?(name)
+end
+
+# platform_is :linux, c_long_size: 64 -- every option must match, and at
+# least one OS if any are given.
+def mspec_platform_match?(args)
+  oses = []
+  opts = {}
+  args.each do |a|
+    if a.is_a?(Hash)
+      opts = a
+    else
+      oses << a
+    end
+  end
+  return false if !oses.empty? && !oses.any? { |o| mspec_os_match?(o) }
+  opts.each do |k, v|
+    if k == :c_long_size || k == :pointer_size || k == :wordsize
+      return false if v != 64
+    end
+  end
+  true
+end
+
 # ---------------------------------------------------------------- groups
 
 class MSpecContext
@@ -951,19 +1024,19 @@ class MSpecGroup
   end
 
   def ruby_version_is(*args, &block)
-    block.call
+    mspec_version_guard(args) ? block.call : nil
   end
 
   def ruby_bug(*args, &block)
-    block.call
+    mspec_version_guard(args) ? nil : block.call
   end
 
   def platform_is(*args, &block)
-    block.call
+    mspec_platform_match?(args) ? block.call : nil
   end
 
   def platform_is_not(*args, &block)
-    nil
+    mspec_platform_match?(args) ? nil : block.call
   end
 
   def not_supported_on(*args, &block)
@@ -1031,19 +1104,19 @@ def describe(desc = nil, options = nil, &block)
 end
 
 def ruby_version_is(*args, &block)
-  block.call
+  mspec_version_guard(args) ? block.call : nil
 end
 
 def ruby_bug(*args, &block)
-  block.call
+  mspec_version_guard(args) ? nil : block.call
 end
 
 def platform_is(*args, &block)
-  block.call
+  mspec_platform_match?(args) ? block.call : nil
 end
 
 def platform_is_not(*args, &block)
-  nil
+  mspec_platform_match?(args) ? nil : block.call
 end
 
 def not_supported_on(*args, &block)

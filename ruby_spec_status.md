@@ -2,33 +2,30 @@
 
 How much of [ruby/spec](https://github.com/ruby/spec) fola runs through its MSpec shim.
 
-> **Snapshot.** Core/language and library rerun on 2026-11-17, each with 2 jobs. Raw per-file data was saved under `/tmp/rubyspec-core-language-rerun.json` and `/tmp/rubyspec-library-rerun.json`.
+> **Snapshot.** Core/language and library rerun on 2026-11-23 with real version/platform guards (issue #245; fola reports Ruby 3.4.0, x86_64-linux), each with 2 jobs. The "Syntax load errors" section below is from the 2026-11-17 run.
 
 ## Summary
 
 ### core/ and language/
 
-
-Files: 2237  pass=81  partial=1572  loaderror=518  timeout=8  crash=58
-Examples (files that loaded): 12325  passed=1489 (12.1%)  failed=990  errored=9846
-Files that load: 1653/2237 (73.9%)  fully passing: 81
+Files: 2237  pass=113  partial=1584  loaderror=513  timeout=11  crash=16
+Examples (files that loaded): 12576  passed=2325 (18.5%)  failed=1017  errored=9234
+Files that load: 1697/2237 (75.9%)  fully passing: 113
 
 ### Why files don't load
 
--   111  SyntaxError: singleton method receiver must be self
--    99  SyntaxError: unsupported Ruby syntax: PM_SOURCE_FILE_NODE
--    55  SyntaxError: integer literal too large to represent
--    45  Segmentation fault in translateNode (compiler/translator.zig)
--    41  SyntaxError: unsupported Ruby syntax: PM_SPLAT_NODE
--    31  SyntaxError: unsupported Ruby syntax: PM_SINGLETON_CLASS_NODE
--    30  SyntaxError: beginless and endless ranges are unsupported
--    16  SyntaxError: unsupported Ruby syntax: PM_INTERPOLATED_REGULAR_EXPRESSION_NODE
+-   121  SyntaxError: singleton method receiver must be self
+-   102  SyntaxError: unsupported Ruby syntax: PM_SOURCE_FILE_NODE
+-    53  runner UnsupportedNode
+-    35  SyntaxError: unsupported Ruby syntax: PM_SINGLETON_CLASS_NODE
+-    32  SyntaxError: integer literal too large to represent
+-    31  SyntaxError: beginless and endless ranges are unsupported
+-    17  SyntaxError: unsupported Ruby syntax: PM_INTERPOLATED_REGULAR_EXPRESSION_NODE
+-    16  NoMethodError: undefined method '_' for main
 -    16  SyntaxError: unsupported Ruby syntax: PM_SOURCE_LINE_NODE
--    14  NoMethodError: undefined method '_' for main
 -    14  SyntaxError: unsupported Ruby syntax: PM_CONSTANT_PATH_WRITE_NODE
--    13  SyntaxError: unsupported Ruby syntax: PM_DEFINED_NODE
 -     7  SyntaxError: unsupported Ruby syntax: PM_X_STRING_NODE
--     6  TypeMismatch
+-     6  SyntaxError: unsupported Ruby syntax: PM_RATIONAL_NODE
 -     6  SyntaxError: unsupported Ruby syntax: PM_INTERPOLATED_X_STRING_NODE
 -     6  SyntaxError: unsupported Ruby syntax: PM_RESCUE_MODIFIER_NODE
 -     6  no output
@@ -36,173 +33,170 @@ Files that load: 1653/2237 (73.9%)  fully passing: 81
 -     5  SyntaxError: unsupported Ruby syntax: PM_NUMBERED_REFERENCE_READ_NODE
 -     5  SyntaxError: unsupported Ruby syntax: PM_BACK_REFERENCE_READ_NODE
 -     4  SyntaxError: unsupported Ruby syntax: PM_IMAGINARY_NODE
--     4  SyntaxError: unsupported Ruby syntax: PM_RATIONAL_NODE
+-     4  SyntaxError: unsupported Ruby syntax: PM_IMPLICIT_NODE
 -     4  runner Thrown
 -     4  SyntaxError: unsupported Ruby syntax: PM_INTERPOLATED_SYMBOL_NODE
--     3  runner OutOfMemory
+-     3  Segmentation fault in walk (vm/regexp.zig)
+-     2  runner OutOfMemory
+-     2  runner Break
 
 ### Why examples fail
 
--  2535  NameError: uninitialized constant _
--  1095  NoMethodError: undefined method '_' for an instance of String
--   613  NoMethodError: undefined method '_' for nil
--   593  mspec helper missing: tmp
--   501  TypeError: type mismatch
--   487  mspec helper missing: mock
--   413  mspec helper missing: rm_r
--   303  mspec helper missing: pack_format
--   271  ArgumentError: wrong number of arguments
--   227  mspec helper missing: Integer
--   202  NoMethodError: undefined method '_' for an instance of Array
--   150  NoMethodError: undefined method '_' for module ArraySpecs
--   139  NoMethodError: undefined method '_' for an instance of Hash
--   136  NoMethodError: undefined method '_' for an instance of Object
--   128  ZeroDivisionError: divided by 0
--   125  NoMethodError: undefined method '_' for an instance of Class
--   112  mspec helper missing: be_computed_by
--   107  LocalJumpError: no block given (yield)
--   106  NoMethodError: undefined method '_' for an instance of Integer
--   101  Expected ArgumentError but got NoMethodError: undefined method '_' for an instance of String
--    90  NoMethodError: undefined method '_' for an instance of Symbol
--    81  NoMethodError: undefined method '_' for an instance of Proc
--    76  NoMethodError: undefined method '_' for an instance of MatchData
--    69  NoMethodError: undefined method '_' for class IO
--    66  NoMethodError: undefined method '_' for module Process
+-  2903  NameError: uninitialized constant _
+-   932  NoMethodError: undefined method '_' for an instance of String
+-   652  TypeError: type mismatch
+-   520  NoMethodError: undefined method '_' for nil
+-   387  mspec helper missing: instance_variable_get
+-   337  ArgumentError: wrong number of arguments
+-   179  mspec helper missing: new_fd
+-   144  mspec helper missing: new_io
+-   143  ZeroDivisionError: divided by 0
+-   142  NoMethodError: undefined method '_' for class IO
+-   135  NoMethodError: undefined method '_' for an instance of Object
+-   122  NoMethodError: undefined method '_' for an instance of Integer
+-   107  NoMethodError: undefined method '_' for class File
+-   103  LocalJumpError: no block given (yield)
+-   102  NoMethodError: undefined method '_' for an instance of Symbol
+-    96  NoMethodError: undefined method '_' for module ArraySpecs
+-    93  NoMethodError: undefined method '_' for an instance of Hash
+-    91  mspec helper missing: Float
+-    90  NoMethodError: undefined method '_' for an instance of Array
+-    90  Expected ArgumentError but got NoMethodError: undefined method '_' for an instance of String
+-    81  NoMethodError: undefined method '_' for an instance of MSpecMockObject
+-    80  NoMethodError: undefined method '_' for module Kernel
+-    78  NoMethodError: undefined method '_' for an instance of Proc
+-    73  NoMethodError: undefined method '_' for an instance of MatchData
+-    69  NoMethodError: undefined method '_' for module Process
 
 ### By area (files / loaded / fully passing / examples passed of run)
 
 | area | files | loaded | passing files | examples |
 |---|---:|---:|---:|---:|
 | core/argf | 35 | 7 | 0 | 0/8 |
-| core/array | 132 | 101 | 4 | 227/1396 |
-| core/basicobject | 14 | 7 | 0 | 0/25 |
+| core/array | 132 | 84 | 7 | 236/1040 |
+| core/basicobject | 14 | 8 | 0 | 9/56 |
 | core/binding | 12 | 8 | 1 | 27/48 |
-| core/builtin_constants | 1 | 1 | 0 | 0/27 |
-| core/class | 8 | 1 | 0 | 0/3 |
+| core/builtin_constants | 1 | 1 | 0 | 0/17 |
+| core/class | 8 | 2 | 0 | 2/9 |
 | core/comparable | 7 | 6 | 0 | 1/28 |
-| core/complex | 43 | 37 | 0 | 2/124 |
+| core/complex | 43 | 38 | 0 | 7/134 |
 | core/conditionvariable | 4 | 2 | 1 | 1/2 |
-| core/data | 13 | 9 | 0 | 0/43 |
-| core/dir | 34 | 25 | 1 | 87/384 |
-| core/encoding | 45 | 43 | 0 | 0/635 |
-| core/enumerable | 61 | 39 | 0 | 7/294 |
-| core/enumerator | 73 | 58 | 0 | 7/269 |
-| core/env | 45 | 43 | 1 | 53/205 |
-| core/exception | 39 | 19 | 2 | 18/93 |
+| core/data | 13 | 12 | 0 | 0/75 |
+| core/dir | 34 | 24 | 1 | 140/317 |
+| core/encoding | 45 | 44 | 0 | 0/652 |
+| core/enumerable | 61 | 31 | 0 | 7/225 |
+| core/enumerator | 73 | 57 | 0 | 7/267 |
+| core/env | 45 | 36 | 2 | 48/168 |
+| core/exception | 39 | 19 | 2 | 18/98 |
 | core/false | 9 | 8 | 3 | 6/12 |
-| core/fiber | 15 | 10 | 1 | 13/86 |
-| core/file | 111 | 93 | 6 | 21/714 |
-| core/filetest | 25 | 25 | 0 | 5/159 |
-| core/float | 50 | 41 | 3 | 52/185 |
-| core/gc | 18 | 18 | 0 | 0/49 |
-| core/hash | 69 | 56 | 3 | 38/328 |
-| core/integer | 70 | 46 | 4 | 87/317 |
-| core/io | 109 | 81 | 0 | 0/1218 |
-| core/kernel | 118 | 72 | 8 | 51/756 |
+| core/fiber | 15 | 11 | 1 | 11/92 |
+| core/file | 111 | 99 | 4 | 135/604 |
+| core/filetest | 25 | 25 | 1 | 34/87 |
+| core/float | 50 | 45 | 3 | 59/218 |
+| core/gc | 18 | 18 | 0 | 0/50 |
+| core/hash | 69 | 51 | 4 | 57/279 |
+| core/integer | 70 | 50 | 6 | 90/330 |
+| core/io | 109 | 88 | 4 | 11/1394 |
+| core/kernel | 118 | 81 | 10 | 280/1000 |
 | core/main | 7 | 5 | 0 | 2/28 |
 | core/marshal | 6 | 4 | 0 | 6/21 |
-| core/matchdata | 30 | 24 | 0 | 31/130 |
-| core/math | 29 | 27 | 0 | 74/222 |
-| core/method | 27 | 18 | 0 | 0/45 |
-| core/module | 86 | 52 | 0 | 61/348 |
+| core/matchdata | 30 | 24 | 1 | 31/125 |
+| core/math | 29 | 28 | 2 | 77/213 |
+| core/method | 27 | 18 | 2 | 0/43 |
+| core/module | 86 | 54 | 1 | 45/354 |
 | core/mutex | 7 | 5 | 4 | 14/28 |
 | core/nil | 18 | 17 | 8 | 13/26 |
-| core/numeric | 46 | 40 | 0 | 11/101 |
-| core/objectspace | 29 | 27 | 0 | 0/89 |
-| core/proc | 26 | 16 | 0 | 12/111 |
-| core/process | 92 | 75 | 7 | 6/153 |
+| core/numeric | 46 | 42 | 1 | 12/106 |
+| core/objectspace | 29 | 28 | 0 | 0/100 |
+| core/proc | 26 | 16 | 0 | 15/112 |
+| core/process | 92 | 82 | 1 | 6/193 |
 | core/queue | 15 | 15 | 0 | 2/49 |
 | core/random | 10 | 10 | 0 | 27/87 |
-| core/range | 35 | 14 | 0 | 8/51 |
-| core/rational | 32 | 27 | 1 | 4/110 |
-| core/refinement | 8 | 7 | 2 | 5/10 |
-| core/regexp | 24 | 23 | 1 | 29/175 |
-| core/ruby | 1 | 1 | 0 | 0/2 |
-| core/set | 57 | 52 | 0 | 0/153 |
-| core/signal | 3 | 2 | 0 | 6/9 |
-| core/sizedqueue | 16 | 15 | 0 | 2/62 |
-| core/string | 151 | 124 | 0 | 130/1896 |
+| core/range | 35 | 14 | 0 | 9/51 |
+| core/rational | 32 | 29 | 1 | 4/121 |
+| core/refinement | 8 | 7 | 3 | 6/10 |
+| core/regexp | 24 | 23 | 2 | 30/175 |
+| core/ruby | 1 | 1 | 1 | 0/0 |
+| core/set | 57 | 55 | 0 | 0/166 |
+| core/signal | 3 | 2 | 1 | 8/10 |
+| core/sizedqueue | 16 | 16 | 0 | 5/66 |
+| core/string | 151 | 126 | 12 | 310/1937 |
 | core/struct | 30 | 25 | 0 | 0/99 |
-| core/symbol | 29 | 27 | 4 | 17/150 |
+| core/symbol | 29 | 27 | 4 | 18/151 |
 | core/systemexit | 2 | 2 | 0 | 0/6 |
-| core/thread | 55 | 18 | 0 | 8/67 |
-| core/threadgroup | 5 | 3 | 1 | 0/4 |
-| core/time | 66 | 56 | 6 | 57/173 |
+| core/thread | 55 | 39 | 3 | 50/197 |
+| core/threadgroup | 5 | 2 | 0 | 0/4 |
+| core/time | 66 | 59 | 5 | 149/317 |
 | core/tracepoint | 20 | 14 | 0 | 0/29 |
 | core/true | 9 | 8 | 3 | 6/12 |
-| core/unboundmethod | 21 | 16 | 0 | 0/42 |
-| core/warning | 5 | 5 | 0 | 0/27 |
-| language | 67 | 19 | 6 | 131/263 |
+| core/unboundmethod | 21 | 16 | 2 | 0/40 |
+| core/warning | 5 | 5 | 0 | 0/31 |
+| language | 67 | 20 | 6 | 156/306 |
 | language/predefined | 2 | 0 | 0 | 0/0 |
-| language/regexp | 11 | 4 | 0 | 124/139 |
+| language/regexp | 11 | 4 | 0 | 138/153 |
 
-
-The 486 syntax load errors are listed by exact syntax message, with every affected file, below. The remaining 32 load errors are non-syntax errors; crashes and timeouts are reported separately.
-
-The shim change removed most of the previously reported missing `instance_variable_set` failures: 31 examples still mention that method, down from 275. These now appear as runtime method-resolution errors rather than missing MSpec helpers.
 
 ### library/
 
-
-Files: 1527  pass=79  partial=703  loaderror=740  timeout=3  crash=2
-Examples (files that loaded): 2716  passed=310 (11.4%)  failed=96  errored=2310
-Files that load: 782/1527 (51.2%)  fully passing: 79
+Files: 1527  pass=128  partial=718  loaderror=676  timeout=5  crash=0
+Examples (files that loaded): 2974  passed=415 (14.0%)  failed=100  errored=2459
+Files that load: 846/1527 (55.4%)  fully passing: 128
 
 ### Why files don't load
 
--   110  TypeMismatch
--    90  LoadError: cannot load such file -- matrix
+-    93  LoadError: cannot load such file -- matrix
+-    86  LoadError: cannot load such file -- cgi
 -    59  LoadError: cannot load such file -- stringio
--    52  LoadError: cannot load such file -- win32ole
--    47  LoadError: cannot load such file -- bigdecimal
+-    48  LoadError: cannot load such file -- bigdecimal
 -    44  LoadError: cannot load such file -- strscan
 -    42  LoadError: cannot load such file -- csv
 -    33  SyntaxError: unsupported Ruby syntax: PM_RESCUE_MODIFIER_NODE
 -    25  SyntaxError: unsupported Ruby syntax: PM_SOURCE_FILE_NODE
 -    24  LoadError: cannot load such file -- zlib
+-    20  LoadError: cannot load such file -- syslog
+-    15  LoadError: cannot load such file -- openssl
 -    13  LoadError: cannot load such file -- etc
--    13  LoadError: cannot load such file -- openssl
 -    13  LoadError: cannot load such file -- ostruct
 -    11  LoadError: cannot load such file -- erb
 -    11  LoadError: cannot load such file -- open3
 -    11  LoadError: cannot load such file -- prime
 -    10  LoadError: cannot load such file -- digest
--    10  NoMethodError: undefined method '_' for main
 -    10  LoadError: cannot load such file -- getoptlong
--     9  SyntaxError: unsupported Ruby syntax: PM_SPLAT_NODE
 -     8  LoadError: cannot load such file -- coverage
--     7  SyntaxError: integer literal too large to represent
+-     8  NoMethodError: undefined method '_' for main
 -     7  SyntaxError: unsupported Ruby syntax: PM_SINGLETON_CLASS_NODE
--     7  SyntaxError: unsupported Ruby syntax: PM_DEFINED_NODE
 -     6  LoadError: cannot load such file -- base64
+-     6  SyntaxError: integer literal too large to represent
+-     6  SyntaxError: unsupported Ruby syntax: PM_X_STRING_NODE
+-     6  LoadError: cannot load such file -- ipaddr
 
 ### Why examples fail
 
--   992  NameError: uninitialized constant _
--   384  NoMethodError: undefined method '_' for nil
--   182  LocalJumpError: no block given (yield)
--   119  NoMethodError: undefined method '_' for class Socket
--    99  TypeError: type mismatch
--    77  mspec helper missing: tmp
+-  1127  NameError: uninitialized constant _
+-   407  NoMethodError: undefined method '_' for nil
+-   183  LocalJumpError: no block given (yield)
+-   122  NoMethodError: undefined method '_' for class Socket
+-    98  TypeError: type mismatch
 -    51  NoMethodError: undefined method '_' for an instance of Example
+-    47  NoMethodError: undefined method '_' for class BasicSocket
 -    40  NoMethodError: undefined method '_' for class Net::HTTP
--    33  mspec helper missing: mock
--    31  NoMethodError: undefined method '_' for class BasicSocket
 -    27  mspec helper missing: new_datetime
 -    26  Expected SocketError but got NameError: uninitialized constant _
+-    26  mspec helper missing: suppress_warning
 -    22  NoMethodError: undefined method '_' for an instance of MSpecOperator
 -    20  NoMethodError: undefined method '_' for class Date
 -    20  NoMethodError: undefined method '_' for an instance of Pathname
--    19  mspec helper missing: rm_r
--    17  ArgumentError: wrong number of arguments
+-    19  ArgumentError: wrong number of arguments
+-    17  NoMethodError: undefined method '_' for an instance of TCPServer
+-    15  NoMethodError: undefined method '_' for an instance of Date
+-    15  NoMethodError: undefined method '_' for an instance of MSpecMockObject
 -    14  NoMethodError: undefined method '_' for an instance of Integer
--    14  NoMethodError: undefined method '_' for an instance of TCPServer
--    13  Date::Error: invalid date
+-    14  NoMethodError: undefined method '_' for an instance of Socket
 -    13  NoMethodError: undefined method '_' for an instance of Net::HTTP
--    11  NoMethodError: undefined method '_' for an instance of Socket
--    10  NoMethodError: undefined method '_' for an instance of Date
+-    12  NoMethodError: undefined method '_' for class Fiber
+-    11  Date::Error: invalid date
+-    10  NoMethodError: undefined method '_' for an instance of URI::HTTP
 -     9  NoMethodError: undefined method '_' for module URI
--     8  Expected TypeError but got NameError: uninitialized constant _
 
 ### By area (files / loaded / fully passing / examples passed of run)
 
@@ -215,61 +209,59 @@ Files that load: 782/1527 (51.2%)  fully passing: 79
 | library/cgi | 88 | 0 | 0 | 0/0 |
 | library/coverage | 13 | 0 | 0 | 0/0 |
 | library/csv | 42 | 0 | 0 | 0/0 |
-| library/date | 111 | 109 | 31 | 164/298 |
-| library/datetime | 36 | 32 | 3 | 40/107 |
+| library/date | 111 | 111 | 32 | 214/351 |
+| library/datetime | 36 | 36 | 3 | 86/164 |
 | library/delegate | 24 | 21 | 0 | 8/66 |
-| library/digest | 68 | 56 | 0 | 0/113 |
+| library/digest | 68 | 56 | 0 | 0/97 |
 | library/drb | 1 | 0 | 0 | 0/0 |
 | library/erb | 13 | 0 | 0 | 0/0 |
 | library/etc | 19 | 0 | 0 | 0/0 |
-| library/expect | 1 | 1 | 1 | 0/0 |
+| library/expect | 1 | 0 | 0 | 0/0 |
 | library/fiddle | 1 | 0 | 0 | 0/0 |
 | library/find | 2 | 0 | 0 | 0/0 |
 | library/getoptlong | 10 | 0 | 0 | 0/0 |
 | library/io-wait | 3 | 1 | 0 | 0/10 |
 | library/ipaddr | 6 | 0 | 0 | 0/0 |
 | library/irb | 1 | 0 | 0 | 0/0 |
-| library/logger | 14 | 13 | 0 | 0/108 |
+| library/logger | 14 | 13 | 0 | 0/88 |
 | library/matrix | 97 | 3 | 0 | 0/10 |
 | library/mkmf | 1 | 1 | 0 | 0/1 |
 | library/monitor | 6 | 0 | 0 | 0/0 |
-| library/net-ftp | 56 | 0 | 0 | 0/0 |
-| library/net-http | 131 | 121 | 3 | 14/377 |
+| library/net-ftp | 56 | 21 | 1 | 0/74 |
+| library/net-http | 131 | 121 | 3 | 14/380 |
 | library/objectspace | 7 | 0 | 0 | 0/0 |
 | library/observer | 5 | 5 | 0 | 0/8 |
 | library/open3 | 11 | 0 | 0 | 0/0 |
-| library/openssl | 19 | 3 | 0 | 0/3 |
+| library/openssl | 19 | 4 | 1 | 0/3 |
 | library/openstruct | 13 | 0 | 0 | 0/0 |
 | library/optionparser | 2 | 0 | 0 | 0/0 |
-| library/pathname | 21 | 19 | 6 | 22/73 |
+| library/pathname | 21 | 19 | 6 | 24/73 |
 | library/pp | 1 | 0 | 0 | 0/0 |
 | library/prime | 11 | 0 | 0 | 0/0 |
 | library/random | 1 | 0 | 0 | 0/0 |
 | library/rbconfig | 5 | 0 | 0 | 0/0 |
-| library/readline | 25 | 25 | 5 | 0/46 |
+| library/readline | 25 | 25 | 0 | 0/53 |
 | library/resolv | 4 | 0 | 0 | 0/0 |
 | library/ripper | 2 | 0 | 0 | 0/0 |
 | library/rubygems | 2 | 0 | 0 | 0/0 |
 | library/securerandom | 5 | 4 | 0 | 0/16 |
 | library/shellwords | 1 | 0 | 0 | 0/0 |
 | library/singleton | 7 | 7 | 0 | 0/14 |
-| library/socket | 188 | 168 | 5 | 13/909 |
-| library/stringio | 64 | 29 | 0 | 0/250 |
+| library/socket | 188 | 168 | 2 | 13/1040 |
+| library/stringio | 64 | 30 | 0 | 0/261 |
 | library/stringscanner | 44 | 0 | 0 | 0/0 |
-| library/syslog | 20 | 20 | 20 | 0/0 |
-| library/tempfile | 10 | 10 | 1 | 16/50 |
+| library/syslog | 20 | 0 | 0 | 0/0 |
+| library/tempfile | 10 | 10 | 3 | 23/49 |
 | library/thread | 2 | 2 | 0 | 0/2 |
 | library/time | 6 | 6 | 0 | 0/7 |
 | library/timeout | 2 | 0 | 0 | 0/0 |
 | library/tmpdir | 2 | 1 | 1 | 1/1 |
 | library/uri | 105 | 104 | 3 | 32/200 |
 | library/weakref | 5 | 2 | 0 | 0/4 |
-| library/win32ole | 74 | 17 | 0 | 0/41 |
+| library/win32ole | 74 | 73 | 73 | 0/0 |
 | library/yaml | 9 | 1 | 0 | 0/1 |
 | library/zlib | 42 | 0 | 0 | 0/0 |
 
-
-The library suite has now been run for the first time. Missing Ruby standard libraries and unsupported syntax account for many of its load errors.
 
 ## Syntax load errors by message and affected files
 

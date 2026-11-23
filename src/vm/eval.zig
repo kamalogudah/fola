@@ -9173,6 +9173,12 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
     if (try evalEnumerableCall(receiver, n, block, env, allocator, writer)) |result| return result;
     if (receiver == .object) if (receiver.object.native_range) |range| {
         if (try evalRangeCall(receiver.object, range, n, block, env, allocator, writer)) |result| return result;
+    } else if (receiver.object.ivars.get("@exclude_end") != null and n.args.len == 0) {
+        // A Range of Strings (see `evalRange`): bounds only.
+        const o = receiver.object;
+        if (std.mem.eql(u8, n.method, "begin") or std.mem.eql(u8, n.method, "first")) return o.ivars.get("@begin").?;
+        if (std.mem.eql(u8, n.method, "end") or std.mem.eql(u8, n.method, "last")) return o.ivars.get("@end").?;
+        if (std.mem.eql(u8, n.method, "exclude_end?")) return o.ivars.get("@exclude_end").?;
     };
 
     // Fast path for user-defined classes: none of the builtin handlers below
@@ -10912,6 +10918,15 @@ fn trieCall(object: *value.Object, trie: *collections.Trie(Value), method_name: 
 fn evalRange(n: *ast.RangeNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     const start = try eval(n.start, env, allocator, writer);
     const finish = try eval(n.end, env, allocator, writer);
+    if (start == .string and finish == .string) {
+        // A Range of Strings (`"3.4"..."4.0"`, used by version guards) is a
+        // plain bounds holder: it can be read back and compared, not iterated.
+        const generic = try specialObject(env.root(), allocator, "Range");
+        try specialIvar(generic, allocator, "@begin", start);
+        try specialIvar(generic, allocator, "@end", finish);
+        try specialIvar(generic, allocator, "@exclude_end", .{ .boolean = !n.inclusive });
+        return .{ .object = generic };
+    }
     if (start != .integer) return error.TypeMismatch;
     const end: ?i64 = switch (finish) {
         .integer => |v| v,

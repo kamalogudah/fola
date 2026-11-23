@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- ruby/spec shim: real `ruby_version_is`, `ruby_bug`, `platform_is` and
+  `platform_is_not` guards. fola reports Ruby 3.4.0 on `x86_64-linux`, so
+  blocks for newer versions, Windows/macOS or 32-bit platforms are skipped
+  instead of run (issue #245). A Range of Strings (`""..."4.0"`) now
+  evaluates on the tree walker, as a bounds-only Range (`begin`, `end`,
+  `exclude_end?`).
 - ruby/spec shim: `Integer()`/`Kernel.Integer` (prefixes, bases, underscores,
   `exception: false`), the `be_computed_by` matcher, and `before(:all)` /
   `after(:all)` (state shared across a group's examples).

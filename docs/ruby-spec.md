@@ -53,6 +53,11 @@ hang costs one file), aggregates, and prints:
 
 ## What the shim covers
 
+Guards are real: the shim reports Ruby 3.4.0 on `x86_64-linux` (64-bit).
+`ruby_version_is` (version or Range of versions), `ruby_bug`, `platform_is`
+and `platform_is_not` (OS names, `c_long_size:`, `pointer_size:`) run or skip
+their block accordingly.
+
 `describe`/`context`/`it`, `before`/`after` (`:each` and `:all`), shared examples
 (`describe :name, shared: true`, `it_behaves_like`), `x.should == y` and the
 other operators, predicate forms (`x.should.equal?(y)`, `.should_not.include?(z)`),
