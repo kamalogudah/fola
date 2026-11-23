@@ -342,14 +342,11 @@ fn translateFloatNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 fn translateRangeNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const range = @as(*prism.pm_range_node_t, @ptrCast(@alignCast(node)));
     const loc = locationFromPrism(ctx.source, node.location);
-    if (range.left == null or range.right == null) {
-        ctx.reportError(.UnsupportedNode, loc, "beginless and endless ranges are unsupported", .{});
-        return ast.makeNode(ctx.arena, ast.NoOpNode{ .loc = loc });
-    }
     return ast.makeNode(ctx.arena, ast.RangeNode{
         .loc = loc,
-        .start = translateNode(ctx, range.left.?),
-        .end = translateNode(ctx, range.right.?),
+        .start = if (range.left) |l| translateNode(ctx, l) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
+        // An endless range ends at +Infinity, as `Range.new(1, Float::INFINITY)`.
+        .end = if (range.right) |r| translateNode(ctx, r) else ast.makeNode(ctx.arena, ast.FloatLiteralNode{ .loc = loc, .value = std.math.inf(f64) }),
         .inclusive = range.operator_loc.length == 2,
     });
 }

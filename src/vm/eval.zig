@@ -2161,14 +2161,14 @@ fn rangeClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, 
     if (n.args.len < 2 or n.args.len > 3) return error.ArgumentError;
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
-    if (args[0] != .integer) return error.TypeMismatch;
+    if (args[0] != .integer and args[0] != .nil) return error.TypeMismatch;
     const end: ?i64 = switch (args[1]) {
         .integer => |v| v,
         .float => |v| if (std.math.isInf(v) and v > 0) null else return error.TypeMismatch,
         else => return error.TypeMismatch,
     };
     const object = try specialObject(env.root(), allocator, "Range");
-    object.native_range = .{ .start = args[0].integer, .end = end, .inclusive = !(args.len == 3 and args[2].isTruthy()) };
+    object.native_range = .{ .start = if (args[0] == .integer) args[0].integer else null, .end = end, .inclusive = !(args.len == 3 and args[2].isTruthy()) };
     return .{ .object = object };
 }
 
@@ -11119,14 +11119,14 @@ fn evalRange(n: *ast.RangeNode, env: *Environment, allocator: std.mem.Allocator,
         try specialIvar(generic, allocator, "@exclude_end", .{ .boolean = !n.inclusive });
         return .{ .object = generic };
     }
-    if (start != .integer) return error.TypeMismatch;
+    if (start != .integer and start != .nil) return error.TypeMismatch;
     const end: ?i64 = switch (finish) {
         .integer => |v| v,
         .float => |v| if (std.math.isInf(v) and v > 0) null else return error.TypeMismatch,
         else => return error.TypeMismatch,
     };
     const object = try specialObject(env.root(), allocator, "Range");
-    object.native_range = .{ .start = start.integer, .end = end, .inclusive = n.inclusive };
+    object.native_range = .{ .start = if (start == .integer) start.integer else null, .end = end, .inclusive = n.inclusive };
     return .{ .object = object };
 }
 
@@ -11135,7 +11135,8 @@ const writeRange = builtins.format.writeRange;
 /// How many Integers `range` holds, or `null` when it's endless.
 fn rangeCount(range: value.Range) ?i128 {
     const end = range.end orelse return null;
-    return @max(0, @as(i128, end) - range.start + @intFromBool(range.inclusive));
+    const start = range.start orelse return null;
+    return @max(0, @as(i128, end) - start + @intFromBool(range.inclusive));
 }
 
 /// The Integers in a finite `range`, as a new Array.
@@ -11145,7 +11146,7 @@ fn rangeToArray(range: value.Range, env: *Environment, allocator: std.mem.Alloca
     const len = std.math.cast(usize, count) orelse return error.OutOfMemory;
     list.ensureTotalCapacity(allocator, len) catch return error.OutOfMemory;
     var i: i128 = 0;
-    while (i < count) : (i += 1) list.appendAssumeCapacity(.{ .integer = @intCast(range.start + i) });
+    while (i < count) : (i += 1) list.appendAssumeCapacity(.{ .integer = @intCast(range.start.? + i) });
     return list;
 }
 
@@ -11156,7 +11157,7 @@ fn rangeCovers(range: value.Range, v: Value) bool {
         .float => |f| f,
         else => return false,
     };
-    if (x < @as(f64, @floatFromInt(range.start))) return false;
+    if (range.start) |s| if (x < @as(f64, @floatFromInt(s))) return false;
     const end: f64 = @floatFromInt(range.end orelse return true);
     return if (range.inclusive) x <= end else x < end;
 }
@@ -11180,7 +11181,7 @@ const range_enumerable_methods = [_][]const u8{
 fn evalRangeCall(object: *value.Object, range: value.Range, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const m = n.method;
     const no_args = n.args.len == 0;
-    if (no_args and (std.mem.eql(u8, m, "begin") or (std.mem.eql(u8, m, "first") and block == null))) return .{ .integer = range.start };
+    if (no_args and (std.mem.eql(u8, m, "begin") or (std.mem.eql(u8, m, "first") and block == null))) return if (range.start) |s| .{ .integer = s } else .{ .nil = {} };
     if (no_args and std.mem.eql(u8, m, "end")) return if (range.end) |end| .{ .integer = end } else .{ .nil = {} };
     if (no_args and std.mem.eql(u8, m, "exclude_end?")) return .{ .boolean = !range.inclusive };
     if (no_args and (std.mem.eql(u8, m, "to_s") or std.mem.eql(u8, m, "inspect"))) {
@@ -11202,7 +11203,7 @@ fn evalRangeCall(object: *value.Object, range: value.Range, n: *ast.CallNode, bl
             if (range.end == null) return try makeLazy(env, allocator, .{ .source = .{ .object = object } });
             return try makeEnumerator(env, allocator, .{ .array = try rangeToArray(range, env, allocator) }, "each", &.{});
         };
-        var current = range.start;
+        var current = range.start orelse return error.TypeMismatch;
         while (true) {
             if (range.end) |end| if (current > end or (!range.inclusive and current == end)) break;
             _ = try invokeClosureValues(b, &.{.{ .integer = current }}, allocator, writer);
@@ -11216,7 +11217,7 @@ fn evalRangeCall(object: *value.Object, range: value.Range, n: *ast.CallNode, bl
         if (step <= 0) return raiseNamed(env, allocator, "ArgumentError", "step can't be negative or zero", null);
         const list = array.create(allocator) catch return error.OutOfMemory;
         if (block == null and range.end == null) return raiseNamed(env, allocator, "RangeError", "cannot convert endless range to an array", null);
-        var current = range.start;
+        var current = range.start orelse return error.TypeMismatch;
         while (true) {
             if (range.end) |end| if (current > end or (!range.inclusive and current == end)) break;
             if (block) |b| {
@@ -11232,17 +11233,17 @@ fn evalRangeCall(object: *value.Object, range: value.Range, n: *ast.CallNode, bl
         if (want < 0) return raiseNamed(env, allocator, "ArgumentError", "negative array size", null);
         const list = array.create(allocator) catch return error.OutOfMemory;
         var i: i64 = 0;
-        while (i < want) : (i += 1) list.append(allocator, .{ .integer = std.math.add(i64, range.start, i) catch break }) catch return error.OutOfMemory;
+        while (i < want) : (i += 1) list.append(allocator, .{ .integer = std.math.add(i64, range.start orelse return error.TypeMismatch, i) catch break }) catch return error.OutOfMemory;
         return .{ .array = list };
     }
     if (no_args and (std.mem.eql(u8, m, "to_a") or std.mem.eql(u8, m, "entries"))) return .{ .array = try rangeToArray(range, env, allocator) };
-    if (no_args and block == null and range.end != null) {
+    if (no_args and block == null and range.end != null and range.start != null) {
         // `min`/`max` of an Integer Range are its bounds; `last` its end.
         const count = rangeCount(range).?;
-        const last = range.start + count - 1;
-        if (std.mem.eql(u8, m, "min")) return if (count > 0) .{ .integer = range.start } else .{ .nil = {} };
+        const last = range.start.? + count - 1;
+        if (std.mem.eql(u8, m, "min")) return if (count > 0) .{ .integer = range.start.? } else .{ .nil = {} };
         if (std.mem.eql(u8, m, "max") or std.mem.eql(u8, m, "last")) return if (count > 0) .{ .integer = @intCast(last) } else .{ .nil = {} };
-        if (std.mem.eql(u8, m, "sum")) return .{ .integer = std.math.cast(i64, @divExact(count * (range.start + last), 2)) orelse return raiseNamed(env, allocator, "RangeError", "range sum too big", null) };
+        if (std.mem.eql(u8, m, "sum")) return .{ .integer = std.math.cast(i64, @divExact(count * (range.start.? + last), 2)) orelse return raiseNamed(env, allocator, "RangeError", "range sum too big", null) };
     }
     const enumerable = for (range_enumerable_methods) |name| {
         if (std.mem.eql(u8, m, name)) break true;
@@ -11313,7 +11314,7 @@ fn cursorNext(cursor: *LazyCursor, allocator: std.mem.Allocator, writer: *std.Io
         .object => |object| {
             if (object.native_range) |range| {
                 const offset = std.math.cast(i64, cursor.index) orelse return null;
-                const current = std.math.add(i64, range.start, offset) catch return null;
+                const current = std.math.add(i64, range.start orelse return null, offset) catch return null;
                 if (range.end) |end| {
                     if (current > end or (!range.inclusive and current == end)) return null;
                 }
@@ -12669,7 +12670,7 @@ fn coerceToInt(v: Value, env: *Environment, allocator: std.mem.Allocator, writer
 /// elements (`a[1..-2]`): `null` when the start is out of bounds.
 fn rangeSlice(r: value.Range, len: usize) ?struct { start: usize, count: usize } {
     const n: i64 = @intCast(len);
-    var from = r.start;
+    var from = r.start orelse 0;
     if (from < 0) from += n;
     if (from < 0 or from > n) return null;
     var stop = r.end orelse -1;
@@ -21735,8 +21736,8 @@ fn dbWhere(relation: *value.Object, args: []const Value, negate: bool, env: *Env
                 const cond: orm.Condition = .{ .range = .{ .has_end = r.end != null, .exclusive = !r.inclusive } };
                 const sql = orm.condition(allocator, column, cond, negate) catch return error.OutOfMemory;
                 if (r.end) |end| {
-                    try dbAddWhere(out, sql, &.{ .{ .integer = r.start }, .{ .integer = end } }, allocator);
-                } else try dbAddWhere(out, sql, &.{.{ .integer = r.start }}, allocator);
+                    try dbAddWhere(out, sql, &.{ .{ .integer = r.start orelse return error.TypeMismatch }, .{ .integer = end } }, allocator);
+                } else try dbAddWhere(out, sql, &.{.{ .integer = r.start orelse return error.TypeMismatch }}, allocator);
             } else if (isDbModelClass(env, o.class)) {
                 // A record stands for its primary key.
                 const attrs = o.ivars.get("fola_db_attributes") orelse return dbError(env, allocator, "Fola::DB::Error", "{s} has no attributes", .{o.class.name});
@@ -23399,7 +23400,7 @@ fn dbIncludes(set: Value, val: Value, env: *Environment, allocator: std.mem.Allo
     }
     if (set == .object) if (set.object.native_range) |r| {
         const i = if (val == .integer) val.integer else return false;
-        if (i < r.start) return false;
+        if (r.start) |s| if (i < s) return false;
         const end = r.end orelse return true;
         return if (r.inclusive) i <= end else i < end;
     };
@@ -25810,10 +25811,11 @@ fn cliItems(val: Value, allocator: std.mem.Allocator) EvalError![]const Value {
         .array => |list| return list.items,
         .object => |o| if (o.native_range) |r| {
             const end = r.end orelse return error.TypeMismatch;
+            const first = r.start orelse return error.TypeMismatch;
             const last = if (r.inclusive) end else end - 1;
-            if (last < r.start) return &.{};
-            const items = allocator.alloc(Value, @intCast(last - r.start + 1)) catch return error.OutOfMemory;
-            for (items, 0..) |*item, i| item.* = .{ .integer = r.start + @as(i64, @intCast(i)) };
+            if (last < first) return &.{};
+            const items = allocator.alloc(Value, @intCast(last - first + 1)) catch return error.OutOfMemory;
+            for (items, 0..) |*item, i| item.* = .{ .integer = first + @as(i64, @intCast(i)) };
             return items;
         },
         else => {},
@@ -28113,7 +28115,7 @@ fn evalSecureRandomCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.
             .float => |max| return .{ .float = if (max > 0) unit * max else unit },
             .object => |o| if (o.native_range) |range| {
                 const last: i128 = range.end orelse return raiseNamed(env, allocator, "ArgumentError", "invalid argument - endless range", null);
-                const span: i128 = last - range.start + @intFromBool(range.inclusive);
+                const span: i128 = last - (range.start orelse return raiseNamed(env, allocator, "ArgumentError", "invalid argument - beginless range", null)) + @intFromBool(range.inclusive);
                 if (span <= 0) return raiseNamed(env, allocator, "ArgumentError", "invalid argument - empty range", null);
                 // Only `Integer::MIN..Integer::MAX` spans all 2^64 values,
                 // where any 64 random bits will do.
@@ -28122,7 +28124,7 @@ fn evalSecureRandomCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.
                     return .{ .integer = @bitCast(bits) };
                 }
                 const offset = crypto.Random.Secure.uintLessThan(io, @intCast(span)) catch |err| return secureRandomError(env, allocator, err);
-                return .{ .integer = @intCast(range.start + @as(i128, offset)) };
+                return .{ .integer = @intCast(range.start.? + @as(i128, offset)) };
             },
             else => {},
         }

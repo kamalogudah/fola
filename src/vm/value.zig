@@ -219,9 +219,10 @@ pub const Object = struct {
     }
 };
 
-/// An Integer range; `end` is null for an endless range (`1..`).
+/// An Integer range; `start` is null for a beginless range (`..5`) and
+/// `end` for an endless one (`1..`).
 pub const Range = struct {
-    start: i64,
+    start: ?i64,
     end: ?i64,
     inclusive: bool,
 };

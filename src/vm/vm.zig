@@ -1868,14 +1868,14 @@ pub const VM = struct {
         const exclusive = self.readByte() != 0;
         const finish = try self.stack.pop();
         const start = try self.stack.pop();
-        if (start != .integer) return error.TypeMismatch;
+        if (start != .integer and start != .nil) return error.TypeMismatch;
         const end: ?i64 = switch (finish) {
             .integer => |v| v,
             .float => |v| if (std.math.isInf(v) and v > 0) null else return error.TypeMismatch,
             else => return error.TypeMismatch,
         };
         const obj = try self.allocateObject(try self.builtinClass("Range"));
-        obj.native_range = .{ .start = start.integer, .end = end, .inclusive = !exclusive };
+        obj.native_range = .{ .start = if (start == .integer) start.integer else null, .end = end, .inclusive = !exclusive };
         try self.stack.push(self.allocator, .{ .object = obj });
     }
 
@@ -1898,7 +1898,7 @@ pub const VM = struct {
             },
             .nil => {},
             .object => |o| if (o.native_range) |range| {
-                if (range.end == null) return self.raiseNamed("RangeError", endless_to_a_message);
+                if (range.end == null or range.start == null) return self.raiseNamed("RangeError", endless_to_a_message);
                 try appendRangeItems(self.allocator, list, range);
             } else list.append(self.allocator, val) catch return error.OutOfMemory,
             else => list.append(self.allocator, val) catch return error.OutOfMemory,
@@ -1913,13 +1913,14 @@ pub const VM = struct {
         const len = std.math.cast(usize, count) orelse return error.OutOfMemory;
         list.ensureUnusedCapacity(allocator, len) catch return error.OutOfMemory;
         var i: i128 = 0;
-        while (i < count) : (i += 1) list.appendAssumeCapacity(.{ .integer = @intCast(range.start + i) });
+        while (i < count) : (i += 1) list.appendAssumeCapacity(.{ .integer = @intCast(range.start.? + i) });
     }
 
     /// How many Integers `range` holds, or `null` when it's endless.
     fn rangeCount(range: value.Range) ?i128 {
         const end = range.end orelse return null;
-        return @max(0, @as(i128, end) - range.start + @intFromBool(range.inclusive));
+        const start = range.start orelse return null;
+        return @max(0, @as(i128, end) - start + @intFromBool(range.inclusive));
     }
 
     /// Raise a new instance of builtin exception class `class_name` with
@@ -2154,7 +2155,7 @@ pub const VM = struct {
         const m = method_name;
         const no_args = args.len == 0;
         const eql = std.mem.eql;
-        if (no_args and (eql(u8, m, "begin") or (eql(u8, m, "first") and !has_block))) return .{ .integer = range.start };
+        if (no_args and (eql(u8, m, "begin") or (eql(u8, m, "first") and !has_block))) return if (range.start) |s| .{ .integer = s } else .{ .nil = {} };
         if (no_args and eql(u8, m, "end")) return if (range.end) |end| .{ .integer = end } else .{ .nil = {} };
         if (no_args and eql(u8, m, "exclude_end?")) return .{ .boolean = !range.inclusive };
         if (no_args and !has_block and (eql(u8, m, "size") or eql(u8, m, "count"))) {
@@ -2187,7 +2188,7 @@ pub const VM = struct {
             .float => |f| f,
             else => return false,
         };
-        if (x < @as(f64, @floatFromInt(range.start))) return false;
+        if (range.start) |s| if (x < @as(f64, @floatFromInt(s))) return false;
         const end: f64 = @floatFromInt(range.end orelse return true);
         return if (range.inclusive) x <= end else x < end;
     }

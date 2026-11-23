@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Beginless and endless range literals (`(..5)`, `(...5)`, `(1..)`, `(1...)`)
+  and `Range.new(nil, n)`: `begin`/`end` return `nil` for the open side, and
+  they work in `case`/`when`, `include?` and slicing (`arr[1..]`, `arr[..2]`),
+  in both the VM and the tree walker. Iterating a beginless range raises.
 - `class << self` / `class << obj` (singleton class bodies): `def`s and
   `attr_*` in the body become singleton methods, in both the VM and the tree
   walker.
