@@ -95,6 +95,15 @@ pub const Regexp = struct {
         return null;
     }
 
+    /// Whether the pattern parses (`Regexp.new` raises `RegexpError` if not).
+    pub fn isValid(self: Regexp) bool {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var parser = Parser{ .allocator = arena.allocator(), .pattern = self.pattern };
+        _ = parser.compile() catch return false;
+        return true;
+    }
+
     /// Whether the pattern matches anywhere in `input` (`Regexp#match?`).
     pub fn matches(self: Regexp, input: []const u8) bool {
         return self.match(input) != null;
@@ -394,6 +403,31 @@ const Parser = struct {
                 self.pos += 1;
                 if (shorthand(escaped)) |class| {
                     value = class;
+                } else if (escaped == 'p' or escaped == 'P') {
+                    if (self.peek() != '{') return error.InvalidPattern;
+                    self.pos += 1;
+                    const name_start = self.pos;
+                    while (self.peek()) |ch| {
+                        if (ch == '}') break;
+                        self.pos += 1;
+                    }
+                    if (self.peek() != '}') return error.InvalidPattern;
+                    var name = self.pattern[name_start..self.pos];
+                    self.pos += 1;
+                    var negate = escaped == 'P';
+                    if (name.len > 0 and name[0] == '^') {
+                        negate = !negate;
+                        name = name[1..];
+                    }
+                    // A script property (`\p{Han}`) this engine has no tables for
+                    // stands for the bytes of multibyte characters.
+                    var set = namedClass(name) orelse blk: {
+                        var high: std.StaticBitSet(256) = .initEmpty();
+                        high.setRangeValue(.{ .start = 128, .end = 256 }, true);
+                        break :blk high;
+                    };
+                    if (negate) set.toggleAll();
+                    value = .{ .kind = .class, .bytes = set };
                 } else if (escaped == 'A') {
                     value.kind = .begin;
                 } else if (escaped == 'z') {
@@ -451,6 +485,25 @@ const Parser = struct {
             }
             self.pos += 1;
             var first = c;
+            if (c == '[' and self.peek() == ':') {
+                const close = std.mem.indexOfPos(u8, self.pattern, self.pos + 1, ":]");
+                if (close) |end| {
+                    var name = self.pattern[self.pos + 1 .. end];
+                    var negate = false;
+                    if (name.len > 0 and name[0] == '^') {
+                        negate = true;
+                        name = name[1..];
+                    }
+                    var set = namedClass(name) orelse return error.InvalidPattern;
+                    if (negate) set.toggleAll();
+                    value.bytes.setUnion(set);
+                    self.pos = end + 2;
+                    // A class can't start a range: `[[:alpha:]-z]`.
+                    if (self.peek() == '-' and self.pos + 1 < self.pattern.len and self.pattern[self.pos + 1] != ']') return error.InvalidPattern;
+                    count += 1;
+                    continue;
+                }
+            }
             if (c == '\\') {
                 first = self.peek() orelse return error.InvalidPattern;
                 self.pos += 1;
@@ -507,6 +560,59 @@ const shorthand_sets = blk: {
 fn shorthand(c: u8) ?State {
     const index = std.mem.indexOfScalar(u8, shorthand_letters, c) orelse return null;
     return .{ .kind = .class, .bytes = shorthand_sets[index] };
+}
+
+/// The bytes of a POSIX bracket class (`[:alpha:]`) or a Unicode property
+/// (`\p{Alpha}`), by name; `null` for a name this engine doesn't know. Bytes
+/// 128 and up (the pieces of multibyte characters) count as letters.
+fn namedClass(raw: []const u8) ?std.StaticBitSet(256) {
+    var buf: [16]u8 = undefined;
+    var len: usize = 0;
+    for (raw) |ch| {
+        if (ch == ' ' or ch == '_' or ch == '-') continue;
+        if (len == buf.len) return null;
+        buf[len] = std.ascii.toLower(ch);
+        len += 1;
+    }
+    const name = buf[0..len];
+    const Named = enum { alnum, alpha, blank, cntrl, digit, graph, lower, print, punct, space, upper, xdigit, ascii, word, any };
+    const table = [_]struct { []const u8, Named }{
+        .{ "alnum", .alnum },     .{ "alpha", .alpha },   .{ "l", .alpha },        .{ "letter", .alpha },
+        .{ "blank", .blank },     .{ "cntrl", .cntrl },   .{ "cc", .cntrl },       .{ "digit", .digit },
+        .{ "nd", .digit },        .{ "graph", .graph },   .{ "lower", .lower },    .{ "ll", .lower },
+        .{ "print", .print },     .{ "punct", .punct },   .{ "p", .punct },        .{ "space", .space },
+        .{ "upper", .upper },     .{ "lu", .upper },      .{ "xdigit", .xdigit },  .{ "ascii", .ascii },
+        .{ "word", .word },       .{ "any", .any },
+    };
+    var kind: ?Named = null;
+    for (table) |entry| {
+        if (std.mem.eql(u8, entry[0], name)) kind = entry[1];
+    }
+    const chosen = kind orelse return null;
+    var set: std.StaticBitSet(256) = .initEmpty();
+    for (0..256) |i| {
+        const b: u8 = @intCast(i);
+        const high = b >= 128;
+        const matches = switch (chosen) {
+            .alnum => std.ascii.isAlphanumeric(b) or high,
+            .alpha => std.ascii.isAlphabetic(b) or high,
+            .blank => b == ' ' or b == '\t',
+            .cntrl => std.ascii.isControl(b),
+            .digit => std.ascii.isDigit(b),
+            .graph => (std.ascii.isPrint(b) and b != ' ') or high,
+            .lower => std.ascii.isLower(b),
+            .print => std.ascii.isPrint(b) or high,
+            .punct => std.ascii.isPrint(b) and !std.ascii.isAlphanumeric(b) and b != ' ',
+            .space => std.ascii.isWhitespace(b),
+            .upper => std.ascii.isUpper(b),
+            .xdigit => std.ascii.isHex(b),
+            .ascii => !high,
+            .word => std.ascii.isAlphanumeric(b) or b == '_' or high,
+            .any => true,
+        };
+        set.setValue(i, matches);
+    }
+    return set;
 }
 
 fn isWordByte(b: u8) bool {

@@ -657,6 +657,12 @@ class MSpecContext
   def mock_numeric(name = nil, options = {})
     MSpecNumericMockObject.new(name, options)
   end
+
+  def mock_to_path(path)
+    obj = MSpecMockObject.new('path')
+    obj.should_receive(:to_path).and_return(path)
+    obj
+  end
 end
 
 # Small MSpec doubles used by ruby/spec. Keep these separate from the
@@ -753,6 +759,10 @@ class MSpecMockObject
     MSpecMockProxy.new(self, method.to_sym)
   end
 
+  def should_not_receive(method)
+    MSpecMockProxy.new(self, method.to_sym).exactly(0)
+  end
+
   def mspec_mock_returns
     @mspec_mock_returns
   end
@@ -777,6 +787,15 @@ def mock_numeric(name = nil, options = {})
   MSpecNumericMockObject.new(name, options)
 end
 
+def mock_to_path(path)
+  obj = MSpecMockObject.new('path')
+  obj.should_receive(:to_path).and_return(path)
+  obj
+end
+
+TOLERANCE = 0.00003
+TIME_TOLERANCE = 20.0
+
 class MSpecNumericMockObject < Numeric
   def initialize(name = nil, options = {})
     @name = name
@@ -786,6 +805,10 @@ class MSpecNumericMockObject < Numeric
 
   def should_receive(method)
     MSpecMockProxy.new(self, method.to_sym)
+  end
+
+  def should_not_receive(method)
+    MSpecMockProxy.new(self, method.to_sym).exactly(0)
   end
 
   def mspec_mock_returns

@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Tree walker: an object's `method_missing` receives calls no method answers;
+  an implicit Integer argument (`Array#at`, `MatchData#end`) converts through
+  `to_int`; `File.basename`/`dirname`/`extname`/`split` convert through
+  `to_path`; `String#scan` takes a Regexp (captures give an Array per match);
+  `Array[1, 2]` (also on a subclass); `protected`/`public` in a class body;
+  `public_instance_methods`; interpolated Regexp literals (`/a#{x}b/`);
+  `Bignum#lcm`; `FrozenError` from a mutating method on a frozen Array.
+- Regexp: POSIX bracket classes (`[[:alpha:]]`, `[[:^digit:]]`) and Unicode
+  property escapes (`\p{Alpha}`, `\P{L}`, `\p{^Digit}`, ASCII-only for the
+  named ones; scripts like `\p{Han}` match multibyte bytes); `Regexp.new`
+  raises `RegexpError` for an unterminated `\p{`.
+- ruby/spec shim: `should_not_receive`, `mock_to_path`, `TOLERANCE` (issue #248).
 - ruby/spec shim: real `ruby_version_is`, `ruby_bug`, `platform_is` and
   `platform_is_not` guards. fola reports Ruby 3.4.0 on `x86_64-linux`, so
   blocks for newer versions, Windows/macOS or 32-bit platforms are skipped
@@ -84,6 +96,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `&block` parameter kept a pointer to the caller's stack for the block;
   storing the block (`@blocks << block`) and calling it later read freed
   memory. The block, and the scope it closes over, are now kept alive.
+- Dividing by a zero Float (`1.0 / 0`, `0.0 / 0.0`, `1 / 0.0`) gives
+  Infinity or NaN as in Ruby instead of raising `ZeroDivisionError`; only
+  Integer division by zero raises.
 
 ## [0.0.2] - 2026-11-15
 

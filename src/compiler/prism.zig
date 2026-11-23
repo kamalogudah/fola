@@ -104,6 +104,7 @@ pub const PM_INTERPOLATED_STRING_NODE: pm_node_type_t = 86;
 pub const PM_EMBEDDED_STATEMENTS_NODE: pm_node_type_t = 48;
 pub const PM_EMBEDDED_VARIABLE_NODE: pm_node_type_t = 49;
 pub const PM_REGULAR_EXPRESSION_NODE: pm_node_type_t = 126;
+pub const PM_INTERPOLATED_REGULAR_EXPRESSION_NODE: pm_node_type_t = 85;
 pub const PM_MATCH_WRITE_NODE: pm_node_type_t = 103;
 pub const PM_SYMBOL_NODE: pm_node_type_t = 144;
 pub const PM_ARRAY_NODE: pm_node_type_t = 6;

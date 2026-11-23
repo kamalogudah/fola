@@ -133,6 +133,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_STRING_NODE => return translateStringNode(ctx, node),
         prism.PM_INTERPOLATED_STRING_NODE => return translateInterpolatedString(ctx, node),
         prism.PM_REGULAR_EXPRESSION_NODE => return translateRegexpNode(ctx, node),
+        prism.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => return translateInterpolatedRegexp(ctx, node),
         prism.PM_MATCH_WRITE_NODE => {
             const match = @as(*prism.pm_match_write_node_t, @ptrCast(@alignCast(node)));
             return translateCallNode(ctx, match.call);
@@ -393,6 +394,20 @@ fn translateRegexpNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const regex = @as(*prism.pm_regular_expression_node_t, @ptrCast(@alignCast(node)));
     const args = ctx.arena.alloc(ast.Node, 1);
     args[0] = ast.makeString(ctx.arena, prism.stringValue(regex.unescaped));
+    return ast.makeNode(ctx.arena, ast.CallNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .receiver = ast.makeConstantRead(ctx.arena, "Regexp"),
+        .method = "new",
+        .args = args,
+        .block = null,
+    });
+}
+
+/// `/a#{x}b/`: `Regexp.new("a" + (x).to_s + "b")`. Prism's interpolated
+/// regexp node has the same layout as the interpolated string node.
+fn translateInterpolatedRegexp(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const args = ctx.arena.alloc(ast.Node, 1);
+    args[0] = translateInterpolatedString(ctx, node);
     return ast.makeNode(ctx.arena, ast.CallNode{
         .loc = locationFromPrism(ctx.source, node.location),
         .receiver = ast.makeConstantRead(ctx.arena, "Regexp"),

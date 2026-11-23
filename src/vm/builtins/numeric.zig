@@ -293,8 +293,9 @@ pub fn Integer(comptime Cx: type) type {
             return .{ .integer = @intCast(g) };
         }
 
-        fn lcm(_: *Cx, recv: Value, args: []const Value, _: ?*Closure) E!Value {
+        fn lcm(cx: *Cx, recv: Value, args: []const Value, _: ?*Closure) E!Value {
             try b.arity(args, 1, 1);
+            if (recv == .big_integer or args[0] == .big_integer) return bigLcm(cx, recv, args[0]);
             const v = try small(recv);
             const other = try b.int(args[0]);
             if (v == 0 or other == 0) return .{ .integer = 0 };
@@ -302,6 +303,42 @@ pub fn Integer(comptime Cx: type) type {
             const ao: u64 = @abs(other);
             const g: u64 = std.math.gcd(av, ao);
             return .{ .integer = @intCast((av / g) * ao) };
+        }
+
+        fn isZeroInt(v: Value) bool {
+            return switch (v) {
+                .integer => |i| i == 0,
+                .big_integer => |big| big.managed.eqlZero(),
+                else => false,
+            };
+        }
+
+        fn absInt(cx: *Cx, v: Value) E!Value {
+            const is_negative = switch (v) {
+                .integer => |i| i < 0,
+                .big_integer => |big| !big.managed.isPositive() and !big.managed.eqlZero(),
+                else => return error.TypeMismatch,
+            };
+            if (!is_negative) return v;
+            return (Value{ .integer = 0 }).sub(v, cx.allocator) catch |err| b.mapOpError(err);
+        }
+
+        /// `lcm` when either side is a big integer: `|a| / gcd * |b|`, with
+        /// the gcd found by Euclid's algorithm on the generic Integer ops.
+        fn bigLcm(cx: *Cx, a: Value, c: Value) E!Value {
+            if ((a != .integer and a != .big_integer) or (c != .integer and c != .big_integer)) return error.TypeMismatch;
+            if (isZeroInt(a) or isZeroInt(c)) return .{ .integer = 0 };
+            const x = try absInt(cx, a);
+            const y = try absInt(cx, c);
+            var g = x;
+            var r = y;
+            while (!isZeroInt(r)) {
+                const next = g.mod(r, cx.allocator) catch |err| return b.mapOpError(err);
+                g = r;
+                r = next;
+            }
+            const quotient = x.div(g, cx.allocator) catch |err| return b.mapOpError(err);
+            return quotient.mul(y, cx.allocator) catch |err| b.mapOpError(err);
         }
 
         fn divmod(cx: *Cx, recv: Value, args: []const Value, _: ?*Closure) E!Value {

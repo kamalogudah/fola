@@ -2079,7 +2079,12 @@ fn matchDataCall(object: *value.Object, n: *ast.CallNode, env: *Environment, all
     }
     if (std.mem.eql(u8, method, "[]") or std.mem.eql(u8, method, "begin") or std.mem.eql(u8, method, "end")) {
         if (n.args.len != 1) return error.ArgumentError;
-        const arg = try eval(n.args[0], env, allocator, writer);
+        const raw_arg = try eval(n.args[0], env, allocator, writer);
+        // An index that isn't an Integer or a name converts through `to_int`.
+        const arg: Value = switch (raw_arg) {
+            .object, .float => .{ .integer = try coerceToInt(raw_arg, env, allocator, writer) },
+            else => raw_arg,
+        };
         const index: usize = switch (arg) {
             .integer => |i| blk: {
                 if (i < 0) {
@@ -2148,6 +2153,13 @@ fn regexpClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment,
     if (!isBuiltinClass(env, class_obj, "Regexp") or !std.mem.eql(u8, n.method, "new")) return null;
     if (n.args.len != 1) return error.ArgumentError;
     const pattern = try evalStringArg(n.args[0], env, allocator, writer);
+    // Only a malformed property escape is reported; other patterns the engine
+    // can't parse yet just never match, as before.
+    const has_property = std.mem.indexOf(u8, pattern, "\\p") != null or std.mem.indexOf(u8, pattern, "\\P") != null;
+    if (has_property and !regexp.Regexp.init(pattern).isValid()) {
+        const message = std.fmt.allocPrint(allocator, "invalid regular expression: /{s}/", .{pattern}) catch return error.OutOfMemory;
+        return raiseNamed(env, allocator, "RegexpError", message, null);
+    }
     const object = try specialObject(env.root(), allocator, "Regexp");
     try specialIvar(object, allocator, "source", .{ .string = pattern });
     return .{ .object = object };
@@ -2627,6 +2639,24 @@ fn filePathArg(val: Value, env: *Environment) EvalError![]const u8 {
     };
 }
 
+/// `filePathArg`, also converting any other object through its `to_path`
+/// (its own method, or what its `method_missing` answers).
+fn filePathArgConverted(val: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]const u8 {
+    if (val == .object and !isFileObject(env, val.object) and !isBuiltinClass(env, val.object.class, "Pathname")) {
+        const converted: Value = if (findMethod(val.object.class, "to_path")) |func|
+            try invokeFunctionValues(func, &.{}, null, val, env, allocator, writer)
+        else if (findMethod(val.object.class, "method_missing")) |func|
+            try invokeFunctionValues(func, &.{.{ .symbol = "to_path" }}, null, val, env, allocator, writer)
+        else
+            return error.TypeMismatch;
+        return switch (converted) {
+            .string => |str| str,
+            else => error.TypeMismatch,
+        };
+    }
+    return filePathArg(val, env);
+}
+
 /// `val` in `to_s` form, as written by `File.write`/`IO#write`/`IO#print`.
 fn valueToS(val: Value, allocator: std.mem.Allocator) EvalError![]const u8 {
     if (val == .string) return val.string;
@@ -2678,6 +2708,17 @@ fn fileWriteAppends(options: Value, allocator: std.mem.Allocator) EvalError!bool
 /// `Array.new`, `Array.new(array)`, `Array.new(size, value)` and
 /// `Array.new(size) { |index| ... }`; `null` for any other class or method.
 fn arrayClassNew(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    // `Array[1, 2]`, also through a subclass (whose instances are plain Arrays here).
+    if (std.mem.eql(u8, n.method, "[]")) {
+        var cursor: ?*value.Class = class_obj;
+        while (cursor) |c| : (cursor = c.superclass) {
+            if (!isBuiltinClass(env, c, "Array")) continue;
+            const items = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(items);
+            return .{ .array = array.copy(allocator, items) catch return error.OutOfMemory };
+        }
+        return null;
+    }
     if (!std.mem.eql(u8, n.method, "new") or !isBuiltinClass(env, class_obj, "Array")) return null;
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
@@ -3043,11 +3084,11 @@ fn fileClassCall(method: FileClassMethod, args: []const Value, block: ?*value.Cl
                 .string => |s| s,
                 else => return error.TypeMismatch,
             } else null;
-            return .{ .string = file.basename(try filePathArg(args[0], env), suffix) };
+            return .{ .string = file.basename(try filePathArgConverted(args[0], env, allocator, writer), suffix) };
         },
         .dirname, .extname, .split => {
             try expectArity(args, 1, 1);
-            const path = try filePathArg(args[0], env);
+            const path = try filePathArgConverted(args[0], env, allocator, writer);
             if (method == .dirname) return .{ .string = file.dirname(path) };
             if (method == .extname) return .{ .string = file.extname(path) };
             const pair = array.create(allocator) catch return error.OutOfMemory;
@@ -9350,6 +9391,12 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
                 if (env.insideActor()) return actorError(env, allocator, "actors cannot change shared classes");
                 return evalInclude(class_obj, n, env, allocator, writer);
             }
+            // Visibility is not enforced by the tree walker: `protected` and
+            // `public` (like `private`) only have to be accepted.
+            if (n.block == null and (std.mem.eql(u8, n.method, "protected") or std.mem.eql(u8, n.method, "public"))) {
+                if (n.args.len == 0) return .{ .nil = {} };
+                return try eval(n.args[0], env, allocator, writer);
+            }
             if (std.mem.eql(u8, n.method, "new")) {
                 if (class_obj.is_module) return error.UnknownMethod;
                 if (isBuiltinClass(env, class_obj, "Class")) return evalClassNew(n, env, block, allocator, writer);
@@ -9392,6 +9439,19 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
             if (try evalObservabilityObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalExtensionCall(receiver, n, env, allocator, writer)) |result| return result;
             if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+            // A method nothing defines goes to the object's `method_missing`
+            // with the name as a Symbol, then the call's arguments.
+            if (!std.mem.eql(u8, n.method, "method_missing")) {
+                if (findMethod(obj.class, "method_missing")) |hook| {
+                    const call_args = try evalArguments(n.args, env, allocator, writer);
+                    defer allocator.free(call_args);
+                    const hook_args = allocator.alloc(Value, call_args.len + 1) catch return error.OutOfMemory;
+                    defer allocator.free(hook_args);
+                    hook_args[0] = .{ .symbol = n.method };
+                    @memcpy(hook_args[1..], call_args);
+                    return invokeFunctionValues(hook, hook_args, block, receiver, env, allocator, writer);
+                }
+            }
             return error.UnknownMethod;
         },
         .array => |list| return evalArrayCall(list, n, block, env, allocator, writer) catch |err| {
@@ -11408,7 +11468,7 @@ fn evalClassIntrospection(class_obj: *value.Class, n: *ast.CallNode, env: *Envir
         mo.* = .{ .func = func, .owner = class_obj, .receiver = null };
         return .{ .method = mo };
     }
-    if (std.mem.eql(u8, m, "instance_methods")) {
+    if (std.mem.eql(u8, m, "instance_methods") or std.mem.eql(u8, m, "public_instance_methods")) {
         return .{ .array = try instanceMethodNames(class_obj, allocator) };
     }
     if (std.mem.eql(u8, m, "method_defined?")) {
@@ -11544,7 +11604,10 @@ const object_method_names: []const []const u8 = &.{
     "frozen?",            "methods",         "singleton_methods",
     "instance_variables", "send",            "__send__",
     "public_send",        "respond_to?",     "method",
-    "instance_eval",      "instance_exec",
+    "instance_eval",      "instance_exec",   "==",
+    "!=",                 "===",             "equal?",
+    "eql?",               "hash",            "to_s",
+    "inspect",
 };
 
 fn isObjectMethodName(name: []const u8) bool {
@@ -12548,10 +12611,33 @@ fn arrayMethod(name: []const u8) ?ArrayMethod {
 
 /// Evaluate `node` and require an integer result (e.g. an array index).
 fn evalInt(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!i64 {
-    return switch (try eval(node, env, allocator, writer)) {
-        .integer => |i| i,
-        else => error.TypeMismatch,
-    };
+    return coerceToInt(try eval(node, env, allocator, writer), env, allocator, writer);
+}
+
+/// An Integer argument: an Integer as is, a Float truncated, anything else
+/// through its `to_int` (a method of its own, or what its `method_missing`
+/// answers), as Ruby converts an implicit Integer argument.
+fn coerceToInt(v: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!i64 {
+    switch (v) {
+        .integer => |i| return i,
+        .float => |f| {
+            if (std.math.isNan(f) or std.math.isInf(f)) return error.TypeMismatch;
+            return @intFromFloat(f);
+        },
+        .object => |o| {
+            const converted: Value = if (findMethod(o.class, "to_int")) |func|
+                try invokeFunctionValues(func, &.{}, null, v, env, allocator, writer)
+            else if (findMethod(o.class, "method_missing")) |func|
+                try invokeFunctionValues(func, &.{.{ .symbol = "to_int" }}, null, v, env, allocator, writer)
+            else
+                return error.TypeMismatch;
+            return switch (converted) {
+                .integer => |i| i,
+                else => error.TypeMismatch,
+            };
+        },
+        else => return error.TypeMismatch,
+    }
 }
 
 /// A Range value's start and length once applied to a sequence of `len`
@@ -12596,12 +12682,27 @@ fn evalArrayLists(nodes: []ast.Node, env: *Environment, allocator: std.mem.Alloc
 /// alias, matching Ruby. Pure operations (`map`, `select`, `sort`, …)
 /// return freshly allocated arrays. Blocks arrive as closures captured at
 /// the call site and are invoked per element via `invokeClosureValues`.
+/// Array methods that change the receiver: a frozen Array raises `FrozenError`.
+fn arrayMutator(name: []const u8) bool {
+    const names = [_][]const u8{
+        "push",    "<<",      "append",   "pop",     "shift",   "unshift", "prepend",  "clear",   "[]=",
+        "concat",  "delete",  "delete_at", "delete_if", "insert", "map!",   "collect!", "select!", "filter!",
+        "reject!", "sort!",   "sort_by!", "reverse!", "uniq!",  "compact!", "flatten!", "shuffle!", "rotate!",
+        "fill",    "replace", "keep_if",  "slice!",
+    };
+    for (names) |m| if (std.mem.eql(u8, name, m)) return true;
+    return false;
+}
+
 fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     if (block == null and returnsEnumerator(n.method, n.args.len)) return makeCallEnumerator(env, allocator, .{ .array = list }, n, writer);
     const method = arrayMethod(n.method) orelse {
         const extra = arrayEnumMethod(n.method) orelse return error.UnknownMethod;
         return evalArrayEnumerable(list, extra, n, block, env, allocator, writer);
     };
+    if (arrayMutator(n.method) and isFrozen(.{ .array = list }, env)) {
+        return raiseNamed(env, allocator, "FrozenError", "can't modify frozen Array", null);
+    }
     switch (method) {
         .index_read => {
             if (n.args.len == 2) {
@@ -14675,8 +14776,11 @@ fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: 
         },
         .scan => {
             if (n.args.len != 1) return error.ArgumentError;
-            const pattern = try evalStringArg(n.args[0], env, allocator, writer);
-            const result = string.scan(allocator, s, pattern) catch return error.OutOfMemory;
+            const scan_arg = try eval(n.args[0], env, allocator, writer);
+            const result = if (scan_arg == .object)
+                try regexScan(s, try regexpPattern(scan_arg, env), allocator)
+            else
+                string.scan(allocator, s, try stringArg(scan_arg)) catch return error.OutOfMemory;
             if (block != null) {
                 const b = block.?;
                 var i: usize = 0;
@@ -14816,6 +14920,30 @@ fn regexGsub(s: []const u8, pattern: []const u8, replacement: []const u8, alloca
     }
     out.writer.writeAll(s[cursor..]) catch return error.OutOfMemory;
     return out.toOwnedSlice() catch return error.OutOfMemory;
+}
+
+/// `str.scan(/re/)`: each match, as the matched text, or an Array of the
+/// capture groups when the pattern has any.
+fn regexScan(s: []const u8, pattern: []const u8, allocator: std.mem.Allocator) EvalError!*value.Array {
+    const result = array.create(allocator) catch return error.OutOfMemory;
+    var search: usize = 0;
+    while (search <= s.len) {
+        const data = regexp.Regexp.init(pattern).matchFrom(s, search) orelse break;
+        const start = data.begin(0).?;
+        const end = data.end(0).?;
+        if (data.count == 0) {
+            result.append(allocator, .{ .string = data.get(0).? }) catch return error.OutOfMemory;
+        } else {
+            const groups = array.create(allocator) catch return error.OutOfMemory;
+            var i: usize = 1;
+            while (i <= data.count) : (i += 1) {
+                groups.append(allocator, if (data.get(i)) |text| .{ .string = text } else .{ .nil = {} }) catch return error.OutOfMemory;
+            }
+            result.append(allocator, .{ .array = groups }) catch return error.OutOfMemory;
+        }
+        search = if (end == start) end + 1 else end;
+    }
+    return result;
 }
 
 fn regexGsubWithBlock(s: []const u8, pattern: []const u8, block: *value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {

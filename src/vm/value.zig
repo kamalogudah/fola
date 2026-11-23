@@ -674,7 +674,6 @@ pub const Value = union(enum) {
                     return bigDivision(allocator, .{ .small = a }, .{ .big = &b.managed }, false);
                 },
                 .float => |b| {
-                    if (b == 0) return error.DivisionByZero;
                     return .{ .float = @as(f64, @floatFromInt(a)) / b };
                 },
                 else => return error.TypeMismatch,
@@ -688,7 +687,6 @@ pub const Value = union(enum) {
                     return bigDivision(allocator, .{ .big = &a.managed }, .{ .big = &b.managed }, false);
                 },
                 .float => |b| {
-                    if (b == 0) return error.DivisionByZero;
                     const a_float, _ = a.managed.toFloat(f64, .nearest_even);
                     return .{ .float = a_float / b };
                 },
@@ -696,16 +694,13 @@ pub const Value = union(enum) {
             },
             .float => |a| switch (other) {
                 .integer => |b| {
-                    if (b == 0) return error.DivisionByZero;
                     return .{ .float = a / @as(f64, @floatFromInt(b)) };
                 },
                 .big_integer => |b| {
-                    if (b.managed.eqlZero()) return error.DivisionByZero;
                     const b_float, _ = b.managed.toFloat(f64, .nearest_even);
                     return .{ .float = a / b_float };
                 },
                 .float => |b| {
-                    if (b == 0) return error.DivisionByZero;
                     return .{ .float = a / b };
                 },
                 else => return error.TypeMismatch,
@@ -1192,7 +1187,7 @@ test "div: integer / integer truncates, promotes with float operand" {
 
 test "div: division by zero returns DivisionByZero" {
     try std.testing.expectError(error.DivisionByZero, (Value{ .integer = 1 }).div(.{ .integer = 0 }, std.testing.allocator));
-    try std.testing.expectError(error.DivisionByZero, (Value{ .float = 1.0 }).div(.{ .float = 0.0 }, std.testing.allocator));
+    try std.testing.expect(std.math.isInf((try (Value{ .float = 1.0 }).div(.{ .float = 0.0 }, std.testing.allocator)).float));
 }
 
 test "mod: integer % integer, and mod by zero returns DivisionByZero" {
