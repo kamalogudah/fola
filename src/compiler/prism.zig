@@ -104,6 +104,7 @@ pub const PM_INTERPOLATED_STRING_NODE: pm_node_type_t = 86;
 pub const PM_EMBEDDED_STATEMENTS_NODE: pm_node_type_t = 48;
 pub const PM_EMBEDDED_VARIABLE_NODE: pm_node_type_t = 49;
 pub const PM_REGULAR_EXPRESSION_NODE: pm_node_type_t = 126;
+pub const PM_INTERPOLATED_REGULAR_EXPRESSION_NODE: pm_node_type_t = 85;
 pub const PM_MATCH_WRITE_NODE: pm_node_type_t = 103;
 pub const PM_SYMBOL_NODE: pm_node_type_t = 144;
 pub const PM_ARRAY_NODE: pm_node_type_t = 6;
@@ -129,10 +130,13 @@ pub const PM_GLOBAL_VARIABLE_WRITE_NODE: pm_node_type_t = 65;
 pub const PM_CONSTANT_READ_NODE: pm_node_type_t = 42;
 pub const PM_CONSTANT_PATH_NODE: pm_node_type_t = 37;
 pub const PM_SELF_NODE: pm_node_type_t = 134;
+pub const PM_SOURCE_FILE_NODE: pm_node_type_t = 138;
+pub const PM_SOURCE_LINE_NODE: pm_node_type_t = 139;
 pub const PM_DEF_NODE: pm_node_type_t = 45;
 pub const PM_DEFINED_NODE: pm_node_type_t = 46;
 pub const PM_FORWARDING_SUPER_NODE: pm_node_type_t = 59;
 pub const PM_CLASS_NODE: pm_node_type_t = 26;
+pub const PM_SINGLETON_CLASS_NODE: pm_node_type_t = 136;
 pub const PM_MODULE_NODE: pm_node_type_t = 104;
 pub const PM_CALL_NODE: pm_node_type_t = 19;
 pub const PM_BLOCK_NODE: pm_node_type_t = 14;
@@ -205,6 +209,39 @@ pub const pm_constant_id_list_t = extern struct {
 
 /// A constant ID (reference into the constant pool).
 pub const pm_constant_id_t = u32;
+
+/// ConstantPathWriteNode (`A::B = v`); the `||=` / `&&=` forms share the
+/// layout, and the operator-write form adds `binary_operator` after `value`.
+pub const pm_constant_path_write_node_t = extern struct {
+    base: pm_node_t,
+    target: *pm_constant_path_node_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+
+pub const PM_CONSTANT_PATH_AND_WRITE_NODE: pm_node_type_t = 36;
+pub const PM_CONSTANT_PATH_OPERATOR_WRITE_NODE: pm_node_type_t = 38;
+pub const PM_CONSTANT_PATH_OR_WRITE_NODE: pm_node_type_t = 39;
+pub const PM_CONSTANT_PATH_WRITE_NODE: pm_node_type_t = 41;
+
+/// RescueModifierNode (`expr rescue fallback`).
+pub const pm_rescue_modifier_node_t = extern struct {
+    base: pm_node_t,
+    expression: *pm_node_t,
+    keyword_loc: pm_location_t,
+    rescue_expression: *pm_node_t,
+};
+
+/// AliasMethodNode (`alias new old`); both names are symbol nodes.
+pub const pm_alias_method_node_t = extern struct {
+    base: pm_node_t,
+    new_name: *pm_node_t,
+    old_name: *pm_node_t,
+    keyword_loc: pm_location_t,
+};
+
+pub const PM_ALIAS_METHOD_NODE: pm_node_type_t = 2;
+pub const PM_RESCUE_MODIFIER_NODE: pm_node_type_t = 129;
 
 pub const pm_constant_path_node_t = extern struct {
     base: pm_node_t,
@@ -659,6 +696,17 @@ pub const pm_class_node_t = extern struct {
     body: ?*pm_node_t,
     end_keyword_loc: pm_location_t,
     name: pm_constant_id_t,
+};
+
+/// SingletonClassNode — `class << expression ... end`.
+pub const pm_singleton_class_node_t = extern struct {
+    base: pm_node_t,
+    locals: pm_constant_id_list_t,
+    class_keyword_loc: pm_location_t,
+    operator_loc: pm_location_t,
+    expression: *pm_node_t,
+    body: ?*pm_node_t,
+    end_keyword_loc: pm_location_t,
 };
 
 /// ModuleNode — a `module Name ... end` definition.

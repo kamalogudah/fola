@@ -91,7 +91,7 @@ pub fn disassembleInstruction(chunk: *const Chunk, offset: usize, previous: ?usi
                 cur += 4;
 
                 const is_const_index = i == 0 and switch (op) {
-                    .push_const, .call_method, .call_method_block, .get_ivar, .set_ivar, .push_constant, .define_class, .define_module, .exec_class_body, .define_method => true,
+                    .push_const, .call_method, .call_method_block, .get_ivar, .set_ivar, .push_constant, .define_class, .define_module, .exec_class_body, .define_method, .define_singleton_on => true,
                     .set_constant, .push_scoped_constant, .push_class_var, .set_class_var => true,
                     else => false,
                 };

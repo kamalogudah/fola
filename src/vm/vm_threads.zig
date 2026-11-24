@@ -215,7 +215,7 @@ fn classCall(vm: *VM, class: *value.Class, name: []const u8, receiver_idx: usize
         const condition = vm.allocator.create(SyncCondition) catch return error.OutOfMemory;
         condition.* = .{};
         object.native_sync = condition;
-        object.native_sync_deinit = noDeinit;
+        object.native_sync_deinit = SyncCondition.deinit;
         return finish(vm, receiver_idx, .{ .object = object });
     }
     const sized = isBuiltin(class, "SizedQueue");
@@ -600,9 +600,33 @@ const SyncQueue = struct {
     capacity: ?usize = null,
 };
 
+/// The threads waiting on a `ConditionVariable`, in the order they began to
+/// wait: each takes a ticket and `signal` releases the oldest ticket still
+/// waiting, so the waiters wake first-in first-out and a thread can't take a
+/// signal meant for another.
 const SyncCondition = struct {
-    waiters: usize = 0,
-    tokens: usize = 0,
+    next_ticket: u64 = 0,
+    waiting: std.ArrayList(u64) = .empty,
+    fn deinit(ptr: *anyopaque, allocator: std.mem.Allocator) void {
+        const self: *SyncCondition = @ptrCast(@alignCast(ptr));
+        self.waiting.deinit(allocator);
+        allocator.destroy(self);
+    }
+    /// Take the next ticket. Called under the scheduler's lock.
+    fn enter(self: *SyncCondition, allocator: std.mem.Allocator) error{OutOfMemory}!u64 {
+        const ticket = self.next_ticket;
+        try self.waiting.append(allocator, ticket);
+        self.next_ticket += 1;
+        return ticket;
+    }
+    /// Stop waiting with `ticket`, signaled or not. Called under the lock.
+    fn leave(self: *SyncCondition, ticket: u64) void {
+        if (std.mem.indexOfScalar(u64, self.waiting.items, ticket)) |i| _ = self.waiting.orderedRemove(i);
+    }
+    /// Release the oldest waiter (`signal`) or all of them (`broadcast`).
+    fn release(self: *SyncCondition, all: bool) void {
+        if (all) self.waiting.clearRetainingCapacity() else if (self.waiting.items.len > 0) _ = self.waiting.orderedRemove(0);
+    }
 };
 
 const QueueReady = struct {
@@ -615,9 +639,13 @@ const QueueReady = struct {
 
 const ConditionReady = struct {
     condition: *SyncCondition,
+    ticket: u64,
+    thread: *threads.Thread,
     pub fn ready(self: ConditionReady) bool {
-        if (self.condition.tokens == 0) return false;
-        self.condition.tokens -= 1;
+        if (std.mem.indexOfScalar(u64, self.condition.waiting.items, self.ticket) == null) return true;
+        // `Thread#run` and `Thread#wakeup` end the wait early.
+        if (!self.thread.wakeup_pending) return false;
+        self.thread.wakeup_pending = false;
         return true;
     }
 };
@@ -635,8 +663,7 @@ fn syncCall(vm: *VM, object: *value.Object, ptr: *anyopaque, name: []const u8, a
         if (is(name, "signal") or is(name, "broadcast")) {
             try expectArity(args, 0, 0);
             _ = scheduler.lockState();
-            const available = condition.waiters -| condition.tokens;
-            condition.tokens += if (is(name, "signal")) @min(available, 1) else available;
+            condition.release(is(name, "broadcast"));
             scheduler.unlockState();
             scheduler.notify();
             return finish(vm, receiver_idx, .{ .object = object });
@@ -648,13 +675,15 @@ fn syncCall(vm: *VM, object: *value.Object, ptr: *anyopaque, name: []const u8, a
         if (scheduler.ownerOf(mutex) != self) return threadError(vm, "mutex not owned");
         const seconds = if (args.len == 2) try secondsArg(vm, args[1]) else null;
         _ = scheduler.lockState();
-        condition.waiters += 1;
+        const ticket = condition.enter(vm.allocator) catch {
+            scheduler.unlockState();
+            return error.OutOfMemory;
+        };
         scheduler.unlockState();
         scheduler.unlockMutex(self, mutex);
-        const wake = scheduler.block(self, ConditionReady{ .condition = condition }, if (seconds) |s| threads.deadlineAfter(s) else null, .interruptible);
+        const wake = scheduler.block(self, ConditionReady{ .condition = condition, .ticket = ticket, .thread = self }, if (seconds) |s| threads.deadlineAfter(s) else null, .interruptible);
         _ = scheduler.lockState();
-        condition.waiters -= 1;
-        condition.tokens = @min(condition.tokens, condition.waiters);
+        condition.leave(ticket);
         scheduler.unlockState();
         try mutexLock(vm, scheduler, self, mutex);
         if (wake == .killed) return error.ThreadKilled;

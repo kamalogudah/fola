@@ -163,6 +163,7 @@ fn run(init: std.process.Init) !u8 {
     };
     var trans = fola.translator.Translator.init(rt, tree, source);
     defer if (!browser) trans.deinit();
+    trans.file_path = script_name;
     const program = fola.translator.translate(&trans, root);
     for (trans.errors.items) |diag| {
         try stderr.print("{s}:{d}:{d}: {s}\n", .{ script_name, diag.line, diag.column, diag.message });

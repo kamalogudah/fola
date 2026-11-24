@@ -207,6 +207,10 @@ pub const OpCode = enum(u8) {
     /// any receiver can reach as a last resort. `singleton` installs it as
     /// a class method (`def self.foo`) instead. No stack effect.
     define_method,
+    /// `def obj.name`: pops the receiver and installs the compiled method
+    /// (operand: pool func_idx) as its singleton method. A class or module
+    /// gets a class method; an object gets a per-object singleton class.
+    define_singleton_on,
     /// Push the named constant (operand: u32 name-pool index), looked up
     /// as described under "-- Constants & Class Variables --" below.
     /// Reports `error.UndefinedConstant` if there's none.
@@ -534,6 +538,7 @@ pub fn operands(op: OpCode) []const OperandKind {
 
         .define_class => &.{ .pool, .u8 }, // name_idx, has_superclass
         .define_method => &.{ .pool, .u8 }, // func_idx, singleton
+        .define_singleton_on => &.{.pool}, // func_idx
 
         .push_self,
         .push_nil,

@@ -218,6 +218,8 @@ pub const Node = union(enum) {
     global_variable_write: *GlobalVariableWriteNode,
     constant_read: *ConstantReadNode,
     constant_write: *ConstantWriteNode,
+    constant_path_write: *ConstantPathWriteNode,
+    alias: *AliasNode,
     self: *SelfNode,
 
     // --- Expressions ---
@@ -445,6 +447,22 @@ pub const ConstantWriteNode = struct {
     value: Node,
 };
 
+/// Assign a constant in a named class or module (`Mod::NAME = value`), or at
+/// the top level when `parent` is null (`::NAME = value`).
+pub const ConstantPathWriteNode = struct {
+    loc: Location,
+    parent: ?Node,
+    name: []const u8,
+    value: Node,
+};
+
+/// `alias new_name old_name`: copy a method under another name.
+pub const AliasNode = struct {
+    loc: Location,
+    new_name: []const u8,
+    old_name: []const u8,
+};
+
 /// The `self` keyword.
 pub const SelfNode = struct {
     loc: Location,
@@ -458,6 +476,8 @@ pub const DefNode = struct {
     body: Node,
     kind: MethodKind = .instance,
     return_type: ?*TypeExpr = null,
+    /// `def obj.name`: the receiver expression when it is not `self`.
+    receiver: ?Node = null,
 };
 
 pub const MethodKind = enum { instance, singleton };
@@ -812,6 +832,8 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         GlobalVariableWriteNode => return .{ .global_variable_write = ptr },
         ConstantReadNode => return .{ .constant_read = ptr },
         ConstantWriteNode => return .{ .constant_write = ptr },
+        ConstantPathWriteNode => return .{ .constant_path_write = ptr },
+        AliasNode => return .{ .alias = ptr },
         SelfNode => return .{ .self = ptr },
         BinaryNode => return .{ .binary = ptr },
         UnaryNode => return .{ .unary = ptr },
@@ -1150,6 +1172,12 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
             try writer.print("ConstWrite({s})\n", .{n.name});
             try print(n.value, writer, indent + 1);
         },
+        .constant_path_write => |n| {
+            try writer.print("ConstPathWrite({s})\n", .{n.name});
+            if (n.parent) |p| try print(p, writer, indent + 1);
+            try print(n.value, writer, indent + 1);
+        },
+        .alias => |n| try writer.print("Alias({s}, {s})\n", .{ n.new_name, n.old_name }),
         .self => try writer.print("self\n", .{}),
         .binary => |n| {
             try writer.print("Binary({s})\n", .{@tagName(n.op)});

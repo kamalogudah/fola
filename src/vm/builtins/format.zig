@@ -108,7 +108,8 @@ pub fn writeNested(w: *std.Io.Writer, allocator: std.mem.Allocator, val: Value, 
 
 /// `1..4`, `1...4`, or `1..` for an endless range.
 pub fn writeRange(w: *std.Io.Writer, range: value.Range) error{WriteFailed}!void {
-    try w.print("{d}{s}", .{ range.start, if (range.inclusive) ".." else "..." });
+    if (range.start) |start| try w.print("{d}", .{start});
+    try w.writeAll(if (range.inclusive) ".." else "...");
     if (range.end) |end| try w.print("{d}", .{end});
 }
 

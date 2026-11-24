@@ -8,6 +8,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Comparable` (`==`, `<`, `<=`, `>`, `>=`, `between?`, `clamp` through the
+  including class's `<=>`) and a minimal `ARGF` (`filename`, `path`, `argv`,
+  `to_s`) in the tree walker.
+- Rescue modifier (`expr rescue fallback`, rescuing `StandardError`) and
+  `alias new old` / `alias_method :new, :old` for user-defined methods
+  (`NameError` when the original isn't one).
+- Constant path assignment (`Mod::NAME = value`, `::NAME = value`) and its
+  `||=` / `&&=` / `op=` forms. Anonymous classes assigned this way are named
+  `Mod::NAME`. Assigning into a non-class/module raises `TypeError`.
+- Beginless and endless range literals (`(..5)`, `(...5)`, `(1..)`, `(1...)`)
+  and `Range.new(nil, n)`: `begin`/`end` return `nil` for the open side, and
+  they work in `case`/`when`, `include?` and slicing (`arr[1..]`, `arr[..2]`),
+  in both the VM and the tree walker. Iterating a beginless range raises.
+- `class << self` / `class << obj` (singleton class bodies): `def`s and
+  `attr_*` in the body become singleton methods, in both the VM and the tree
+  walker.
+- `def obj.name` for any receiver (a local, constant or expression): a class
+  or module gets a class method, an object a per-object singleton method, in
+  both the VM and the tree walker.
+- `__FILE__` (the script path, also inside `require_relative`d files) and
+  `__LINE__` (the source line) in both the VM and the tree walker.
+- Tree walker: an object's `method_missing` receives calls no method answers;
+  an implicit Integer argument (`Array#at`, `MatchData#end`) converts through
+  `to_int`; `File.basename`/`dirname`/`extname`/`split` convert through
+  `to_path`; `String#scan` takes a Regexp (captures give an Array per match);
+  `Array[1, 2]` (also on a subclass); `protected`/`public` in a class body;
+  `public_instance_methods`; interpolated Regexp literals (`/a#{x}b/`);
+  `Bignum#lcm`; `FrozenError` from a mutating method on a frozen Array.
+- Regexp: POSIX bracket classes (`[[:alpha:]]`, `[[:^digit:]]`) and Unicode
+  property escapes (`\p{Alpha}`, `\P{L}`, `\p{^Digit}`, ASCII-only for the
+  named ones; scripts like `\p{Han}` match multibyte bytes); `Regexp.new`
+  raises `RegexpError` for an unterminated `\p{`.
+- ruby/spec shim: `should_not_receive`, `mock_to_path`, `TOLERANCE` (issue #248).
 - ruby/spec shim: real `ruby_version_is`, `ruby_bug`, `platform_is` and
   `platform_is_not` guards. fola reports Ruby 3.4.0 on `x86_64-linux`, so
   blocks for newer versions, Windows/macOS or 32-bit platforms are skipped
@@ -59,6 +92,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `require_relative` on the tree walker.
 
 ### Fixed
+- ruby/spec timeouts (issue #247): `queue << item` on the tree walker (it
+  failed outside a thread and hung inside one), `Array.new(size)`,
+  `Array.new(size, value)`, `Array.new(size) { |i| ... }` and `Array.new(array)`
+  (they returned an empty object), `ConditionVariable` waiters wake first-in
+  first-out, no longer take a signal meant for another thread (two threads
+  passing control back and forth deadlocked), and end on `Thread#run` /
+  `Thread#wakeup` (both engines), `File.join` with a recursive array raises
+  `ArgumentError` instead of overflowing the stack, `Array#product` raises
+  `RangeError` for an unreasonably large result, and a regexp match over a
+  long string (`ENV.inspect =~ /.*/`) no longer overflows the native stack.
 - Interpreter crashes found by ruby/spec (issue #246): bigint `/` and `%`
   (they asserted on a zero divisor and returned the wrong operand), `Array#sort`
   with an inconsistent block, `Hash#each` and the other Hash iterators when
@@ -74,6 +117,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `&block` parameter kept a pointer to the caller's stack for the block;
   storing the block (`@blocks << block`) and calling it later read freed
   memory. The block, and the scope it closes over, are now kept alive.
+- Dividing by a zero Float (`1.0 / 0`, `0.0 / 0.0`, `1 / 0.0`) gives
+  Infinity or NaN as in Ruby instead of raising `ZeroDivisionError`; only
+  Integer division by zero raises.
 
 ## [0.0.2] - 2026-11-15
 

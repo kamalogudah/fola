@@ -90,6 +90,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer tree.deinit();
     var trans = fola.translator.Translator.init(arena, &tree, source);
     defer trans.deinit();
+    trans.file_path = script_name;
     const program = fola.translator.translate(&trans, root);
     for (trans.errors.items) |diag| {
         try stderr.print("{s}:{d}:{d}: {s}\n", .{ script_name, diag.line, diag.column, diag.message });

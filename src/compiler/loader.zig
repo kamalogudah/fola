@@ -65,6 +65,7 @@ pub fn parseWithLocals(allocator: std.mem.Allocator, path: []const u8, source: [
 
     var trans = translator.Translator.init(allocator, &unit.fola_ast, unit.source);
     defer trans.deinit();
+    trans.file_path = path;
     const root = translator.translate(&trans, report.root);
     if (trans.hasErrors()) {
         const first = trans.errors.items[0];

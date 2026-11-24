@@ -63,6 +63,19 @@ fn runTreeWalkerWithParser(gpa: std.mem.Allocator, source: [:0]const u8) !struct
     return .{ .value = result, .output = try gpa.dupe(u8, out.written()) };
 }
 
+test "__FILE__ and __LINE__ evaluate to the script path and source line" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try runTreeWalkerWithParser(arena.allocator(),
+        \\x = __LINE__
+        \\[x, __LINE__, __FILE__.class]
+    );
+    const items = result.value.array.items;
+    try testing.expectEqual(@as(i64, 1), items[0].integer);
+    try testing.expectEqual(@as(i64, 2), items[1].integer);
+    try testing.expectEqualStrings("String", items[2].class.name);
+}
+
 test "Kernel#eval runs code in the caller's scope, or in a binding's" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -4735,6 +4748,53 @@ test "e2e: ConditionVariable on the VM: wait, signal, and broadcast" {
         \\p worker.value
         \\
     , "2\ntrue\ntrue\ntrue\n");
+}
+
+test "e2e: ConditionVariable on the VM: waiters wake in order and a waiter never takes its own signal" {
+    try expectThreads(
+        \\m = Mutex.new
+        \\cv = ConditionVariable.new
+        \\go = Queue.new
+        \\order = []
+        \\ws = Array.new(3) do |i|
+        \\  Thread.new do
+        \\    m.synchronize do
+        \\      go << i
+        \\      cv.wait(m)
+        \\      order << i
+        \\    end
+        \\  end
+        \\end
+        \\3.times { go.pop }
+        \\Thread.pass until ws.all? { |t| t.stop? }
+        \\3.times do |n|
+        \\  m.synchronize { cv.signal }
+        \\  Thread.pass until order.size == n + 1
+        \\end
+        \\ws.each { |t| t.join }
+        \\p order
+        \\ping = Thread.new do
+        \\  m.synchronize do
+        \\    go << :in
+        \\    5.times { cv.wait(m); cv.signal }
+        \\  end
+        \\end
+        \\go.pop
+        \\Thread.pass until ping.stop?
+        \\pong = Thread.new do
+        \\  m.synchronize { 5.times { cv.signal; cv.wait(m) } }
+        \\end
+        \\ping.join
+        \\pong.join
+        \\p m.locked?
+        \\sleeper = Thread.new { m.synchronize { go << :in; cv.wait(m) }; :woken }
+        \\go.pop
+        \\Thread.pass until sleeper.stop?
+        \\sleeper.wakeup
+        \\p sleeper.value
+        \\
+        \\
+    , "[0, 1, 2]\nfalse\n:woken\n");
 }
 
 test "e2e: Fiber on the VM: resume and yield pass values in both directions" {

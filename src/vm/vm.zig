@@ -1047,7 +1047,7 @@ pub const VM = struct {
         }
 
         const class_obj: *value.Class = switch (receiver) {
-            .object => |obj| obj.class,
+            .object => |obj| if (obj.singleton_class) |sc| (if (sc.methods.count() > 0) sc else obj.class) else obj.class,
             .class => |cls| cls,
             else => {
                 // The tree-walker's built-ins: the methods of Array, Hash,
@@ -1099,6 +1099,15 @@ pub const VM = struct {
         }
         if (receiver == .object and class_obj.is_builtin and std.mem.eql(u8, class_obj.name, "Thread::Backtrace::Location")) {
             if (locationMethod(receiver.object, method_name, argc)) |result| {
+                self.stack.items.shrinkRetainingCapacity(receiver_idx);
+                try self.stack.push(self.allocator, result);
+                return;
+            }
+        }
+
+        if (receiver == .object and !implicit) {
+            const args = self.stack.items.items[receiver_idx + 1 .. receiver_idx + 1 + argc];
+            if (try self.comparableApply(receiver, method_name, args)) |result| {
                 self.stack.items.shrinkRetainingCapacity(receiver_idx);
                 try self.stack.push(self.allocator, result);
                 return;
@@ -1394,6 +1403,39 @@ pub const VM = struct {
             else => return error.TypeMismatch,
         };
         table.put(self.allocator, func.name, func) catch return error.OutOfMemory;
+        self.inline_caches.clearRetainingCapacity();
+    }
+
+    /// Execute `define_singleton_on func_idx`: pop the receiver of a
+    /// `def obj.name` and install the method as its singleton method.
+    fn execDefineSingletonOn(self: *VM) Error!void {
+        if (self.scheduler != null and vm_threads.isolated(self)) return vm_threads.isolation(self, "Ractors cannot change shared classes");
+        const func = switch (self.chunk.constants.get(self.readPool())) {
+            .function => |f| f,
+            else => return error.TypeMismatch,
+        };
+        const target = try self.stack.pop();
+        switch (target) {
+            .class => |c| {
+                func.kind = .singleton;
+                func.owner = c;
+                c.singleton_methods.put(self.allocator, func.name, func) catch return error.OutOfMemory;
+            },
+            .object => |o| {
+                const sc = o.singleton_class orelse blk: {
+                    self.classes.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+                    const sc = self.allocator.create(value.Class) catch return error.OutOfMemory;
+                    sc.* = .{ .name = o.class.name, .superclass = o.class };
+                    self.classes.appendAssumeCapacity(sc);
+                    o.singleton_class = sc;
+                    break :blk sc;
+                };
+                func.kind = .instance;
+                func.owner = sc;
+                sc.methods.put(self.allocator, func.name, func) catch return error.OutOfMemory;
+            },
+            else => return error.TypeMismatch,
+        }
         self.inline_caches.clearRetainingCapacity();
     }
 
@@ -1835,14 +1877,14 @@ pub const VM = struct {
         const exclusive = self.readByte() != 0;
         const finish = try self.stack.pop();
         const start = try self.stack.pop();
-        if (start != .integer) return error.TypeMismatch;
+        if (start != .integer and start != .nil) return error.TypeMismatch;
         const end: ?i64 = switch (finish) {
             .integer => |v| v,
             .float => |v| if (std.math.isInf(v) and v > 0) null else return error.TypeMismatch,
             else => return error.TypeMismatch,
         };
         const obj = try self.allocateObject(try self.builtinClass("Range"));
-        obj.native_range = .{ .start = start.integer, .end = end, .inclusive = !exclusive };
+        obj.native_range = .{ .start = if (start == .integer) start.integer else null, .end = end, .inclusive = !exclusive };
         try self.stack.push(self.allocator, .{ .object = obj });
     }
 
@@ -1865,7 +1907,7 @@ pub const VM = struct {
             },
             .nil => {},
             .object => |o| if (o.native_range) |range| {
-                if (range.end == null) return self.raiseNamed("RangeError", endless_to_a_message);
+                if (range.end == null or range.start == null) return self.raiseNamed("RangeError", endless_to_a_message);
                 try appendRangeItems(self.allocator, list, range);
             } else list.append(self.allocator, val) catch return error.OutOfMemory,
             else => list.append(self.allocator, val) catch return error.OutOfMemory,
@@ -1880,13 +1922,14 @@ pub const VM = struct {
         const len = std.math.cast(usize, count) orelse return error.OutOfMemory;
         list.ensureUnusedCapacity(allocator, len) catch return error.OutOfMemory;
         var i: i128 = 0;
-        while (i < count) : (i += 1) list.appendAssumeCapacity(.{ .integer = @intCast(range.start + i) });
+        while (i < count) : (i += 1) list.appendAssumeCapacity(.{ .integer = @intCast(range.start.? + i) });
     }
 
     /// How many Integers `range` holds, or `null` when it's endless.
     fn rangeCount(range: value.Range) ?i128 {
         const end = range.end orelse return null;
-        return @max(0, @as(i128, end) - range.start + @intFromBool(range.inclusive));
+        const start = range.start orelse return null;
+        return @max(0, @as(i128, end) - start + @intFromBool(range.inclusive));
     }
 
     /// Raise a new instance of builtin exception class `class_name` with
@@ -2121,7 +2164,7 @@ pub const VM = struct {
         const m = method_name;
         const no_args = args.len == 0;
         const eql = std.mem.eql;
-        if (no_args and (eql(u8, m, "begin") or (eql(u8, m, "first") and !has_block))) return .{ .integer = range.start };
+        if (no_args and (eql(u8, m, "begin") or (eql(u8, m, "first") and !has_block))) return if (range.start) |s| .{ .integer = s } else .{ .nil = {} };
         if (no_args and eql(u8, m, "end")) return if (range.end) |end| .{ .integer = end } else .{ .nil = {} };
         if (no_args and eql(u8, m, "exclude_end?")) return .{ .boolean = !range.inclusive };
         if (no_args and !has_block and (eql(u8, m, "size") or eql(u8, m, "count"))) {
@@ -2154,7 +2197,7 @@ pub const VM = struct {
             .float => |f| f,
             else => return false,
         };
-        if (x < @as(f64, @floatFromInt(range.start))) return false;
+        if (range.start) |s| if (x < @as(f64, @floatFromInt(s))) return false;
         const end: f64 = @floatFromInt(range.end orelse return true);
         return if (range.inclusive) x <= end else x < end;
     }
@@ -2542,6 +2585,71 @@ pub const VM = struct {
             current = cls.superclass;
         }
         return false;
+    }
+
+    /// `Comparable`'s `==`, `<`, `<=`, `>`, `>=`, `between?` and `clamp` for
+    /// an object whose class includes it and defines `<=>` (and not the
+    /// method itself); `null` when it doesn't apply.
+    fn comparableApply(self: *VM, receiver: Value, method_name: []const u8, stack_args: []const Value) Error!?Value {
+        const Op = enum { @"==", @"<", @"<=", @">", @">=", @"between?", clamp };
+        const op = std.meta.stringToEnum(Op, method_name) orelse return null;
+        const cls = receiver.object.class;
+        if (!includesComparable(cls)) return null;
+        if (findInstanceMethod(cls, method_name) != null) return null;
+        if (findInstanceMethod(cls, "<=>") == null) return null;
+        const want: usize = switch (op) {
+            .@"between?", .clamp => 2,
+            else => 1,
+        };
+        // Copy: the nested `<=>` calls may reallocate the stack `stack_args` lives on.
+        if (stack_args.len > 2) return null;
+        var buf: [2]Value = undefined;
+        @memcpy(buf[0..stack_args.len], stack_args);
+        const args = buf[0..stack_args.len];
+        if (args.len != want) return self.failFmt(error.ArityMismatch, "wrong number of arguments (given {d}, expected {d})", .{ args.len, want });
+        if (op == .@"==") {
+            if (args[0] == .object and args[0].object == receiver.object) return .{ .boolean = true };
+            const c = (try self.comparableOrder(receiver, args[0], false)) orelse return Value{ .boolean = false };
+            return .{ .boolean = c == 0 };
+        }
+        if (op == .clamp) _ = try self.comparableOrder(args[0], args[1], true);
+        const first = (try self.comparableOrder(receiver, args[0], true)).?;
+        switch (op) {
+            .@"<" => return .{ .boolean = first < 0 },
+            .@"<=" => return .{ .boolean = first <= 0 },
+            .@">" => return .{ .boolean = first > 0 },
+            .@">=" => return .{ .boolean = first >= 0 },
+            .@"between?" => {
+                const second = (try self.comparableOrder(receiver, args[1], true)).?;
+                return .{ .boolean = first >= 0 and second <= 0 };
+            },
+            .clamp => {
+                if (first < 0) return args[0];
+                const second = (try self.comparableOrder(receiver, args[1], true)).?;
+                return if (second > 0) args[1] else receiver;
+            },
+            .@"==" => unreachable,
+        }
+    }
+
+    /// `a <=> b` as an order, or `null` for nil (a failure when `strict`).
+    fn comparableOrder(self: *VM, a: Value, b: Value, strict: bool) Error!?i64 {
+        const r = (try self.callMethodNamed(a, "<=>", &.{b})) orelse Value{ .nil = {} };
+        switch (r) {
+            .integer => |i| return i,
+            .float => |f| return if (f < 0) -1 else if (f > 0) @as(i64, 1) else 0,
+            else => {
+                if (!strict) return null;
+                return self.failFmt(error.ArgumentError, "comparison of {s} with {s} failed", .{ a.typeName(), b.typeName() });
+            },
+        }
+    }
+
+    fn includesComparable(class_obj: *value.Class) bool {
+        for (class_obj.included_modules.items) |m| {
+            if (std.mem.eql(u8, m.name, "Comparable") or includesComparable(m)) return true;
+        }
+        return if (class_obj.superclass) |sup| includesComparable(sup) else false;
     }
 
     /// Look up `name` on an instance receiver using Ruby's method resolution
@@ -3661,6 +3769,10 @@ pub const VM = struct {
                     const b = try self.stack.pop();
                     const a = try self.stack.pop();
                     const bop: ast.BinOp = if (op == .eq) .eq else .neq;
+                    if (a == .object) if (try self.comparableApply(a, "==", &.{b})) |r| {
+                        try self.stack.push(self.allocator, .{ .boolean = r.isTruthy() == (op == .eq) });
+                        continue;
+                    };
                     const result = (try vm_bridge.binary(self, bop, a, b)) orelse Value{ .boolean = a.equals(b) == (op == .eq) };
                     try self.stack.push(self.allocator, result);
                 },
@@ -3668,6 +3780,15 @@ pub const VM = struct {
                     if (self.intCompare(op)) continue;
                     const b = try self.stack.pop();
                     const a = try self.stack.pop();
+                    if (a == .object) if (try self.comparableApply(a, switch (op) {
+                        .lt => "<",
+                        .gt => ">",
+                        .leq => "<=",
+                        else => ">=",
+                    }, &.{b})) |r| {
+                        try self.stack.push(self.allocator, r);
+                        continue;
+                    };
                     if (try vm_bridge.binary(self, switch (op) {
                         .lt => .lt,
                         .gt => .gt,
@@ -3770,6 +3891,7 @@ pub const VM = struct {
                 .define_module => try self.execDefineClass(true),
                 .exec_class_body => try self.execClassBody(),
                 .define_method => try self.execDefineMethod(),
+                .define_singleton_on => try self.execDefineSingletonOn(),
                 .push_constant => try self.execPushConstant(),
                 .set_constant => try self.execSetConstant(),
                 .push_scoped_constant => try self.execPushScopedConstant(),

@@ -44,6 +44,8 @@ pub const Translator = struct {
     arena: ast.AstArena,
     source: []const u8,
     errors: std.ArrayList(Diagnostic),
+    /// What `__FILE__` evaluates to; callers set it to the script path.
+    file_path: []const u8 = "main.fola",
 
     /// Create a new translator backed by a Fola AST arena.
     ///
@@ -133,6 +135,7 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_STRING_NODE => return translateStringNode(ctx, node),
         prism.PM_INTERPOLATED_STRING_NODE => return translateInterpolatedString(ctx, node),
         prism.PM_REGULAR_EXPRESSION_NODE => return translateRegexpNode(ctx, node),
+        prism.PM_INTERPOLATED_REGULAR_EXPRESSION_NODE => return translateInterpolatedRegexp(ctx, node),
         prism.PM_MATCH_WRITE_NODE => {
             const match = @as(*prism.pm_match_write_node_t, @ptrCast(@alignCast(node)));
             return translateCallNode(ctx, match.call);
@@ -162,13 +165,45 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE => return translateGlobalVariableOperatorWrite(ctx, node),
         prism.PM_CONSTANT_READ_NODE => return translateConstantRead(ctx, node),
         prism.PM_CONSTANT_PATH_NODE => return translateConstantPath(ctx, node),
+        prism.PM_CONSTANT_PATH_WRITE_NODE => {
+            const write = @as(*prism.pm_constant_path_write_node_t, @ptrCast(@alignCast(node)));
+            const name_loc = locationFromPrism(ctx.source, write.target.name_loc);
+            return ast.makeNode(ctx.arena, ast.ConstantPathWriteNode{
+                .loc = locationFromPrism(ctx.source, node.location),
+                .parent = if (write.target.parent) |p| translateNode(ctx, p) else null,
+                .name = ctx.source[name_loc.offset..][0..name_loc.length],
+                .value = translateNode(ctx, write.value),
+            });
+        },
+        prism.PM_CONSTANT_PATH_OR_WRITE_NODE, prism.PM_CONSTANT_PATH_AND_WRITE_NODE => {
+            const write = @as(*prism.pm_constant_path_write_node_t, @ptrCast(@alignCast(node)));
+            return makeLogicalOpAssign(ctx, node, translateConstantPath(ctx, &write.target.base), write.value);
+        },
+        prism.PM_CONSTANT_PATH_OPERATOR_WRITE_NODE => {
+            const write = @as(*prism.pm_constant_path_write_node_t, @ptrCast(@alignCast(node)));
+            return ast.makeNode(ctx.arena, ast.OpAssignNode{
+                .loc = locationFromPrism(ctx.source, node.location),
+                .target = translateConstantPath(ctx, &write.target.base),
+                .op = opAssignOperator(ctx, write.operator_loc),
+                .value = translateNode(ctx, write.value),
+            });
+        },
         prism.PM_SELF_NODE => return translateSelfNode(ctx, node),
+        prism.PM_SOURCE_FILE_NODE => return ast.makeNode(ctx.arena, ast.StringLiteralNode{
+            .loc = locationFromPrism(ctx.source, node.location),
+            .value = ctx.arena.allocator.dupe(u8, ctx.file_path) catch ctx.file_path,
+        }),
+        prism.PM_SOURCE_LINE_NODE => {
+            const loc = locationFromPrism(ctx.source, node.location);
+            return ast.makeNode(ctx.arena, ast.IntegerLiteralNode{ .loc = loc, .value = loc.line });
+        },
 
         // Methods
         prism.PM_DEF_NODE => return translateMethodDef(ctx, node),
         prism.PM_FORWARDING_SUPER_NODE => return translateForwardingSuperNode(ctx, node),
         prism.PM_SUPER_NODE => return translateSuperNode(ctx, node),
         prism.PM_CLASS_NODE => return translateClassDef(ctx, node),
+        prism.PM_SINGLETON_CLASS_NODE => return translateSingletonClass(ctx, node),
         prism.PM_MODULE_NODE => return translateModuleDef(ctx, node),
         prism.PM_CALL_NODE => return translateCallNode(ctx, node),
         prism.PM_BLOCK_NODE => return translateBlockNode(ctx, node),
@@ -221,6 +256,38 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         // Begin / Rescue / Ensure
         prism.PM_BEGIN_NODE => return translateBeginNode(ctx, node),
         prism.PM_RESCUE_NODE => return translateRescueNode(ctx, node),
+        prism.PM_RESCUE_MODIFIER_NODE => {
+            // `a rescue b` is `begin; a; rescue; b; end` (StandardError).
+            const modifier = @as(*prism.pm_rescue_modifier_node_t, @ptrCast(@alignCast(node)));
+            const loc = locationFromPrism(ctx.source, node.location);
+            const rescues = ctx.arena.alloc(ast.RescueNode, 1);
+            rescues[0] = .{
+                .loc = loc,
+                .exceptions = &.{},
+                .variable = null,
+                .body = translateNode(ctx, modifier.rescue_expression),
+            };
+            return ast.makeNode(ctx.arena, ast.BeginNode{
+                .loc = loc,
+                .body = translateNode(ctx, modifier.expression),
+                .rescues = rescues,
+                .else_branch = null,
+                .ensure_branch = null,
+            });
+        },
+        prism.PM_ALIAS_METHOD_NODE => {
+            const alias = @as(*prism.pm_alias_method_node_t, @ptrCast(@alignCast(node)));
+            const loc = locationFromPrism(ctx.source, node.location);
+            if (alias.new_name.type != prism.PM_SYMBOL_NODE or alias.old_name.type != prism.PM_SYMBOL_NODE) {
+                ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: alias with an interpolated name", .{});
+                return ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc });
+            }
+            return ast.makeNode(ctx.arena, ast.AliasNode{
+                .loc = loc,
+                .new_name = aliasName(ctx, alias.new_name),
+                .old_name = aliasName(ctx, alias.old_name),
+            });
+        },
         prism.PM_ENSURE_NODE => return translateEnsureNode(ctx, node),
         prism.PM_RETRY_NODE => return ast.makeNode(ctx.arena, ast.RetryNode{ .loc = locationFromPrism(ctx.source, node.location) }),
 
@@ -330,14 +397,11 @@ fn translateFloatNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
 fn translateRangeNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const range = @as(*prism.pm_range_node_t, @ptrCast(@alignCast(node)));
     const loc = locationFromPrism(ctx.source, node.location);
-    if (range.left == null or range.right == null) {
-        ctx.reportError(.UnsupportedNode, loc, "beginless and endless ranges are unsupported", .{});
-        return ast.makeNode(ctx.arena, ast.NoOpNode{ .loc = loc });
-    }
     return ast.makeNode(ctx.arena, ast.RangeNode{
         .loc = loc,
-        .start = translateNode(ctx, range.left.?),
-        .end = translateNode(ctx, range.right.?),
+        .start = if (range.left) |l| translateNode(ctx, l) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
+        // An endless range ends at +Infinity, as `Range.new(1, Float::INFINITY)`.
+        .end = if (range.right) |r| translateNode(ctx, r) else ast.makeNode(ctx.arena, ast.FloatLiteralNode{ .loc = loc, .value = std.math.inf(f64) }),
         .inclusive = range.operator_loc.length == 2,
     });
 }
@@ -393,6 +457,20 @@ fn translateRegexpNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const regex = @as(*prism.pm_regular_expression_node_t, @ptrCast(@alignCast(node)));
     const args = ctx.arena.alloc(ast.Node, 1);
     args[0] = ast.makeString(ctx.arena, prism.stringValue(regex.unescaped));
+    return ast.makeNode(ctx.arena, ast.CallNode{
+        .loc = locationFromPrism(ctx.source, node.location),
+        .receiver = ast.makeConstantRead(ctx.arena, "Regexp"),
+        .method = "new",
+        .args = args,
+        .block = null,
+    });
+}
+
+/// `/a#{x}b/`: `Regexp.new("a" + (x).to_s + "b")`. Prism's interpolated
+/// regexp node has the same layout as the interpolated string node.
+fn translateInterpolatedRegexp(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const args = ctx.arena.alloc(ast.Node, 1);
+    args[0] = translateInterpolatedString(ctx, node);
     return ast.makeNode(ctx.arena, ast.CallNode{
         .loc = locationFromPrism(ctx.source, node.location),
         .receiver = ast.makeConstantRead(ctx.arena, "Regexp"),
@@ -719,12 +797,10 @@ fn translateMethodDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
     const name = prism.slice(ctx.source, def.name_loc);
 
     var kind: ast.MethodKind = .instance;
+    var recv: ?ast.Node = null;
     if (def.receiver) |receiver| {
-        if (receiver.type != prism.PM_SELF_NODE) {
-            ctx.reportError(.UnsupportedNode, locationFromPrism(ctx.source, receiver.location), "singleton method receiver must be self", .{});
-            return ast.makeNoOp(ctx.arena);
-        }
         kind = .singleton;
+        if (receiver.type != prism.PM_SELF_NODE) recv = translateNode(ctx, receiver);
     }
 
     return ast.makeNode(ctx.arena, ast.DefNode{
@@ -733,6 +809,7 @@ fn translateMethodDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .params = translateParameters(ctx, def.parameters),
         .body = if (def.body) |b| translateNode(ctx, b) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
         .kind = kind,
+        .receiver = recv,
     });
 }
 
@@ -898,6 +975,79 @@ fn translateClassDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .superclass = if (class.superclass) |s| translateNode(ctx, s) else null,
         .body = if (class.body) |b| translateNode(ctx, b) else ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc }),
     });
+}
+
+/// `class << expr ... end` is desugared: every `def` directly in the body
+/// becomes `def expr.name` (`def self.name` for `class << self`), `attr_*`
+/// macros become singleton getter/setter defs, and bare `private`/`public`/
+/// `protected` are dropped.
+fn translateSingletonClass(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
+    const loc = locationFromPrism(ctx.source, node.location);
+    const sc = @as(*prism.pm_singleton_class_node_t, @ptrCast(@alignCast(node)));
+    const is_self = sc.expression.type == prism.PM_SELF_NODE;
+    const recv: ?ast.Node = if (is_self) null else translateNode(ctx, sc.expression);
+    const body = if (sc.body) |b| translateNode(ctx, b) else return ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc });
+    var out: std.ArrayList(ast.Node) = .empty;
+    switch (body) {
+        .statements => |st| for (st.statements) |stmt| retargetSingleton(ctx, stmt, recv, &out),
+        else => retargetSingleton(ctx, body, recv, &out),
+    }
+    return ast.makeNode(ctx.arena, ast.StatementsNode{ .loc = loc, .statements = out.toOwnedSlice(ctx.arena.allocator) catch @panic("OOM") });
+}
+
+fn retargetSingleton(ctx: *Translator, stmt: ast.Node, recv: ?ast.Node, out: *std.ArrayList(ast.Node)) void {
+    const a = ctx.arena.allocator;
+    switch (stmt) {
+        .def => |d| {
+            d.kind = .singleton;
+            d.receiver = recv;
+            out.append(a, stmt) catch @panic("OOM");
+        },
+        .call => |c| {
+            if (c.receiver == null) {
+                const m = c.method;
+                if (c.args.len == 0 and (std.mem.eql(u8, m, "private") or std.mem.eql(u8, m, "public") or std.mem.eql(u8, m, "protected"))) return;
+                const reader = std.mem.eql(u8, m, "attr_reader") or std.mem.eql(u8, m, "attr_accessor");
+                const writer = std.mem.eql(u8, m, "attr_writer") or std.mem.eql(u8, m, "attr_accessor");
+                if (reader or writer) {
+                    for (c.args) |arg| {
+                        const name = switch (arg) {
+                            .symbol_literal => |sy| sy.value,
+                            else => continue,
+                        };
+                        const ivar = std.fmt.allocPrint(a, "@{s}", .{name}) catch @panic("OOM");
+                        if (reader) out.append(a, ast.makeNode(ctx.arena, ast.DefNode{
+                            .loc = c.loc,
+                            .name = name,
+                            .params = &.{},
+                            .body = ast.makeNode(ctx.arena, ast.InstanceVariableReadNode{ .loc = c.loc, .name = ivar }),
+                            .kind = .singleton,
+                            .receiver = recv,
+                        })) catch @panic("OOM");
+                        if (writer) {
+                            const params = ctx.arena.alloc(ast.ParameterNode, 1);
+                            params[0] = .{ .loc = c.loc, .name = "value", .default_value = null, .kind = .positional };
+                            out.append(a, ast.makeNode(ctx.arena, ast.DefNode{
+                                .loc = c.loc,
+                                .name = std.fmt.allocPrint(a, "{s}=", .{name}) catch @panic("OOM"),
+                                .params = params,
+                                .body = ast.makeNode(ctx.arena, ast.InstanceVariableWriteNode{
+                                    .loc = c.loc,
+                                    .name = ivar,
+                                    .value = ast.makeNode(ctx.arena, ast.LocalVariableReadNode{ .loc = c.loc, .name = "value" }),
+                                }),
+                                .kind = .singleton,
+                                .receiver = recv,
+                            })) catch @panic("OOM");
+                        }
+                    }
+                    return;
+                }
+            }
+            out.append(a, stmt) catch @panic("OOM");
+        },
+        else => out.append(a, stmt) catch @panic("OOM"),
+    }
 }
 
 fn translateModuleDef(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
@@ -1223,7 +1373,7 @@ fn makeCallTarget(ctx: *Translator, loc: ast.Location, receiver: *prism.pm_node_
 /// `target ||= value` or `target &&= value`, by `node`'s type.
 fn makeLogicalOpAssign(ctx: *Translator, node: *prism.pm_node_t, target: ast.Node, value: *prism.pm_node_t) ast.Node {
     const is_or = switch (node.type) {
-        prism.PM_LOCAL_VARIABLE_OR_WRITE_NODE, prism.PM_INSTANCE_VARIABLE_OR_WRITE_NODE, prism.PM_GLOBAL_VARIABLE_OR_WRITE_NODE, prism.PM_INDEX_OR_WRITE_NODE, prism.PM_CALL_OR_WRITE_NODE => true,
+        prism.PM_LOCAL_VARIABLE_OR_WRITE_NODE, prism.PM_INSTANCE_VARIABLE_OR_WRITE_NODE, prism.PM_GLOBAL_VARIABLE_OR_WRITE_NODE, prism.PM_INDEX_OR_WRITE_NODE, prism.PM_CALL_OR_WRITE_NODE, prism.PM_CONSTANT_PATH_OR_WRITE_NODE => true,
         else => false,
     };
     return ast.makeNode(ctx.arena, ast.OpAssignNode{
@@ -1616,6 +1766,11 @@ fn translateOrNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .left = translateNode(ctx, or_node.left),
         .right = translateNode(ctx, or_node.right),
     });
+}
+
+fn aliasName(ctx: *Translator, node: *prism.pm_node_t) []const u8 {
+    const sym = @as(*prism.pm_symbol_node_t, @ptrCast(@alignCast(node)));
+    return prism.slice(ctx.source, sym.value_loc);
 }
 
 fn translateBeginNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {

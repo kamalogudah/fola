@@ -3149,6 +3149,51 @@ test "e2e: methods/singleton_methods/instance_variables reflect a user-defined c
     );
 }
 
+test "e2e: def obj.name defines singleton methods on objects, classes and modules" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Foo; def hi; "hi"; end; end
+        \\a = Foo.new
+        \\b = Foo.new
+        \\def a.hi; "single"; end
+        \\module M; end
+        \\def M.util; "util"; end
+        \\puts a.hi
+        \\puts b.hi
+        \\puts M.util
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("single\nhi\nutil\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
+test "e2e: class << self and class << obj define singleton methods" {
+    const gpa = std.testing.allocator;
+    var runtime_arena = std.heap.ArenaAllocator.init(gpa);
+    defer runtime_arena.deinit();
+    const source =
+        \\class Foo
+        \\  class << self
+        \\    attr_accessor :count
+        \\    def make; new; end
+        \\  end
+        \\end
+        \\Foo.count = 3
+        \\puts Foo.count
+        \\puts Foo.make.class
+        \\o = Object.new
+        \\class << o
+        \\  def hi; "hi"; end
+        \\end
+        \\puts o.hi
+        \\
+    ;
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("3\nFoo\nhi\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
+}
+
 test "e2e: singleton_class is lazily created and cached per receiver" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);
@@ -7818,6 +7863,79 @@ test "e2e: ConditionVariable signal wakes one waiter" {
         \\Thread.pass until worker.status == "sleep"
         \\cv.signal
         \\p worker.value
+        \\
+    , &buf));
+}
+
+test "e2e: ConditionVariable wakes waiters in order, never takes its own signal, and ends on Thread#wakeup" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("[0, 1, 2]\nfalse\n:woken\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\m = Mutex.new
+        \\cv = ConditionVariable.new
+        \\go = Queue.new
+        \\order = []
+        \\ws = Array.new(3) do |i|
+        \\  Thread.new do
+        \\    m.synchronize do
+        \\      go << i
+        \\      cv.wait(m)
+        \\      order << i
+        \\    end
+        \\  end
+        \\end
+        \\3.times { go.pop }
+        \\Thread.pass until ws.all? { |t| t.stop? }
+        \\3.times do |n|
+        \\  m.synchronize { cv.signal }
+        \\  Thread.pass until order.size == n + 1
+        \\end
+        \\ws.each { |t| t.join }
+        \\p order
+        \\ping = Thread.new do
+        \\  m.synchronize do
+        \\    go << :in
+        \\    5.times { cv.wait(m); cv.signal }
+        \\  end
+        \\end
+        \\go.pop
+        \\Thread.pass until ping.stop?
+        \\pong = Thread.new do
+        \\  m.synchronize { 5.times { cv.signal; cv.wait(m) } }
+        \\end
+        \\ping.join
+        \\pong.join
+        \\p m.locked?
+        \\sleeper = Thread.new { m.synchronize { go << :in; cv.wait(m) }; :woken }
+        \\go.pop
+        \\Thread.pass until sleeper.stop?
+        \\sleeper.wakeup
+        \\p sleeper.value
+        \\
+        \\
+    , &buf));
+}
+
+test "e2e: Queue#<<, Array.new and File.join with a recursive array" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("[0, 2, 4]\n[7, 7]\n1\n:raised\n", try evalPrinted(gpa, arena_state.allocator(),
+        \\p Array.new(3) { |i| i * 2 }
+        \\p Array.new(2, 7)
+        \\q = Queue.new
+        \\Thread.new { q << 1 }
+        \\p q.pop
+        \\a = ["a"]
+        \\a << a
+        \\begin
+        \\  File.join(a)
+        \\rescue ArgumentError
+        \\  p :raised
+        \\end
         \\
     , &buf));
 }

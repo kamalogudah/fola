@@ -5,7 +5,9 @@ Week 12's milestone (`fola_plan.md`) is:
 > The factorial(20) benchmark runs 10x faster in bytecode VM than tree-walker.
 
 This doc covers how that's measured, what each benchmark isolates, and the
-current results.
+results. These in-process benchmarks isolate execution of selected programs;
+they do not predict the same speedup for an end-to-end Fola command or for
+programs dominated by bridged standard-library methods.
 
 ## Methodology
 
@@ -131,3 +133,13 @@ tree-walker, well past the 10x target. Method calls on objects run about 30% slo
 than plain function calls in the VM (332ms vs. 256ms for the same
 recursion), which is the cost of `call_method`'s cached lookup and the
 ivar read.
+
+These are **isolated runtime** results, not a claim that every Fola program
+or complete `fola run` invocation is 50x faster. They exclude parsing,
+translation and bytecode compilation. The separate `bench/*.fola` command-line
+suite compares Fola with Ruby; it does not measure VM-versus-tree-walker
+performance. Many Array, Hash, String, Range and Object methods still execute
+through the tree-walker bridge even when the surrounding program runs on the
+VM. The VM's clearest benefit today is reducing interpreter overhead in
+compiled loops, arithmetic and recursive calls; bridge and compilation
+overhead limit the benefit elsewhere.

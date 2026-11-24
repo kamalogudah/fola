@@ -134,6 +134,7 @@ pub fn main(init: std.process.Init) !void {
 
         var trans = translator.Translator.init(gpa, &fola_ast_obj, source);
         defer trans.deinit();
+        trans.file_path = file_path;
         const fola_ast = translator.translate(&trans, root);
 
         if (trans.hasErrors()) {

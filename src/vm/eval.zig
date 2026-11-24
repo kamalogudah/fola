@@ -153,6 +153,8 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         else
             uninitializedConstant(env, allocator, null, n.name),
         .constant_write => |n| evalConstantWrite(n, env, allocator, writer),
+        .constant_path_write => |n| evalConstantPathWrite(n, env, allocator, writer),
+        .alias => |n| evalAlias(env.findCurrentClass(), n.new_name, n.old_name, env, allocator),
         .class_variable_read => |n| evalClassVariableRead(n.name, env, allocator),
         .class_variable_write => |n| evalClassVariableWrite(n, env, allocator, writer),
         .self => env.findSelf() orelse error.UnsupportedNode,
@@ -197,7 +199,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         .multi_write => |n| evalMultiWrite(n, env, allocator, writer),
         .op_assign => |n| evalOpAssign(n, env, allocator, writer),
         .unary => |n| evalUnary(n, env, allocator, writer),
-        .def => |n| evalDef(n, env, allocator),
+        .def => |n| if (n.receiver != null) evalDefOn(n, env, allocator, writer) else evalDef(n, env, allocator),
         .class_def => |n| if (env.insideActor()) actorError(env, allocator, "actors cannot define or reopen classes") else evalClassDef(n, env, allocator, writer),
         .module_def => |n| if (env.insideActor()) actorError(env, allocator, "actors cannot define or reopen modules") else evalModuleDef(n, env, allocator, writer),
         .return_node => |n| evalReturn(n, env, allocator, writer),
@@ -479,6 +481,35 @@ noinline fn evalBinaryValues(n: *ast.BinaryNode, left: Value, right: Value, env:
 
     if (left == .array) if (try arrayBinary(n.op, left.array, right, allocator)) |result| return result;
 
+    // A class's own comparison operator, else `Comparable` through `<=>`.
+    if (left == .object) {
+        const op_name: ?[]const u8 = switch (n.op) {
+            .eq => "==",
+            .lt => "<",
+            .gt => ">",
+            .leq => "<=",
+            .geq => ">=",
+            else => null,
+        };
+        if (op_name) |name| {
+            if (findMethod(left.object.class, name)) |func| return invokeFunctionValues(func, &.{right}, null, left, env, allocator, writer);
+            if (includesModuleNamed(left.object.class, "Comparable")) if (findMethod(left.object.class, "<=>")) |cmp_fn| {
+                if (n.op == .eq and right == .object and right.object == left.object) return .{ .boolean = true };
+                const c = (try comparableOrder(cmp_fn, left, right, env, allocator, writer)) orelse {
+                    if (n.op == .eq) return .{ .boolean = false };
+                    return error.ArgumentError;
+                };
+                return .{ .boolean = switch (n.op) {
+                    .eq => c == 0,
+                    .lt => c < 0,
+                    .gt => c > 0,
+                    .leq => c <= 0,
+                    else => c >= 0,
+                } };
+            };
+        }
+    }
+
     return switch (n.op) {
         .add => left.add(right, allocator) catch |err| mapOpError(err),
         .sub => left.sub(right, allocator) catch |err| mapOpError(err),
@@ -512,6 +543,10 @@ noinline fn evalBinaryValues(n: *ast.BinaryNode, left: Value, right: Value, env:
             if (left == .object and isFileObject(env, left.object)) {
                 try fileWrite(left.object, try valueToS(right, allocator), env, allocator);
                 break :blk left;
+            }
+            // `queue << item` pushes.
+            if (left == .object and left.object.native_sync != null) {
+                if (try syncObjectInvoke(left.object, "push", &.{right}, env, allocator)) |result| break :blk result;
             }
             // `heap << item`, `set << item`, and `trie << word` add in place.
             if (left == .object and left.object.native_collection != null) {
@@ -908,6 +943,8 @@ fn evalOpAssign(n: *ast.OpAssignNode, env: *Environment, allocator: std.mem.Allo
         .local_variable_read => |t| env.get(t.name) orelse .{ .nil = {} },
         .call => |t| blk: {
             receiver = try eval(t.receiver orelse return error.UnsupportedNode, env, allocator, writer);
+            // `A::B ||= v`: an unset constant reads as nil.
+            if (t.constant_path) break :blk (try scopedConstant(receiver, t.method, env, allocator)) orelse .{ .nil = {} };
             args = try evalArguments(t.args, env, allocator, writer);
             break :blk try callWithValues(receiver, t.method, args, null, env, allocator, writer);
         },
@@ -924,7 +961,10 @@ fn evalOpAssign(n: *ast.OpAssignNode, env: *Environment, allocator: std.mem.Allo
         .method => |m| try callWithValues(current, m, &.{try eval(n.value, env, allocator, writer)}, null, env, allocator, writer),
     };
     switch (n.target) {
-        .call => |t| try callSetter(receiver, t.method, args, new_value, env, allocator, writer),
+        .call => |t| if (t.constant_path)
+            try assignConstantPath(receiver, t.method, new_value, env, allocator)
+        else
+            try callSetter(receiver, t.method, args, new_value, env, allocator, writer),
         else => try assignTarget(n.target, new_value, env, allocator, writer),
     }
     return new_value;
@@ -955,6 +995,29 @@ fn mapOpError(err: Value.OpError) EvalError {
     };
 }
 
+/// `def obj.name`: evaluate the receiver and install the method as its
+/// singleton method: a class method on a class or module, or a method of a
+/// per-object singleton class on an object.
+fn evalDefOn(n: *ast.DefNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const target = try eval(n.receiver.?, env, allocator, writer);
+    const func = allocator.create(value.UserFunction) catch return error.OutOfMemory;
+    func.* = .{ .name = n.name, .params = n.params, .body = n.body, .kind = .singleton };
+    switch (target) {
+        .class => |c| {
+            func.owner = c;
+            c.installMethod(allocator, &c.singleton_methods, n.name, func) catch return error.OutOfMemory;
+        },
+        .object => {
+            const sc = (try evalSingletonClass(target, env, allocator)).class;
+            func.kind = .instance;
+            func.owner = sc;
+            sc.installMethod(allocator, &sc.methods, n.name, func) catch return error.OutOfMemory;
+        },
+        else => return error.TypeMismatch,
+    }
+    return .{ .symbol = n.name };
+}
+
 /// Store a method definition. Inside a class body the method is registered on
 /// the enclosing class's method table (the class owns it); otherwise it is
 /// stored in `env`'s local scope. Returns the method name as a symbol,
@@ -971,6 +1034,36 @@ fn evalDef(n: *ast.DefNode, env: *Environment, allocator: std.mem.Allocator) Eva
         env.setFunction(n.name, func) catch return error.OutOfMemory;
     }
     return .{ .symbol = n.name };
+}
+
+fn aliasNameText(v: Value) []const u8 {
+    return switch (v) {
+        .symbol => |name| name,
+        .string => |str| str,
+        else => "",
+    };
+}
+
+/// `alias new old` / `alias_method :new, :old`: install a copy of the user
+/// method `old` under `new` in `class_obj` (or as a top-level function when
+/// there is no class). The copy keeps the original name, as
+/// `Method#original_name` reports. Raises `NameError` when `old` is not a
+/// user-defined method.
+fn evalAlias(class_obj: ?*value.Class, new_name: []const u8, old_name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const found = if (class_obj) |c| findMethod(c, old_name) else env.getFunction(old_name);
+    const original = found orelse {
+        const msg = std.fmt.allocPrint(allocator, "undefined method '{s}' for class '{s}'", .{ old_name, if (class_obj) |c| c.name else "Object" }) catch return error.OutOfMemory;
+        return raiseNamed(env, allocator, "NameError", msg, null);
+    };
+    const copy = allocator.create(value.UserFunction) catch return error.OutOfMemory;
+    copy.* = original.*;
+    if (class_obj) |c| {
+        copy.owner = c;
+        c.installMethod(allocator, &c.methods, new_name, copy) catch return error.OutOfMemory;
+    } else {
+        env.setFunction(new_name, copy) catch return error.OutOfMemory;
+    }
+    return .{ .symbol = new_name };
 }
 
 /// Evaluate a `class Name ... end` definition. The first definition of a
@@ -1060,7 +1153,7 @@ fn evalDefined(expr: ast.Node, env: *Environment, allocator: std.mem.Allocator, 
             const parent = owner.superclass orelse break :blk null;
             break :blk if (findMethod(parent, func.name) != null) "super" else null;
         },
-        .local_variable_write, .instance_variable_write, .class_variable_write, .global_variable_write, .constant_write, .assignment, .multi_write, .op_assign => "assignment",
+        .local_variable_write, .instance_variable_write, .class_variable_write, .global_variable_write, .constant_write, .constant_path_write, .alias, .assignment, .multi_write, .op_assign => "assignment",
         .binary, .unary, .index => "method",
         .call => |c| try definedCall(c, env, allocator, writer),
         else => "expression",
@@ -1192,6 +1285,36 @@ fn evalConstantWrite(n: *ast.ConstantWriteNode, env: *Environment, allocator: st
     // `K = Class.new` names the anonymous class after its first constant.
     if (val == .class and val.class.name.len == 0) val.class.name = n.name;
     try defineConstant(env, allocator, n.name, val);
+    return val;
+}
+
+/// Bind `name` in `parent` (a class or module), or at the top level when
+/// `parent` is null. Raises `TypeError` if `parent` is not a class or module.
+fn assignConstantPath(parent: ?Value, name: []const u8, val: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if (val == .class and val.class.name.len == 0) {
+        val.class.name = if (parent) |p| switch (p) {
+            .class => |c| if (c.name.len == 0 or isBuiltinClass(env, c, "Object")) name else std.fmt.allocPrint(allocator, "{s}::{s}", .{ c.name, name }) catch return error.OutOfMemory,
+            else => name,
+        } else name;
+    }
+    const p = parent orelse return env.root().setConstant(name, val) catch return error.OutOfMemory;
+    switch (p) {
+        .class => |c| {
+            if (isBuiltinClass(env, c, "Object")) return env.root().setConstant(name, val) catch return error.OutOfMemory;
+            c.constants.put(allocator, name, val) catch return error.OutOfMemory;
+        },
+        else => {
+            const msg = std.fmt.allocPrint(allocator, "{s} is not a class/module", .{p.typeName()}) catch return error.OutOfMemory;
+            return raiseNamed(env, allocator, "TypeError", msg, null);
+        },
+    }
+}
+
+/// `Mod::NAME = value` / `::NAME = value`. Evaluates to the value.
+fn evalConstantPathWrite(n: *ast.ConstantPathWriteNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const parent: ?Value = if (n.parent) |p| try eval(p, env, allocator, writer) else null;
+    const val = try eval(n.value, env, allocator, writer);
+    try assignConstantPath(parent, n.name, val, env, allocator);
     return val;
 }
 
@@ -2075,7 +2198,12 @@ fn matchDataCall(object: *value.Object, n: *ast.CallNode, env: *Environment, all
     }
     if (std.mem.eql(u8, method, "[]") or std.mem.eql(u8, method, "begin") or std.mem.eql(u8, method, "end")) {
         if (n.args.len != 1) return error.ArgumentError;
-        const arg = try eval(n.args[0], env, allocator, writer);
+        const raw_arg = try eval(n.args[0], env, allocator, writer);
+        // An index that isn't an Integer or a name converts through `to_int`.
+        const arg: Value = switch (raw_arg) {
+            .object, .float => .{ .integer = try coerceToInt(raw_arg, env, allocator, writer) },
+            else => raw_arg,
+        };
         const index: usize = switch (arg) {
             .integer => |i| blk: {
                 if (i < 0) {
@@ -2129,14 +2257,14 @@ fn rangeClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment, 
     if (n.args.len < 2 or n.args.len > 3) return error.ArgumentError;
     const args = try evalArguments(n.args, env, allocator, writer);
     defer allocator.free(args);
-    if (args[0] != .integer) return error.TypeMismatch;
+    if (args[0] != .integer and args[0] != .nil) return error.TypeMismatch;
     const end: ?i64 = switch (args[1]) {
         .integer => |v| v,
         .float => |v| if (std.math.isInf(v) and v > 0) null else return error.TypeMismatch,
         else => return error.TypeMismatch,
     };
     const object = try specialObject(env.root(), allocator, "Range");
-    object.native_range = .{ .start = args[0].integer, .end = end, .inclusive = !(args.len == 3 and args[2].isTruthy()) };
+    object.native_range = .{ .start = if (args[0] == .integer) args[0].integer else null, .end = end, .inclusive = !(args.len == 3 and args[2].isTruthy()) };
     return .{ .object = object };
 }
 
@@ -2144,6 +2272,13 @@ fn regexpClassCall(class_obj: *value.Class, n: *ast.CallNode, env: *Environment,
     if (!isBuiltinClass(env, class_obj, "Regexp") or !std.mem.eql(u8, n.method, "new")) return null;
     if (n.args.len != 1) return error.ArgumentError;
     const pattern = try evalStringArg(n.args[0], env, allocator, writer);
+    // Only a malformed property escape is reported; other patterns the engine
+    // can't parse yet just never match, as before.
+    const has_property = std.mem.indexOf(u8, pattern, "\\p") != null or std.mem.indexOf(u8, pattern, "\\P") != null;
+    if (has_property and !regexp.Regexp.init(pattern).isValid()) {
+        const message = std.fmt.allocPrint(allocator, "invalid regular expression: /{s}/", .{pattern}) catch return error.OutOfMemory;
+        return raiseNamed(env, allocator, "RegexpError", message, null);
+    }
     const object = try specialObject(env.root(), allocator, "Regexp");
     try specialIvar(object, allocator, "source", .{ .string = pattern });
     return .{ .object = object };
@@ -2623,6 +2758,24 @@ fn filePathArg(val: Value, env: *Environment) EvalError![]const u8 {
     };
 }
 
+/// `filePathArg`, also converting any other object through its `to_path`
+/// (its own method, or what its `method_missing` answers).
+fn filePathArgConverted(val: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError![]const u8 {
+    if (val == .object and !isFileObject(env, val.object) and !isBuiltinClass(env, val.object.class, "Pathname")) {
+        const converted: Value = if (findMethod(val.object.class, "to_path")) |func|
+            try invokeFunctionValues(func, &.{}, null, val, env, allocator, writer)
+        else if (findMethod(val.object.class, "method_missing")) |func|
+            try invokeFunctionValues(func, &.{.{ .symbol = "to_path" }}, null, val, env, allocator, writer)
+        else
+            return error.TypeMismatch;
+        return switch (converted) {
+            .string => |str| str,
+            else => error.TypeMismatch,
+        };
+    }
+    return filePathArg(val, env);
+}
+
 /// `val` in `to_s` form, as written by `File.write`/`IO#write`/`IO#print`.
 fn valueToS(val: Value, allocator: std.mem.Allocator) EvalError![]const u8 {
     if (val == .string) return val.string;
@@ -2671,11 +2824,65 @@ fn fileWriteAppends(options: Value, allocator: std.mem.Allocator) EvalError!bool
     return parsed.append;
 }
 
+/// `Array.new`, `Array.new(array)`, `Array.new(size, value)` and
+/// `Array.new(size) { |index| ... }`; `null` for any other class or method.
+fn arrayClassNew(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    // `Array[1, 2]`, also through a subclass (whose instances are plain Arrays here).
+    if (std.mem.eql(u8, n.method, "[]")) {
+        var cursor: ?*value.Class = class_obj;
+        while (cursor) |c| : (cursor = c.superclass) {
+            if (!isBuiltinClass(env, c, "Array")) continue;
+            const items = try evalArguments(n.args, env, allocator, writer);
+            defer allocator.free(items);
+            return .{ .array = array.copy(allocator, items) catch return error.OutOfMemory };
+        }
+        return null;
+    }
+    if (!std.mem.eql(u8, n.method, "new") or !isBuiltinClass(env, class_obj, "Array")) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    try expectArity(args, 0, 2);
+    const list = array.create(allocator) catch return error.OutOfMemory;
+    if (args.len == 0) return .{ .array = list };
+    if (args.len == 1 and args[0] == .array) {
+        list.appendSlice(allocator, args[0].array.items) catch return error.OutOfMemory;
+        return .{ .array = list };
+    }
+    const size = switch (args[0]) {
+        .integer => |v| v,
+        else => return error.TypeMismatch,
+    };
+    if (size < 0) return raiseNamed(env, allocator, "ArgumentError", "negative array size", null);
+    if (size > max_product_size) return raiseNamed(env, allocator, "ArgumentError", "array size too big", null);
+    var i: i64 = 0;
+    while (i < size) : (i += 1) {
+        const item: Value = if (block) |b|
+            try invokeClosureValues(b, &.{.{ .integer = i }}, allocator, writer)
+        else if (args.len == 2) args[1] else .{ .nil = {} };
+        list.append(allocator, item) catch return error.OutOfMemory;
+    }
+    return .{ .array = list };
+}
+
+/// The most elements `Array#product` will build.
+const max_product_size: u64 = 1 << 31;
+
 /// Collect `File.join`'s arguments, flattening nested arrays.
 fn collectJoinParts(parts: *std.ArrayList([]const u8), val: Value, allocator: std.mem.Allocator) EvalError!void {
+    return collectJoinPartsDepth(parts, val, allocator, 0);
+}
+
+/// An array that contains itself would recurse forever; past this depth it is
+/// reported as recursive, as Ruby's `File.join` does.
+const max_join_depth = 256;
+
+fn collectJoinPartsDepth(parts: *std.ArrayList([]const u8), val: Value, allocator: std.mem.Allocator, depth: usize) EvalError!void {
     switch (val) {
         .string => |s| parts.append(allocator, s) catch return error.OutOfMemory,
-        .array => |list| for (list.items) |item| try collectJoinParts(parts, item, allocator),
+        .array => |list| {
+            if (depth >= max_join_depth) return error.ArgumentError;
+            for (list.items) |item| try collectJoinPartsDepth(parts, item, allocator, depth + 1);
+        },
         else => return error.TypeMismatch,
     }
 }
@@ -2996,11 +3203,11 @@ fn fileClassCall(method: FileClassMethod, args: []const Value, block: ?*value.Cl
                 .string => |s| s,
                 else => return error.TypeMismatch,
             } else null;
-            return .{ .string = file.basename(try filePathArg(args[0], env), suffix) };
+            return .{ .string = file.basename(try filePathArgConverted(args[0], env, allocator, writer), suffix) };
         },
         .dirname, .extname, .split => {
             try expectArity(args, 1, 1);
-            const path = try filePathArg(args[0], env);
+            const path = try filePathArgConverted(args[0], env, allocator, writer);
             if (method == .dirname) return .{ .string = file.dirname(path) };
             if (method == .extname) return .{ .string = file.extname(path) };
             const pair = array.create(allocator) catch return error.OutOfMemory;
@@ -8607,6 +8814,13 @@ const JsonHooks = struct {
 fn specialConstant(env: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!?Value {
     if (std.mem.eql(u8, name, "ENV")) return .{ .object = try envObject(env, allocator) };
     if (std.mem.eql(u8, name, "DATA")) return if (try dataObject(env, allocator)) |object| .{ .object = object } else null;
+    if (std.mem.eql(u8, name, "ARGF")) {
+        const root = env.root();
+        if (root.constants.get("ARGF")) |existing| return existing;
+        const object = try specialObject(root, allocator, "ARGF.class");
+        root.constants.put(root.allocator, "ARGF", .{ .object = object }) catch return error.OutOfMemory;
+        return .{ .object = object };
+    }
     if (std.mem.eql(u8, name, "ARGV")) {
         const root = env.root();
         if (root.argv_array == null) {
@@ -9211,7 +9425,9 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
     // apply to them, so dispatch straight to the user's method (or `new`)
     // instead of testing every builtin type first.
     switch (receiver) {
-        .object => |obj| if (obj.singleton_class == null and !hasNativePayload(obj) and isPlainUserClass(env, obj.class)) {
+        .object => |obj| if (obj.singleton_class) |sc| {
+            if (sc.methods.get(n.method)) |func| return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
+        } else if (!hasNativePayload(obj) and isPlainUserClass(env, obj.class)) {
             if (findMethod(obj.class, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
             }
@@ -9281,6 +9497,7 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
             if (try evalSyncClassCall(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (try regexpClassCall(class_obj, n, env, allocator, writer)) |result| return result;
             if (try rangeClassCall(class_obj, n, env, allocator, writer)) |result| return result;
+            if (try arrayClassNew(class_obj, n, block, env, allocator, writer)) |result| return result;
             if (findSingletonMethod(class_obj, n.method)) |func| {
                 return invokeFunction(func, n.args, block, receiver, env, allocator, writer);
             }
@@ -9298,9 +9515,24 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
                 if (env.insideActor()) return actorError(env, allocator, "actors cannot change shared classes");
                 return evalAttrAccessor(class_obj, n, allocator);
             }
+            if (std.mem.eql(u8, n.method, "alias_method") and n.args.len == 2) {
+                if (env.insideActor()) return actorError(env, allocator, "actors cannot change shared classes");
+                const new_name = try eval(n.args[0], env, allocator, writer);
+                const old_name = try eval(n.args[1], env, allocator, writer);
+                if (new_name != .symbol and new_name != .string) return error.TypeMismatch;
+                if (old_name != .symbol and old_name != .string) return error.TypeMismatch;
+                _ = try evalAlias(class_obj, aliasNameText(new_name), aliasNameText(old_name), env, allocator);
+                return .{ .symbol = aliasNameText(new_name) };
+            }
             if (std.mem.eql(u8, n.method, "include")) {
                 if (env.insideActor()) return actorError(env, allocator, "actors cannot change shared classes");
                 return evalInclude(class_obj, n, env, allocator, writer);
+            }
+            // Visibility is not enforced by the tree walker: `protected` and
+            // `public` (like `private`) only have to be accepted.
+            if (n.block == null and (std.mem.eql(u8, n.method, "protected") or std.mem.eql(u8, n.method, "public"))) {
+                if (n.args.len == 0) return .{ .nil = {} };
+                return try eval(n.args[0], env, allocator, writer);
             }
             if (std.mem.eql(u8, n.method, "new")) {
                 if (class_obj.is_module) return error.UnknownMethod;
@@ -9338,12 +9570,27 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
             if (findMethod(obj.class, n.method)) |func| {
                 return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
             }
+            if (try evalArgfCall(obj, n, env, allocator, writer)) |result| return result;
+            if (try evalComparableCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalDbObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalCliObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalJobsObjectCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalObservabilityObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalExtensionCall(receiver, n, env, allocator, writer)) |result| return result;
             if (try evalObjectBuiltin(receiver, n, env, allocator, writer)) |result| return result;
+            // A method nothing defines goes to the object's `method_missing`
+            // with the name as a Symbol, then the call's arguments.
+            if (!std.mem.eql(u8, n.method, "method_missing")) {
+                if (findMethod(obj.class, "method_missing")) |hook| {
+                    const call_args = try evalArguments(n.args, env, allocator, writer);
+                    defer allocator.free(call_args);
+                    const hook_args = allocator.alloc(Value, call_args.len + 1) catch return error.OutOfMemory;
+                    defer allocator.free(hook_args);
+                    hook_args[0] = .{ .symbol = n.method };
+                    @memcpy(hook_args[1..], call_args);
+                    return invokeFunctionValues(hook, hook_args, block, receiver, env, allocator, writer);
+                }
+            }
             return error.UnknownMethod;
         },
         .array => |list| return evalArrayCall(list, n, block, env, allocator, writer) catch |err| {
@@ -10027,11 +10274,32 @@ const SyncQueue = struct {
     }
 };
 
+/// The threads waiting on a `ConditionVariable`, in the order they began to
+/// wait: each takes a ticket and `signal` releases the oldest ticket still
+/// waiting, so the waiters wake first-in first-out and a thread can't take a
+/// signal meant for another.
 const SyncCondition = struct {
-    waiters: usize = 0,
-    tokens: usize = 0,
+    next_ticket: u64 = 0,
+    waiting: std.ArrayList(u64) = .empty,
     fn deinit(ptr: *anyopaque, allocator: std.mem.Allocator) void {
-        allocator.destroy(@as(*SyncCondition, @ptrCast(@alignCast(ptr))));
+        const self: *SyncCondition = @ptrCast(@alignCast(ptr));
+        self.waiting.deinit(allocator);
+        allocator.destroy(self);
+    }
+    /// Take the next ticket. Called under the scheduler's lock.
+    fn enter(self: *SyncCondition, allocator: std.mem.Allocator) error{OutOfMemory}!u64 {
+        const ticket = self.next_ticket;
+        try self.waiting.append(allocator, ticket);
+        self.next_ticket += 1;
+        return ticket;
+    }
+    /// Stop waiting with `ticket`, signaled or not. Called under the lock.
+    fn leave(self: *SyncCondition, ticket: u64) void {
+        if (std.mem.indexOfScalar(u64, self.waiting.items, ticket)) |i| _ = self.waiting.orderedRemove(i);
+    }
+    /// Release the oldest waiter (`signal`) or all of them (`broadcast`).
+    fn release(self: *SyncCondition, all: bool) void {
+        if (all) self.waiting.clearRetainingCapacity() else if (self.waiting.items.len > 0) _ = self.waiting.orderedRemove(0);
     }
 };
 
@@ -10045,9 +10313,13 @@ const QueueReady = struct {
 
 const ConditionReady = struct {
     condition: *SyncCondition,
+    ticket: u64,
+    thread: *threads.Thread,
     pub fn ready(self: ConditionReady) bool {
-        if (self.condition.tokens == 0) return false;
-        self.condition.tokens -= 1;
+        if (std.mem.indexOfScalar(u64, self.condition.waiting.items, self.ticket) == null) return true;
+        // `Thread#run` and `Thread#wakeup` end the wait early.
+        if (!self.thread.wakeup_pending) return false;
+        self.thread.wakeup_pending = false;
         return true;
     }
 };
@@ -10157,43 +10429,51 @@ fn evalSyncObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment
         if (fiber.state == .dead) return try threadOutcome(env, fiber.thread);
         return fiber.value;
     }
+    if (object.native_sync == null) return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    return syncObjectInvoke(object, n.method, args, env, allocator);
+}
+
+/// A call on a `Queue`, `SizedQueue` or `ConditionVariable` with evaluated
+/// arguments (also the target of the `queue << item` operator).
+fn syncObjectInvoke(object: *value.Object, method: []const u8, args: []const Value, env: *Environment, allocator: std.mem.Allocator) EvalError!?Value {
     const ptr = object.native_sync orelse return null;
     const scheduler = try schedulerOf(env, allocator);
     const self = try currentThread(env, allocator);
-    const args = try evalArguments(n.args, env, allocator, writer);
-    defer allocator.free(args);
     if (isBuiltinClass(env, object.class, "ConditionVariable")) {
         const condition: *SyncCondition = @ptrCast(@alignCast(ptr));
-        if (std.mem.eql(u8, n.method, "signal") or std.mem.eql(u8, n.method, "broadcast")) {
+        if (std.mem.eql(u8, method, "signal") or std.mem.eql(u8, method, "broadcast")) {
             try expectArity(args, 0, 0);
             _ = scheduler.lockState();
-            const available = condition.waiters -| condition.tokens;
-            condition.tokens += if (std.mem.eql(u8, n.method, "signal")) @min(available, 1) else available;
+            condition.release(std.mem.eql(u8, method, "broadcast"));
             scheduler.unlockState();
             scheduler.notify();
             return .{ .object = object };
         }
-        if (!std.mem.eql(u8, n.method, "wait")) return null;
+        if (!std.mem.eql(u8, method, "wait")) return null;
         try expectArity(args, 1, 2);
         if (args[0] != .object) return error.TypeMismatch;
         const mutex = mutexOf(args[0].object) orelse return error.TypeMismatch;
         if (scheduler.ownerOf(mutex) != self) return threadError(env, allocator, "mutex not owned");
         const seconds = if (args.len == 2) try secondsArg(env, allocator, args[1]) else null;
         _ = scheduler.lockState();
-        condition.waiters += 1;
+        const ticket = condition.enter(allocator) catch {
+            scheduler.unlockState();
+            return error.OutOfMemory;
+        };
         scheduler.unlockState();
         scheduler.unlockMutex(self, mutex);
-        const wake = scheduler.block(self, ConditionReady{ .condition = condition }, if (seconds) |s| threads.deadlineAfter(s) else null, .interruptible);
+        const wake = scheduler.block(self, ConditionReady{ .condition = condition, .ticket = ticket, .thread = self }, if (seconds) |s| threads.deadlineAfter(s) else null, .interruptible);
         _ = scheduler.lockState();
-        condition.waiters -= 1;
-        condition.tokens = @min(condition.tokens, condition.waiters);
+        condition.leave(ticket);
         scheduler.unlockState();
         try mutexLock(scheduler, self, mutex, env, allocator);
         if (wake == .killed) return error.ThreadKilled;
         return .{ .object = object };
     }
     const queue: *SyncQueue = @ptrCast(@alignCast(ptr));
-    if (std.mem.eql(u8, n.method, "push") or std.mem.eql(u8, n.method, "enq")) {
+    if (std.mem.eql(u8, method, "push") or std.mem.eql(u8, method, "enq") or std.mem.eql(u8, method, "<<")) {
         try expectArity(args, 1, 2);
         const nonblock = args.len == 2 and args[1] != .nil and !(args[1] == .boolean and !args[1].boolean);
         if (queue.capacity != null) while (queue.items.items.len >= queue.capacity.?) {
@@ -10207,7 +10487,7 @@ fn evalSyncObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment
         scheduler.notify();
         return .{ .object = object };
     }
-    if (std.mem.eql(u8, n.method, "pop") or std.mem.eql(u8, n.method, "deq") or std.mem.eql(u8, n.method, "shift")) {
+    if (std.mem.eql(u8, method, "pop") or std.mem.eql(u8, method, "deq") or std.mem.eql(u8, method, "shift")) {
         try expectArity(args, 0, 1);
         const nonblock = args.len == 1 and args[0] != .nil and !(args[0] == .boolean and !args[0].boolean);
         while (queue.items.items.len == 0) {
@@ -10220,15 +10500,15 @@ fn evalSyncObjectCall(object: *value.Object, n: *ast.CallNode, env: *Environment
         scheduler.notify();
         return item;
     }
-    if (std.mem.eql(u8, n.method, "size") or std.mem.eql(u8, n.method, "length")) {
+    if (std.mem.eql(u8, method, "size") or std.mem.eql(u8, method, "length")) {
         try expectArity(args, 0, 0);
         return .{ .integer = @intCast(queue.items.items.len) };
     }
-    if (std.mem.eql(u8, n.method, "empty?")) {
+    if (std.mem.eql(u8, method, "empty?")) {
         try expectArity(args, 0, 0);
         return .{ .boolean = queue.items.items.len == 0 };
     }
-    if (std.mem.eql(u8, n.method, "max") and queue.capacity != null) {
+    if (std.mem.eql(u8, method, "max") and queue.capacity != null) {
         try expectArity(args, 0, 0);
         return .{ .integer = @intCast(queue.capacity.?) };
     }
@@ -10953,14 +11233,14 @@ fn evalRange(n: *ast.RangeNode, env: *Environment, allocator: std.mem.Allocator,
         try specialIvar(generic, allocator, "@exclude_end", .{ .boolean = !n.inclusive });
         return .{ .object = generic };
     }
-    if (start != .integer) return error.TypeMismatch;
+    if (start != .integer and start != .nil) return error.TypeMismatch;
     const end: ?i64 = switch (finish) {
         .integer => |v| v,
         .float => |v| if (std.math.isInf(v) and v > 0) null else return error.TypeMismatch,
         else => return error.TypeMismatch,
     };
     const object = try specialObject(env.root(), allocator, "Range");
-    object.native_range = .{ .start = start.integer, .end = end, .inclusive = n.inclusive };
+    object.native_range = .{ .start = if (start == .integer) start.integer else null, .end = end, .inclusive = n.inclusive };
     return .{ .object = object };
 }
 
@@ -10969,7 +11249,8 @@ const writeRange = builtins.format.writeRange;
 /// How many Integers `range` holds, or `null` when it's endless.
 fn rangeCount(range: value.Range) ?i128 {
     const end = range.end orelse return null;
-    return @max(0, @as(i128, end) - range.start + @intFromBool(range.inclusive));
+    const start = range.start orelse return null;
+    return @max(0, @as(i128, end) - start + @intFromBool(range.inclusive));
 }
 
 /// The Integers in a finite `range`, as a new Array.
@@ -10979,7 +11260,7 @@ fn rangeToArray(range: value.Range, env: *Environment, allocator: std.mem.Alloca
     const len = std.math.cast(usize, count) orelse return error.OutOfMemory;
     list.ensureTotalCapacity(allocator, len) catch return error.OutOfMemory;
     var i: i128 = 0;
-    while (i < count) : (i += 1) list.appendAssumeCapacity(.{ .integer = @intCast(range.start + i) });
+    while (i < count) : (i += 1) list.appendAssumeCapacity(.{ .integer = @intCast(range.start.? + i) });
     return list;
 }
 
@@ -10990,7 +11271,7 @@ fn rangeCovers(range: value.Range, v: Value) bool {
         .float => |f| f,
         else => return false,
     };
-    if (x < @as(f64, @floatFromInt(range.start))) return false;
+    if (range.start) |s| if (x < @as(f64, @floatFromInt(s))) return false;
     const end: f64 = @floatFromInt(range.end orelse return true);
     return if (range.inclusive) x <= end else x < end;
 }
@@ -11014,7 +11295,7 @@ const range_enumerable_methods = [_][]const u8{
 fn evalRangeCall(object: *value.Object, range: value.Range, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
     const m = n.method;
     const no_args = n.args.len == 0;
-    if (no_args and (std.mem.eql(u8, m, "begin") or (std.mem.eql(u8, m, "first") and block == null))) return .{ .integer = range.start };
+    if (no_args and (std.mem.eql(u8, m, "begin") or (std.mem.eql(u8, m, "first") and block == null))) return if (range.start) |s| .{ .integer = s } else .{ .nil = {} };
     if (no_args and std.mem.eql(u8, m, "end")) return if (range.end) |end| .{ .integer = end } else .{ .nil = {} };
     if (no_args and std.mem.eql(u8, m, "exclude_end?")) return .{ .boolean = !range.inclusive };
     if (no_args and (std.mem.eql(u8, m, "to_s") or std.mem.eql(u8, m, "inspect"))) {
@@ -11036,7 +11317,7 @@ fn evalRangeCall(object: *value.Object, range: value.Range, n: *ast.CallNode, bl
             if (range.end == null) return try makeLazy(env, allocator, .{ .source = .{ .object = object } });
             return try makeEnumerator(env, allocator, .{ .array = try rangeToArray(range, env, allocator) }, "each", &.{});
         };
-        var current = range.start;
+        var current = range.start orelse return error.TypeMismatch;
         while (true) {
             if (range.end) |end| if (current > end or (!range.inclusive and current == end)) break;
             _ = try invokeClosureValues(b, &.{.{ .integer = current }}, allocator, writer);
@@ -11050,7 +11331,7 @@ fn evalRangeCall(object: *value.Object, range: value.Range, n: *ast.CallNode, bl
         if (step <= 0) return raiseNamed(env, allocator, "ArgumentError", "step can't be negative or zero", null);
         const list = array.create(allocator) catch return error.OutOfMemory;
         if (block == null and range.end == null) return raiseNamed(env, allocator, "RangeError", "cannot convert endless range to an array", null);
-        var current = range.start;
+        var current = range.start orelse return error.TypeMismatch;
         while (true) {
             if (range.end) |end| if (current > end or (!range.inclusive and current == end)) break;
             if (block) |b| {
@@ -11066,17 +11347,17 @@ fn evalRangeCall(object: *value.Object, range: value.Range, n: *ast.CallNode, bl
         if (want < 0) return raiseNamed(env, allocator, "ArgumentError", "negative array size", null);
         const list = array.create(allocator) catch return error.OutOfMemory;
         var i: i64 = 0;
-        while (i < want) : (i += 1) list.append(allocator, .{ .integer = std.math.add(i64, range.start, i) catch break }) catch return error.OutOfMemory;
+        while (i < want) : (i += 1) list.append(allocator, .{ .integer = std.math.add(i64, range.start orelse return error.TypeMismatch, i) catch break }) catch return error.OutOfMemory;
         return .{ .array = list };
     }
     if (no_args and (std.mem.eql(u8, m, "to_a") or std.mem.eql(u8, m, "entries"))) return .{ .array = try rangeToArray(range, env, allocator) };
-    if (no_args and block == null and range.end != null) {
+    if (no_args and block == null and range.end != null and range.start != null) {
         // `min`/`max` of an Integer Range are its bounds; `last` its end.
         const count = rangeCount(range).?;
-        const last = range.start + count - 1;
-        if (std.mem.eql(u8, m, "min")) return if (count > 0) .{ .integer = range.start } else .{ .nil = {} };
+        const last = range.start.? + count - 1;
+        if (std.mem.eql(u8, m, "min")) return if (count > 0) .{ .integer = range.start.? } else .{ .nil = {} };
         if (std.mem.eql(u8, m, "max") or std.mem.eql(u8, m, "last")) return if (count > 0) .{ .integer = @intCast(last) } else .{ .nil = {} };
-        if (std.mem.eql(u8, m, "sum")) return .{ .integer = std.math.cast(i64, @divExact(count * (range.start + last), 2)) orelse return raiseNamed(env, allocator, "RangeError", "range sum too big", null) };
+        if (std.mem.eql(u8, m, "sum")) return .{ .integer = std.math.cast(i64, @divExact(count * (range.start.? + last), 2)) orelse return raiseNamed(env, allocator, "RangeError", "range sum too big", null) };
     }
     const enumerable = for (range_enumerable_methods) |name| {
         if (std.mem.eql(u8, m, name)) break true;
@@ -11147,7 +11428,7 @@ fn cursorNext(cursor: *LazyCursor, allocator: std.mem.Allocator, writer: *std.Io
         .object => |object| {
             if (object.native_range) |range| {
                 const offset = std.math.cast(i64, cursor.index) orelse return null;
-                const current = std.math.add(i64, range.start, offset) catch return null;
+                const current = std.math.add(i64, range.start orelse return null, offset) catch return null;
                 if (range.end) |end| {
                     if (current > end or (!range.inclusive and current == end)) return null;
                 }
@@ -11327,7 +11608,7 @@ fn evalClassIntrospection(class_obj: *value.Class, n: *ast.CallNode, env: *Envir
         mo.* = .{ .func = func, .owner = class_obj, .receiver = null };
         return .{ .method = mo };
     }
-    if (std.mem.eql(u8, m, "instance_methods")) {
+    if (std.mem.eql(u8, m, "instance_methods") or std.mem.eql(u8, m, "public_instance_methods")) {
         return .{ .array = try instanceMethodNames(class_obj, allocator) };
     }
     if (std.mem.eql(u8, m, "method_defined?")) {
@@ -11435,6 +11716,87 @@ fn evalInclude(target: *value.Class, n: *ast.CallNode, env: *Environment, alloca
     return .{ .nil = {} };
 }
 
+
+fn includesModuleNamed(class_obj: *value.Class, name: []const u8) bool {
+    var current: ?*value.Class = class_obj;
+    while (current) |c| : (current = c.superclass) {
+        if (std.mem.eql(u8, c.name, name) and c.is_module) return true;
+        for (c.included_modules.items) |m| {
+            if (std.mem.eql(u8, m.name, name) or includesModuleNamed(m, name)) return true;
+        }
+    }
+    return false;
+}
+
+/// `ARGF`: with no file arguments consumed here it reports itself as
+/// reading standard input (`filename` is `"-"`).
+fn evalArgfCall(obj: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!std.mem.eql(u8, obj.class.name, "ARGF.class")) return null;
+    if (std.mem.eql(u8, n.method, "filename") or std.mem.eql(u8, n.method, "path")) return .{ .string = "-" };
+    if (std.mem.eql(u8, n.method, "to_s") or std.mem.eql(u8, n.method, "inspect")) return .{ .string = "ARGF" };
+    if (std.mem.eql(u8, n.method, "argv")) return try specialConstant(env, allocator, "ARGV");
+    if (std.mem.eql(u8, n.method, "lineno")) return .{ .integer = 0 };
+    _ = writer;
+    return null;
+}
+
+/// `Comparable` for objects of a class that includes it: `==`, `<`, `<=`,
+/// `>`, `>=`, `between?` and `clamp`, all through the object's `<=>`.
+fn evalComparableCall(obj: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const Op = enum { @"==", @"<", @"<=", @">", @">=", @"between?", clamp };
+    const op = std.meta.stringToEnum(Op, n.method) orelse return null;
+    if (!includesModuleNamed(obj.class, "Comparable")) return null;
+    const cmp_fn = findMethod(obj.class, "<=>") orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const self_value: Value = .{ .object = obj };
+    switch (op) {
+        .@"==" => {
+            try expectArity(args, 1, 1);
+            if (args[0] == .object and args[0].object == obj) return .{ .boolean = true };
+            const c = (try comparableOrder(cmp_fn, self_value, args[0], env, allocator, writer)) orelse return .{ .boolean = false };
+            return .{ .boolean = c == 0 };
+        },
+        .@"<", .@"<=", .@">", .@">=" => {
+            try expectArity(args, 1, 1);
+            const c = (try comparableOrder(cmp_fn, self_value, args[0], env, allocator, writer)) orelse return error.ArgumentError;
+            return .{ .boolean = switch (op) {
+                .@"<" => c < 0,
+                .@"<=" => c <= 0,
+                .@">" => c > 0,
+                else => c >= 0,
+            } };
+        },
+        .@"between?" => {
+            try expectArity(args, 2, 2);
+            const lo = (try comparableOrder(cmp_fn, self_value, args[0], env, allocator, writer)) orelse return error.ArgumentError;
+            const hi = (try comparableOrder(cmp_fn, self_value, args[1], env, allocator, writer)) orelse return error.ArgumentError;
+            return .{ .boolean = lo >= 0 and hi <= 0 };
+        },
+        .clamp => {
+            try expectArity(args, 2, 2);
+            const mm = (try comparableOrder(cmp_fn, args[0], args[1], env, allocator, writer)) orelse return error.ArgumentError;
+            _ = mm;
+            const lo = (try comparableOrder(cmp_fn, self_value, args[0], env, allocator, writer)) orelse return error.ArgumentError;
+            if (lo < 0) return args[0];
+            const hi = (try comparableOrder(cmp_fn, self_value, args[1], env, allocator, writer)) orelse return error.ArgumentError;
+            if (hi > 0) return args[1];
+            return self_value;
+        },
+    }
+}
+
+/// `a <=> b` as an order (`<0`, `0`, `>0`), or null when it answers nil.
+fn comparableOrder(cmp_fn: *value.UserFunction, a: Value, b: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?i64 {
+    const r = try invokeFunctionValues(cmp_fn, &.{b}, null, a, env, allocator, writer);
+    return switch (r) {
+        .integer => |i| i,
+        .float => |f| if (f < 0) @as(i64, -1) else if (f > 0) @as(i64, 1) else @as(i64, 0),
+        .nil => null,
+        else => error.TypeMismatch,
+    };
+}
+
 fn containsModule(container: *value.Class, sought: *value.Class) bool {
     for (container.included_modules.items) |included| {
         if (included == sought or containsModule(included, sought)) return true;
@@ -11463,7 +11825,10 @@ const object_method_names: []const []const u8 = &.{
     "frozen?",            "methods",         "singleton_methods",
     "instance_variables", "send",            "__send__",
     "public_send",        "respond_to?",     "method",
-    "instance_eval",      "instance_exec",
+    "instance_eval",      "instance_exec",   "==",
+    "!=",                 "===",             "equal?",
+    "eql?",               "hash",            "to_s",
+    "inspect",
 };
 
 fn isObjectMethodName(name: []const u8) bool {
@@ -11924,7 +12289,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
     } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::Jobs") or std.mem.eql(u8, name, "Fola::Telemetry") or std.mem.eql(u8, name, "Fola::Metrics") or std.mem.eql(u8, name, "Fola::Health") or std.mem.eql(u8, name, "Fola::Sandbox") or std.mem.eql(u8, name, "Fola::CLI::Color") or isCryptoModuleName(name) or std.mem.eql(u8, name, "I18n")) {
         c.is_module = true;
-    } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils") or std.mem.eql(u8, name, "Math")) {
+    } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils") or std.mem.eql(u8, name, "Math") or std.mem.eql(u8, name, "Comparable")) {
         // Modules, which have no superclass.
         c.is_module = true;
     } else if (!std.mem.eql(u8, name, "Object")) {
@@ -11958,6 +12323,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "NoMemoryError",    "SignalException",    "StopIteration",   "SecurityError", "SystemStackError", "EncodingError",       "FrozenError",
         "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",           "WASI",             "JS",                  "Profile",
         "Fola",             "I18n",               "Math",             "Range",
+        "Comparable",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -12467,17 +12833,40 @@ fn arrayMethod(name: []const u8) ?ArrayMethod {
 
 /// Evaluate `node` and require an integer result (e.g. an array index).
 fn evalInt(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!i64 {
-    return switch (try eval(node, env, allocator, writer)) {
-        .integer => |i| i,
-        else => error.TypeMismatch,
-    };
+    return coerceToInt(try eval(node, env, allocator, writer), env, allocator, writer);
+}
+
+/// An Integer argument: an Integer as is, a Float truncated, anything else
+/// through its `to_int` (a method of its own, or what its `method_missing`
+/// answers), as Ruby converts an implicit Integer argument.
+fn coerceToInt(v: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!i64 {
+    switch (v) {
+        .integer => |i| return i,
+        .float => |f| {
+            if (std.math.isNan(f) or std.math.isInf(f)) return error.TypeMismatch;
+            return @intFromFloat(f);
+        },
+        .object => |o| {
+            const converted: Value = if (findMethod(o.class, "to_int")) |func|
+                try invokeFunctionValues(func, &.{}, null, v, env, allocator, writer)
+            else if (findMethod(o.class, "method_missing")) |func|
+                try invokeFunctionValues(func, &.{.{ .symbol = "to_int" }}, null, v, env, allocator, writer)
+            else
+                return error.TypeMismatch;
+            return switch (converted) {
+                .integer => |i| i,
+                else => error.TypeMismatch,
+            };
+        },
+        else => return error.TypeMismatch,
+    }
 }
 
 /// A Range value's start and length once applied to a sequence of `len`
 /// elements (`a[1..-2]`): `null` when the start is out of bounds.
 fn rangeSlice(r: value.Range, len: usize) ?struct { start: usize, count: usize } {
     const n: i64 = @intCast(len);
-    var from = r.start;
+    var from = r.start orelse 0;
     if (from < 0) from += n;
     if (from < 0 or from > n) return null;
     var stop = r.end orelse -1;
@@ -12515,12 +12904,27 @@ fn evalArrayLists(nodes: []ast.Node, env: *Environment, allocator: std.mem.Alloc
 /// alias, matching Ruby. Pure operations (`map`, `select`, `sort`, …)
 /// return freshly allocated arrays. Blocks arrive as closures captured at
 /// the call site and are invoked per element via `invokeClosureValues`.
+/// Array methods that change the receiver: a frozen Array raises `FrozenError`.
+fn arrayMutator(name: []const u8) bool {
+    const names = [_][]const u8{
+        "push",    "<<",      "append",   "pop",     "shift",   "unshift", "prepend",  "clear",   "[]=",
+        "concat",  "delete",  "delete_at", "delete_if", "insert", "map!",   "collect!", "select!", "filter!",
+        "reject!", "sort!",   "sort_by!", "reverse!", "uniq!",  "compact!", "flatten!", "shuffle!", "rotate!",
+        "fill",    "replace", "keep_if",  "slice!",
+    };
+    for (names) |m| if (std.mem.eql(u8, name, m)) return true;
+    return false;
+}
+
 fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
     if (block == null and returnsEnumerator(n.method, n.args.len)) return makeCallEnumerator(env, allocator, .{ .array = list }, n, writer);
     const method = arrayMethod(n.method) orelse {
         const extra = arrayEnumMethod(n.method) orelse return error.UnknownMethod;
         return evalArrayEnumerable(list, extra, n, block, env, allocator, writer);
     };
+    if (arrayMutator(n.method) and isFrozen(.{ .array = list }, env)) {
+        return raiseNamed(env, allocator, "FrozenError", "can't modify frozen Array", null);
+    }
     switch (method) {
         .index_read => {
             if (n.args.len == 2) {
@@ -12923,6 +13327,12 @@ fn evalArrayCall(list: *value.Array, n: *ast.CallNode, block: ?*value.Closure, e
             const all = allocator.alloc(*value.Array, others.len + 1) catch return error.OutOfMemory;
             all[0] = list;
             @memcpy(all[1..], others);
+            // Refuse a product too large to build (Ruby's "too big to product").
+            var total: u64 = 1;
+            for (all) |source| {
+                total = std.math.mul(u64, total, source.items.len) catch return raiseNamed(env, allocator, "RangeError", "too big to product", null);
+                if (total > max_product_size) return raiseNamed(env, allocator, "RangeError", "too big to product", null);
+            }
             const result = array.product(allocator, all) catch return error.OutOfMemory;
             return .{ .array = result };
         },
@@ -14588,8 +14998,11 @@ fn evalStringCall(s: []const u8, n: *ast.CallNode, block: ?*value.Closure, env: 
         },
         .scan => {
             if (n.args.len != 1) return error.ArgumentError;
-            const pattern = try evalStringArg(n.args[0], env, allocator, writer);
-            const result = string.scan(allocator, s, pattern) catch return error.OutOfMemory;
+            const scan_arg = try eval(n.args[0], env, allocator, writer);
+            const result = if (scan_arg == .object)
+                try regexScan(s, try regexpPattern(scan_arg, env), allocator)
+            else
+                string.scan(allocator, s, try stringArg(scan_arg)) catch return error.OutOfMemory;
             if (block != null) {
                 const b = block.?;
                 var i: usize = 0;
@@ -14729,6 +15142,30 @@ fn regexGsub(s: []const u8, pattern: []const u8, replacement: []const u8, alloca
     }
     out.writer.writeAll(s[cursor..]) catch return error.OutOfMemory;
     return out.toOwnedSlice() catch return error.OutOfMemory;
+}
+
+/// `str.scan(/re/)`: each match, as the matched text, or an Array of the
+/// capture groups when the pattern has any.
+fn regexScan(s: []const u8, pattern: []const u8, allocator: std.mem.Allocator) EvalError!*value.Array {
+    const result = array.create(allocator) catch return error.OutOfMemory;
+    var search: usize = 0;
+    while (search <= s.len) {
+        const data = regexp.Regexp.init(pattern).matchFrom(s, search) orelse break;
+        const start = data.begin(0).?;
+        const end = data.end(0).?;
+        if (data.count == 0) {
+            result.append(allocator, .{ .string = data.get(0).? }) catch return error.OutOfMemory;
+        } else {
+            const groups = array.create(allocator) catch return error.OutOfMemory;
+            var i: usize = 1;
+            while (i <= data.count) : (i += 1) {
+                groups.append(allocator, if (data.get(i)) |text| .{ .string = text } else .{ .nil = {} }) catch return error.OutOfMemory;
+            }
+            result.append(allocator, .{ .array = groups }) catch return error.OutOfMemory;
+        }
+        search = if (end == start) end + 1 else end;
+    }
+    return result;
 }
 
 fn regexGsubWithBlock(s: []const u8, pattern: []const u8, block: *value.Closure, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
@@ -21495,8 +21932,8 @@ fn dbWhere(relation: *value.Object, args: []const Value, negate: bool, env: *Env
                 const cond: orm.Condition = .{ .range = .{ .has_end = r.end != null, .exclusive = !r.inclusive } };
                 const sql = orm.condition(allocator, column, cond, negate) catch return error.OutOfMemory;
                 if (r.end) |end| {
-                    try dbAddWhere(out, sql, &.{ .{ .integer = r.start }, .{ .integer = end } }, allocator);
-                } else try dbAddWhere(out, sql, &.{.{ .integer = r.start }}, allocator);
+                    try dbAddWhere(out, sql, &.{ .{ .integer = r.start orelse return error.TypeMismatch }, .{ .integer = end } }, allocator);
+                } else try dbAddWhere(out, sql, &.{.{ .integer = r.start orelse return error.TypeMismatch }}, allocator);
             } else if (isDbModelClass(env, o.class)) {
                 // A record stands for its primary key.
                 const attrs = o.ivars.get("fola_db_attributes") orelse return dbError(env, allocator, "Fola::DB::Error", "{s} has no attributes", .{o.class.name});
@@ -23159,7 +23596,7 @@ fn dbIncludes(set: Value, val: Value, env: *Environment, allocator: std.mem.Allo
     }
     if (set == .object) if (set.object.native_range) |r| {
         const i = if (val == .integer) val.integer else return false;
-        if (i < r.start) return false;
+        if (r.start) |s| if (i < s) return false;
         const end = r.end orelse return true;
         return if (r.inclusive) i <= end else i < end;
     };
@@ -25570,10 +26007,11 @@ fn cliItems(val: Value, allocator: std.mem.Allocator) EvalError![]const Value {
         .array => |list| return list.items,
         .object => |o| if (o.native_range) |r| {
             const end = r.end orelse return error.TypeMismatch;
+            const first = r.start orelse return error.TypeMismatch;
             const last = if (r.inclusive) end else end - 1;
-            if (last < r.start) return &.{};
-            const items = allocator.alloc(Value, @intCast(last - r.start + 1)) catch return error.OutOfMemory;
-            for (items, 0..) |*item, i| item.* = .{ .integer = r.start + @as(i64, @intCast(i)) };
+            if (last < first) return &.{};
+            const items = allocator.alloc(Value, @intCast(last - first + 1)) catch return error.OutOfMemory;
+            for (items, 0..) |*item, i| item.* = .{ .integer = first + @as(i64, @intCast(i)) };
             return items;
         },
         else => {},
@@ -27873,7 +28311,7 @@ fn evalSecureRandomCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.
             .float => |max| return .{ .float = if (max > 0) unit * max else unit },
             .object => |o| if (o.native_range) |range| {
                 const last: i128 = range.end orelse return raiseNamed(env, allocator, "ArgumentError", "invalid argument - endless range", null);
-                const span: i128 = last - range.start + @intFromBool(range.inclusive);
+                const span: i128 = last - (range.start orelse return raiseNamed(env, allocator, "ArgumentError", "invalid argument - beginless range", null)) + @intFromBool(range.inclusive);
                 if (span <= 0) return raiseNamed(env, allocator, "ArgumentError", "invalid argument - empty range", null);
                 // Only `Integer::MIN..Integer::MAX` spans all 2^64 values,
                 // where any 64 random bits will do.
@@ -27882,7 +28320,7 @@ fn evalSecureRandomCall(n: *ast.CallNode, env: *Environment, allocator: std.mem.
                     return .{ .integer = @bitCast(bits) };
                 }
                 const offset = crypto.Random.Secure.uintLessThan(io, @intCast(span)) catch |err| return secureRandomError(env, allocator, err);
-                return .{ .integer = @intCast(range.start + @as(i128, offset)) };
+                return .{ .integer = @intCast(range.start.? + @as(i128, offset)) };
             },
             else => {},
         }
