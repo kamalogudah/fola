@@ -219,6 +219,7 @@ pub const Node = union(enum) {
     constant_read: *ConstantReadNode,
     constant_write: *ConstantWriteNode,
     constant_path_write: *ConstantPathWriteNode,
+    alias: *AliasNode,
     self: *SelfNode,
 
     // --- Expressions ---
@@ -453,6 +454,13 @@ pub const ConstantPathWriteNode = struct {
     parent: ?Node,
     name: []const u8,
     value: Node,
+};
+
+/// `alias new_name old_name`: copy a method under another name.
+pub const AliasNode = struct {
+    loc: Location,
+    new_name: []const u8,
+    old_name: []const u8,
 };
 
 /// The `self` keyword.
@@ -825,6 +833,7 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         ConstantReadNode => return .{ .constant_read = ptr },
         ConstantWriteNode => return .{ .constant_write = ptr },
         ConstantPathWriteNode => return .{ .constant_path_write = ptr },
+        AliasNode => return .{ .alias = ptr },
         SelfNode => return .{ .self = ptr },
         BinaryNode => return .{ .binary = ptr },
         UnaryNode => return .{ .unary = ptr },
@@ -1168,6 +1177,7 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
             if (n.parent) |p| try print(p, writer, indent + 1);
             try print(n.value, writer, indent + 1);
         },
+        .alias => |n| try writer.print("Alias({s}, {s})\n", .{ n.new_name, n.old_name }),
         .self => try writer.print("self\n", .{}),
         .binary => |n| {
             try writer.print("Binary({s})\n", .{@tagName(n.op)});

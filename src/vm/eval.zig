@@ -154,6 +154,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
             uninitializedConstant(env, allocator, null, n.name),
         .constant_write => |n| evalConstantWrite(n, env, allocator, writer),
         .constant_path_write => |n| evalConstantPathWrite(n, env, allocator, writer),
+        .alias => |n| evalAlias(env.findCurrentClass(), n.new_name, n.old_name, env, allocator),
         .class_variable_read => |n| evalClassVariableRead(n.name, env, allocator),
         .class_variable_write => |n| evalClassVariableWrite(n, env, allocator, writer),
         .self => env.findSelf() orelse error.UnsupportedNode,
@@ -1006,6 +1007,36 @@ fn evalDef(n: *ast.DefNode, env: *Environment, allocator: std.mem.Allocator) Eva
     return .{ .symbol = n.name };
 }
 
+fn aliasNameText(v: Value) []const u8 {
+    return switch (v) {
+        .symbol => |name| name,
+        .string => |str| str,
+        else => "",
+    };
+}
+
+/// `alias new old` / `alias_method :new, :old`: install a copy of the user
+/// method `old` under `new` in `class_obj` (or as a top-level function when
+/// there is no class). The copy keeps the original name, as
+/// `Method#original_name` reports. Raises `NameError` when `old` is not a
+/// user-defined method.
+fn evalAlias(class_obj: ?*value.Class, new_name: []const u8, old_name: []const u8, env: *Environment, allocator: std.mem.Allocator) EvalError!Value {
+    const found = if (class_obj) |c| findMethod(c, old_name) else env.getFunction(old_name);
+    const original = found orelse {
+        const msg = std.fmt.allocPrint(allocator, "undefined method '{s}' for class '{s}'", .{ old_name, if (class_obj) |c| c.name else "Object" }) catch return error.OutOfMemory;
+        return raiseNamed(env, allocator, "NameError", msg, null);
+    };
+    const copy = allocator.create(value.UserFunction) catch return error.OutOfMemory;
+    copy.* = original.*;
+    if (class_obj) |c| {
+        copy.owner = c;
+        c.installMethod(allocator, &c.methods, new_name, copy) catch return error.OutOfMemory;
+    } else {
+        env.setFunction(new_name, copy) catch return error.OutOfMemory;
+    }
+    return .{ .symbol = new_name };
+}
+
 /// Evaluate a `class Name ... end` definition. The first definition of a
 /// name allocates a runtime class and binds it as a constant; a later one
 /// reopens that same class, as in Ruby, so its body adds to (or redefines)
@@ -1093,7 +1124,7 @@ fn evalDefined(expr: ast.Node, env: *Environment, allocator: std.mem.Allocator, 
             const parent = owner.superclass orelse break :blk null;
             break :blk if (findMethod(parent, func.name) != null) "super" else null;
         },
-        .local_variable_write, .instance_variable_write, .class_variable_write, .global_variable_write, .constant_write, .constant_path_write, .assignment, .multi_write, .op_assign => "assignment",
+        .local_variable_write, .instance_variable_write, .class_variable_write, .global_variable_write, .constant_write, .constant_path_write, .alias, .assignment, .multi_write, .op_assign => "assignment",
         .binary, .unary, .index => "method",
         .call => |c| try definedCall(c, env, allocator, writer),
         else => "expression",
@@ -9447,6 +9478,15 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
             {
                 if (env.insideActor()) return actorError(env, allocator, "actors cannot change shared classes");
                 return evalAttrAccessor(class_obj, n, allocator);
+            }
+            if (std.mem.eql(u8, n.method, "alias_method") and n.args.len == 2) {
+                if (env.insideActor()) return actorError(env, allocator, "actors cannot change shared classes");
+                const new_name = try eval(n.args[0], env, allocator, writer);
+                const old_name = try eval(n.args[1], env, allocator, writer);
+                if (new_name != .symbol and new_name != .string) return error.TypeMismatch;
+                if (old_name != .symbol and old_name != .string) return error.TypeMismatch;
+                _ = try evalAlias(class_obj, aliasNameText(new_name), aliasNameText(old_name), env, allocator);
+                return .{ .symbol = aliasNameText(new_name) };
             }
             if (std.mem.eql(u8, n.method, "include")) {
                 if (env.insideActor()) return actorError(env, allocator, "actors cannot change shared classes");

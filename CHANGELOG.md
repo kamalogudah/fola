@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Rescue modifier (`expr rescue fallback`, rescuing `StandardError`) and
+  `alias new old` / `alias_method :new, :old` for user-defined methods
+  (`NameError` when the original isn't one).
 - Constant path assignment (`Mod::NAME = value`, `::NAME = value`) and its
   `||=` / `&&=` / `op=` forms. Anonymous classes assigned this way are named
   `Mod::NAME`. Assigning into a non-class/module raises `TypeError`.

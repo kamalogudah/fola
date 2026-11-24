@@ -224,6 +224,25 @@ pub const PM_CONSTANT_PATH_OPERATOR_WRITE_NODE: pm_node_type_t = 38;
 pub const PM_CONSTANT_PATH_OR_WRITE_NODE: pm_node_type_t = 39;
 pub const PM_CONSTANT_PATH_WRITE_NODE: pm_node_type_t = 41;
 
+/// RescueModifierNode (`expr rescue fallback`).
+pub const pm_rescue_modifier_node_t = extern struct {
+    base: pm_node_t,
+    expression: *pm_node_t,
+    keyword_loc: pm_location_t,
+    rescue_expression: *pm_node_t,
+};
+
+/// AliasMethodNode (`alias new old`); both names are symbol nodes.
+pub const pm_alias_method_node_t = extern struct {
+    base: pm_node_t,
+    new_name: *pm_node_t,
+    old_name: *pm_node_t,
+    keyword_loc: pm_location_t,
+};
+
+pub const PM_ALIAS_METHOD_NODE: pm_node_type_t = 2;
+pub const PM_RESCUE_MODIFIER_NODE: pm_node_type_t = 129;
+
 pub const pm_constant_path_node_t = extern struct {
     base: pm_node_t,
     parent: ?*pm_node_t,

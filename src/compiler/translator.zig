@@ -256,6 +256,38 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         // Begin / Rescue / Ensure
         prism.PM_BEGIN_NODE => return translateBeginNode(ctx, node),
         prism.PM_RESCUE_NODE => return translateRescueNode(ctx, node),
+        prism.PM_RESCUE_MODIFIER_NODE => {
+            // `a rescue b` is `begin; a; rescue; b; end` (StandardError).
+            const modifier = @as(*prism.pm_rescue_modifier_node_t, @ptrCast(@alignCast(node)));
+            const loc = locationFromPrism(ctx.source, node.location);
+            const rescues = ctx.arena.alloc(ast.RescueNode, 1);
+            rescues[0] = .{
+                .loc = loc,
+                .exceptions = &.{},
+                .variable = null,
+                .body = translateNode(ctx, modifier.rescue_expression),
+            };
+            return ast.makeNode(ctx.arena, ast.BeginNode{
+                .loc = loc,
+                .body = translateNode(ctx, modifier.expression),
+                .rescues = rescues,
+                .else_branch = null,
+                .ensure_branch = null,
+            });
+        },
+        prism.PM_ALIAS_METHOD_NODE => {
+            const alias = @as(*prism.pm_alias_method_node_t, @ptrCast(@alignCast(node)));
+            const loc = locationFromPrism(ctx.source, node.location);
+            if (alias.new_name.type != prism.PM_SYMBOL_NODE or alias.old_name.type != prism.PM_SYMBOL_NODE) {
+                ctx.reportError(.UnsupportedNode, loc, "unsupported Ruby syntax: alias with an interpolated name", .{});
+                return ast.makeNode(ctx.arena, ast.NilNode{ .loc = loc });
+            }
+            return ast.makeNode(ctx.arena, ast.AliasNode{
+                .loc = loc,
+                .new_name = aliasName(ctx, alias.new_name),
+                .old_name = aliasName(ctx, alias.old_name),
+            });
+        },
         prism.PM_ENSURE_NODE => return translateEnsureNode(ctx, node),
         prism.PM_RETRY_NODE => return ast.makeNode(ctx.arena, ast.RetryNode{ .loc = locationFromPrism(ctx.source, node.location) }),
 
@@ -1734,6 +1766,11 @@ fn translateOrNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         .left = translateNode(ctx, or_node.left),
         .right = translateNode(ctx, or_node.right),
     });
+}
+
+fn aliasName(ctx: *Translator, node: *prism.pm_node_t) []const u8 {
+    const sym = @as(*prism.pm_symbol_node_t, @ptrCast(@alignCast(node)));
+    return prism.slice(ctx.source, sym.value_loc);
 }
 
 fn translateBeginNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
