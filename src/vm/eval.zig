@@ -481,6 +481,35 @@ noinline fn evalBinaryValues(n: *ast.BinaryNode, left: Value, right: Value, env:
 
     if (left == .array) if (try arrayBinary(n.op, left.array, right, allocator)) |result| return result;
 
+    // A class's own comparison operator, else `Comparable` through `<=>`.
+    if (left == .object) {
+        const op_name: ?[]const u8 = switch (n.op) {
+            .eq => "==",
+            .lt => "<",
+            .gt => ">",
+            .leq => "<=",
+            .geq => ">=",
+            else => null,
+        };
+        if (op_name) |name| {
+            if (findMethod(left.object.class, name)) |func| return invokeFunctionValues(func, &.{right}, null, left, env, allocator, writer);
+            if (includesModuleNamed(left.object.class, "Comparable")) if (findMethod(left.object.class, "<=>")) |cmp_fn| {
+                if (n.op == .eq and right == .object and right.object == left.object) return .{ .boolean = true };
+                const c = (try comparableOrder(cmp_fn, left, right, env, allocator, writer)) orelse {
+                    if (n.op == .eq) return .{ .boolean = false };
+                    return error.ArgumentError;
+                };
+                return .{ .boolean = switch (n.op) {
+                    .eq => c == 0,
+                    .lt => c < 0,
+                    .gt => c > 0,
+                    .leq => c <= 0,
+                    else => c >= 0,
+                } };
+            };
+        }
+    }
+
     return switch (n.op) {
         .add => left.add(right, allocator) catch |err| mapOpError(err),
         .sub => left.sub(right, allocator) catch |err| mapOpError(err),
@@ -8785,6 +8814,13 @@ const JsonHooks = struct {
 fn specialConstant(env: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!?Value {
     if (std.mem.eql(u8, name, "ENV")) return .{ .object = try envObject(env, allocator) };
     if (std.mem.eql(u8, name, "DATA")) return if (try dataObject(env, allocator)) |object| .{ .object = object } else null;
+    if (std.mem.eql(u8, name, "ARGF")) {
+        const root = env.root();
+        if (root.constants.get("ARGF")) |existing| return existing;
+        const object = try specialObject(root, allocator, "ARGF.class");
+        root.constants.put(root.allocator, "ARGF", .{ .object = object }) catch return error.OutOfMemory;
+        return .{ .object = object };
+    }
     if (std.mem.eql(u8, name, "ARGV")) {
         const root = env.root();
         if (root.argv_array == null) {
@@ -9534,6 +9570,8 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
             if (findMethod(obj.class, n.method)) |func| {
                 return invokeFunction(func, n.args, block, .{ .object = obj }, env, allocator, writer);
             }
+            if (try evalArgfCall(obj, n, env, allocator, writer)) |result| return result;
+            if (try evalComparableCall(obj, n, env, allocator, writer)) |result| return result;
             if (try evalDbObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalCliObjectCall(obj, n, block, env, allocator, writer)) |result| return result;
             if (try evalJobsObjectCall(obj, n, env, allocator, writer)) |result| return result;
@@ -11678,6 +11716,87 @@ fn evalInclude(target: *value.Class, n: *ast.CallNode, env: *Environment, alloca
     return .{ .nil = {} };
 }
 
+
+fn includesModuleNamed(class_obj: *value.Class, name: []const u8) bool {
+    var current: ?*value.Class = class_obj;
+    while (current) |c| : (current = c.superclass) {
+        if (std.mem.eql(u8, c.name, name) and c.is_module) return true;
+        for (c.included_modules.items) |m| {
+            if (std.mem.eql(u8, m.name, name) or includesModuleNamed(m, name)) return true;
+        }
+    }
+    return false;
+}
+
+/// `ARGF`: with no file arguments consumed here it reports itself as
+/// reading standard input (`filename` is `"-"`).
+fn evalArgfCall(obj: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    if (!std.mem.eql(u8, obj.class.name, "ARGF.class")) return null;
+    if (std.mem.eql(u8, n.method, "filename") or std.mem.eql(u8, n.method, "path")) return .{ .string = "-" };
+    if (std.mem.eql(u8, n.method, "to_s") or std.mem.eql(u8, n.method, "inspect")) return .{ .string = "ARGF" };
+    if (std.mem.eql(u8, n.method, "argv")) return try specialConstant(env, allocator, "ARGV");
+    if (std.mem.eql(u8, n.method, "lineno")) return .{ .integer = 0 };
+    _ = writer;
+    return null;
+}
+
+/// `Comparable` for objects of a class that includes it: `==`, `<`, `<=`,
+/// `>`, `>=`, `between?` and `clamp`, all through the object's `<=>`.
+fn evalComparableCall(obj: *value.Object, n: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?Value {
+    const Op = enum { @"==", @"<", @"<=", @">", @">=", @"between?", clamp };
+    const op = std.meta.stringToEnum(Op, n.method) orelse return null;
+    if (!includesModuleNamed(obj.class, "Comparable")) return null;
+    const cmp_fn = findMethod(obj.class, "<=>") orelse return null;
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    const self_value: Value = .{ .object = obj };
+    switch (op) {
+        .@"==" => {
+            try expectArity(args, 1, 1);
+            if (args[0] == .object and args[0].object == obj) return .{ .boolean = true };
+            const c = (try comparableOrder(cmp_fn, self_value, args[0], env, allocator, writer)) orelse return .{ .boolean = false };
+            return .{ .boolean = c == 0 };
+        },
+        .@"<", .@"<=", .@">", .@">=" => {
+            try expectArity(args, 1, 1);
+            const c = (try comparableOrder(cmp_fn, self_value, args[0], env, allocator, writer)) orelse return error.ArgumentError;
+            return .{ .boolean = switch (op) {
+                .@"<" => c < 0,
+                .@"<=" => c <= 0,
+                .@">" => c > 0,
+                else => c >= 0,
+            } };
+        },
+        .@"between?" => {
+            try expectArity(args, 2, 2);
+            const lo = (try comparableOrder(cmp_fn, self_value, args[0], env, allocator, writer)) orelse return error.ArgumentError;
+            const hi = (try comparableOrder(cmp_fn, self_value, args[1], env, allocator, writer)) orelse return error.ArgumentError;
+            return .{ .boolean = lo >= 0 and hi <= 0 };
+        },
+        .clamp => {
+            try expectArity(args, 2, 2);
+            const mm = (try comparableOrder(cmp_fn, args[0], args[1], env, allocator, writer)) orelse return error.ArgumentError;
+            _ = mm;
+            const lo = (try comparableOrder(cmp_fn, self_value, args[0], env, allocator, writer)) orelse return error.ArgumentError;
+            if (lo < 0) return args[0];
+            const hi = (try comparableOrder(cmp_fn, self_value, args[1], env, allocator, writer)) orelse return error.ArgumentError;
+            if (hi > 0) return args[1];
+            return self_value;
+        },
+    }
+}
+
+/// `a <=> b` as an order (`<0`, `0`, `>0`), or null when it answers nil.
+fn comparableOrder(cmp_fn: *value.UserFunction, a: Value, b: Value, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!?i64 {
+    const r = try invokeFunctionValues(cmp_fn, &.{b}, null, a, env, allocator, writer);
+    return switch (r) {
+        .integer => |i| i,
+        .float => |f| if (f < 0) @as(i64, -1) else if (f > 0) @as(i64, 1) else @as(i64, 0),
+        .nil => null,
+        else => error.TypeMismatch,
+    };
+}
+
 fn containsModule(container: *value.Class, sought: *value.Class) bool {
     for (container.included_modules.items) |included| {
         if (included == sought or containsModule(included, sought)) return true;
@@ -12170,7 +12289,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
     } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::Jobs") or std.mem.eql(u8, name, "Fola::Telemetry") or std.mem.eql(u8, name, "Fola::Metrics") or std.mem.eql(u8, name, "Fola::Health") or std.mem.eql(u8, name, "Fola::Sandbox") or std.mem.eql(u8, name, "Fola::CLI::Color") or isCryptoModuleName(name) or std.mem.eql(u8, name, "I18n")) {
         c.is_module = true;
-    } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils") or std.mem.eql(u8, name, "Math")) {
+    } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils") or std.mem.eql(u8, name, "Math") or std.mem.eql(u8, name, "Comparable")) {
         // Modules, which have no superclass.
         c.is_module = true;
     } else if (!std.mem.eql(u8, name, "Object")) {
@@ -12204,6 +12323,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "NoMemoryError",    "SignalException",    "StopIteration",   "SecurityError", "SystemStackError", "EncodingError",       "FrozenError",
         "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",           "WASI",             "JS",                  "Profile",
         "Fola",             "I18n",               "Math",             "Range",
+        "Comparable",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;

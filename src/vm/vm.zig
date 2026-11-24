@@ -1105,6 +1105,15 @@ pub const VM = struct {
             }
         }
 
+        if (receiver == .object and !implicit) {
+            const args = self.stack.items.items[receiver_idx + 1 .. receiver_idx + 1 + argc];
+            if (try self.comparableApply(receiver, method_name, args)) |result| {
+                self.stack.items.shrinkRetainingCapacity(receiver_idx);
+                try self.stack.push(self.allocator, result);
+                return;
+            }
+        }
+
         if (implicit and kernel_functions.has(method_name)) {
             try self.beforeExit(method_name);
             if (try vm_bridge.call(self, null, method_name, receiver_idx, argc, block)) return;
@@ -2578,6 +2587,71 @@ pub const VM = struct {
         return false;
     }
 
+    /// `Comparable`'s `==`, `<`, `<=`, `>`, `>=`, `between?` and `clamp` for
+    /// an object whose class includes it and defines `<=>` (and not the
+    /// method itself); `null` when it doesn't apply.
+    fn comparableApply(self: *VM, receiver: Value, method_name: []const u8, stack_args: []const Value) Error!?Value {
+        const Op = enum { @"==", @"<", @"<=", @">", @">=", @"between?", clamp };
+        const op = std.meta.stringToEnum(Op, method_name) orelse return null;
+        const cls = receiver.object.class;
+        if (!includesComparable(cls)) return null;
+        if (findInstanceMethod(cls, method_name) != null) return null;
+        if (findInstanceMethod(cls, "<=>") == null) return null;
+        const want: usize = switch (op) {
+            .@"between?", .clamp => 2,
+            else => 1,
+        };
+        // Copy: the nested `<=>` calls may reallocate the stack `stack_args` lives on.
+        if (stack_args.len > 2) return null;
+        var buf: [2]Value = undefined;
+        @memcpy(buf[0..stack_args.len], stack_args);
+        const args = buf[0..stack_args.len];
+        if (args.len != want) return self.failFmt(error.ArityMismatch, "wrong number of arguments (given {d}, expected {d})", .{ args.len, want });
+        if (op == .@"==") {
+            if (args[0] == .object and args[0].object == receiver.object) return .{ .boolean = true };
+            const c = (try self.comparableOrder(receiver, args[0], false)) orelse return Value{ .boolean = false };
+            return .{ .boolean = c == 0 };
+        }
+        if (op == .clamp) _ = try self.comparableOrder(args[0], args[1], true);
+        const first = (try self.comparableOrder(receiver, args[0], true)).?;
+        switch (op) {
+            .@"<" => return .{ .boolean = first < 0 },
+            .@"<=" => return .{ .boolean = first <= 0 },
+            .@">" => return .{ .boolean = first > 0 },
+            .@">=" => return .{ .boolean = first >= 0 },
+            .@"between?" => {
+                const second = (try self.comparableOrder(receiver, args[1], true)).?;
+                return .{ .boolean = first >= 0 and second <= 0 };
+            },
+            .clamp => {
+                if (first < 0) return args[0];
+                const second = (try self.comparableOrder(receiver, args[1], true)).?;
+                return if (second > 0) args[1] else receiver;
+            },
+            .@"==" => unreachable,
+        }
+    }
+
+    /// `a <=> b` as an order, or `null` for nil (a failure when `strict`).
+    fn comparableOrder(self: *VM, a: Value, b: Value, strict: bool) Error!?i64 {
+        const r = (try self.callMethodNamed(a, "<=>", &.{b})) orelse Value{ .nil = {} };
+        switch (r) {
+            .integer => |i| return i,
+            .float => |f| return if (f < 0) -1 else if (f > 0) @as(i64, 1) else 0,
+            else => {
+                if (!strict) return null;
+                return self.failFmt(error.ArgumentError, "comparison of {s} with {s} failed", .{ a.typeName(), b.typeName() });
+            },
+        }
+    }
+
+    fn includesComparable(class_obj: *value.Class) bool {
+        for (class_obj.included_modules.items) |m| {
+            if (std.mem.eql(u8, m.name, "Comparable") or includesComparable(m)) return true;
+        }
+        return if (class_obj.superclass) |sup| includesComparable(sup) else false;
+    }
+
     /// Look up `name` on an instance receiver using Ruby's method resolution
     /// order: the class's own methods first, then its included modules
     /// (most-recently-included first), then its superclass chain.
@@ -3695,6 +3769,10 @@ pub const VM = struct {
                     const b = try self.stack.pop();
                     const a = try self.stack.pop();
                     const bop: ast.BinOp = if (op == .eq) .eq else .neq;
+                    if (a == .object) if (try self.comparableApply(a, "==", &.{b})) |r| {
+                        try self.stack.push(self.allocator, .{ .boolean = r.isTruthy() == (op == .eq) });
+                        continue;
+                    };
                     const result = (try vm_bridge.binary(self, bop, a, b)) orelse Value{ .boolean = a.equals(b) == (op == .eq) };
                     try self.stack.push(self.allocator, result);
                 },
@@ -3702,6 +3780,15 @@ pub const VM = struct {
                     if (self.intCompare(op)) continue;
                     const b = try self.stack.pop();
                     const a = try self.stack.pop();
+                    if (a == .object) if (try self.comparableApply(a, switch (op) {
+                        .lt => "<",
+                        .gt => ">",
+                        .leq => "<=",
+                        else => ">=",
+                    }, &.{b})) |r| {
+                        try self.stack.push(self.allocator, r);
+                        continue;
+                    };
                     if (try vm_bridge.binary(self, switch (op) {
                         .lt => .lt,
                         .gt => .gt,

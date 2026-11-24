@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `Comparable` (`==`, `<`, `<=`, `>`, `>=`, `between?`, `clamp` through the
+  including class's `<=>`) and a minimal `ARGF` (`filename`, `path`, `argv`,
+  `to_s`) in the tree walker.
 - Rescue modifier (`expr rescue fallback`, rescuing `StandardError`) and
   `alias new old` / `alias_method :new, :old` for user-defined methods
   (`NameError` when the original isn't one).
