@@ -165,6 +165,29 @@ fn translateNode(ctx: *Translator, node: *prism.pm_node_t) ast.Node {
         prism.PM_GLOBAL_VARIABLE_OPERATOR_WRITE_NODE => return translateGlobalVariableOperatorWrite(ctx, node),
         prism.PM_CONSTANT_READ_NODE => return translateConstantRead(ctx, node),
         prism.PM_CONSTANT_PATH_NODE => return translateConstantPath(ctx, node),
+        prism.PM_CONSTANT_PATH_WRITE_NODE => {
+            const write = @as(*prism.pm_constant_path_write_node_t, @ptrCast(@alignCast(node)));
+            const name_loc = locationFromPrism(ctx.source, write.target.name_loc);
+            return ast.makeNode(ctx.arena, ast.ConstantPathWriteNode{
+                .loc = locationFromPrism(ctx.source, node.location),
+                .parent = if (write.target.parent) |p| translateNode(ctx, p) else null,
+                .name = ctx.source[name_loc.offset..][0..name_loc.length],
+                .value = translateNode(ctx, write.value),
+            });
+        },
+        prism.PM_CONSTANT_PATH_OR_WRITE_NODE, prism.PM_CONSTANT_PATH_AND_WRITE_NODE => {
+            const write = @as(*prism.pm_constant_path_write_node_t, @ptrCast(@alignCast(node)));
+            return makeLogicalOpAssign(ctx, node, translateConstantPath(ctx, &write.target.base), write.value);
+        },
+        prism.PM_CONSTANT_PATH_OPERATOR_WRITE_NODE => {
+            const write = @as(*prism.pm_constant_path_write_node_t, @ptrCast(@alignCast(node)));
+            return ast.makeNode(ctx.arena, ast.OpAssignNode{
+                .loc = locationFromPrism(ctx.source, node.location),
+                .target = translateConstantPath(ctx, &write.target.base),
+                .op = opAssignOperator(ctx, write.operator_loc),
+                .value = translateNode(ctx, write.value),
+            });
+        },
         prism.PM_SELF_NODE => return translateSelfNode(ctx, node),
         prism.PM_SOURCE_FILE_NODE => return ast.makeNode(ctx.arena, ast.StringLiteralNode{
             .loc = locationFromPrism(ctx.source, node.location),
@@ -1318,7 +1341,7 @@ fn makeCallTarget(ctx: *Translator, loc: ast.Location, receiver: *prism.pm_node_
 /// `target ||= value` or `target &&= value`, by `node`'s type.
 fn makeLogicalOpAssign(ctx: *Translator, node: *prism.pm_node_t, target: ast.Node, value: *prism.pm_node_t) ast.Node {
     const is_or = switch (node.type) {
-        prism.PM_LOCAL_VARIABLE_OR_WRITE_NODE, prism.PM_INSTANCE_VARIABLE_OR_WRITE_NODE, prism.PM_GLOBAL_VARIABLE_OR_WRITE_NODE, prism.PM_INDEX_OR_WRITE_NODE, prism.PM_CALL_OR_WRITE_NODE => true,
+        prism.PM_LOCAL_VARIABLE_OR_WRITE_NODE, prism.PM_INSTANCE_VARIABLE_OR_WRITE_NODE, prism.PM_GLOBAL_VARIABLE_OR_WRITE_NODE, prism.PM_INDEX_OR_WRITE_NODE, prism.PM_CALL_OR_WRITE_NODE, prism.PM_CONSTANT_PATH_OR_WRITE_NODE => true,
         else => false,
     };
     return ast.makeNode(ctx.arena, ast.OpAssignNode{

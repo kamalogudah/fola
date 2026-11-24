@@ -153,6 +153,7 @@ pub fn eval(node: ast.Node, env: *Environment, allocator: std.mem.Allocator, wri
         else
             uninitializedConstant(env, allocator, null, n.name),
         .constant_write => |n| evalConstantWrite(n, env, allocator, writer),
+        .constant_path_write => |n| evalConstantPathWrite(n, env, allocator, writer),
         .class_variable_read => |n| evalClassVariableRead(n.name, env, allocator),
         .class_variable_write => |n| evalClassVariableWrite(n, env, allocator, writer),
         .self => env.findSelf() orelse error.UnsupportedNode,
@@ -912,6 +913,8 @@ fn evalOpAssign(n: *ast.OpAssignNode, env: *Environment, allocator: std.mem.Allo
         .local_variable_read => |t| env.get(t.name) orelse .{ .nil = {} },
         .call => |t| blk: {
             receiver = try eval(t.receiver orelse return error.UnsupportedNode, env, allocator, writer);
+            // `A::B ||= v`: an unset constant reads as nil.
+            if (t.constant_path) break :blk (try scopedConstant(receiver, t.method, env, allocator)) orelse .{ .nil = {} };
             args = try evalArguments(t.args, env, allocator, writer);
             break :blk try callWithValues(receiver, t.method, args, null, env, allocator, writer);
         },
@@ -928,7 +931,10 @@ fn evalOpAssign(n: *ast.OpAssignNode, env: *Environment, allocator: std.mem.Allo
         .method => |m| try callWithValues(current, m, &.{try eval(n.value, env, allocator, writer)}, null, env, allocator, writer),
     };
     switch (n.target) {
-        .call => |t| try callSetter(receiver, t.method, args, new_value, env, allocator, writer),
+        .call => |t| if (t.constant_path)
+            try assignConstantPath(receiver, t.method, new_value, env, allocator)
+        else
+            try callSetter(receiver, t.method, args, new_value, env, allocator, writer),
         else => try assignTarget(n.target, new_value, env, allocator, writer),
     }
     return new_value;
@@ -1087,7 +1093,7 @@ fn evalDefined(expr: ast.Node, env: *Environment, allocator: std.mem.Allocator, 
             const parent = owner.superclass orelse break :blk null;
             break :blk if (findMethod(parent, func.name) != null) "super" else null;
         },
-        .local_variable_write, .instance_variable_write, .class_variable_write, .global_variable_write, .constant_write, .assignment, .multi_write, .op_assign => "assignment",
+        .local_variable_write, .instance_variable_write, .class_variable_write, .global_variable_write, .constant_write, .constant_path_write, .assignment, .multi_write, .op_assign => "assignment",
         .binary, .unary, .index => "method",
         .call => |c| try definedCall(c, env, allocator, writer),
         else => "expression",
@@ -1219,6 +1225,36 @@ fn evalConstantWrite(n: *ast.ConstantWriteNode, env: *Environment, allocator: st
     // `K = Class.new` names the anonymous class after its first constant.
     if (val == .class and val.class.name.len == 0) val.class.name = n.name;
     try defineConstant(env, allocator, n.name, val);
+    return val;
+}
+
+/// Bind `name` in `parent` (a class or module), or at the top level when
+/// `parent` is null. Raises `TypeError` if `parent` is not a class or module.
+fn assignConstantPath(parent: ?Value, name: []const u8, val: Value, env: *Environment, allocator: std.mem.Allocator) EvalError!void {
+    if (val == .class and val.class.name.len == 0) {
+        val.class.name = if (parent) |p| switch (p) {
+            .class => |c| if (c.name.len == 0 or isBuiltinClass(env, c, "Object")) name else std.fmt.allocPrint(allocator, "{s}::{s}", .{ c.name, name }) catch return error.OutOfMemory,
+            else => name,
+        } else name;
+    }
+    const p = parent orelse return env.root().setConstant(name, val) catch return error.OutOfMemory;
+    switch (p) {
+        .class => |c| {
+            if (isBuiltinClass(env, c, "Object")) return env.root().setConstant(name, val) catch return error.OutOfMemory;
+            c.constants.put(allocator, name, val) catch return error.OutOfMemory;
+        },
+        else => {
+            const msg = std.fmt.allocPrint(allocator, "{s} is not a class/module", .{p.typeName()}) catch return error.OutOfMemory;
+            return raiseNamed(env, allocator, "TypeError", msg, null);
+        },
+    }
+}
+
+/// `Mod::NAME = value` / `::NAME = value`. Evaluates to the value.
+fn evalConstantPathWrite(n: *ast.ConstantPathWriteNode, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const parent: ?Value = if (n.parent) |p| try eval(p, env, allocator, writer) else null;
+    const val = try eval(n.value, env, allocator, writer);
+    try assignConstantPath(parent, n.name, val, env, allocator);
     return val;
 }
 

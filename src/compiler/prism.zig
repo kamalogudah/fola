@@ -210,6 +210,20 @@ pub const pm_constant_id_list_t = extern struct {
 /// A constant ID (reference into the constant pool).
 pub const pm_constant_id_t = u32;
 
+/// ConstantPathWriteNode (`A::B = v`); the `||=` / `&&=` forms share the
+/// layout, and the operator-write form adds `binary_operator` after `value`.
+pub const pm_constant_path_write_node_t = extern struct {
+    base: pm_node_t,
+    target: *pm_constant_path_node_t,
+    operator_loc: pm_location_t,
+    value: *pm_node_t,
+};
+
+pub const PM_CONSTANT_PATH_AND_WRITE_NODE: pm_node_type_t = 36;
+pub const PM_CONSTANT_PATH_OPERATOR_WRITE_NODE: pm_node_type_t = 38;
+pub const PM_CONSTANT_PATH_OR_WRITE_NODE: pm_node_type_t = 39;
+pub const PM_CONSTANT_PATH_WRITE_NODE: pm_node_type_t = 41;
+
 pub const pm_constant_path_node_t = extern struct {
     base: pm_node_t,
     parent: ?*pm_node_t,

@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Constant path assignment (`Mod::NAME = value`, `::NAME = value`) and its
+  `||=` / `&&=` / `op=` forms. Anonymous classes assigned this way are named
+  `Mod::NAME`. Assigning into a non-class/module raises `TypeError`.
 - Beginless and endless range literals (`(..5)`, `(...5)`, `(1..)`, `(1...)`)
   and `Range.new(nil, n)`: `begin`/`end` return `nil` for the open side, and
   they work in `case`/`when`, `include?` and slicing (`arr[1..]`, `arr[..2]`),

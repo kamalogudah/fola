@@ -218,6 +218,7 @@ pub const Node = union(enum) {
     global_variable_write: *GlobalVariableWriteNode,
     constant_read: *ConstantReadNode,
     constant_write: *ConstantWriteNode,
+    constant_path_write: *ConstantPathWriteNode,
     self: *SelfNode,
 
     // --- Expressions ---
@@ -441,6 +442,15 @@ pub const ConstantReadNode = struct {
 /// (e.g. `MAX = 10`).
 pub const ConstantWriteNode = struct {
     loc: Location,
+    name: []const u8,
+    value: Node,
+};
+
+/// Assign a constant in a named class or module (`Mod::NAME = value`), or at
+/// the top level when `parent` is null (`::NAME = value`).
+pub const ConstantPathWriteNode = struct {
+    loc: Location,
+    parent: ?Node,
     name: []const u8,
     value: Node,
 };
@@ -814,6 +824,7 @@ pub fn makeNode(arena: AstArena, n: anytype) Node {
         GlobalVariableWriteNode => return .{ .global_variable_write = ptr },
         ConstantReadNode => return .{ .constant_read = ptr },
         ConstantWriteNode => return .{ .constant_write = ptr },
+        ConstantPathWriteNode => return .{ .constant_path_write = ptr },
         SelfNode => return .{ .self = ptr },
         BinaryNode => return .{ .binary = ptr },
         UnaryNode => return .{ .unary = ptr },
@@ -1150,6 +1161,11 @@ pub fn print(node: Node, writer: anytype, indent: usize) !void {
         .constant_read => |n| try writer.print("ConstRead({s})\n", .{n.name}),
         .constant_write => |n| {
             try writer.print("ConstWrite({s})\n", .{n.name});
+            try print(n.value, writer, indent + 1);
+        },
+        .constant_path_write => |n| {
+            try writer.print("ConstPathWrite({s})\n", .{n.name});
+            if (n.parent) |p| try print(p, writer, indent + 1);
             try print(n.value, writer, indent + 1);
         },
         .self => try writer.print("self\n", .{}),
