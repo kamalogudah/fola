@@ -390,6 +390,14 @@ pub fn build(b: *std.Build) void {
     const type_inference_tests = b.addTest(.{ .root_module = type_inference_mod });
     const run_type_inference_tests = b.addRunArtifact(type_inference_tests);
 
+    const whole_program_analysis_mod = b.createModule(.{
+        .root_source_file = b.path("src/compiler/whole_program_analysis.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "ast", .module = ast_mod }},
+    });
+    const whole_program_analysis_tests = b.addTest(.{ .root_module = whole_program_analysis_mod });
+    const run_whole_program_analysis_tests = b.addRunArtifact(whole_program_analysis_tests);
+
     const type_checker_mod = b.createModule(.{
         .root_source_file = b.path("src/compiler/type_checker.zig"),
         .target = target,
@@ -893,6 +901,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ast_tests.step);
     test_step.dependOn(&run_type_syntax_tests.step);
     test_step.dependOn(&run_type_inference_tests.step);
+    test_step.dependOn(&run_whole_program_analysis_tests.step);
     test_step.dependOn(&run_type_checker_tests.step);
     test_step.dependOn(&run_translator_tests.step);
     test_step.dependOn(&run_value_tests.step);
