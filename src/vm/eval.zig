@@ -15424,7 +15424,13 @@ fn arityError(params: []const ast.ParameterNode, args: []const Value, env: *Envi
 /// right, so each can use the parameters before it.
 fn bindParams(params: []const ast.ParameterNode, args: []const Value, block: ?*value.Closure, call_env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!void {
     if (args_mod.isSimple(params)) {
-        for (params, args) |param, arg| call_env.set(param.name, arg) catch return error.OutOfMemory;
+        for (params, args) |param, arg| {
+            // Ruby permits repeated `_` parameters and makes reads of `_`
+            // refer to the first such parameter. Other duplicate names are
+            // rejected by the parser.
+            if (std.mem.eql(u8, param.name, "_") and call_env.vars.contains("_")) continue;
+            call_env.set(param.name, arg) catch return error.OutOfMemory;
+        }
         return;
     }
     var buffer: [16]Value = undefined;
@@ -15444,6 +15450,10 @@ fn bindParams(params: []const ast.ParameterNode, args: []const Value, block: ?*v
     // Anonymous `*`, `**` and `&` parameters bind nothing.
     for (params, bound) |param, v| {
         if (param.name.len == 0) continue;
+        // `_` is the one local name Ruby allows to be repeated in a
+        // parameter list. Keep its first binding so a read inside the body
+        // observes the first argument.
+        if (std.mem.eql(u8, param.name, "_") and call_env.vars.contains("_")) continue;
         // A `&block` parameter keeps the block past the call (`@blocks <<
         // block`, `define_method`): the caller's closure lives on its stack,
         // so keep a copy, and the scope it closes over.
@@ -15459,6 +15469,7 @@ fn bindParams(params: []const ast.ParameterNode, args: []const Value, block: ?*v
     for (params, 0..) |param, i| {
         const default = param.default_value orelse continue;
         if (missing & (@as(u64, 1) << @intCast(i)) == 0) continue;
+        if (std.mem.eql(u8, param.name, "_") and call_env.vars.contains("_")) continue;
         const val = try eval(default, call_env, allocator, writer);
         call_env.set(param.name, val) catch return error.OutOfMemory;
     }
@@ -15519,6 +15530,9 @@ fn invokeClosureFrame(closure: *value.Closure, args: []const Value, self_value: 
     if (self_value) |self_v| block_env.current_self = self_v;
 
     for (closure.params, 0..) |param, i| {
+        // Repeated `_` block parameters are legal in Ruby; references to
+        // `_` resolve to the first one.
+        if (std.mem.eql(u8, param.name, "_") and block_env.vars.contains("_")) continue;
         if (i < args.len) {
             block_env.set(param.name, args[i]) catch return error.OutOfMemory;
         } else if (param.default_value) |default| {
