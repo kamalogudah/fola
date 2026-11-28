@@ -9,7 +9,7 @@ const wasm = fola.wasm;
 const native = fola.native;
 
 pub const usage =
-    \\Usage: folac [--target TARGET] [--release] [--static] [--upx]
+    \\Usage: folac [--aot] [--target TARGET] [--release] [--static] [--upx]
     \\             [-o OUTPUT] [--runtime PATH] SCRIPT
     \\       fola build [options] SCRIPT    (the same, targeting wasm32-wasi
     \\                                      unless --target says otherwise)
@@ -37,6 +37,7 @@ pub const usage =
     \\                    the loader fola.mjs is written beside it.
     \\
     \\Options:
+    \\  --aot             Compile the supported subset to native code with Zig.
     \\  --release         Build on the optimized, stripped runtime (ReleaseFast,
     \\                    no symbols) instead of the debug one (safety checks
     \\                    and symbols, for stack traces).
@@ -117,6 +118,7 @@ pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Alloca
     };
     var output: ?[]const u8 = null;
     var runtime_path: ?[]const u8 = null;
+    var aot = false;
     var script: ?[]const u8 = null;
     var options: NativeOptions = .{};
 
@@ -138,6 +140,8 @@ pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Alloca
             target = arg["--target=".len..];
         } else if (std.mem.eql(u8, arg, "--release")) {
             options.release = true;
+        } else if (std.mem.eql(u8, arg, "--aot")) {
+            aot = true;
         } else if (std.mem.eql(u8, arg, "--static")) {
             options.static = true;
         } else if (std.mem.eql(u8, arg, "--upx")) {
@@ -149,6 +153,8 @@ pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Alloca
         } else return usageError(stderr, "only one script can be built at a time", .{});
     }
     const script_path = script orelse return usageError(stderr, "missing SCRIPT", .{});
+
+    if (aot and (options.static or options.upx or runtime_path != null)) return usageError(stderr, "--aot cannot be combined with --static, --upx, or --runtime", .{});
 
     // A WebAssembly target, or else a native one.
     const wasm_kind: ?Target = for (supported_targets) |t| {
@@ -178,6 +184,8 @@ pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Alloca
         return err;
     };
     defer allocator.free(source);
+
+    if (aot) return @import("aot.zig").build(init, allocator, script_path, source, output, options.release, stdout, stderr);
 
     // Reject what wouldn't run before shipping it: syntax errors and
     // constructs the translator doesn't support yet.
