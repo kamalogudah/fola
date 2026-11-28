@@ -32,6 +32,9 @@ pub const type_syntax = @import("compiler/type_syntax.zig");
 /// Best-effort type inference for Fola AST expressions and local bindings.
 pub const type_inference = @import("compiler/type_inference.zig");
 
+/// Conservative whole-program summaries for native specialization.
+pub const whole_program_analysis = @import("compiler/whole_program_analysis.zig");
+
 /// Compile-time validation of annotated Fola AST nodes.
 pub const type_checker = @import("compiler/type_checker.zig");
 
