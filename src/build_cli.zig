@@ -38,6 +38,7 @@ pub const usage =
     \\
     \\Options:
     \\  --aot             Compile the supported subset to native code with Zig.
+    \\  --emit-zig PATH   Keep generated Zig source at PATH (AOT only).
     \\  --release         Build on the optimized, stripped runtime (ReleaseFast,
     \\                    no symbols) instead of the debug one (safety checks
     \\                    and symbols, for stack traces).
@@ -118,6 +119,8 @@ pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Alloca
     };
     var output: ?[]const u8 = null;
     var runtime_path: ?[]const u8 = null;
+    var emit_zig: ?[]const u8 = null;
+    var target_was_set = false;
     var aot = false;
     var script: ?[]const u8 = null;
     var options: NativeOptions = .{};
@@ -130,14 +133,18 @@ pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Alloca
             try stdout.flush();
             return;
         }
-        const takes_value = std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--runtime");
+        const takes_value = std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--runtime") or std.mem.eql(u8, arg, "--emit-zig");
         if (takes_value) {
             i += 1;
             if (i >= args.len) return usageError(stderr, "{s} needs a value", .{arg});
             const val = args[i];
-            if (std.mem.eql(u8, arg, "--target")) target = val else if (std.mem.eql(u8, arg, "-o")) output = val else runtime_path = val;
+            if (std.mem.eql(u8, arg, "--target")) {
+                target = val;
+                target_was_set = true;
+            } else if (std.mem.eql(u8, arg, "-o")) output = val else if (std.mem.eql(u8, arg, "--runtime")) runtime_path = val else emit_zig = val;
         } else if (std.mem.startsWith(u8, arg, "--target=")) {
             target = arg["--target=".len..];
+            target_was_set = true;
         } else if (std.mem.eql(u8, arg, "--release")) {
             options.release = true;
         } else if (std.mem.eql(u8, arg, "--aot")) {
@@ -155,6 +162,7 @@ pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Alloca
     const script_path = script orelse return usageError(stderr, "missing SCRIPT", .{});
 
     if (aot and (options.static or options.upx or runtime_path != null)) return usageError(stderr, "--aot cannot be combined with --static, --upx, or --runtime", .{});
+    if (!aot and emit_zig != null) return usageError(stderr, "--emit-zig requires --aot", .{});
 
     // A WebAssembly target, or else a native one.
     const wasm_kind: ?Target = for (supported_targets) |t| {
@@ -185,7 +193,10 @@ pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Alloca
     };
     defer allocator.free(source);
 
-    if (aot) return @import("aot.zig").build(init, allocator, script_path, source, output, options.release, stdout, stderr);
+    if (aot) {
+        const aot_target = if (!target_was_set or std.mem.eql(u8, target, "native")) null else if (native_target) |t| t.triple else return usageError(stderr, "AOT requires a native target, not '{s}'", .{target});
+        return @import("aot.zig").build(init, allocator, script_path, source, output, aot_target, options.release, emit_zig, stdout, stderr);
+    }
 
     // Reject what wouldn't run before shipping it: syntax errors and
     // constructs the translator doesn't support yet.
