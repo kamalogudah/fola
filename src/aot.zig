@@ -3,7 +3,7 @@ const std = @import("std");
 const fola = @import("fola");
 const ast = fola.ast;
 
-pub fn build(init: std.process.Init, allocator: std.mem.Allocator, path: []const u8, source: []const u8, output: ?[]const u8, release: bool, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
+pub fn build(init: std.process.Init, allocator: std.mem.Allocator, path: []const u8, source: []const u8, output: ?[]const u8, target: ?[]const u8, release: bool, emit_zig: ?[]const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !void {
     const parsed = try fola.loader.parseSource(allocator, path, source);
     const root = switch (parsed) {
         .syntax_error => |message| {
@@ -28,24 +28,53 @@ pub fn build(init: std.process.Init, allocator: std.mem.Allocator, path: []const
 
     const out = output orelse defaultOutput(allocator, path) catch return error.OutOfMemory;
     defer if (output == null) allocator.free(out);
-    const zig_path = try std.fmt.allocPrint(allocator, "{s}.aot.zig", .{out});
-    defer allocator.free(zig_path);
-    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = zig_path, .data = generated.written() });
+    const zig_path = emit_zig orelse try std.fmt.allocPrint(allocator, "{s}.aot.zig", .{out});
+    defer if (emit_zig == null) allocator.free(zig_path);
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(zig_path)) |dir| try cwd.createDirPath(init.io, dir);
+    if (std.fs.path.dirname(out)) |dir| try cwd.createDirPath(init.io, dir);
+    cwd.writeFile(init.io, .{ .sub_path = zig_path, .data = generated.written() }) catch |err| {
+        try stderr.print("fola build: can't write generated Zig source '{s}': {s}\n", .{ zig_path, @errorName(err) });
+        try stderr.flush();
+        return error.CompilationFailed;
+    };
+    const keep_source = emit_zig != null;
+    defer if (!keep_source) cwd.deleteFile(init.io, zig_path) catch {};
     const optimize: []const u8 = if (release) "ReleaseFast" else "Debug";
-    const emit = try std.fmt.allocPrint(allocator, "-femit-bin={s}", .{out});
+    const staging = try std.fmt.allocPrint(allocator, "{s}.aot-tmp", .{out});
+    defer allocator.free(staging);
+    cwd.deleteFile(init.io, staging) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    defer cwd.deleteFile(init.io, staging) catch {};
+    const emit = try std.fmt.allocPrint(allocator, "-femit-bin={s}", .{staging});
     defer allocator.free(emit);
-    const result = std.process.run(allocator, init.io, .{ .argv = &.{ "zig", "build-exe", zig_path, "-O", optimize, emit } }) catch |err| {
-        try stderr.print("fola build: cannot run Zig: {s}\n", .{@errorName(err)});
+    const zig = init.environ_map.get("FOLA_ZIG") orelse "zig";
+    const argv = if (target) |triple|
+        try allocator.dupe([]const u8, &.{ zig, "build-exe", zig_path, "-target", triple, "-O", optimize, emit })
+    else
+        try allocator.dupe([]const u8, &.{ zig, "build-exe", zig_path, "-O", optimize, emit });
+    defer allocator.free(argv);
+    const result = std.process.run(allocator, init.io, .{ .argv = argv }) catch |err| {
+        try stderr.print("fola build: cannot run Zig compiler '{s}': {s}. Install Zig or set FOLA_ZIG to its executable.\n", .{ zig, @errorName(err) });
         try stderr.flush();
         return error.CompilationFailed;
     };
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) {
-        try stderr.print("fola build: Zig compilation failed:\n{s}{s}", .{ result.stdout, result.stderr });
+        try stderr.print("fola build: Zig compilation failed (exit {s}):\n{s}{s}", .{ @tagName(result.term), result.stdout, result.stderr });
         try stderr.flush();
         return error.CompilationFailed;
     }
+    // Install only after the compiler has succeeded. A failed compile never
+    // touches an existing destination or leaves a partial executable there.
+    cwd.deleteFile(init.io, out) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    try cwd.rename(staging, cwd, out, init.io);
     try stdout.print("Built {s} (AOT via Zig)\n", .{out});
     try stdout.flush();
 }
@@ -84,7 +113,13 @@ fn emitExpr(w: *std.Io.Writer, node: ast.Node, stderr: *std.Io.Writer, path: []c
     switch (node) {
         .integer_literal => |n| try w.print("{d}", .{n.value}),
         .binary => |n| {
-            const op: []const u8 = switch (n.op) { .add => "+", .sub => "-", .mul => "*", .div => "/", else => return diagnostic(stderr, path, n.loc.line, "unsupported integer operator in AOT") };
+            const op: []const u8 = switch (n.op) {
+                .add => "+",
+                .sub => "-",
+                .mul => "*",
+                .div => "/",
+                else => return diagnostic(stderr, path, n.loc.line, "unsupported integer operator in AOT"),
+            };
             try w.writeByte('(');
             try emitExpr(w, n.left, stderr, path);
             try w.print(" {s} ", .{op});
@@ -97,15 +132,22 @@ fn emitExpr(w: *std.Io.Writer, node: ast.Node, stderr: *std.Io.Writer, path: []c
             try emitExpr(w, n.operand, stderr, path);
             try w.writeByte(')');
         },
-        else => return diagnostic(stderr, path, nodeLoc(node), "unsupported AOT expression (MVP supports integer arithmetic)") ,
+        else => return diagnostic(stderr, path, nodeLoc(node), "unsupported AOT expression (MVP supports integer arithmetic)"),
     }
 }
 
 fn nodeLoc(node: ast.Node) usize {
-    return switch (node) { .program => |n| n.loc.line, .statements => |n| n.loc.line, .integer_literal => |n| n.loc.line, .binary => |n| n.loc.line, .call => |n| n.loc.line, else => 1 };
+    return switch (node) {
+        .program => |n| n.loc.line,
+        .statements => |n| n.loc.line,
+        .integer_literal => |n| n.loc.line,
+        .binary => |n| n.loc.line,
+        .call => |n| n.loc.line,
+        else => 1,
+    };
 }
 
-fn diagnostic(stderr: *std.Io.Writer, path: []const u8, line: usize, message: []const u8) error{CompilationFailed, WriteFailed} {
+fn diagnostic(stderr: *std.Io.Writer, path: []const u8, line: usize, message: []const u8) error{ CompilationFailed, WriteFailed } {
     stderr.print("{s}:{d}: AOT: {s}\n", .{ path, line, message }) catch {};
     stderr.flush() catch {};
     return error.CompilationFailed;
