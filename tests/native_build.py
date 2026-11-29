@@ -18,6 +18,7 @@ import sys
 import tempfile
 
 folac, runtime_dir, install_sh = [str(Path(p).resolve()) for p in sys.argv[1:4]]
+fola = str(Path(folac).with_name("fola"))
 os.environ["FOLA_RUNTIME_DIR"] = runtime_dir
 os.environ.pop("FOLA_UPX", None)
 
@@ -78,6 +79,27 @@ for triple in host:
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+
+    # AOT string output agrees with the interpreter for escaped literals,
+    # empty strings, and multiple output statements in one generated main.
+    aot_values = root / "aot-values.fola"
+    aot_values.write_text(
+        'puts "quote: \\" slash \\\\\\nline"\n'
+        'puts "already\\n"\n'
+        'print ""\n'
+        'puts 7\n'
+    )
+    aot_bin = root / "aot-values"
+    compile(aot_values, aot_bin, "--aot")
+    assert run([aot_bin]).stdout == run([fola, aot_values]).stdout
+    check("AOT string and integer output matches interpreter output")
+
+    # Unsupported semantics fail before Zig compilation and identify source.
+    aot_unsupported = root / "aot-unsupported.fola"
+    aot_unsupported.write_text("puts [1, 2]\n")
+    result = compile(aot_unsupported, root / "aot-unsupported", "--aot", code=1)
+    assert f"{aot_unsupported}:1: AOT:" in result.stderr, result.stderr
+    check("unsupported AOT values report source-located diagnostics")
 
     hello = root / "hello.fola"
     hello.write_text(

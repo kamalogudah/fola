@@ -121,6 +121,17 @@ aggressive optimization:
 - Route exceptions, method lookup, and other dynamic behavior through the
   runtime until native lowering has full semantic coverage.
 
+### Current AOT compatibility slice
+
+The current standalone backend supports integer arithmetic and `puts`/`print`
+of integer values, plus `puts`/`print` of string literals. String output is
+emitted as byte data, so escapes and non-UTF-8 source bytes are not interpreted
+again by the generated Zig compiler. Arrays, hashes, symbols, dynamic string
+operations, mutation, methods, classes, exceptions, and blocks remain
+unsupported until generated code can call the shared Fola value/runtime APIs.
+They must produce a source-located AOT diagnostic rather than a second,
+partial object model.
+
 Zig integer operations must preserve the selected Fola integer behavior,
 including overflow and arbitrary-precision promotion. The backend must not
 silently inherit Zig's different overflow semantics.
