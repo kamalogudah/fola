@@ -123,6 +123,11 @@ fn emitStatement(w: *std.Io.Writer, node: ast.Node, stderr: *std.Io.Writer, path
         .if_node => |n| {
             if (n.elsif_branches.len != 0) return diagnostic(stderr, path, n.loc.line, "AOT does not support elsif yet");
             if (!isBooleanExpr(n.condition)) return diagnostic(stderr, path, n.loc.line, "AOT branch condition must be a boolean comparison");
+            if (n.condition == .true_literal) return emitStatement(w, n.then_branch, stderr, path, locals);
+            if (n.condition == .false_literal) {
+                if (n.else_branch) |branch| return emitStatement(w, branch, stderr, path, locals);
+                return;
+            }
             try w.writeAll("    if ("); try emitExpr(w, n.condition, stderr, path); try w.writeAll(") {\n");
             try emitStatement(w, n.then_branch, stderr, path, locals);
             if (n.else_branch) |branch| { try w.writeAll("    } else {\n"); try emitStatement(w, branch, stderr, path, locals); }
@@ -131,6 +136,7 @@ fn emitStatement(w: *std.Io.Writer, node: ast.Node, stderr: *std.Io.Writer, path
         .while_node => |n| {
             if (n.do_while) return diagnostic(stderr, path, n.loc.line, "AOT does not support post-test loops yet");
             if (!isBooleanExpr(n.condition)) return diagnostic(stderr, path, n.loc.line, "AOT loop condition must be a boolean comparison");
+            if (n.condition == .false_literal) return;
             try w.writeAll("    while ("); try emitExpr(w, n.condition, stderr, path); try w.writeAll(") {\n");
             try emitStatement(w, n.body, stderr, path, locals); try w.writeAll("    }\n");
         },
@@ -140,6 +146,10 @@ fn emitStatement(w: *std.Io.Writer, node: ast.Node, stderr: *std.Io.Writer, path
 }
 
 fn emitExpr(w: *std.Io.Writer, node: ast.Node, stderr: *std.Io.Writer, path: []const u8) anyerror!void {
+    if (constantInteger(node)) |value| {
+        try w.print("{d}", .{value});
+        return;
+    }
     switch (node) {
         .integer_literal => |n| try w.print("{d}", .{n.value}),
         .binary => |n| {
@@ -188,6 +198,27 @@ fn emitExpr(w: *std.Io.Writer, node: ast.Node, stderr: *std.Io.Writer, path: []c
         .false_literal => try w.writeAll("false"),
         else => return diagnostic(stderr, path, nodeLoc(node), "unsupported AOT expression (MVP supports integer arithmetic and boolean comparisons)"),
     }
+}
+
+/// Fold only literal-only operations with defined, non-overflowing results.
+/// In particular, a zero divisor and signed overflow stay in generated code,
+/// where the existing AOT runtime checks and documented parity boundary apply.
+fn constantInteger(node: ast.Node) ?i64 {
+    return switch (node) {
+        .integer_literal => |n| n.value,
+        .unary => |n| if (n.op == .neg) if (constantInteger(n.operand)) |v| std.math.sub(i64, 0, v) catch null else null else null,
+        .binary => |n| blk: {
+            const lhs = constantInteger(n.left) orelse break :blk null;
+            const rhs = constantInteger(n.right) orelse break :blk null;
+            break :blk switch (n.op) {
+                .add => std.math.add(i64, lhs, rhs) catch null,
+                .sub => std.math.sub(i64, lhs, rhs) catch null,
+                .mul => std.math.mul(i64, lhs, rhs) catch null,
+                else => null,
+            };
+        },
+        else => null,
+    };
 }
 
 fn emitByteArray(w: *std.Io.Writer, bytes: []const u8) !void {
