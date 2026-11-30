@@ -398,6 +398,13 @@ pub fn build(b: *std.Build) void {
     const whole_program_analysis_tests = b.addTest(.{ .root_module = whole_program_analysis_mod });
     const run_whole_program_analysis_tests = b.addRunArtifact(whole_program_analysis_tests);
 
+    const aot_loader_tests = b.addTest(.{
+        .root_module = mod,
+        .filters = &.{"aot_loader"},
+    });
+    const test_aot_loader_step = b.step("test-aot-loader", "Run AOT static dependency loader unit tests");
+    test_aot_loader_step.dependOn(&b.addRunArtifact(aot_loader_tests).step);
+
     const type_checker_mod = b.createModule(.{
         .root_source_file = b.path("src/compiler/type_checker.zig"),
         .target = target,
@@ -1077,6 +1084,16 @@ pub fn build(b: *std.Build) void {
     });
     folac.root_module.addAnonymousImport("fola_web_loader", .{ .root_source_file = b.path("web/fola.mjs") });
     b.installArtifact(folac);
+
+    const aot_dep_tests = b.addSystemCommand(&.{"python3"});
+    aot_dep_tests.addFileArg(b.path("tests/aot_dependencies.py"));
+    aot_dep_tests.addArtifactArg(exe);
+    aot_dep_tests.addArtifactArg(folac);
+    aot_dep_tests.has_side_effects = true;
+    const test_aot = b.step("test-aot", "Run AOT static dependency loader unit and end-to-end tests");
+    test_aot.dependOn(&b.addRunArtifact(aot_loader_tests).step);
+    test_aot.dependOn(&aot_dep_tests.step);
+    test_step.dependOn(&aot_dep_tests.step);
 
     // The native runtimes folac builds executables on. `zig build` installs
     // this machine's debug ones (a quick compile); `zig build runtimes`

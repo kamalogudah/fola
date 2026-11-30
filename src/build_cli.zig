@@ -40,6 +40,8 @@ pub const usage =
     \\Options:
     \\  --aot             Compile the supported subset to native code with Zig.
     \\  --emit-zig PATH   Keep generated Zig source at PATH (AOT only).
+    \\  -I DIR            Add DIR to the static `require` load path (AOT only;
+    \\                    may be repeated; `$FOLALIB` is also searched).
     \\  --release         Build on the optimized, stripped runtime (ReleaseFast,
     \\                    no symbols) instead of the debug one (safety checks
     \\                    and symbols, for stack traces).
@@ -121,6 +123,8 @@ pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Alloca
     var output: ?[]const u8 = null;
     var runtime_path: ?[]const u8 = null;
     var emit_zig: ?[]const u8 = null;
+    var lib_paths: std.ArrayList([]const u8) = .empty;
+    defer lib_paths.deinit(allocator);
     var target_was_set = false;
     var aot = false;
     var script: ?[]const u8 = null;
@@ -133,6 +137,16 @@ pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Alloca
             try stdout.writeAll(usage);
             try stdout.flush();
             return;
+        }
+        if (std.mem.startsWith(u8, arg, "-I")) {
+            if (arg.len > 2) {
+                try lib_paths.append(allocator, arg[2..]);
+            } else {
+                i += 1;
+                if (i >= args.len) return usageError(stderr, "-I needs a value", .{});
+                try lib_paths.append(allocator, args[i]);
+            }
+            continue;
         }
         const takes_value = std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--runtime") or std.mem.eql(u8, arg, "--emit-zig");
         if (takes_value) {
@@ -164,6 +178,7 @@ pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Alloca
 
     if (aot and (options.static or options.upx or runtime_path != null)) return usageError(stderr, "--aot cannot be combined with --static, --upx, or --runtime", .{});
     if (!aot and emit_zig != null) return usageError(stderr, "--emit-zig requires --aot", .{});
+    if (!aot and lib_paths.items.len > 0) return usageError(stderr, "-I requires --aot", .{});
 
     // A WebAssembly target, or else a native one.
     const wasm_kind: ?Target = for (supported_targets) |t| {
@@ -195,8 +210,12 @@ pub fn runAs(program: Program, init: std.process.Init, allocator: std.mem.Alloca
     defer allocator.free(source);
 
     if (aot) {
+        if (init.environ_map.get("FOLALIB")) |folalib| {
+            var it = std.mem.tokenizeScalar(u8, folalib, ':');
+            while (it.next()) |dir| try lib_paths.append(allocator, dir);
+        }
         const aot_target = if (!target_was_set or std.mem.eql(u8, target, "native")) null else if (native_target) |t| t.triple else return usageError(stderr, "AOT requires a native target, not '{s}'", .{target});
-        return @import("aot.zig").build(init, allocator, script_path, source, output, aot_target, options.release, emit_zig, stdout, stderr);
+        return @import("aot.zig").build(init, allocator, script_path, source, lib_paths.items, output, aot_target, options.release, emit_zig, stdout, stderr);
     }
 
     // Reject what wouldn't run before shipping it: syntax errors and

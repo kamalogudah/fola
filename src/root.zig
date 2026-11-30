@@ -24,6 +24,7 @@ test {
     _ = security;
     _ = i18n;
     _ = icu;
+    _ = aot_loader;
 }
 
 /// Parser for the type expressions used by optional annotations.
@@ -43,6 +44,9 @@ pub const translator = @import("compiler/translator.zig");
 
 /// Source parsing for `require`/`load` and `__END__` detection for `DATA`.
 pub const loader = @import("compiler/loader.zig");
+
+/// Program-wide static dependency loader for AOT compilation units.
+pub const aot_loader = @import("compiler/aot_loader.zig");
 
 /// Runtime value system for the tree-walking interpreter.
 pub const value = @import("value");
