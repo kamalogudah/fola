@@ -123,14 +123,16 @@ aggressive optimization:
 
 ### Current AOT compatibility slice
 
-The current standalone backend supports integer arithmetic and `puts`/`print`
-of integer values, plus `puts`/`print` of string literals. String output is
+The MVP backend supports integer literals and arithmetic (`+`, `-`, `*`, `/`,
+`%`), local integer variables, integer comparisons, `if`/`else`, `while`, and
+`puts`/`print` of integer expressions or string literals. String output is
 emitted as byte data, so escapes and non-UTF-8 source bytes are not interpreted
 again by the generated Zig compiler. Arrays, hashes, symbols, dynamic string
-operations, mutation, methods, classes, exceptions, and blocks remain
-unsupported until generated code can call the shared Fola value/runtime APIs.
-They must produce a source-located AOT diagnostic rather than a second,
-partial object model.
+operations, methods, classes, exceptions, and blocks remain unsupported until
+generated code can call the shared Fola value/runtime APIs. Unsupported input
+must produce a source-located diagnostic rather than a partial executable.
+Integer arithmetic outside signed 64-bit range remains outside the MVP parity
+guarantee.
 
 Zig integer operations must preserve the selected Fola integer behavior,
 including overflow and arbitrary-precision promotion. The backend must not
