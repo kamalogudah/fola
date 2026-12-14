@@ -18,10 +18,9 @@ a.group_by(&:odd?)        # => {true=>[3, 1], false=>[2, 4]}
 
 Differences from Ruby to be aware of:
 
-- The infix operators `+`, `-`, `*`, `&` and `|` aren't defined for Arrays.
-  Use `push(x, y)` or `flatten(1)` to concatenate (`[a, b].flatten(1)`),
-  `reject { |x| other.include?(x) }` for difference, and the
-  `intersection`/`union` methods. `a.&(b)` and `a.|(b)` also work.
+- Use `+` to concatenate, `-` for difference and `*` with an Integer to
+  repeat an Array. For intersection and union use `intersection` and
+  `union`. The infix operators `&` and `|` raise `TypeError`.
 - A block with two or more parameters spreads an Array element across
   them (`[[1, :a]].each { |n, s| }`), but nested destructuring like
   `|(a, b), i|` isn't supported.
@@ -29,9 +28,8 @@ Differences from Ruby to be aware of:
   elements must be comparable with `<=>`.
 - `chunk_while` and `slice_when` return an Array of the chunks rather than
   an Enumerator.
-- `a[start, length]` and `a[range]` slices aren't supported; use
-  `first(n)`, `last(n)` or `split`.
-- Splat arguments (`push(*other)`) aren't supported yet.
+- Slices accept a start and length or a range. For example,
+  `[1, 2, 3][1..2]` returns `[2, 3]`.
 
 ## Methods
 
@@ -41,6 +39,9 @@ Differences from Ruby to be aware of:
 |---|---|
 | `[](index)`, `at(index)` | The element at `index` (negative counts from the end), or `nil`. |
 | `[]=(index, value)` | Store `value`, padding with `nil` past the end: `a = [1]; a[3] = 4; a # => [1, nil, nil, 4]`. |
+| `dig(index, *keys)` | Follow nested Array indices and Hash keys. Returns `nil` on a missing entry. |
+| `difference(*arrays)` | A new Array excluding elements found in any argument. |
+| `eql?(other)` | Compare lengths, element types and values. |
 | `fetch(index)`, `fetch(index, default)`, `fetch(index) { \|i\| }` | Like `[]`, but an out-of-range index raises `IndexError` unless a default or block is given. |
 | `first`, `first(n)` | The first element (`nil` when empty), or the first `n`. |
 | `last`, `last(n)` | The last element, or the last `n`. |
@@ -55,7 +56,10 @@ Differences from Ruby to be aware of:
 
 | Method | Description |
 |---|---|
-| `push(*values)` | Append values; returns the Array. `<<` appends one. |
+| `insert(index, *values)` | Insert before the index, padding gaps with `nil`. A position of `-1` appends. |
+| `replace(other)` | Copy another Array's contents into the receiver and return it. |
+| `concat(*arrays)` | Append the contents of each Array and return the receiver. |
+| `push(*values)` | Append values and return the Array. `a.push(*other)` expands the elements of `other`. `<<` appends one. |
 | `unshift(*values)` | Prepend values. |
 | `pop` | Remove and return the last element (`nil` when empty). |
 | `shift` | Remove and return the first element. |
@@ -143,5 +147,4 @@ Comparison: `==` and `!=` compare element by element. Every Array also
 answers the [Object methods](kernel.md#object) (`dup`, `frozen?`,
 `is_a?`, ...).
 
-`Array.new` isn't supported yet; use a literal (`[]`) or a Range
-(`(0...3).map { |i| i * i }`).
+`Array.new(3, true)` creates `[true, true, true]`.

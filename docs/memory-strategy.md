@@ -205,8 +205,8 @@ Environment variables (read by `fola run`):
 
 | Variable | Effect |
 |---|---|
-| `FOLA_GC=0` | Use the system allocator instead; nothing is reclaimed until exit |
-| `FOLA_GC_STATS=1` | Print collections, bytes freed, peak heap size and pause time on exit |
+| `FOLA_GC=0` | Tree walker only. Use the system allocator instead; nothing is reclaimed until exit |
+| `FOLA_GC_STATS=1` | Tree walker only. Print collections, bytes freed, peak heap size and pause time on exit |
 | `FOLA_GC_STRESS=N` | Collect every `N` allocations, to expose values the collector misses |
 
 `FOLA_GC_STRESS` also makes the `evalPrinted` end-to-end tests in

@@ -1,9 +1,13 @@
 # Compilation and distribution
 
-`folac` compiles a Fola program into a single standalone executable that
-runs without Fola installed:
+`folac` packages the main script’s source with a prebuilt interpreter.
+At startup the embedded interpreter runs the script without a separate
+Fola installation. Supply additional files and libraries separately.
+
+Build the matching runtimes before using these native examples.
 
 ```bash
+zig build runtimes -Druntime-targets=x86_64-linux-musl,aarch64-macos
 folac --target x86_64-linux --release --static -o myapp myapp.fola
 folac --target aarch64-macos --release -o myapp-mac myapp.fola
 folac --target wasm32-wasi -o myapp.wasm myapp.fola
@@ -26,7 +30,7 @@ The runtime (`src/native_main.zig`) is the interpreter without the developer
 tools (REPL, `build`, `doc`, `spec`). At startup it reads the end of its own
 file. If it finds the trailer, it runs the embedded program and passes every
 command-line argument to `ARGV`. A bare runtime also runs
-`fola-runtime script.fola` and `fola-runtime -e CODE`, like `fola run`.
+`fola-runtime script.fola` and `fola-runtime -e CODE`.
 
 Program loaders ignore bytes past the end of the executable image, so
 appending the program doesn't disturb the runtime. Because runtimes are
@@ -41,7 +45,7 @@ the translator doesn't support yet) fails the build instead of the program.
 | `--target`                         | Result                                               |
 |------------------------------------|------------------------------------------------------|
 | `native` (default)                 | This machine                                         |
-| `x86_64-linux`, `aarch64-linux`    | ELF; links glibc dynamically, or nothing with `--static` |
+| `x86_64-linux`, `aarch64-linux`    | ELF with dynamic glibc or static musl (`--static`) |
 | `x86_64-macos`, `aarch64-macos`    | Mach-O; links only libSystem                         |
 | `wasm32-wasi`, `web`               | WebAssembly ([details](webassembly.md))              |
 
@@ -50,11 +54,8 @@ Full Zig triples work too. `x86_64-linux-musl` is the same as `x86_64-linux
 
 ## Options
 
-- `--static`: link statically. On Linux this picks the musl runtime, which is
-  a fully static executable with no dynamic loader and no libc. It runs on any
-  Linux kernel of that CPU, whatever the distribution. macOS doesn't support
-  static executables (every program links libSystem), so `--static` is an
-  error there. WebAssembly modules are self-contained anyway.
+- `--static` selects the Linux runtime linked statically with musl.
+  It needs no shared libc. This option is unavailable for macOS.
 - `--release`: build on the release runtime (ReleaseFast, symbols stripped)
   instead of the debug runtime (Debug, with symbols and safety checks for
   readable stack traces). A release executable is a few megabytes; a debug

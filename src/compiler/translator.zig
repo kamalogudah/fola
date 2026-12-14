@@ -1,9 +1,8 @@
 //! Prism-to-Fola AST translator.
 //!
-//! Walks a Prism parse tree (produced by `prism.parse`) and builds an
-//! equivalent Fola AST. The translator is intentionally minimal for the
-//! first milestone; unsupported node types are translated into `NoOp`
-//! with a diagnostic note rather than crashing.
+//! Walks a Prism parse tree (produced by `prism.parse`) and builds a
+//! Fola AST. The fallback for unsupported node types records a diagnostic
+//! and inserts a `NoOp` so translation can continue.
 
 const std = @import("std");
 const prism = @import("prism.zig");
@@ -2365,8 +2364,8 @@ test "unsupported node reports a diagnostic with line/column info" {
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
 
-    // `alias` has no translator support and lives on line 2.
-    const source = "42\nalias foo bar";
+    // `undef` has no translator support and lives on line 2.
+    const source = "42\nundef bar";
     const prism_arena = prism.pm_arena_new();
     defer prism.pm_arena_free(prism_arena);
 
@@ -3576,7 +3575,7 @@ test "multiple unsupported nodes accumulate diagnostics" {
     var fola_ast_obj = ast.Ast.init(gpa);
     defer fola_ast_obj.deinit();
 
-    const source = "alias foo bar\nundef foo";
+    const source = "undef bar\nundef foo";
     const prism_arena = prism.pm_arena_new();
     defer prism.pm_arena_free(prism_arena);
     const root = prism.parse(prism_arena, source);
@@ -3605,7 +3604,7 @@ test "unsupported node nested inside if body still translates the rest of the tr
 
     const source =
         \\if true
-        \\  alias foo bar
+        \\  undef bar
         \\end
         \\1
     ;

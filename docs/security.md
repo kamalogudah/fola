@@ -1,6 +1,7 @@
 # Sandbox mode and taint checking
 
-Fola can run untrusted code under a security policy. The policy can deny
+Fola checks selected runtime operations against a security policy.
+Review the [limits of these checks](#how-it-is-enforced) before use. The policy can deny
 filesystem changes, processes, the network, and native code. It can also
 confine file access to one directory, allow only listed hosts, and stop
 data that came from outside the program (*tainted* data) from naming files,
@@ -222,7 +223,7 @@ terms of the sandbox:
 The checks run below the Ruby methods, in a wrapper around the `std.Io`
 that every file, socket, HTTP, and process builtin uses (see
 `src/vm/security.zig`). Because of this, a path is judged after it is fully
-resolved, and a builtin added later is confined automatically.
+resolved, and new builtins need to use the wrapper for those checks to apply.
 
 The wrapper refuses an operation with the error the operating system would
 have returned. It also records why it refused, and the evaluator reports

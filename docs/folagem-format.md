@@ -145,12 +145,12 @@ sources allow moving a project together with its cache without upgrading it.
 
 ## Registry API v1
 
-`zig build` also installs `folagem-registry`, the reference server deployed at
-`https://registry.fola.dev` (see `deploy/registry/`). Clients never assume a
-registry; configure one explicitly:
+`zig build` also installs `folagem-registry`, the reference server.
+See the [deployment guide](../deploy/registry/README.md). Clients have no
+default registry. Replace the example URL with your registry endpoint.
 
 ```sh
-export FOLAGEM_REGISTRY=https://registry.fola.dev
+export FOLAGEM_REGISTRY=https://registry.example.org
 export FOLAGEM_TOKEN=fgm_...                 # issued by the registry operator
 export FOLAGEM_SIGNING_KEY=...               # from `folagem keygen`, if your account has a key
 folagem search strings
@@ -223,8 +223,8 @@ Clients verify any signature present against the bundle's `public_key`, and
 `FOLAGEM_REQUIRE_SIGNATURES=1` makes unsigned downloads fail with
 `UnsignedPackage`. The public key is served by the same registry, so a signature
 proves the upload came from the key registered for that account; it does not yet
-protect against a compromised registry that also replaces keys. Client-side key
-pinning is planned.
+protect against a compromised registry that also replaces keys. Clients do not pin
+publisher keys.
 
 ### Publishing rules (reference server)
 

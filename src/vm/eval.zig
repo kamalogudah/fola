@@ -1117,9 +1117,9 @@ fn evalClassDef(n: *ast.ClassDefNode, env: *Environment, allocator: std.mem.Allo
 
 /// Kernel functions callable without a receiver, for `defined?(puts)`.
 const kernel_function_names = [_][]const u8{
-    "puts",   "print",  "p",       "pp",      "require", "require_relative", "raise",   "format", "sprintf", "lambda",
-    "proc",   "rand",   "sleep",   "loop",    "gets",    "catch",           "throw",   "binding", "exit",   "abort",
-    "warn",   "srand",  "printf",  "putc",    "load",    "at_exit",         "caller",  "fail",    "block_given?",
+    "puts", "print", "p",      "pp",   "require", "require_relative", "raise",  "format",  "sprintf",      "lambda",
+    "proc", "rand",  "sleep",  "loop", "gets",    "catch",            "throw",  "binding", "exit",         "abort",
+    "warn", "srand", "printf", "putc", "load",    "at_exit",          "caller", "fail",    "block_given?",
 };
 
 /// `defined?(expression)`: a description of what `expression` is, without
@@ -11716,7 +11716,6 @@ fn evalInclude(target: *value.Class, n: *ast.CallNode, env: *Environment, alloca
     return .{ .nil = {} };
 }
 
-
 fn includesModuleNamed(class_obj: *value.Class, name: []const u8) bool {
     var current: ?*value.Class = class_obj;
     while (current) |c| : (current = c.superclass) {
@@ -12322,8 +12321,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "LoadError",        "EOFError",           "SystemCallError", "ScriptError",   "SyntaxError",      "NotImplementedError", "SystemExit",
         "NoMemoryError",    "SignalException",    "StopIteration",   "SecurityError", "SystemStackError", "EncodingError",       "FrozenError",
         "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",           "WASI",             "JS",                  "Profile",
-        "Fola",             "I18n",               "Math",             "Range",
-        "Comparable",
+        "Fola",             "I18n",               "Math",            "Range",         "Comparable",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
@@ -12518,8 +12516,8 @@ const array_method_surface_names: []const []const u8 = &.{
     "find_index",   "sort",     "sort!",   "reverse",  "reverse!",  "clear",   "uniq",        "join",        "split",
     "first",        "last",     "compact", "compact!", "reduce",    "inject",  "flatten",     "flatten!",    "uniq!",
     "intersection", "union",    "&",       "|",        "zip",       "product", "permutation", "combination", "sample",
-    "shuffle",      "shuffle!", "rotate",  "rotate!",  "transpose", "sum",     "pack", "concat",      "filter",      "find_all",
-    "collect",      "detect",
+    "shuffle",      "shuffle!", "rotate",  "rotate!",  "transpose", "sum",     "pack",        "concat",      "filter",
+    "find_all",     "collect",  "detect",
 };
 const hash_method_surface_names: []const []const u8 = &.{
     "[]",       "[]=",        "keys",     "values",   "each",
@@ -12907,10 +12905,10 @@ fn evalArrayLists(nodes: []ast.Node, env: *Environment, allocator: std.mem.Alloc
 /// Array methods that change the receiver: a frozen Array raises `FrozenError`.
 fn arrayMutator(name: []const u8) bool {
     const names = [_][]const u8{
-        "push",    "<<",      "append",   "pop",     "shift",   "unshift", "prepend",  "clear",   "[]=",
-        "concat",  "delete",  "delete_at", "delete_if", "insert", "map!",   "collect!", "select!", "filter!",
-        "reject!", "sort!",   "sort_by!", "reverse!", "uniq!",  "compact!", "flatten!", "shuffle!", "rotate!",
-        "fill",    "replace", "keep_if",  "slice!",
+        "push",    "<<",      "append",    "pop",       "shift",  "unshift",  "prepend",  "clear",    "[]=",
+        "concat",  "delete",  "delete_at", "delete_if", "insert", "map!",     "collect!", "select!",  "filter!",
+        "reject!", "sort!",   "sort_by!",  "reverse!",  "uniq!",  "compact!", "flatten!", "shuffle!", "rotate!",
+        "fill",    "replace", "keep_if",   "slice!",
     };
     for (names) |m| if (std.mem.eql(u8, name, m)) return true;
     return false;
@@ -13514,8 +13512,7 @@ fn mergeSortValues(items: []Value, tmp: []Value, ctx: anytype, comptime lessThan
 // Hash builtins
 //------------------------------------------------------------------------------
 
-/// The Hash builtin methods, dispatched by `evalHashCall`. Together these are
-/// the 20 core Hash methods (see `fola_plan.md` Week 8).
+/// The Hash builtin methods, dispatched by `evalHashCall`.
 const HashMethod = enum {
     index_read, // []
     index_write, // []=
@@ -14725,10 +14722,9 @@ fn evalEnumeratorCall(object: *value.Object, n: *ast.CallNode, block: ?*value.Cl
 // String builtins
 //------------------------------------------------------------------------------
 
-/// The String builtin methods, dispatched by `evalStringCall`. Together these
-/// are the 25 core String methods (see `fola_plan.md` Week 8). Strings are
-/// immutable `[]const u8` slices, so every transforming method allocates a
-/// fresh buffer; the `strip` family and `[]` reads return sub-slices.
+/// The String builtin methods, dispatched by `evalStringCall`.
+/// Strings are immutable `[]const u8` slices. Methods can allocate a new
+/// buffer or return a sub-slice, as `strip` and `[]` do.
 const StringMethod = enum {
     index_read, // []
     index_write, // []=

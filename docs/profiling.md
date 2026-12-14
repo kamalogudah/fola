@@ -4,7 +4,8 @@
 needs no build flags or external tools, and works in every runtime: `fola run`,
 the WASI module and the browser.
 
-To profile a whole program without changing it, run it with `--profile`:
+`fola run --profile` selects the tree walker even when combined with `--vm`.
+Its timings describe evaluator execution. To profile a whole program, run
 
 ```sh
 fola run --profile app.fola                 # text report on stderr

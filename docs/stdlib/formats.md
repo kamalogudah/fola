@@ -1,7 +1,10 @@
 # Data formats: JSON, YAML, CSV, INI and Marshal
 
-All five are built in; `require 'json'`, `'yaml'` and `'csv'` are accepted
-but not needed.
+All five constants are available directly. The [loader](../../src/vm/loading.zig)
+recognizes `require 'json'` and `require 'marshal'`. The names `csv`, `yaml`
+and `ini` require an actual file on the load path. Without one they raise
+`LoadError` on both engines. Call `CSV.parse`, `YAML.parse` and `INI.parse`
+directly as shown below.
 
 ## JSON
 

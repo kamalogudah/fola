@@ -1,5 +1,5 @@
 # Block-based Enumerable chain: map, select, reduce.
-# NOTE: builds the array with << because Fola lacks Range#to_a.
+# The timing includes building the array with <<.
 arr = []
 k = 1
 while k <= 200000

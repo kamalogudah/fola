@@ -12,7 +12,7 @@ Functions available everywhere:
 | `format(fmt, *args)`, `sprintf(fmt, *args)` | Format with `%s`, `%d`/`%i`, `%f` (with `.N` precision), `%x`/`%X`/`%o`/`%b`, and `%%`, each with an optional `-` or `0` flag and a width: `format("%05.1f\|%-4s\|%x", 3.14159, "ab", 255) # => "003.1\|ab  \|ff"`. `%e`, `%+d` and positional or named directives aren't supported. |
 | `rand(max = 0)`, `srand(seed)` | Random numbers: a Float in `[0, 1)`, an Integer in `[0, max)`, or a Float in `[0, max)` for a Float `max`; `srand` seeds the generator. `Random.new(seed).rand(max)` is an independent generator; `Random::Secure` uses the OS's (see [crypto](../crypto.md)). |
 | `sleep(seconds = nil)` | Pause; returns the whole seconds slept. |
-| `require(name)`, `load(path)` | Load a Fola source file once (`require`), or every time (`load`). Built-in libraries (`json`, `set`, `fola/web`, ...) need no file. |
+| `require(name)`, `load(path)` | Load a Fola source file once (`require`), or every time (`load`). Built-in libraries (`json`, `socket`, `fola/web`, ...) need no file. |
 | `raise(message)`, `raise(Class, message = nil)`, `raise(exception)`, `fail(...)` | Raise an exception (`RuntimeError` for a bare message). |
 | `catch(tag) { }`, `throw(tag, value = nil)` | Non-local exit to the matching `catch`, which returns `value`. |
 | `exit(status = true)`, `abort(message = nil)` | End the program after running `ensure` blocks; `abort` prints `message` and exits with status 1. |
@@ -22,7 +22,7 @@ Functions available everywhere:
 | `eval(code, binding = nil, file = "(eval)", line = 1)` | Parse and run `code` in the calling scope (its locals and `self`), or in `binding`'s. Raises `SyntaxError` if `code` doesn't parse, and `SecurityError` for tainted code under taint checking. `line` is accepted but positions in `code` are reported from line 1. A method named `eval` defined in scope takes precedence. |
 | `open(path, mode = "r", perm = nil) { \|file\| }` | As `File.open` (same sandbox and taint checks). An object with a `to_open` method is opened by calling it. A path starting with `\|` is a file name; `open` never runs commands. A method named `open` defined in scope takes precedence. |
 | `caller`, `caller_locations` | The call stack, as Strings or location objects (`path`, `lineno`, `label`, `base_label`, `absolute_path`). |
-| `breakpoint`, `debugger` | Return a `Binding` of the current scope; under `fola run` this also opens a REPL in that scope (like `binding.irb`). |
+| `breakpoint`, `debugger` | Return a `Binding` of the current scope; under `fola run --tree-walker` this also opens a REPL in that scope (like `binding.irb`). |
 | `Rational(n, d)`, `Complex(re, im)`, `URI(text)`, `Pathname(path)` | Conversion functions. |
 
 ## Object
@@ -70,10 +70,9 @@ raises `LocalJumpError`.
 
 ## Range
 
-`(1..4)` includes its end, `(1...4)` excludes it. Ranges of Integers are
-fully supported; other endpoint types aren't yet (`("a".."c").to_a` raises
-`TypeError`), nor are beginless and endless literals. An infinite upper
-bound works with `lazy`: `(1..Float::INFINITY).lazy`.
+`(1..4)` includes its end, `(1...4)` excludes it. Use integer bounds
+for iteration. The translator accepts open ranges such as `(..5)` and
+`(1..)`. Test open-ended operations on your chosen engine.
 
 | Method | Description |
 |---|---|
@@ -165,25 +164,14 @@ wrong argument count, `TypeError`, `NameError` for an undefined constant,
 `LocalJumpError` for `yield` without a block, and `SystemStackError` for
 runaway recursion.
 
-## Not yet supported
+## Compatibility limits
 
-These Ruby features are missing from the language or the core classes.
-Each section of this reference notes its own gaps; the most noticeable
-are:
-
-- String interpolation (`"#{x}"`), backticks, `%` formatting on Strings,
-  `String#chars`, `#index`, `#count`, `#center`, `#ord`, and character
-  (rather than byte) indexing.
-- Lambdas and procs (`lambda`, `proc`, `->`), `block_given?`,
-  `method_missing`, `define_method`, `Struct`, `Comparable`, and singleton
-  methods on arbitrary objects (`def obj.name`).
-- `break` and `next` inside blocks, the `rescue` modifier, splat arguments
-  (`f(*args)`), `system`, `at_exit`, `gets`, `$stdout`/`STDOUT`.
-- The Kernel conversion functions `Integer()`, `Float()`, `String()` and
-  `Array()`.
-- The Enumerable methods missing from Arrays and Hashes (see [Array](array.md)
-  and [Hash](hash.md)), Array and Hash defaults (`Array.new`,
-  `Hash.new(0)`), and infix `+`/`-`/`&`/`|` on Arrays.
-- `StringIO`, `Set` (use [`SortedSet`](collections.md)), Regexp flags and
-  lazy quantifiers, String ranges, `Exception#cause`,
-  and enforcement of `freeze`.
+- `StringIO` and unordered `Set` are missing. [SortedSet](collections.md)
+  requires comparable elements.
+- String length and indexing use bytes. For formatting use `format` or
+  `sprintf`. See [String](string.md) for mutation and encoding differences.
+- `freeze` does not reliably prevent mutation. For example, `a = [1]`
+  followed by `a.freeze` and `a << 2` still appends an element.
+- Use a Hash literal and handle missing keys explicitly. See [Hash](hash.md)
+  for default values and [Array](array.md) for operator differences.
+- Some syntax needs the tree walker. See [engine selection](../../README.md#choosing-an-engine).

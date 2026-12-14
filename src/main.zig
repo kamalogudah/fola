@@ -10,6 +10,34 @@ const loader = fola.loader;
 const type_checker = fola.type_checker;
 const repl = @import("repl.zig");
 
+const usage =
+    \\Fola runs Ruby-like programs. Ruby syntax and library support are partial.
+    \\
+    \\Usage:
+    \\  fola                         Start the REPL or evaluate piped input
+    \\  fola run [options] FILE ...  Run FILE with the remaining arguments in ARGV
+    \\  fola parse FILE              Print the translated Fola AST
+    \\  fola spec [--mspec] [PATHS]  Run FolaSpec tests or use the ruby/spec shim
+    \\  fola doc [options] FILES     Generate HTML or Markdown documentation
+    \\  fola build [options] FILE    Bundle source with a runtime (default wasm32-wasi)
+    \\  fola extension build SRC.zig -o LIB
+    \\                               Build a native extension with Zig
+    \\  fola --version               Print the Fola and Prism versions
+    \\
+    \\Run options:
+    \\  --vm             Fail if bytecode compilation fails
+    \\  --tree-walker    Use the AST evaluator
+    \\  --profile[=PATH] Profile with the tree walker, even with --vm
+    \\  -I DIR           Add a directory to the load path
+    \\  --sandbox        Restrict file changes, processes, network and native code
+    \\  --sandbox-root=DIR  --sandbox-writable  --allow-net=HOSTS  --safe=N
+    \\
+    \\By default, run tries bytecode and falls back to the tree walker on
+    \\compilation failure. In auto mode, source containing "folaspec" uses
+    \\the tree walker. FOLA_ENGINE sets the default (auto, vm or tree_walker).
+    \\
+;
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const io = init.io;
@@ -33,6 +61,12 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const command = args[1];
+
+    if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h")) {
+        try stdout.writeAll(usage);
+        try stdout.flush();
+        return;
+    }
 
     if (std.mem.eql(u8, command, "extension")) {
         try @import("extension_cli.zig").run(init, gpa, args[2..], stdout, stderr);
@@ -58,7 +92,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "--version")) {
-        try stdout.print("Fola compiler (using Prism {s})\n", .{prism.version()});
+        try stdout.print("Fola {s} (Prism {s})\n", .{ build_options.version, prism.version() });
         try stdout.flush();
         return;
     }
@@ -539,6 +573,24 @@ fn runSandboxedScript(gpa: std.mem.Allocator, tmp_dir: *std.testing.TmpDir, opti
     const argv = try std.mem.concat(gpa, []const u8, &.{ &.{ build_options.fola_exe_path, "run" }, options, &.{script_path} });
     defer gpa.free(argv);
     return std.process.run(gpa, std.testing.io, .{ .argv = argv });
+}
+
+test "CLI: help and version describe the installed tools" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "--help", "-h", "--version" }) |flag| {
+        const result = try std.process.run(gpa, std.testing.io, .{ .argv = &.{ build_options.fola_exe_path, flag } });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        try std.testing.expectEqual(@as(u8, 0), try exitCode(result.term));
+        try std.testing.expectEqualStrings("", result.stderr);
+        if (std.mem.eql(u8, flag, "--version")) {
+            const expected = try std.fmt.allocPrint(gpa, "Fola {s} (Prism {s})\n", .{ build_options.version, prism.version() });
+            defer gpa.free(expected);
+            try std.testing.expectEqualStrings(expected, result.stdout);
+        } else {
+            try std.testing.expectEqualStrings(usage, result.stdout);
+        }
+    }
 }
 
 test "CLI: --sandbox prevents file deletion and network access" {

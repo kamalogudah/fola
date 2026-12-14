@@ -3,8 +3,8 @@
 `Fola::Crypto` provides SHA-256 and SHA-512 digests, HMAC, Argon2id password
 hashing, and constant-time comparison. `Random::Secure` draws from the
 operating system's cryptographic random number generator. Both are built in.
-`require 'fola/crypto'` and `require 'securerandom'` are accepted but not
-needed.
+`require 'fola/crypto'` and `require 'securerandom'` are optional. The latter
+does not define Ruby’s `SecureRandom` constant. Use `Random::Secure`.
 
 The primitives come from Zig's standard library (`std.crypto`). Zig code can
 use them directly as `fola.crypto`.

@@ -11,16 +11,6 @@
 # same for every case, so `empty block` is printed first as the baseline.
 # With NAME, only that case runs (bench/stdlib.sh -l uses this to check each
 # method for memory growth on its own).
-#
-# NOTE: Fola doesn't translate constant assignment or string interpolation
-# yet, so the settings are globals and strings are built with `+`.
-#
-# NOTE: these methods aren't implemented yet, so they have no case here
-# (see the "Not implemented" notes in docs/stdlib/*.md):
-#   String#index #hash #scan #chars #center #ljust #count #lines,
-#   Array#sort_by #each_with_index #min #max #min_by #each_slice #tally
-#   #partition #each_with_object #take #hash #inspect, Array#+ (TypeMismatch),
-#   Hash#map #select #sort_by #to_s, Comparable#between?, Object#inspect.
 
 require "json"
 

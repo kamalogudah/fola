@@ -233,6 +233,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const cli_options = b.addOptions();
+    cli_options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    exe.root_module.addOptions("build_options", cli_options);
     exe.root_module.linkSystemLibrary("readline", .{});
     // `fola build --target web` writes the browser loader next to modules.
     exe.root_module.addAnonymousImport("fola_web_loader", .{ .root_source_file = b.path("web/fola.mjs") });
@@ -325,6 +328,7 @@ pub fn build(b: *std.Build) void {
     // codes, which bypass the normal in-process `eval()` return path.
     const exe_options = b.addOptions();
     exe_options.addOptionPath("fola_exe_path", exe.getEmittedBin());
+    exe_options.addOption([]const u8, "version", @import("build.zig.zon").version);
 
     // Creates an executable that will run `test` blocks from the executable's
     // root module. Note that test executables only test one module at a time,

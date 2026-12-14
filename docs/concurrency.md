@@ -1,5 +1,10 @@
 # Concurrency
 
+The VM and the tree walker both implement threads, fibers and experimental
+actors. Their behavior can differ. In particular, the
+[thread and collection fixture](../tests/parity/threads_with_builtins.fola)
+has produced a VM `TypeError` while the evaluator completed.
+
 Fola runs each `Thread` on its own OS thread. The evaluator is not
 thread-safe, so threads take turns holding a global interpreter lock (the
 GIL), as in CRuby: only one thread evaluates Fola code at a time, but
@@ -147,9 +152,9 @@ r.send(5)
 r.take               # => 15
 ```
 
-Values cross between actors by copy. Referring to an outer local variable
-inside an actor's block currently aborts the program instead of raising
-`Ractor::IsolationError`.
+Values cross between actors by copy. Avoid capturing outer locals.
+Isolation violations can abort the program. Even a simple
+`p Actor.new { 42 }.take` has crashed the VM in testing.
 
 ## Limitations
 
@@ -157,7 +162,7 @@ inside an actor's block currently aborts the program instead of raising
   it stalls every thread until it returns.
 - There is no deadlock detection: a program whose threads all wait on each
   other hangs instead of raising.
-- A killed thread doesn't run `ensure` clauses (the evaluator has none
-  yet); `Mutex#synchronize` still releases its lock.
+- Do not rely on `ensure` during forced thread termination. Prefer
+  cooperative shutdown and join workers before exiting.
 - `yield` inside a thread's block, from a method that has since returned,
   is not supported.

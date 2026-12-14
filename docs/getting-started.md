@@ -1,12 +1,7 @@
 # Getting Started with Fola
 
-This guide takes you from an empty machine to a building, testing Fola
-checkout. The whole flow takes well under 10 minutes on a typical connection
-(measured end-to-end at roughly one minute, most of it spent compiling Prism).
-
-> Just want the commands? The [README](../README.md#getting-started) has a
-> condensed quickstart. This document is the full version, with
-> platform-specific notes and troubleshooting.
+This guide covers the build, a first program and the parser tests. See
+the [quick start](../README.md#quick-start) for the short version.
 
 ---
 
@@ -16,6 +11,7 @@ checkout. The whole flow takes well under 10 minutes on a typical connection
 |------|---------|------------------|
 | [Zig](https://ziglang.org/download/) | `0.16.0` or later | Host language and build system |
 | `git` | any recent | Cloning; managing the Prism submodule |
+| libffi | system development package | C function calls in the CLI |
 | GNU Readline | system version | Interactive line editing and persistent REPL history |
 | [Ruby](https://www.ruby-lang.org/) | any recent | Runs once to generate Prism's template-based C sources |
 | C compiler toolchain | — | **Not required separately.** Zig bundles clang and compiles Prism's C99 sources itself (`zig cc`). A system gcc/clang is only useful if you want to inspect or debug the C code outside the Zig build. |
@@ -114,12 +110,12 @@ CI runs exactly this command before building (see `.github/workflows/ci.yml`).
 # Debug build (default): zig-out/bin/fola, zig-out/lib/libprism.a, zig-out/lib/libfola.a
 zig build
 
-# Run the compiler CLI
+# Start the REPL
 zig build run
 
 # Pass arguments to the CLI after `--`
 zig build run -- --version
-# => Fola compiler (using Prism 1.9.0)
+# => Fola 0.0.3 (Prism 1.9.0)
 
 # Run the full test suite
 zig build test
@@ -142,37 +138,25 @@ zig build test --summary all
 
 | Artifact | Path | Description |
 |----------|------|-------------|
-| `fola` CLI | `zig-out/bin/fola` | Command-line front end (`run`, `parse`, `--version`) |
+| `fola` CLI | `zig-out/bin/fola` | Run scripts and developer tools. See `fola --help` for the command list. |
 | `libprism.a` | `zig-out/lib/` | Prism's C sources, compiled **once** and shared by all consumers |
 | `libfola.a` | `zig-out/lib/` | The Fola compiler/runtime as a static library for native embedding |
 
 ---
 
-## 5. Run your first parse test
+## 5. Run and inspect a program
 
-There are two good "hello, parser" moments — pick either.
-
-### a. Parse a file with the CLI
+### a. Use the CLI
 
 ```bash
-echo '42' > hello.fola
-zig build run -- parse hello.fola
+echo 'puts 6 * 7' > hello.fola
+zig-out/bin/fola run hello.fola        # prints 42
+zig-out/bin/fola parse hello.fola      # prints the translated AST
 ```
 
-Expected output:
-
-```
---- Fola AST ---
-Integer(42)
-```
-
-The CLI parses the file with Prism, translates the Prism AST into the Fola
-AST, and pretty-prints the result.
-
-> The translator is still partial (milestone 1): literals and simple
-> expressions work, but some node kinds — e.g. method calls like
-> `puts "hi"` — are not translated correctly yet. Stick to literals
-> (`42`, `3.14`, `"hello"`, `:sym`) for now.
+`run` normally tries bytecode first. Use `--tree-walker` or `--vm` before
+the filename to select an engine. Check stderr for unsupported syntax.
+See [current status](../README.md#current-status) for examples.
 
 ### b. Run the parser unit tests directly
 
@@ -221,7 +205,7 @@ the reference example for how the binding layer is meant to be used; see
 | `zig: error: minimum zig version ...` or syntax errors in `build.zig` | Zig older than 0.16.0 | Upgrade Zig (step 1) |
 | `ruby: command not found` | Ruby not installed | Install any recent Ruby (step 1); no gems needed |
 | `zig test ... -lprism` fails with `error: unable to find library 'prism'` | `libprism.a` not built yet | Run `zig build` first |
-| Tests pass but `fola parse somefile` panics in the translator | Known limitation: the Prism→Fola translator is partial | Expected at this stage; literals work, calls don't yet |
+| A translation diagnostic appears | Prism recognized a construct Fola cannot translate | See the [translator limitations](translation-pipeline.md#known-limitations) |
 
 ---
 
@@ -229,5 +213,5 @@ the reference example for how the binding layer is meant to be used; see
 
 - [architecture.md](architecture.md) — the compiler pipeline and module map
 - [prism-bindings.md](prism-bindings.md) — how the Prism C binding layer works
-- [`fola_plan.md`](../fola_plan.md) — the 48-week roadmap
+- [Fola roadmap](../Fola_roadmap.md) — open work and release checks
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md) — commit and testing conventions

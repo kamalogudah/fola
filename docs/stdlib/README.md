@@ -1,10 +1,10 @@
 # Standard library reference
 
-Everything here is built into the `fola` runtime: no gems to install, and a
-`require` of a standard library name (`require 'json'`, `'socket'`,
-`'fola/web'`, ...) is accepted but rarely needed. The APIs follow Ruby's
-wherever Fola implements the same thing; each page lists exactly what is
-implemented and calls out where Fola differs from Ruby.
+This index covers Fola’s built-in APIs. Check the [loader registry](../../src/vm/loading.zig)
+for names accepted by `require` without a file. For example, `require "json"`
+works, while `CSV.parse` is available directly and `require "csv"` needs a
+file. Some features depend on the engine, target, system libraries or
+external services. See [current status](../../README.md#current-status).
 
 ## Core
 
@@ -57,10 +57,9 @@ implemented and calls out where Fola differs from Ruby.
 
 - a public declaration in `src/vm/` has no `///` doc comment, or a file has
   no `//!` module comment; or
-- a method listed in one of `src/vm/eval.zig`'s method enums or name tables
+- a method tracked in `src/vm/eval.zig` or the shared tables in `src/vm/builtins/`
   isn't mentioned (in code formatting) on its reference page.
 
 When you add a builtin method, document it on the page that
-`scripts/check_docs.py` maps its method enum to; when you add a method
-enum, add it to that map. `zig build coverage` measures test coverage of
+`scripts/check_docs.py` maps it to. Register new method enums in `PAGES` and shared tables in `SHARED_PAGES`. `zig build coverage` measures test coverage of
 the same code (see [CONTRIBUTING](../../CONTRIBUTING.md#test-coverage)).

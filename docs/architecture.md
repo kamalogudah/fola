@@ -5,8 +5,8 @@ parser: it reuses [Prism](https://github.com/ruby/prism) — the Ruby parser
 maintained by the Ruby core team, written in C99 — through Zig's C
 interoperability, and builds its own compiler pipeline on top of Prism's AST.
 
-This document describes the target pipeline, what is implemented today, and
-how the pieces fit together.
+The diagram follows the bytecode path. The tree walker evaluates the
+translated AST directly. See [engine selection](../README.md#choosing-an-engine).
 
 ---
 
@@ -45,18 +45,17 @@ how the pieces fit together.
           |
           v
 +--------------------------------------------+
-| 4. Type checker          (planned, opt-in) |
-|    Gradual typing: annotations where you   |
-|    want them, inference where you don't.   |
+| 4. Type checker                            |
+|    Checks annotated ASTs. Source-level     |
+|    annotations are unavailable.            |
 +---------+----------------------------------+
           |
           v
 +--------------------------------------------+
 | 5. Bytecode compiler     (partial)         |
 |    Lowers a subset of the Fola AST to a    |
-|    stack-based instruction set (67         |
-|    opcodes) plus a constant pool, into a   |
-|    `Chunk`.                                |
+|    stack-based instruction set and a       |
+|    constant pool in a `Chunk`.             |
 +---------+----------------------------------+
           |
           v
@@ -103,8 +102,9 @@ never discards a local. Compiler output is checked by disassembly
 (`src/compiler/e2e_test.zig`) and by running it end to end on the VM
 (`src/vm/vm_e2e_test.zig`). `fola run` runs a program on the VM by default and
 falls back to the tree-walking evaluator (`src/vm/eval.zig`) for what the
-compiler can't handle yet and for `--profile`; `--vm` and `--tree-walker`
-pick an engine explicitly (see `src/main.zig`).
+compiler cannot handle. Profiling selects the evaluator even with `--vm`.
+Auto mode also selects the evaluator if the source contains `folaspec`
+(case-insensitive). See `src/main.zig`.
 
 ### Stage status
 
@@ -112,11 +112,11 @@ pick an engine explicitly (see `src/main.zig`).
 |-------|--------|--------|
 | 1. Prism parser | `vendor/prism` (C) | **Implemented** — compiled once into `libprism.a` |
 | 1a. FFI bindings | `src/compiler/prism.zig` | **Implemented** — parse, diagnostics, node introspection; see [prism-bindings.md](prism-bindings.md) |
-| 2. Translator | `src/compiler/translator.zig` | **Partial** — literals, variables, and control-flow structure translate; a handful of clauses (e.g. `rescue`/`ensure` details, `for` loop variables) are still simplified and fall back to `NoOp`/empty results. See [translation-pipeline.md](translation-pipeline.md) |
-| 3. Fola AST | `src/compiler/ast.zig` | **Implemented** — full node set, arena wrapper, pretty-printer |
-| 4. Type checker | `src/compiler/type_checker.zig` | **Partial** — checker exists; no source syntax for annotations yet |
-| 5. Bytecode compiler | `src/vm/instructions.zig` (ISA), `src/compiler/compiler.zig` (AST → bytecode), `src/vm/constant_pool.zig`, `src/compiler/disassembler.zig` | **Partial** — literals, binary/unary operators, `&&`/`\|\|`, array and hash literals, local variables, method calls, blocks with positional params (closing over enclosing locals), `yield`, `block_given?`, `if`/`unless`/`while`, `def` with every parameter kind (optionals, `*rest`, posts, keywords, `**kwrest`, `&block`; bound by `src/vm/args.zig`, shared with the tree-walker) and `return`, `class`/`module` (superclass, `include`, `def self.`), ivars, globals, `self`, constants (`MAX = 10`, `Foo::Bar`, nested in classes and modules), class variables, `Foo.new(...)` with `initialize`, `raise`, `begin`/`rescue`/`else`/`ensure`/`retry`, `case`/`when`, `case`/`in` pattern matching (and `x in pattern` / `x => pattern`), `super` (explicit, empty and implicit, in instance, class and module methods), `for`, `break`/`next`/`redo` in loops, `next` in blocks, multiple assignment, and `\|\|=`/`&&=`/`op=` on any target; `break` and `return` in a block (a `BREAK_CLASS`/`RETURN_CLASS` handler registered by the call or method, which `break_block`/`return_method` unwind to), string interpolation and `loop do` (the translator turns them into `+`/`to_s` and `while true`); `redo` and `when *list` compile to `error.UnsupportedNode` for now |
-| 6. VM / runtime | `src/vm/vm.zig`, `stack.zig`, `frame.zig`, `inline_cache.zig`, `gc_heap.zig` (collector shared with the tree-walker), `intern.zig`, `builtins.zig` + `builtins/` (standard library shared with the tree-walker) | **Partial** — runs all opcodes; Integer, Float, Symbol, `nil`/`true`/`false` methods and `puts`/`print`/`p` come from the shared standard library, while the methods of Strings, Arrays, Hashes, Ranges and Objects, `Math`, `Time`, `File`, `JSON`, `ENV`, `ARGV` and `DATA` run through the tree-walker's implementations (`vm_bridge.zig`: the VM hands over the receiver, arguments and block, and the tree-walker calls back for the blocks and methods it meets); failures it detects itself (division by zero, a missing method, ...) raise the same Ruby exceptions as on the tree-walker (`exceptions.zig`), deep recursion raises `SystemStackError`, and exceptions carry backtraces built from the source line table; every value it creates is garbage collected (see [Garbage collection](#garbage-collection)); `fola run` runs it by default (falling back to the tree-walker for what the compiler can't handle), and `zig build test-parity` checks it against the tree-walker |
+| 2. Translator | `src/compiler/translator.zig` | Converts a subset of Prism nodes. See [translation limits](translation-pipeline.md#known-limitations). |
+| 3. Fola AST | `src/compiler/ast.zig` | Tagged nodes, arena wrapper and pretty-printer |
+| 4. Type checker | `src/compiler/type_checker.zig` | Invoked by `run`. The source frontend lacks annotation syntax. |
+| 5. Bytecode compiler | `src/compiler/compiler.zig` | Emits bytecode for supported ASTs. Some forms such as block `redo` require the evaluator. |
+| 6. Runtime | `src/vm/vm.zig`, `src/vm/eval.zig` | The VM runs bytecode. Both engines use shared built-ins and the collector. The [bridge](../src/vm/vm_bridge.zig) calls evaluator methods from compiled code. |
 
 ---
 
@@ -126,10 +126,9 @@ pick an engine explicitly (see `src/main.zig`).
 |----------|-----------|
 | Ruby-like syntax | Familiar, expressive, optimized for developer happiness |
 | Zig as host | Zero-cost abstractions, explicit memory control, first-class C FFI, cross-compilation |
-| Prism for parsing | Battle-tested, tracks Ruby's evolving grammar, maintained by the Ruby core team — Fola inherits correct Ruby syntax handling for free |
+| Prism for parsing | Reuse the Ruby parser while translating supported constructs in Zig |
 | Arena allocation for the AST | Parse trees are freed wholesale (`pm_arena_free` / `ArenaAllocator.deinit`); no per-node lifetime tracking, no GC pressure during compilation |
 | Bytecode VM | Balance between compilation speed and runtime performance; a stack-based instruction set keeps the compiler simple |
-| Optional gradual typing | Type annotations where you want them, inference where you don't |
 
 ---
 
@@ -281,10 +280,7 @@ Key design points:
   and wraps it in the appropriate `Node` variant via a compile-time switch.
 - **Factory helpers** (`makeInteger`, `makeBinary`, etc.) provide a shorter
   path: `makeInteger(arena, 42)` vs `makeNode(arena, IntegerLiteralNode{...})`.
-- **`Node` variants use pointers** (`*ConcreteNode`) so the tagged union
-  is always a single machine word regardless of which variant is active.
-- **Immutable after construction** — the AST is built, walked, and discarded;
-  no node is ever mutated once allocated.
+- `Node` is a tagged union whose variants hold pointers to concrete nodes.
 
 See [ast-overview.md](ast-overview.md) for the full node type hierarchy,
 field reference, and traversal examples.
@@ -299,14 +295,14 @@ fola/
 ├── src/
 │   ├── main.zig                  # CLI entry point: `fola parse`, `fola run`, `--version`
 │   ├── root.zig                  # Library root; re-exports prism / ast / translator
-│   └── compiler/
-│       ├── prism.zig             # C bindings for Prism (FFI layer)
-│       ├── ast.zig               # Fola AST node definitions + pretty-printer
-│       ├── translator.zig        # Prism AST -> Fola AST
-│       ├── type_checker.zig      # (planned)
-│       ├── compiler.zig          # AST -> bytecode (Chunk, Compiler)
-│       ├── disassembler.zig      # Chunk -> human-readable text
-│       └── e2e_test.zig          # source text -> disassembly text tests
+│   ├── compiler/
+│   │   ├── prism.zig             # C bindings for Prism (FFI layer)
+│   │   ├── ast.zig               # Fola AST node definitions + pretty-printer
+│   │   ├── translator.zig        # Prism AST -> Fola AST
+│   │   ├── type_checker.zig      # checks annotated ASTs
+│   │   ├── compiler.zig          # AST -> bytecode (Chunk, Compiler)
+│   │   ├── disassembler.zig      # Chunk -> human-readable text
+│   │   └── e2e_test.zig          # source text -> disassembly text tests
 │   ├── vm/                       # bytecode VM, tree-walking evaluator,
 │   │                             # GC, and the standard library
 │   │   ├── instructions.zig      # OpCode enum + operand layout (the ISA)
@@ -317,16 +313,15 @@ fola/
 │   │   ├── inline_cache.zig      # per-call-site method caches
 │   │   ├── value.zig             # runtime Value tagged union
 │   │   └── eval.zig              # tree-walking interpreter used by `fola run`
-│   ├── stdlib/                   # (planned) Zig-implemented stdlib pieces
-│   ├── tools/                    # (planned) REPL, debugger, profiler
-│   └── util/                     # (planned) string interner, error reporter
-├── stdlib/                       # (planned) Fola-source stdlib: folaspec, folaweb, foladb, folacli
+│   ├── repl.zig                  # interactive shell
+│   ├── build_cli.zig             # script packaging
+│   └── folagem.zig               # package manager
 ├── docs/                         # This documentation
 └── vendor/
     └── prism/                    # Prism parser (git submodule, pinned)
 ```
 
-### Bytecode instruction set (78 opcodes)
+### Bytecode instruction set
 
 Defined in `src/vm/instructions.zig` (`OpCode` enum, 1-byte opcode + `u8`/`u16`/`u32`
 operands per instruction; see `operands()` for the per-opcode layout and
@@ -343,14 +338,15 @@ constant-pool indices are `u32`; local slots and collection counts are `u16`;
 - **Variables**: `set_local`, `set_global`, `get_ivar`, `set_ivar`
 - **Calls**: `call`, `call_method`, `yield_op`, `return_block`
 - **Exceptions**: `raise`, `push_handler`, `pop_handler`, `retry_op`
-- **Classes & modules**: `define_class`, `define_module`, `exec_class_body`, `define_method`, `push_constant`
+- **Classes & modules**: `define_class`, `define_module`, `exec_class_body`, `define_method`, `define_singleton_on`, `push_constant`
 - **Blocks & exceptions from source**: `call_method_block`, `push_upvalue`, `set_upvalue`, `block_given`, `match_exception`, `build_exception`
 - **Method parameters**: `jump_if_arg_given`, `build_array`, `build_hash`
 - **Collections**: `build_range`, `append_splat`
 - **Constants & class variables**: `set_constant`, `push_scoped_constant`, `push_class_var`, `set_class_var`
 - **Loops & assignment**: `bit_not`, `mark_stack`, `reset_stack`, `destructure`
 - **Pattern matching**: `deconstruct`, `deconstruct_keys`, `match_length`, `match_key`, `hash_except`, `slice_array`
-- **Super**: `invoke_super`
+- **Super and call arguments**: `invoke_super`, `spread_args`
+- **Scope and block control**: `scope_hint`, `break_block`, `break_value`, `return_method`
 
 Constants defined in a class or module body live in that class
 (`Class.constants`); top-level ones live with the engine. A bare constant
@@ -391,8 +387,8 @@ for its kind of receiver. `builtins/format.zig` is the shared `to_s` and
 
 ## Build graph
 
-`build.zig` compiles Prism's C sources **exactly once** into a static library
-that every Zig consumer links, instead of recompiling C per module:
+The native CLI and tests share a static Prism library. Runtimes for
+other targets use separate builds of the C sources.
 
 ```
 vendor/prism/src/*.c
@@ -410,7 +406,7 @@ vendor/prism/src/*.c
   libfola.a (static, for native embedding)
 ```
 
-- `zig build` — builds all three artifacts into `zig-out/`
+- `zig build` — installs the default [toolchain](../README.md#toolchain) into `zig-out/`
 - `zig build run` — builds and runs the CLI (args after `--` are forwarded)
 - `zig build test` — runs one test binary per module in parallel, including
   the library and CLI modules, `prism.zig`, `ast.zig`, `translator.zig`, the
@@ -421,24 +417,9 @@ vendor/prism/src/*.c
 
 ---
 
-## Toolchain layers (target state)
+## Distribution
 
-```
-+-------------------------------------------------------------+
-|                    Fola Toolchain                           |
-+-------------------------------------------------------------+
-|  folac (compiler)  |  fola (interpreter/VM)  |  fola-test   |
-+-------------------------------------------------------------+
-|                    Standard Library                         |
-|  Core | Collections | IO | Net | Crypto | JSON | Regex      |
-+-------------------------------------------------------------+
-|                    Runtime / VM                             |
-|  GC | JIT | FFI | Threading | Error Handling                |
-+-------------------------------------------------------------+
-|                    Compiler Pipeline                        |
-|  Prism Parser -> Fola AST -> Type Checker -> Bytecode -> VM |
-+-------------------------------------------------------------+
-```
-
-See [`fola_plan.md`](../fola_plan.md) for the week-by-week roadmap to get
-there.
+`folac` and `fola build` embed source in prebuilt interpreters.
+See [native packaging](compilation.md) and [WebAssembly](webassembly.md)
+for runtime dependencies. Typed native code generation is an
+[open project](../Fola_roadmap.md#typed-compilation).

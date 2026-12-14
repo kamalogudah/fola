@@ -5,7 +5,7 @@
 //! variable only in the sense that different opcodes carry different
 //! numbers/widths of operands, not that any single opcode's operand length
 //! varies at runtime. `operands()` describes that per-opcode layout so a
-//! future compiler/disassembler can encode/decode without a second,
+//! compiler and disassembler can encode/decode without a second,
 //! hand-maintained switch.
 //!
 //! Jump and handler targets are absolute `u32` bytecode offsets, so a
@@ -18,9 +18,8 @@
 //! script. Call arity (`argc`) and the `has_block` flag stay `u8` since
 //! call arity realistically never exceeds 255.
 //!
-//! This module defines the instruction set only — no compiler (AST ->
-//! bytecode) or VM execution loop lives here yet; see `fola_plan.md` Weeks
-//! 9-11 for the planned pipeline.
+//! The compiler in `src/compiler/compiler.zig` emits these instructions.
+//! The dispatch loop in `src/vm/vm.zig` executes them.
 
 const std = @import("std");
 
@@ -141,9 +140,7 @@ pub const OpCode = enum(u8) {
 
     // -- Exceptions --
     //
-    // Not part of fola_plan.md's Week 9 spec (hence past the original 43
-    // opcodes) — added for Week 11's exception-handling slice. A `begin`
-    // block's protected region is preceded by one `push_handler` per
+    // A `begin` block's protected region is preceded by one `push_handler` per
     // `rescue` clause (in reverse source order, so the first-written clause
     // ends up nearest the top of the handler stack and is tried first) and
     // closed by one matching `pop_handler` per clause on the region's
@@ -641,52 +638,27 @@ test "opcode fits in one byte and every variant has an operand layout" {
     }
 }
 
-test "instruction count: 43 opcodes transcribed from fola_plan.md's Week 9 spec" {
-    try std.testing.expectEqual(@as(usize, 43), std.meta.fields(OpCode).len - 39);
-}
-
-test "instruction count: 4 exception-handling opcodes added for Week 11" {
-    try std.testing.expectEqual(@as(usize, 47), std.meta.fields(OpCode).len - 35);
-}
-
-test "instruction count: 5 class/module opcodes added for issue #209" {
-    try std.testing.expectEqual(@as(usize, 52), std.meta.fields(OpCode).len - 30);
-}
-
-test "instruction count: 6 block/exception opcodes added for issue #211" {
-    try std.testing.expectEqual(@as(usize, 58), std.meta.fields(OpCode).len - 24);
-}
-
-test "instruction count: 3 parameter opcodes added for issue #212" {
-    try std.testing.expectEqual(@as(usize, 61), std.meta.fields(OpCode).len - 21);
-}
-
-test "instruction count: 2 collection opcodes added for issue #215" {
-    try std.testing.expectEqual(@as(usize, 63), std.meta.fields(OpCode).len - 19);
-}
-
-test "instruction count: 4 constant/class-variable opcodes added for issue #217" {
-    try std.testing.expectEqual(@as(usize, 67), std.meta.fields(OpCode).len - 15);
-}
-
-test "instruction count: 4 loop/assignment opcodes added for issue #218" {
-    try std.testing.expectEqual(@as(usize, 71), std.meta.fields(OpCode).len - 11);
-}
-
-test "instruction count: 6 pattern-matching opcodes added for issue #219" {
-    try std.testing.expectEqual(@as(usize, 77), std.meta.fields(OpCode).len - 5);
-}
-
-test "instruction count: 1 super opcode added for issue #220" {
-    try std.testing.expectEqual(@as(usize, 78), std.meta.fields(OpCode).len - 4);
-}
-
-test "instruction count: 1 scope_hint opcode added for issue #227" {
-    try std.testing.expectEqual(@as(usize, 79), std.meta.fields(OpCode).len - 3);
-}
-
-test "instruction count: 3 opcodes for break and return in a block added for issue #214" {
-    try std.testing.expectEqual(@as(usize, 82), std.meta.fields(OpCode).len);
+test "instruction groups end at the expected opcode positions" {
+    // Check the actual group boundaries instead of subtracting historical
+    // additions from the total, which never checked the group membership.
+    const ends = [_]struct { OpCode, usize }{
+        .{ .return_block, 43 },
+        .{ .retry_op, 47 },
+        .{ .push_constant, 53 },
+        .{ .build_exception, 59 },
+        .{ .build_hash, 62 },
+        .{ .append_splat, 64 },
+        .{ .set_class_var, 68 },
+        .{ .destructure, 72 },
+        .{ .slice_array, 78 },
+        .{ .invoke_super, 79 },
+        .{ .scope_hint, 80 },
+        .{ .return_method, 83 },
+        .{ .spread_args, 84 },
+    };
+    const fields = std.meta.tags(OpCode);
+    for (ends) |end| try std.testing.expectEqual(end[0], fields[end[1] - 1]);
+    try std.testing.expectEqual(ends[ends.len - 1][1], fields.len);
 }
 
 test "operands: invoke_super takes a u8 argc and u8 flags" {

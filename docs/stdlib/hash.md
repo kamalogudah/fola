@@ -34,6 +34,10 @@ Differences from Ruby to be aware of:
 | `dig(key, *keys)` | Follow `key` and then each further key (or Array index) through nested Hashes and Arrays; `nil` as soon as one is missing. |
 | `key?(key)`, `has_key?(key)` | Whether `key` is present. |
 | `value?(value)`, `has_value?(value)` | Whether any value `==` `value`. |
+| `slice(*keys)` | A new Hash containing the requested keys that exist. |
+| `assoc(key)`, `rassoc(value)` | The first matching key-value pair as an Array, or `nil`. |
+| `flatten(depth = 1)` | An Array of alternating keys and values. Depth zero keeps the pairs and larger positive depths flatten nested Arrays. |
+| `replace(other)` | Copy the other Hash's entries into the receiver and return it. |
 | `keys`, `values` | Arrays of the keys or values, in insertion order. |
 | `length`, `size` | The number of entries. |
 | `count`, `count { \|key, value\| }` | The number of entries, or of those the block accepts. |

@@ -1,4 +1,4 @@
-//! `folac`: the Fola compiler, which turns a script into a standalone
+//! `folac`: bundles source with an interpreter in a standalone
 //! executable (or WebAssembly module). It is `fola build`, defaulting to
 //! the machine it runs on; see `build_cli.zig`.
 const std = @import("std");

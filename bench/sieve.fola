@@ -1,5 +1,5 @@
 # Sieve of Eratosthenes: array indexing and nested loops.
-# NOTE: builds the array with << because Fola lacks Array.new(n, value).
+# The timing includes building the array with <<.
 n = 300000
 flags = []
 k = 0

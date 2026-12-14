@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `fola --version` now reports the package and Prism versions. Use
+  `fola --help` for commands, engine selection and profiling behavior.
+- `folac --help` and `fola build --help` describe how scripts are bundled
+  with the target interpreter.
+
 ### Added
 - Release workflow builds and attaches Linux, macOS (arm64, x86_64) and
   experimental Windows archives with SHA-256 checksums to each GitHub release;

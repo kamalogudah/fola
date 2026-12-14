@@ -33,6 +33,9 @@ SKIP_FILES = {"bench_e2e.zig", "vm_e2e_test.zig"}
 # Shared built-in method table (`pub fn Name(comptime Cx: type) type` in
 # src/vm/builtins/*.zig) -> the reference page that documents its methods.
 SHARED_PAGES = {
+    "Array": "docs/stdlib/array.md",
+    "Hash": "docs/stdlib/hash.md",
+    "String": "docs/stdlib/string.md",
     "Integer": "docs/stdlib/numeric.md",
     "Float": "docs/stdlib/numeric.md",
     "Symbol": "docs/stdlib/string.md",
@@ -282,7 +285,7 @@ def main():
     if problems:
         print(f"check_docs: {len(problems)} problem(s)")
         sys.exit(1)
-    print("check_docs: runtime and standard library are fully documented")
+    print("check_docs: public runtime declarations and tracked method names have documentation")
 
 
 if __name__ == "__main__":

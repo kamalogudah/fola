@@ -1,6 +1,6 @@
-//! `folac` (also `fola build`): compile a Fola program into a standalone
+//! `folac` (also `fola build`): bundle a script and interpreter into a
 //! native executable for Linux or macOS (see `compiler/native.zig`), or
-//! into a WebAssembly module (see `compiler/wasm.zig`) for a WASI host or,
+//! a WebAssembly module (see `compiler/wasm.zig`) for a WASI host or,
 //! with `--target web`, for a web page.
 const std = @import("std");
 const fola = @import("fola");
@@ -14,8 +14,9 @@ pub const usage =
     \\       fola build [options] SCRIPT    (the same, targeting wasm32-wasi
     \\                                      unless --target says otherwise)
     \\
-    \\Compiles SCRIPT into a standalone executable: a single file that runs
-    \\without Fola installed.
+    \\Bundles SCRIPT as source with a prebuilt interpreter for the target.
+    \\The result runs without a separate Fola installation. Supply other
+    \\files loaded by the script at run time.
     \\
     \\  folac --target x86_64-linux --release --static -o myapp myapp.fola
     \\  folac --target aarch64-macos --release -o myapp-mac myapp.fola
@@ -24,8 +25,8 @@ pub const usage =
     \\Targets:
     \\  native            This machine (the default for folac).
     \\  x86_64-linux, aarch64-linux
-    \\                    Linux; links glibc dynamically, or nothing at all
-    \\                    with --static (musl). Full triples such as
+    \\                    Linux; uses dynamic glibc by default, or static musl
+    \\                    with --static. Full triples such as
     \\                    x86_64-linux-musl work too.
     \\  x86_64-macos, aarch64-macos
     \\                    macOS; links only libSystem (it can't be static).
@@ -37,11 +38,11 @@ pub const usage =
     \\                    the loader fola.mjs is written beside it.
     \\
     \\Options:
-    \\  --release         Build on the optimized, stripped runtime (ReleaseFast,
+    \\  --release         Use the optimized, stripped native runtime (ReleaseFast,
     \\                    no symbols) instead of the debug one (safety checks
     \\                    and symbols, for stack traces).
-    \\  --static          Link statically: the executable needs no libc or any
-    \\                    other shared library (Linux only).
+    \\  --static          Select the statically linked musl runtime for Linux.
+    \\                    Dynamic library loading is unavailable in this runtime.
     \\  --upx             Compress the executable with UPX ($FOLA_UPX, else
     \\                    `upx` on PATH; Linux targets only).
     \\  -o OUTPUT         Where to write the result (default: SCRIPT without

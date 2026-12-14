@@ -8,10 +8,8 @@ see [ast-overview.md](ast-overview.md) (Fola) and
 the source buffer must outlive both trees, see
 [memory-strategy.md](memory-strategy.md).
 
-The translator's own test suite (the `test { ... }` blocks at the bottom of
-`translator.zig`) is the executable spec for exactly which Ruby syntax is
-supported today — this document explains the *shape* of the code; the tests
-are the source of truth for behavior.
+The translator tests cover conversion to AST nodes. Execution also depends
+on the [selected engine](../README.md#choosing-an-engine).
 
 ---
 
@@ -29,9 +27,8 @@ by category, matching the order node kinds were added to the project:
 - **Program & statements** — `PM_PROGRAM_NODE`, `PM_STATEMENTS_NODE`
 - **Literals** — integers, floats, strings, symbols, arrays, hashes,
   `true`/`false`/`nil`
-- **Variables** — local/instance/class/global variable reads (and local +
-  instance variable *writes* — see [Known limitations](#known-limitations)
-  for which writes are missing), constants, `self`
+- **Variables** — locals, instance and class variables, globals, constants,
+  scoped constant assignments and `self`
 - **Methods** — `def`, `class`, `module`, calls, blocks, `return`, `yield`
 - **Control flow** — `if`, `unless`, `while`, `until` (desugared to a negated `while`), `for`, `case`/`when`, `case`/`in` pattern matching (value, array, find and hash patterns, `Const(...)`, pins, captures, alternatives, `if`/`unless` guards) and the one-line `value in pattern` / `value => pattern`, `and`/`or`
 - **Begin/rescue/ensure**
@@ -40,7 +37,7 @@ by category, matching the order node kinds were added to the project:
 Any node type that falls through to the fallback arm is not a crash: the
 translator records an `UnsupportedNode` diagnostic and returns a `NoOpNode`
 in its place, so the rest of the tree still translates. This is what lets a
-single unsupported statement (e.g. `alias`) show up as one diagnostic in an
+single unsupported statement (e.g. `undef`) show up as one diagnostic in an
 otherwise-successful translation, rather than aborting the whole file.
 
 ## The `Translator` struct and diagnostics
@@ -65,7 +62,7 @@ Diagnostics (`Diagnostic`) carry a `TranslationError` kind, a message, and a
 | `TranslationError` | Raised when |
 |---|---|
 | `UnsupportedNode` | A Prism node type has no `translateXxxNode` handler (the switch's fallback arm) |
-| `InvalidStructure` | A node's structure didn't match expectations — currently only integer literals that overflow `i64` |
+| `InvalidStructure` | A node's structure didn't match expectations — for example an integer literal that cannot be represented |
 | `SyntaxError` | Reserved for future use; not raised anywhere today. `translate()` is always called on the output of `prism.parse()`, which discards Prism's own parse diagnostics — a syntax error upstream currently produces whatever partial tree Prism recovered, translated as-is, rather than a `SyntaxError` diagnostic |
 
 Diagnostics accumulate — one unsupported node does not stop translation of
@@ -103,23 +100,17 @@ a new node kind.
 
 ## Known limitations
 
-These are current, intentional simplifications — not the full grammar Prism
-supports. Each is pinned by at least one test in `translator.zig` so
-behavior changes here are visible in the test suite, not silent regressions.
+The translator handles rescue modifiers, `begin` with rescue and ensure
+clauses, local `for` targets, multiple return values and parenthesized
+expressions. A simple `class << self` body becomes singleton method
+definitions. Bare visibility directives in that body are dropped.
 
-| Limitation | Where |
-|---|---|
-| `BeginNode.rescues` / `.else_branch` / `.ensure_branch` are always empty/null | `translateBeginNode` — only `body` is translated; `RescueNode`/`EnsureNode` are only reachable by translating them directly, not via a `BeginNode` |
-| `RescueNode.exceptions` / `.variable` are always empty/null | `translateRescueNode` — the `rescue Foo => e` exception list and binding variable are not extracted |
-| `ForNode.vars` is always empty | `translateForNode` — the loop index target (e.g. `x` in `for x in ...`) is not translated |
-| `ReturnNode.value` only ever holds the *first* value | `translateReturnNode` — `return a, b` wraps multiple values in Prism's `ArgumentsNode`; only the first is kept |
-| Hash shorthand `{x:}` (value defaults to a read of local `x`) translates its value as `nil` | `translateHashNode` |
-| `**splat` entries in a hash literal are not recognized as `AssocSplatNode` | `translateHashNode` — assumes every hash element is a plain `AssocNode` |
-| `\|\|=`/`&&=` on any variable, compound assignment to a constant (`X += 1`), and scoped constant writes (`M::X = 1`) are unsupported | no `PM_*_OR_WRITE_NODE` / `PM_*_AND_WRITE_NODE` / `PM_CONSTANT_OPERATOR_WRITE_NODE` / `PM_CONSTANT_PATH_WRITE_NODE` case in the dispatch switch |
-| Parenthesized expressions (`(1 + 2)`) are unsupported | no `PM_PARENTHESES_NODE` case — falls through to `UnsupportedNode`/`NoOp` |
-| `translateAssignmentNode` is unreachable | Prism has no single generic "assignment" node type — reads/writes are per-variable-kind node types instead, each already dispatched individually. This function (and its own raw-offset field access, which was never corrected) is dead code |
+- `undef`, anonymous splats, some rescue bindings and nonlocal `for` targets
+  can produce translation diagnostics.
+- `parse` prints a tree even when translation reports errors. Check stderr.
+  The VM can skip a placeholder and run later statements.
+- Bytecode compilation is a separate step. Block `redo` and `when *list`
+  translate but fail strict VM compilation. Auto mode can execute them
+  on the evaluator.
 
-None of these raise a translation error by themselves (except where noted);
-they silently produce a simplified or empty result. Treat this table as the
-translator's roadmap for later weeks, not as a list of bugs to fix
-incidentally while touching nearby code.
+See the [roadmap](../Fola_roadmap.md#language-and-core-types) for open cases.

@@ -1,7 +1,9 @@
 # Fola vs Ruby benchmarks
 
-Small programs that run unchanged under both `fola run` and `ruby`, used to
-compare Fola's tree-walking runtime against CRuby.
+The shell suite compares `fola run` with CRuby. The default engine is
+`auto`. Set `FOLA_ENGINE=vm` to require bytecode compilation or
+`FOLA_ENGINE=tree_walker` to measure the evaluator. The historical results
+below predate the current default.
 
 For the in-process VM-vs-tree-walker benchmarks, see `zig build bench`
 (`src/vm/bench_e2e.zig`).
@@ -20,10 +22,9 @@ Before timing a benchmark, `run.sh` checks that Fola prints the same final line
 as Ruby. If the outputs differ, it reports `MISMATCH` instead of a time and
 exits with a nonzero status.
 
-Ruby takes about 120 ms to start, compared with a few ms for Fola. With these
-input sizes, startup is a large share of Ruby's time. To compare compute speed,
-subtract the startup times printed in the first line, or scale up the constants
-in the scripts.
+Startup can dominate small inputs. Report it separately and compare larger
+inputs as well. The [roadmap](../Fola_roadmap.md#benchmark-protocol)
+describes the additional checks needed for a fresh comparison.
 
 ## Benchmarks
 
@@ -37,13 +38,11 @@ in the scripts.
 | `objects.fola` | `Class.new`, instance variables, method dispatch (300k) |
 | `blocks.fola` | `map` / `select` / `reduce` chain over 200k elements |
 
-Some scripts avoid features Fola does not support yet. Each script marks these
-workarounds with a `NOTE:` comment:
+Both `blocks` and `sieve` include the time to populate arrays with `<<`.
+The string benchmark uses reassignment because `String#<<` leaves the
+original receiver unchanged.
 
-- `Array.new(n, value)` and `Range#to_a`: arrays are built with `<<`.
-- `String#<<` does not mutate the receiver: `strcat` uses `s = s + "ab"`.
-
-## Results (2026-11-01)
+## Tree-walker results (2026-11-01)
 
 ReleaseFast build, Ruby 4.0.0, Linux x86_64, best of 5. The machine was
 under load (load average about 4), so treat differences under about 10% as
@@ -70,7 +69,7 @@ startup no longer matters, the gap is wider:
 
 Before these changes, the same inputs took 4.68 s, 14.15 s and 31.38 s, and
 the objects run peaked at 9 GB. The tree walker's per-node overhead (about
-30 ns) is now the main cost.
+30 ns) was the main cost in that run.
 
 ### Before this round of changes
 
@@ -90,5 +89,5 @@ calls peaked at 9 GB). `fola run` now reclaims unreachable values; see
 compare with the collector off, run:
 
 ```bash
-FOLA_GC=0 bench/run.sh -f path/to/fola -m
+FOLA_ENGINE=tree_walker FOLA_GC=0 bench/run.sh -f path/to/fola -m
 ```

@@ -1,9 +1,10 @@
 # WebAssembly target
 
-Fola programs compile to standalone WebAssembly modules that run on any
-WASI preview 1 host: [wasmtime](https://wasmtime.dev), wasmer, WasmEdge,
-Node's built-in `node:wasi`, or, with `--target web`, a web page, where they
-can use JavaScript and the DOM (see [In the browser](#in-the-browser)).
+`fola build` embeds the main script in the WebAssembly build of the
+Fola interpreter. The default target uses WASI preview 1. Use a compatible
+host such as wasmtime or Node. The separate `--target web` build uses a
+browser loader and can access JavaScript and the DOM
+(see [In the browser](#in-the-browser)).
 
 ```sh
 zig build                      # also installs zig-out/bin/fola-wasi.wasm

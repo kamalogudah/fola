@@ -18,11 +18,9 @@ Other differences:
   characters: `"héllo".length # => 6`. ASCII text behaves exactly as in Ruby.
   Case conversion leaves non-ASCII bytes alone (`"héllo".upcase # =>
   "HéLLO"`).
-- String interpolation (`"x = #{x}"`) isn't supported yet. Build strings
-  with `+`, `format`/`sprintf`, or `Array#join`:
-  `"x = " + x.to_s`, `format("x = %d", x)`.
-- `scan`, `split` and the first argument of `sub`/`gsub` take a String
-  pattern; `match`, `match?`, `=~` and `gsub` also accept a Regexp.
+- Interpolation works in double-quoted strings, e.g. `"x = #{42}"`.
+- `scan` accepts a String or Regexp. For example, `"aab".scan(/a/)` returns
+  `["a", "a"]`.
 - `String#%` isn't supported; use `format(fmt, *args)`.
 
 ```ruby
@@ -43,10 +41,25 @@ format("%05.1f|%-4s|%x", 3.14159, "ab", 255)  # => "003.1|ab  |ff"
 | Method | Description |
 |---|---|
 | `length`, `size` | The number of bytes. |
+| `b` | Returns the receiver without changing the encoding. |
+| `getbyte(index)` | Byte value or `nil`. A negative index counts from the end. |
+| `ascii_only?` | True if all bytes are below 128. |
+| `chr`, `ord` | First UTF-8 character or its integer code point. On empty input `chr` returns an empty String and `ord` raises `ArgumentError`. |
+| `codepoints` | An Array of Unicode code points. Invalid UTF-8 raises `ArgumentError`. |
+| `index(text, start = 0)`, `rindex(text, offset)` | First or last occurrence of a String in character positions, or `nil`. The optional offset defaults to the end for `rindex`. |
+| `rpartition(separator)` | Split at the last occurrence into prefix, separator and suffix. Returns `["", "", self]` if absent. |
+| `count(*sets)`, `delete(*sets)` | Count or remove bytes matching every supplied set. Supports ranges and leading `^` for negation. |
+| `lines`, `each_line { \|line\| ... }` | Return an Array of lines or yield each line to a required block. Newlines are retained. |
+| `chomp`, `chomp(suffix)` | Remove a trailing line ending or a specified suffix. |
+| `chop` | Remove the final UTF-8 character, treating CRLF as one ending. |
+| `casecmp(other)`, `casecmp?(other)` | Compare ignoring ASCII case. Return an ordering or a Boolean, respectively, and `nil` for a non-String. |
+| `swapcase` | Invert ASCII letter case. |
+| `center(width)`, `ljust(width)`, `rjust(width)` | Pad to a character width with spaces or an optional second String. Empty padding raises `ArgumentError`. |
+| `hex`, `oct` | Parse a leading integer in base 16 or 8. `oct` also recognizes binary and hex prefixes. |
 | `bytesize` | The number of bytes. |
 | `bytes` | The bytes as an Array of Integers: `"hi".bytes # => [104, 105]`. |
 | `empty?` | Whether the String has no bytes. |
-| `[](index)`, `[](start, length)` | The one-byte String at `index`, or `length` bytes from `start`; negative positions count from the end; `nil` when out of range. Ranges aren't accepted. |
+| `[](index)`, `[](start, length)` | The one-byte String at `index`, or `length` bytes from `start`; negative positions count from the end; `nil` when out of range. Range slices also work, e.g. `"abc"[1..2]` returns `"bc"`. |
 | `[]=(index, value)`, `[]=(start, length, value)` | Evaluates to `value`; the receiver is unchanged (see above). |
 | `upcase`, `downcase`, `capitalize` | ASCII case conversion; `capitalize` upcases the first byte and downcases the rest. |
 | `strip`, `lstrip`, `rstrip` | Remove leading and/or trailing whitespace. |
@@ -55,7 +68,7 @@ format("%05.1f|%-4s|%x", 3.14159, "ab", 255)  # => "003.1|ab  |ff"
 | `start_with?(*prefixes)`, `end_with?(*suffixes)` | Whether the String starts (ends) with any of the arguments. |
 | `sub(pattern, replacement)`, `sub(pattern) { \|match\| }` | Replace the first occurrence of the String `pattern`. |
 | `gsub(pattern, replacement)`, `gsub(pattern) { \|match\| }` | Replace every occurrence of a String or Regexp `pattern`, with a String or with the block's result. An empty pattern matches between every byte. |
-| `scan(text)` | Every occurrence of the String `text`, as an Array. |
+| `scan(text)` | Matches of a String or Regexp as an Array. |
 | `match(pattern)` | A `MatchData` for the first match of a Regexp or String, or `nil`. `match[0]` is the whole match, `match[1]` the first group. |
 | `match?(pattern)` | Whether the Regexp or String matches. |
 | `=~` | The byte offset of the first match of a Regexp or String, or `nil`. |
