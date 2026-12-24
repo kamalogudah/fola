@@ -12359,7 +12359,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "LoadError",        "EOFError",           "SystemCallError", "ScriptError",   "SyntaxError",      "NotImplementedError", "SystemExit",
         "NoMemoryError",    "SignalException",    "StopIteration",   "SecurityError", "SystemStackError", "EncodingError",       "FrozenError",
         "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",           "WASI",             "JS",                  "Profile",
-        "Fola",             "I18n",               "Math",             "Benchmark", "Etc", "Range",
+        "Fola",             "I18n",               "Math",             "Benchmark", "Etc", "Range", "Comparable",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;
