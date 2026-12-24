@@ -2808,7 +2808,7 @@ test "e2e: throw with a non-matching tag propagates past an inner catch to an ou
     try std.testing.expectEqualStrings("escaped\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }
 
-test "e2e: throw with no enclosing catch reports Thrown" {
+test "e2e: throw with no enclosing catch raises UncaughtThrowError" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);
     defer runtime_arena.deinit();
@@ -2829,7 +2829,7 @@ test "e2e: throw with no enclosing catch reports Thrown" {
     var buf: [64]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
 
-    try std.testing.expectError(error.Thrown, eval.eval(fola_ast, &environment, runtime_arena.allocator(), &w));
+    try std.testing.expectError(error.RaisedException, eval.eval(fola_ast, &environment, runtime_arena.allocator(), &w));
 }
 
 test "e2e: Kernel builtins are callable from any scope without explicit import" {

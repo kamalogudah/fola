@@ -1168,6 +1168,19 @@ fn definedCall(c: *ast.CallNode, env: *Environment, allocator: std.mem.Allocator
         const receiver = eval(c.receiver.?, env, allocator, writer) catch return null;
         if (try scopedConstant(receiver, c.method, env, allocator) != null) return "constant";
         // Built-in namespaces (`File::SEPARATOR`) resolve as methods.
+        if (receiver == .class) {
+            const builtin_constant = if (isBuiltinClass(env, receiver.class, "File")) blk: {
+                const method = std.meta.stringToEnum(FileClassMethod, c.method) orelse break :blk false;
+                break :blk switch (method) {
+                    .SEPARATOR, .Separator, .ALT_SEPARATOR, .PATH_SEPARATOR, .FNM_DOTMATCH => true,
+                    else => false,
+                };
+            } else if (isBuiltinClass(env, receiver.class, "Float"))
+                std.mem.eql(u8, c.method, "INFINITY") or std.mem.eql(u8, c.method, "NAN")
+            else
+                false;
+            if (builtin_constant) return "constant";
+        }
         return if (try respondsTo(receiver, c.method, false, env, allocator, writer)) "constant" else null;
     }
     const receiver_node = c.receiver orelse {
