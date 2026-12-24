@@ -8825,6 +8825,7 @@ const JsonHooks = struct {
 
 /// `ENV` and `ARGV`, or `null` for any other constant name.
 fn specialConstant(env: *Environment, allocator: std.mem.Allocator, name: []const u8) EvalError!?Value {
+    if (std.mem.eql(u8, name, "RUBY_ENGINE")) return .{ .string = "fola" };
     if (std.mem.eql(u8, name, "ENV")) return .{ .object = try envObject(env, allocator) };
     if (std.mem.eql(u8, name, "DATA")) return if (try dataObject(env, allocator)) |object| .{ .object = object } else null;
     if (std.mem.eql(u8, name, "ARGF")) {
@@ -9420,6 +9421,9 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
         block = &closure;
     }
 
+    if (receiver == .class and (isBuiltinClass(env, receiver.class, "Benchmark") or isBuiltinClass(env, receiver.class, "Etc")))
+        return evalBenchmarkEtcCall(receiver.class, n, block, env, allocator, writer);
+
     if (n.constant_path) if (try scopedConstant(receiver, n.method, env, allocator)) |v| return v;
     if (try @import("spec.zig").receiverCall(receiver, n, env, allocator, writer)) |result| return result;
 
@@ -9658,6 +9662,27 @@ fn evalBuiltinReceiverCall(receiver: Value, n: *ast.CallNode, given_block: ?*val
             return error.UnknownMethod;
         },
     }
+}
+
+/// The small `benchmark` and `etc` standard-library surface used by ordinary
+/// Ruby programs. Keep the clock monotonic so wall-clock adjustments cannot
+/// produce negative benchmark durations.
+fn evalBenchmarkEtcCall(class_obj: *value.Class, n: *ast.CallNode, block: ?*value.Closure, env: *Environment, allocator: std.mem.Allocator, writer: *std.Io.Writer) EvalError!Value {
+    const args = try evalArguments(n.args, env, allocator, writer);
+    defer allocator.free(args);
+    if (isBuiltinClass(env, class_obj, "Etc")) {
+        if (!std.mem.eql(u8, n.method, "nprocessors")) return error.UnknownMethod;
+        try expectArity(args, 0, 0);
+        return .{ .integer = @intCast(std.Thread.getCpuCount() catch 1) };
+    }
+    if (!std.mem.eql(u8, n.method, "realtime")) return error.UnknownMethod;
+    try expectArity(args, 0, 0);
+    const closure = block orelse return raiseNamed(env, allocator, "ArgumentError", "Benchmark.realtime requires a block", null);
+    const started = wasi.clockTime(.monotonic) catch return raiseNamed(env, allocator, "SystemCallError", "monotonic clock unavailable", null);
+    _ = try invokeClosureValues(closure, &.{}, allocator, writer);
+    const ended = wasi.clockTime(.monotonic) catch return raiseNamed(env, allocator, "SystemCallError", "monotonic clock unavailable", null);
+    const seconds = @as(f64, @floatFromInt(ended - started)) / @as(f64, @floatFromInt(std.time.ns_per_s));
+    return .{ .float = seconds };
 }
 
 /// The tree-walker's engine context for the built-in methods shared with
@@ -12299,7 +12324,7 @@ pub fn getBuiltinClass(root: *Environment, allocator: std.mem.Allocator, name: [
         c.superclass = try getBuiltinClass(root, allocator, "JSON::JSONError");
     } else if (std.mem.eql(u8, name, "JSON::NestingError")) {
         c.superclass = try getBuiltinClass(root, allocator, "JSON::ParserError");
-    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::Jobs") or std.mem.eql(u8, name, "Fola::Telemetry") or std.mem.eql(u8, name, "Fola::Metrics") or std.mem.eql(u8, name, "Fola::Health") or std.mem.eql(u8, name, "Fola::Sandbox") or std.mem.eql(u8, name, "Fola::CLI::Color") or isCryptoModuleName(name) or std.mem.eql(u8, name, "I18n")) {
+    } else if (std.mem.eql(u8, name, "FFI") or std.mem.eql(u8, name, "URI") or std.mem.eql(u8, name, "Net") or std.mem.eql(u8, name, "Process") or std.mem.eql(u8, name, "Signal") or std.mem.eql(u8, name, "JSON") or std.mem.eql(u8, name, "Marshal") or std.mem.eql(u8, name, "SQLite3") or std.mem.eql(u8, name, "YAML") or std.mem.eql(u8, name, "CSV") or std.mem.eql(u8, name, "INI") or std.mem.eql(u8, name, "WASI") or std.mem.eql(u8, name, "JS") or std.mem.eql(u8, name, "Profile") or std.mem.eql(u8, name, "Benchmark") or std.mem.eql(u8, name, "Etc") or std.mem.eql(u8, name, "Fola") or std.mem.eql(u8, name, "Fola::Web") or std.mem.eql(u8, name, "Fola::DB") or std.mem.eql(u8, name, "Fola::CLI") or std.mem.eql(u8, name, "Fola::Jobs") or std.mem.eql(u8, name, "Fola::Telemetry") or std.mem.eql(u8, name, "Fola::Metrics") or std.mem.eql(u8, name, "Fola::Health") or std.mem.eql(u8, name, "Fola::Sandbox") or std.mem.eql(u8, name, "Fola::CLI::Color") or isCryptoModuleName(name) or std.mem.eql(u8, name, "I18n")) {
         c.is_module = true;
     } else if (std.mem.eql(u8, name, "FileTest") or std.mem.eql(u8, name, "FileUtils") or std.mem.eql(u8, name, "Math") or std.mem.eql(u8, name, "Comparable")) {
         // Modules, which have no superclass.
@@ -12334,7 +12359,7 @@ fn isBuiltinClassName(name: []const u8) bool {
         "LoadError",        "EOFError",           "SystemCallError", "ScriptError",   "SyntaxError",      "NotImplementedError", "SystemExit",
         "NoMemoryError",    "SignalException",    "StopIteration",   "SecurityError", "SystemStackError", "EncodingError",       "FrozenError",
         "FloatDomainError", "UncaughtThrowError", "Interrupt",       "FFI",           "WASI",             "JS",                  "Profile",
-        "Fola",             "I18n",               "Math",            "Range",         "Comparable",
+        "Fola",             "I18n",               "Math",             "Benchmark", "Etc", "Range",
     };
     for (names) |candidate| {
         if (std.mem.eql(u8, name, candidate)) return true;

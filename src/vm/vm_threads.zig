@@ -250,6 +250,24 @@ fn objectCall(vm: *VM, object: *value.Object, name: []const u8, args: []const Va
     return threadCall(vm, object, target, name, args, receiver_idx);
 }
 
+/// Route the `<<` binary operator through the same queue implementation as
+/// `Queue#push`. The compiler emits `<<` as an arithmetic opcode, so without
+/// this bridge `SizedQueue << item` falls through to integer shift handling.
+pub fn lshift(vm: *VM, receiver: Value, item: Value) Error!?Value {
+    if (receiver != .object) return null;
+    const object = receiver.object;
+    const ptr = object.native_sync orelse return null;
+    if (!isBuiltin(object.class, "Queue") and !isBuiltin(object.class, "SizedQueue")) return null;
+
+    const receiver_idx = vm.stack.items.items.len;
+    try vm.stack.push(vm.allocator, receiver);
+    errdefer vm.stack.items.shrinkRetainingCapacity(receiver_idx);
+    try vm.stack.push(vm.allocator, item);
+    const args = [_]Value{item};
+    if (!try syncCall(vm, object, ptr, "<<", &args, receiver_idx)) unreachable;
+    return try vm.stack.pop();
+}
+
 //--------------------------------------------------------------------------
 // Arguments and results
 //--------------------------------------------------------------------------

@@ -2344,6 +2344,8 @@ pub const VM = struct {
         // What `return` in a block raises, to the method it returns from.
         .{ .name = "ReturnSignal", .superclass = null },
         .{ .name = "JSON", .superclass = null, .is_module = true },
+        .{ .name = "Benchmark", .superclass = null, .is_module = true },
+        .{ .name = "Etc", .superclass = null, .is_module = true },
         .{ .name = "JSON::JSONError", .superclass = "StandardError" },
         .{ .name = "JSON::ParserError", .superclass = "JSON::JSONError" },
         .{ .name = "JSON::NestingError", .superclass = "JSON::ParserError" },

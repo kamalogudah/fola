@@ -6,7 +6,7 @@ const std = @import("std");
 /// The standard libraries whose classes are builtin, which `require`
 /// accepts without reading a file when no file on `$LOAD_PATH` shadows
 /// them.
-pub const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "fola/web", "fola/db", "fola/cli", "fola/jobs", "fola/logger", "fola/telemetry", "fola/metrics", "fola/health", "fola/sandbox", "fola/crypto", "securerandom", "fola/i18n", "i18n" };
+pub const builtin_features = [_][]const u8{ "folaspec", "fileutils", "net/http", "net/https", "pathname", "socket", "tempfile", "time", "date", "tmpdir", "uri", "json", "dbm", "sdbm", "pstore", "marshal", "sqlite3", "redis", "ffi", "wasi", "js", "profile", "benchmark", "etc", "fola/web", "fola/db", "fola/cli", "fola/jobs", "fola/logger", "fola/telemetry", "fola/metrics", "fola/health", "fola/sandbox", "fola/crypto", "securerandom", "fola/i18n", "i18n" };
 
 /// The source extensions `require` tries, in order, on a feature named
 /// without one. (The tree-walker also tries the native extension suffix.)
