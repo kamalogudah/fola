@@ -18,6 +18,7 @@ import sys
 import tempfile
 
 folac, runtime_dir, install_sh = [str(Path(p).resolve()) for p in sys.argv[1:4]]
+fola = str(Path(folac).with_name("fola"))
 os.environ["FOLA_RUNTIME_DIR"] = runtime_dir
 os.environ.pop("FOLA_UPX", None)
 
@@ -78,6 +79,75 @@ for triple in host:
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+
+    # AOT string output agrees with the interpreter for escaped literals,
+    # empty strings, and multiple output statements in one generated main.
+    aot_values = root / "aot-values.fola"
+    aot_values.write_text(
+        'puts "quote: \\" slash \\\\\\nline"\n'
+        'puts "already\\n"\n'
+        'print ""\n'
+        'puts 7\n'
+    )
+    aot_bin = root / "aot-values"
+    compile(aot_values, aot_bin, "--aot")
+    assert run([aot_bin]).stdout == run([fola, "run", aot_values]).stdout
+    check("AOT string and integer output matches interpreter output")
+
+    # The initial native subset includes local integer state, comparisons,
+    # branches, and loops. Compare all observable process results.
+    aot_control = root / "aot-control.fola"
+    aot_control.write_text(
+        "total = 0\n"
+        "i = 1\n"
+        "while i <= 5\n"
+        "  total = total + i\n"
+        "  i = i + 1\n"
+        "end\n"
+        "if total == 15\n"
+        "  puts total\n"
+        "else\n"
+        "  puts 0\n"
+        "end\n"
+    )
+    aot_control_bin = root / "aot-control"
+    compile(aot_control, aot_control_bin, "--aot")
+    interpreted = run([fola, "run", aot_control])
+    native = run([aot_control])
+    assert (native.stdout, native.stderr, native.returncode) == (interpreted.stdout, interpreted.stderr, interpreted.returncode), (native, interpreted)
+    check("AOT arithmetic, comparison, branch, and loop match interpreter process output")
+
+    aot_edges = root / "aot-edges.fola"
+    aot_edges.write_text(
+        "puts 0\n"
+        "puts -7\n"
+        "puts 9223372036854775807\n"
+        "puts -9 / 2\n"
+        "puts -9 % 2\n"
+    )
+    aot_edges_bin = root / "aot-edges"
+    compile(aot_edges, aot_edges_bin, "--aot")
+    interpreted = run([fola, "run", aot_edges])
+    native = run([aot_edges_bin])
+    assert (native.stdout, native.stderr, native.returncode) == (interpreted.stdout, interpreted.stderr, interpreted.returncode), (native, interpreted)
+    check("AOT zero, negative, signed 64-bit limit, division, and modulo match interpreter")
+
+    aot_zero_division = root / "aot-zero-division.fola"
+    aot_zero_division.write_text("puts 1 / 0\n")
+    aot_zero_division_bin = root / "aot-zero-division"
+    compile(aot_zero_division, aot_zero_division_bin, "--aot")
+    interpreted = run([fola, "run", aot_zero_division], code=1)
+    native = run([aot_zero_division_bin], code=1)
+    assert (native.stdout, native.stderr, native.returncode) == (interpreted.stdout, interpreted.stderr, interpreted.returncode), (native, interpreted)
+    check("AOT division-by-zero error and exit status match interpreter")
+
+    # Unsupported semantics fail before Zig compilation and identify source.
+    aot_unsupported = root / "aot-unsupported.fola"
+    aot_unsupported.write_text("puts [1, 2]\n")
+    result = compile(aot_unsupported, root / "aot-unsupported", "--aot", code=1)
+    assert f"{aot_unsupported}:1: AOT:" in result.stderr, result.stderr
+    assert not (root / "aot-unsupported").exists()
+    check("unsupported AOT values report source-located diagnostics")
 
     hello = root / "hello.fola"
     hello.write_text(

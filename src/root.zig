@@ -24,6 +24,7 @@ test {
     _ = security;
     _ = i18n;
     _ = icu;
+    _ = aot_loader;
 }
 
 /// Parser for the type expressions used by optional annotations.
@@ -31,6 +32,9 @@ pub const type_syntax = @import("compiler/type_syntax.zig");
 
 /// Best-effort type inference for Fola AST expressions and local bindings.
 pub const type_inference = @import("compiler/type_inference.zig");
+
+/// Conservative whole-program summaries for native specialization.
+pub const whole_program_analysis = @import("compiler/whole_program_analysis.zig");
 
 /// Compile-time validation of annotated Fola AST nodes.
 pub const type_checker = @import("compiler/type_checker.zig");
@@ -40,6 +44,9 @@ pub const translator = @import("compiler/translator.zig");
 
 /// Source parsing for `require`/`load` and `__END__` detection for `DATA`.
 pub const loader = @import("compiler/loader.zig");
+
+/// Program-wide static dependency loader for AOT compilation units.
+pub const aot_loader = @import("compiler/aot_loader.zig");
 
 /// Runtime value system for the tree-walking interpreter.
 pub const value = @import("value");
@@ -2808,7 +2815,7 @@ test "e2e: throw with a non-matching tag propagates past an inner catch to an ou
     try std.testing.expectEqualStrings("escaped\n", try evalPrinted(gpa, runtime_arena.allocator(), source, &buf));
 }
 
-test "e2e: throw with no enclosing catch reports Thrown" {
+test "e2e: throw with no enclosing catch raises UncaughtThrowError" {
     const gpa = std.testing.allocator;
     var runtime_arena = std.heap.ArenaAllocator.init(gpa);
     defer runtime_arena.deinit();
@@ -2829,7 +2836,7 @@ test "e2e: throw with no enclosing catch reports Thrown" {
     var buf: [64]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
 
-    try std.testing.expectError(error.Thrown, eval.eval(fola_ast, &environment, runtime_arena.allocator(), &w));
+    try std.testing.expectError(error.RaisedException, eval.eval(fola_ast, &environment, runtime_arena.allocator(), &w));
 }
 
 test "e2e: Kernel builtins are callable from any scope without explicit import" {

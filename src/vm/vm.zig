@@ -2344,6 +2344,8 @@ pub const VM = struct {
         // What `return` in a block raises, to the method it returns from.
         .{ .name = "ReturnSignal", .superclass = null },
         .{ .name = "JSON", .superclass = null, .is_module = true },
+        .{ .name = "Benchmark", .superclass = null, .is_module = true },
+        .{ .name = "Etc", .superclass = null, .is_module = true },
         .{ .name = "JSON::JSONError", .superclass = "StandardError" },
         .{ .name = "JSON::ParserError", .superclass = "JSON::JSONError" },
         .{ .name = "JSON::NestingError", .superclass = "JSON::ParserError" },
@@ -2826,6 +2828,7 @@ pub const VM = struct {
     fn execLshift(self: *VM) Error!void {
         const b = try self.stack.pop();
         const a = try self.stack.pop();
+        if (try vm_threads.lshift(self, a, b)) |result| return self.stack.push(self.allocator, result);
         const result: Value = switch (a) {
             .array => |list| blk: {
                 list.append(self.allocator, b) catch return error.OutOfMemory;

@@ -150,3 +150,33 @@ files.
 
 Other targets' runtimes are checked when present: the executable format and
 CPU type, and the program runs under QEMU user emulation when it's available.
+# Ahead-of-time native builds
+
+`fola build --aot` compiles the supported numeric subset directly to a native
+executable with Zig. Zig is needed when building; the resulting executable
+does not need Fola or Zig installed:
+
+```sh
+printf 'puts "Hello, world!"\n' > hello.fola
+fola build --aot hello.fola -o hello
+./hello
+
+cat > sum.fola <<'FOLA'
+total = 0
+i = 1
+while i <= 10
+  total = total + i
+  i = i + 1
+end
+puts total
+FOLA
+fola build --aot sum.fola -o sum
+./sum # 55
+```
+
+The MVP supports integer literals and arithmetic (`+`, `-`, `*`, `/`, `%`),
+local integer variables, integer comparisons, `if`/`else`, `while`, and
+`puts`/`print` of integer expressions or string literals. Other syntax fails
+with a source-located AOT diagnostic. Integer operations currently use the
+target Zig integer semantics; programs whose arithmetic overflows the signed
+64-bit range are outside this MVP's parity guarantee.
