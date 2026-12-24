@@ -2828,14 +2828,7 @@ pub const VM = struct {
     fn execLshift(self: *VM) Error!void {
         const b = try self.stack.pop();
         const a = try self.stack.pop();
-        if (a == .object and a.object.native_sync != null) {
-            try self.stack.push(self.allocator, a);
-            try self.stack.push(self.allocator, b);
-            const receiver_idx = self.stack.items.items.len - 2;
-            if (try vm_threads.call(self, a, "<<", receiver_idx, null, false)) return;
-            _ = try self.stack.pop();
-            _ = try self.stack.pop();
-        }
+        if (try vm_threads.lshift(self, a, b)) |result| return self.stack.push(self.allocator, result);
         const result: Value = switch (a) {
             .array => |list| blk: {
                 list.append(self.allocator, b) catch return error.OutOfMemory;
